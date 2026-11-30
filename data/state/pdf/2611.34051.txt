@@ -1,0 +1,1746 @@
+Stable Gated DeltaNet-2: Understanding and Mitigating
+Recurrent State Instability
+Xichong Zhang1,2*
+Xixuan Hao3*
+Zhichen Liu4*
+Le Zhou5*
+Zeyu Zhang1
+Boyu Chen1
+Mingfei Lu1
+Zehao Lin1
+Bo Tang1
+Yonggang Zhang6†
+Linyun Liu1†
+Feiyu Xiong1
+Jianlin Su7
+Zhiyu Li1
+1MemTensor
+2USTC
+3HKUST(GZ)
+4SUSTech
+5SJTU
+6HKUST
+7kexue.fm
+*Equal contribution.
+†Corresponding authors.
+Abstract
+Linear attention offers an efficient solution for
+long-sequence modeling via linear complexity
+and fixed-size recurrent states. Gated DeltaNet-
+2 (GDN-2) introduces independent channel-wise
+control over erasure and writing, enhancing state-
+update expressiveness and in-context retrieval,
+yet it suffers from training failures during long-
+context training. We trace these failures to the
+asymmetry between reading and modification di-
+rections during erasure, which yields non-normal
+erase operators whose directional gains accumu-
+late across tokens, triggering exponential state
+growth even without new writes. To resolve this,
+we propose Stable GDN-2, employing symmetric
+erasure to ensure non-expansive state propagation
+and decay-regulated residual writing to preserve
+writing flexibility. Theoretically, we establish an
+O(
+√
+T) upper bound on recurrent state growth
+while retaining chunkwise parallel computation.
+Experiments on 1.6B parameter models show
+that Stable GDN-2 achieves stable training along-
+side improved long-context retrieval. Compared
+to GDN-2, it boosts the 128K average RULER
+score by 6.80 points in the recurrent setting and
+average accuracy across nine downstream tasks
+by 0.62 points in the hybrid setting.
+Contact:
+Xichong Zhang <yyu18@mail.ustc.edu.cn>,
+Xixuan Hao <xhao390@connect.hkust-gz.edu.cn>,
+Zhichen Liu <liuzc2024@mail.sustech.edu.cn>,
+Le Zhou <zhoule116@sjtu.edu.cn>,
+Yonggang Zhang <zhangyg@ust.hk>,
+Linyun Liu <liuly@memtensor.cn>,
+Jianlin Su <bojone@spaces.ac.cn>,
+Zhiyu Li <lizy@memtensor.cn>.
+1. Introduction
+“A small leak will sink a great ship.”
+– Benjamin Franklin
+The growing demand for long-context understanding and
+extended generation (Sun et al., 2025; Zhang et al., 2026)
+has made efficient sequence modeling an increasingly im-
+portant challenge for large language models. To address the
+computational and memory bottlenecks of standard soft-
+max attention (Llama, 2023; Lu et al., 2026), linear at-
+tention (Katharopoulos et al., 2020; Sun et al., 2023) has
+emerged as an efficient alternative that compresses histor-
+ical information into a fixed-size recurrent state, thereby
+enabling linear-time sequence processing and constant
+memory during autoregressive decoding.
+Building on
+this approach, recent advances in gating mechanisms and
+delta-rule-based updates (Yang et al., 2024a; 2025; 2024b)
+have substantially enhanced the expressiveness of recur-
+rent memory, enabling more fine-grained control over in-
+formation retention and modification. Gated DeltaNet-2
+(GDN-2) (Hatamizadeh et al., 2026) further advances this
+line of work by replacing the shared scalar update gate
+in Gated DeltaNet (GDN) (Yang et al., 2025) and Kimi
+Delta Attention (KDA) (Team et al., 2025) with indepen-
+dent channel-wise erase and write gates, supporting more
+expressive recurrent state updates and improved in-context
+retrieval. Specifically, the erase gate reweights the key coor-
+dinates used to read content for erasure, while the modifica-
+tion is applied along the original key, allowing more flexible
+selection of content for erasure.
+However, we argue that the asymmetry between the read-
+ing and modification directions during erasure in GDN-
+2 constitutes an inherent source of instability in its re-
+current dynamics, potentially triggering catastrophic state
+explosion and ultimately causing training failures at long
+context. Our analysis shows that the asymmetric coupling
+between the erase gate and the key can introduce shear, pre-
+serving some state components while inducing additional
+1
+arXiv:2611.34051v2  [cs.CL]  26 Nov 2026
+Stable GDN-2
+components along other directions, as illustrated in Fig-
+ure 1(a). The resulting non-normal erasure operator can
+amplify certain state directions despite all its eigenvalues
+having magnitude at most one. When amplified output di-
+rections of earlier transitions align with expanding input
+directions of subsequent transitions, these gains can accu-
+mulate across the sequence, allowing the recurrent state to
+continue growing to the point of numerical overflow, even
+after new writes cease. As Franklin famously remarked, “A
+small leak will sink a great ship.”
+To thoroughly investigate the underlying mechanisms of this
+instability, we examine recurrent state dynamics and their
+numerical and representational consequences in practical
+training. At a context length of 64K, we observe numerical
+failures across both pretraining and post-training settings,
+affecting recurrent as well as hybrid GDN-2 architectures.
+More importantly, numerical failures represent only the
+most visible manifestation of a broader issue: even in runs
+that complete training with finite losses, individual entries
+of the recurrent state can exceed 1036, indicating substantial
+internal state amplification. Replay analysis shows that
+amplification from asymmetric erasure can concentrate state
+energy in a dominant direction and sharply reduce effective
+capacity before numerical failure, with little warning in the
+training loss. These observations highlight a fundamental
+limitation of loss-based monitoring and motivate a closer
+investigation of the underlying recurrent state dynamics that
+govern memory propagation over long sequences.
+These findings motivate Stable GDN-2, which controls re-
+current state amplification through symmetric erasure while
+retaining channel-wise gating. Distributing the erase gate
+symmetrically across the two key factors aligns the read-
+ing and modification directions, ensuring non-expansive
+propagation under the standard key normalization and gate
+constraints, as illustrated in Figure 1(b). To complement
+the resulting gated write, we introduce a residual writing
+path whose amplitude is regulated by decay. This design
+supports additional writing in channels where the erase gate
+is small while controlling the energy introduced by the resid-
+ual. The update retains an input-dependent affine structure
+compatible with chunk-wise parallel computation.
+We evaluate Stable GDN-2 through 64K-context pretrain-
+ing in recurrent and hybrid architectures, comparing lan-
+guage modeling, downstream performance, and long-
+context retrieval against GDN-2 and existing stabiliza-
+tion methods. The results show that controlling recurrent
+state amplification while retaining channelwise erase gating
+supports improved retrieval and downstream performance,
+alongside competitive language modeling quality.
+In summary, our contributions lie in the following aspects:
+• Understanding recurrent state instability in GDN-2. We
+(a) GDN-2: Asymmetric Erasure
+kt
+St−1
+St
+at = bt ⊙ kt
+Read and modification directions differ → shear 
+→ possible amplification, ‖Mt‖2 can exceed 1.
+Misalignment
+amplification
+read direction
+(b) Stable GDN-2 (Ours): Symmetric Erasure
+ut = bt ⊙kt
+St−1
+St
+Aligned read / modification directions → no shear →
+non-expansive propagation, ‖Mt‖2 ≤ ‖dt‖∞≤ 1.
+kt
+read direction
+modify direction
+et
+et
+St−1
+Transformation by Matrix A
+1- 𝜇 
+Shear Component
+et channel
+etSt-1
+ktSt-1
+etSt
+ktSt
+-γ
+(1- 𝜇 ) ktSt-1 - γetSt-1
+Maintain
+Increase
+kt channel
+St−1
+Transformation by Matrix Asym
+eut channel
+eutSt-1
+utSt-1
+eutSt
+utSt
+(1- 𝜇 ) utSt-1
+Maintain
+ut channel
+Decrease
+1- 𝜇 
+modify direction
+eut
+Reduction
+non-expansive
+||St||≤||St-1||
+Figure 1. Geometric comparison between GDN-2 and Stable
+GDN-2.
+characterize recurrent state instability in GDN-2 theoret-
+ically and empirically, showing that amplification can
+persist even without further writes. To the best of our
+knowledge, this is the first work to empirically identify
+training instability in GDN-2 and trace its origin to asym-
+metric erasure.
+• A principled stabilization mechanism for GDN-2. We
+propose Stable GDN-2, which employs symmetric era-
+sure to guarantee non-expansive state propagation while
+retaining channel-wise gating. We further introduce a
+decay-regulated residual writing path to preserve writing
+flexibility without compromising the stability guarantee.
+The resulting formulation supports chunkwise parallel
+computation.
+• Comprehensive empirical evaluation. We evaluate Stable
+GDN-2 against GDN-2 and existing stabilization methods
+using recurrent and hybrid models pretrained on 64K-
+token sequences. Compared with GDN-2, Stable GDN-
+2 improves the average RULER score at 128K by 6.80
+points in the recurrent setting and average accuracy across
+nine downstream tasks by 0.62 percentage points in the
+hybrid setting, while maintaining competitive language
+modeling performance.
+2. Preliminary
+We consider a single attention head and omit head and layer
+indices. At position t, the query and key are qt, kt ∈Rdk,
+the value is vt ∈Rdv, and the recurrent state is St ∈
+Rdk×dv. All vectors are column vectors. We use ⊙for
+elementwise multiplication and Diag(x) for the diagonal
+matrix with diagonal x.
+2.1. Linear Attention and the Gated Delta Rule
+Linear attention accumulates historical key–value associa-
+tions in a fixed-size matrix state and retrieves them using the
+current query (Katharopoulos et al., 2020). Following recent
+delta-rule models (Yang et al., 2024b; 2025), we adopt the
+2
+Stable GDN-2
+linear-kernel formulation without an attention normalizer:
+St = St−1 + ktv⊤
+t ,
+ot = S⊤
+t qt.
+(1)
+Each outer product adds a new association to the memory,
+whose dimensions are independent of sequence length. This
+additive update does not explicitly revise the content already
+associated with the incoming key.
+The delta rule corrects an existing association using the
+residual between the incoming value and the value retrieved
+from memory (Schlag et al., 2021; Yang et al., 2024b). For
+a scalar update gate βt ∈[0, 1], DeltaNet applies
+St = St−1 + βtkt
+ vt −S⊤
+t−1kt
+⊤
+=
+ I −βtktk⊤
+t
+
+St−1 + βtktv⊤
+t .
+(2)
+Here, S⊤
+t−1kt is the value predicted by the current memory.
+We consider ℓ2-normalized keys, ∥kt∥2 = 1, throughout the
+delta-rule recurrences below. The expanded form separates
+the removal of retrieved content from the insertion of the
+new value. Both operations are controlled by the same
+scalar gate βt. Gated DeltaNet introduces a forget gate that
+decays the existing memory before applying the delta-rule
+correction (Yang et al., 2025). The resulting update takes
+the form
+St =
+ I −βtktk⊤
+t
+
+DtSt−1 + βtktv⊤
+t .
+(3)
+Gated DeltaNet uses a scalar decay, Dt = dtI with dt ∈
+(0, 1]. Kimi Delta Attention instead uses Dt = Diag(dt),
+where dt ∈(0, 1]dk contains a separate decay factor for
+each key channel (Team et al., 2025). Setting Dt = I
+recovers DeltaNet. Although KDA provides finer control
+over forgetting, its erase and write operations remain tied to
+the same scalar update gate.
+2.2. Gated DeltaNet-2
+GDN-2 replaces the shared scalar update gate with separate
+channel-wise gates for erasing and writing (Hatamizadeh
+et al., 2026). Let bt ∈(0, 1)dk and wt ∈(0, 1)dv denote
+the erase and write gates, respectively.
+Retaining KDA’s diagonal decay, GDN-2 updates the state
+as
+St =
+
+I −kt(bt ⊙kt)⊤
+DtSt−1 + kt(wt ⊙vt)⊤.
+(4)
+The erase gate weights the key coordinates used to retrieve
+old content for removal, while the write gate scales the
+value coordinates committed to memory. These gates are
+input-dependent and parameterized independently.
+GDN-2 allows the erase operation to read and modify the
+state along different directions. In GDN and KDA, both
+the retrieval of old content and the subsequent modification
+use the key kt. In GDN-2, retrieval uses bt ⊙kt, while the
+modification is still applied along kt. These vectors need
+not be parallel, so the erase matrix I −kt(bt ⊙kt)⊤need
+not be symmetric. This structural change arises from the
+channel-wise erase gate; the independent write gate deter-
+mines the content injected into the state. The recurrence
+reduces to KDA when bt = βt1dk and wt = βt1dv, and
+further reduces to Gated DeltaNet when Dt = dtI.
+GDN-2 evaluates the same recurrence through chunkwise
+parallel computation during training (Hatamizadeh et al.,
+2026).
+For chunks of length C, let S[n] = SnC de-
+note the state entering chunk n, which contains positions
+nC + 1, . . . , (n + 1)C; its exit state is S[n+1] = S(n+1)C.
+Token interactions within each chunk are computed through
+parallel matrix operations, while the boundary states carry
+information between successive chunks.
+3. Understanding State Instability in GDN-2
+In GDN-2, the asymmetric coupling between the channel-
+wise erase gate and the key yields a generally non-normal
+erase operator, breaking the non-expansiveness guaran-
+teed by symmetric erasure in GDN and KDA. Across
+time-varying transitions, directional gains from this non-
+normality can accumulate when amplified state directions
+align with subsequent expanding directions, allowing stored
+memory to grow even after new writes cease. In the follow-
+ing, we theoretically formalize this mechanism (Section 3.1)
+and show that it manifests in long-context training as both
+sudden numerical failures and extreme state excursions hid-
+den beneath normal loss trajectories (Section 3.2).
+3.1. Theoretical Analysis
+GDN-2 employs channel-wise erase gates to offer fine-
+grained control over recurrent states. Erasure reads the
+decayed recurrent state DtSt−1 using the gated key bt ⊙kt
+and applies the resulting modification along the original key
+kt. The stability question is whether this asymmetric mod-
+ification can amplify the recurrent state even when every
+gate entry lies in (0, 1).
+The nontrivial action of erasure is confined to the subspace
+spanned by the key and its gated counterpart. Omitting the
+time index, let a = b⊙k and A = I−ka⊤. For ∥k∥2 = 1,
+choose e∥= k and decompose
+a = µe∥+ γe⊥,
+µ = k⊤a,
+γ = ∥a −µk∥2,
+(5)
+where e⊥is a unit vector orthogonal to e∥; when γ = 0, any
+such vector may be chosen. Expressing Ae∥= (1 −µ)e∥
+and Ae⊥= e⊥−γe∥in this orthonormal basis gives the
+3
+Stable GDN-2
+two-dimensional representation
+T =
+
+1 −µ
+−γ
+0
+1
+
+,
+(6)
+with the identity acting on the orthogonal complement. Here,
+µ controls attenuation along the key, while γ measures the
+shear. It means that an orthogonal component is retained
+while contributing an additional component along the key.
+This coupling depends jointly on the erase gate and the key.
+Nonzero shear γ creates directions in which erasure ampli-
+fies the recurrent state. The following theorem gives the
+exact maximum gain of a single erasure step.
+Theorem 3.1 (Single-step amplification in GDN-2). Let
+A = I −k(b ⊙k)⊤, where dk ≥2, ∥k∥2 = 1, and
+b ∈[0, 1]dk. With µ and γ defined in Eq. (5), its operator
+spectral norm is
+∥A∥2 = σmax(A)
+=
+p
+µ2 + γ2 +
+p
+(2 −µ)2 + γ2
+2
+.
+(7)
+In particular, ∥A∥2 = 1 if and only if γ = 0, equivalently,
+a and k are collinear. Otherwise, ∥A∥2 > 1.
+The proof is given in Appendix A.1. The spectral norm
+∥A∥2 measures the maximum energy amplification factor
+of the recurrent state ∥AS∥F /∥S∥F . Accordingly, Theo-
+rem 3.1 shows that erasure alone can increase the energy of
+recurrent state, defined as E(S) = ∥S∥2
+F , even without any
+new write. For GDN and KDA, scalar erase gating gives
+a = βk and γ = 0, recovering non-expansive symmetric
+erasure. As a simple example of the geometry in Figure 1,
+consider a single-column recurrent state St = e⊥. When
+γ > 0, erasure gives
+ASt = e⊥−γe∥,
+E(ASt) = 1 + γ2 > E(St) = 1.
+(8)
+This amplification can persist in the full transition M =
+AD. In particular, an admissible scalar decay D = dI with
+1/∥A∥2 < d < 1 gives ∥M∥2 = d∥A∥2 > 1.
+The analysis of a single update shows that a full transition
+Mt = AtDt can increase recurrent state energy even with-
+out a new write. Along a token sequence, the recurrent state
+evolves through successive transitions that depend on the
+input. Their composition determines whether this amplifica-
+tion can persist. Suppose no further content is written after
+token s. The recurrent state at token t > s then satisfies
+St = Φt:s+1Ss,
+(9)
+where Φt:s+1 = Mt · · · Ms+1. When an amplified output
+direction of Mj aligns with an expanding input direction of
+Mj+1, the transition at the next token can amplify it further.
+Repeated alignment across tokens can therefore allow gains
+to accumulate, posing a risk of sustained recurrent state
+energy growth even after writing has ceased.
+Such alignment can be realized by an admissible sequence of
+GDN-2 updates, yielding unbounded recurrent state growth
+after a single finite write.
+Corollary 3.2 (Unbounded growth without further writes).
+There exist normalized keys, together with erase, write, and
+decay gates whose entries lie in (0, 1), such that the GDN-2
+recurrence, initialized at S0 = 0, satisfies
+lim
+t→∞∥St∥F = ∞,
+(10)
+after a finite nonzero write at the first token, even with no
+writes at subsequent tokens.
+Appendix A.2 provides an explicit example that alternates
+two admissible transitions with Mb = M⊤
+a and λ =
+σmax(Ma)2 > 1. Starting from an initial write along a
+leading right singular direction of Ma, each pair returns the
+recurrent state to the same direction and multiplies its norm
+by λ, yielding exponential growth without further writes.
+In summary, the asymmetric coupling between the erase gate
+and the key in GDN-2 can yield a non-normal erase operator
+with expanding directions, breaking the non-expansiveness
+of symmetric erasure in GDN and KDA. When amplified
+output directions align with expanding input directions at
+subsequent tokens, the gains can accumulate, allowing sus-
+tained growth in recurrent state energy without further writes
+and creating a risk of numerical overflow in finite precision
+arithmetic. The analysis establishes the existence of such
+trajectories, while the occurrence and extent of amplification
+in practical training depend on how the transitions induced
+by the token sequence and learned parameters interact with
+the recurrent state.
+3.2. Empirical Characterization
+To examine how the amplification mechanism identified
+above manifests in training, we study GDN-2 under pre-
+training, post-training, and post-training after pretraining,
+using Pure Linear and Hybrid architectures with four com-
+binations of data and initialization seeds. Pretraining uses
+64K sequences to examine accumulated gains over long
+uninterrupted recurrent state propagation. We record a nu-
+merical failure when the training loss becomes NaN (not a
+number) and prevents further training. Across the two archi-
+tectures, Table 1 reports failures in 3 of 8 pretraining runs
+and 4 of 8 post-training runs; all five post-training stages
+launched after successful pretraining complete. Detailed
+evaluation protocols and failure accounting are provided in
+Appendix B.1.
+Replaying one failed pretraining run traces its loss NaN to
+4
+Stable GDN-2
+Table 1. Training failures across regimes and architectures. The
+designated trajectories and additional repeats are detailed in Ap-
+pendix B.1.
+Architecture
+Pretraining
+Post-training
+Pretraining →
+Post-training
+GDN-2
+Recurrent Model
+1/4
+1/4
+0/3
+Hybrid Model
+2/4
+3/4
+0/2
+0
+10k
+20k
+30k
+40k
+Training Step
+2
+4
+6
+8
+10
+Training Loss
+1.8k
+2.3k
+2.3
+2.5
+2.7
+NaN at step 2,058
+GDN
+KDA
+GDN-2
+(a) Training Loss
+0
+16k
+32k
+48k
+64k
+Token Sequence
+0
+10
+20
+30
+40
+log10 ‖St‖F
+0
+64k
+−2
+2
+GDN
+KDA
+GDN-2
+(b) Recurrent State Norm
+0
+16k
+32k
+48k
+64k
+Token Sequence
+-40k
+-100
+0
+20
+40
+log10 ‖St‖F
+GDN
+KDA
+GDN-2
+(c) Propagation without Writes
+64
+256
+1k
+4k
+16k
+64k
+Token Sequence
+1
+2
+3
+4
+Effective Rank
+GDN
+KDA
+GDN-2
+(d) Recurrent State Capacity
+Figure 2. The trace of a training failure.
+recurrent state amplification that persists without further
+writes. Figure 2(a) shows GDN-2 failing at step 2,058,
+alongside the training trajectories of GDN and KDA. On the
+triggering sequence, Figure 2(b) shows sustained growth in
+the GDN-2 recurrent state norm, with overflow observed
+at token 52,736 and nonfinite values subsequently reaching
+the logits and loss. GDN and KDA do not exhibit the same
+growth in the corresponding replay. To isolate propagation,
+Figure 2(c) retains the first 64 token updates and sets sub-
+sequent write terms to zero, while holding the extracted
+keys, gates, and decay factors fixed. The recurrent state then
+follows Eq. (9) with s = 64. GDN and KDA decay after
+writes cease, whereas GDN-2 continues to grow. This tra-
+jectory exhibits the mechanism established in Corollary 3.2
+on a real token sequence. The non-normal erase operator At
+induced by the asymmetric coupling between the erase gate
+and the key permits expanding directions; when amplified
+output directions align with expanding input directions at
+subsequent tokens, gains can accumulate and drive recurrent
+state growth even without further writes.
+This amplification is accompanied by a loss of effective
+representational dimensions before numerical overflow. Fol-
+lowing Nazari & Rusch (2026), we measure the effective
+rank using (St) = ∥St∥2
+F /∥St∥2
+2 to characterize the effec-
+tive capacity of the recurrent state. In Figure 2(d), the capac-
+ity of recurrent state using GDN-2 rapidly approaches one
+and remains near this value. The concentration of energy
+into a single dominant direction reflects degraded utilization
+of the recurrent state’s representational dimensions.
+Extreme recurrent state magnitudes also occur during runs
+that eventually complete training. Table 4 in Appendix B.3
+shows that the Pure Linear model with Seed 2 completes
+pretraining even though the largest recorded absolute recur-
+rent state entry during training reaches 3.157 × 1036. Such
+values remain within the finite representable range of FP32,
+so substantial amplification need not immediately produce
+loss NaN. These observations connect asymmetric erasure
+and accumulated transition gains to recurrent state growth
+in actual training, with consequences ranging from numeri-
+cal overflow to extreme values along otherwise successful
+training trajectories. They motivate directly controlling the
+gain of recurrent state propagation.
+4. Stable GDN-2
+The analysis above shows that the asymmetric coupling be-
+tween the channel-wise erase gate and the key in GDN-2 can
+amplify the recurrent state. Can we retain the fine-grained
+control of erase while restoring non-expansive recurrent
+state propagation? To this end, we propose Stable GDN-2,
+which restores non-expansive propagation through symmet-
+ric erasure and introduces a residual write, regulated by
+decay, to supplement writing suppressed by symmetric gat-
+ing.
+4.1. Symmetric Erasure and Residual Writing
+The channel-wise erase gate in GDN-2 provides fine-grained
+control over erasure, but its asymmetric coupling with the
+key in At (Eq. (4)) introduces a risk of recurrent state ampli-
+fication. To retain channel-wise erase gating while aligning
+the reading and modification directions, we split the erase
+gate into two square-root factors and apply one to each key
+factor. Defining ut = √bt ⊙kt gives the symmetric erase
+operator
+Asym
+t
+= I −(
+p
+bt ⊙kt)(
+p
+bt ⊙kt)⊤
+= I −ut(ut)⊤.
+(11)
+This preserves the diagonal attenuation of the original GDN-
+2 operator, (Asym
+t
+)ii = (At)ii = 1 −bt,ik2
+t,i.
+Using ut for reading, modification, and writing, we can
+rewrite the delta update in this symmetric formulation as
+St = DtSt−1 + ut
+
+zt −(DtSt−1)⊤ut
+⊤,
+(12)
+where zt = wt ⊙vt is the gated value. This retains the delta
+update structure and ensures non-expansive recurrent state
+5
+Stable GDN-2
+(a) Block Design
+RMSNorm
+Stable Gated 
+DeltaNet-2
++
+RMSNorm
+SwiGLU
+MLP
++
+× N
+hₜ
+Linear
+Conv
++ SiLU
+Linear
+Conv
++ SiLU
+Linear
+Conv
++ SiLU
+L2 norm
+L2 norm
+Low-rank
+Decay
+Linear
+Erase
+σ
+Linear
+Write
+σ
+qₜ
+kₜ
+vₜ
+Dₜ
+bₜ
+wₜ
+Stable Gated Delta Rule-2
+RMSNorm
+×
+Linear  Wₒ
+Low-rank
+SiLU
+(b) Stable Gated Delta Rule-2
+Sₜ₋₁
+Diagonal Decay
+Dₜ
+Symmetric Erase
+I − uₜuₜᵀ
++
++
+Sₜ
+Main Write
+uₜzₜᵀ
+Residual Write
+rₜzₜᵀ
+Figure 3. Stable GDN-2 architecture and recurrent state update.
+propagation. However, as bt,i approaches zero, both erasure
+and the base write in channel i vanish. This tightly cou-
+ples erasing stored content with injecting new information,
+restricting the ability to write while suppressing erasure.
+To supplement the suppressed writes, we introduce a resid-
+ual along kt−ut and regulate its amplitude by decay. Decay
+retains a fraction d2
+t,i of the recurrent state energy in channel
+i. We therefore scale the residual by the square root of the
+complementary fraction,
+rt =
+q
+1 −d2
+t ⊙(kt −ut).
+(13)
+As dt,i approaches one, the residual write vanishes in that
+channel; stronger decay permits a larger additional write.
+The complete update becomes
+St = Asym
+t
+DtSt−1 + (ut + rt)z⊤
+t .
+(14)
+Beyond non-expansive propagation, this design yields a
+tighter bound on recurrent state energy under continued
+writing. Section 4.2 establishes that its growth is controlled
+by cumulative write energy, PT
+t=1 ∥zt∥2
+2.
+Figure 3 shows the architecture and the two write con-
+tributions. We retain the gate parameterization of GDN-
+2 (Hatamizadeh et al., 2026), using separate sigmoid pro-
+jections for the erase bt and write gates wt and the same
+exponential decay parameterization with rates constrained
+by softplus. Queries and keys follow the original ℓ2 normal-
+ization; ut and rt retain their gate-dependent magnitudes
+without further normalization.
+4.2. Stability Guarantees
+Symmetric erasure removes the expanding directions identi-
+fied in Theorem 3.1. For the transition Mt = Asym
+t
+Dt in
+Eq. (14), this prevents recurrent state amplification in the
+absence of new writes.
+Proposition 4.1 (Non-expansive transitions without writes).
+The symmetric erase operator in Stable GDN-2 satisfies
+∥Asym
+t
+∥2 ≤1, and the corresponding transition obeys
+∥Mt∥2 ≤∥dt∥∞≤1.
+(15)
+When the write term at token t is zero, the recurrent state
+therefore satisfies ∥St∥F ≤∥dt∥∞∥St−1∥F ≤∥St−1∥F .
+Proof. Key normalization and the erase gate parameteri-
+zation give ∥ut∥2
+2 = P
+i bt,ik2
+t,i ≤∥kt∥2
+2 ≤1. Hence
+0 ⪯Asym
+t
+⪯I. As in the analysis of symmetric era-
+sure in GDN and KDA in Section 3.1, the erase opera-
+tor has spectral norm at most one. By submultiplicativity,
+∥Mt∥2 ≤∥Asym
+t
+∥2∥Dt∥2 ≤∥dt∥∞≤1. With no new
+write, St = MtSt−1, which gives the stated Frobenius
+norm bound.
+Consequently, if writes cease after position s, then ∥St∥F ≤
+∥Φt:s+1∥2∥Ss∥F ≤∥Ss∥F for every t > s, using the
+propagation notation from Eq. (9). With continued writ-
+ing, the recurrent state can grow through the accumula-
+tion of new content, with each contribution propagated
+with gain at most one. Expanding Eq. (14) gives ST =
+6
+Stable GDN-2
+ΦT :1S0 + PT
+t=1 ΦT :t+1(ut + rt)z⊤
+t , with empty products
+equal to I. Together with |(ut + rt)i| ≤|kt,i|, this yields
+∥ST ∥F ≤∥S0∥F +
+T
+X
+t=1
+∥(ut + rt)z⊤
+t ∥F
+≤∥S0∥F +
+T
+X
+t=1
+∥ktz⊤
+t ∥F .
+(16)
+Appendix C.1 gives the coordinatewise argument. This
+bound has the same additive form as recurrent state accu-
+mulation in the Linear Transformer of Katharopoulos et al.
+(2020). For S0 = 0 and ∥vt∥2 ≤V , it gives ∥ST ∥F ≤TV ,
+since ∥zt∥2 = ∥wt ⊙vt∥2 ≤∥vt∥2.
+Decay regulation tightens this bound from O(T) to O(
+√
+T)
+by jointly controlling propagation and writing.
+Proposition 4.2 (Recurrent state norm bound). Consider the
+Stable GDN-2 recurrence in Eq. (14), initialized at S0 = 0.
+If ∥vt∥2 ≤V for all tokens, with a constant V > 0, then
+for every T ≥1,
+∥ST ∥F ≤
+r
+3T
+2 V.
+(17)
+The proof in Appendix C.2 jointly bounds propagation and
+writing, without requiring decay factors to remain uniformly
+below one. Symmetric erasure eliminates the exponential
+amplification through transition products identified in Sec-
+tion 3.1, while decay regulation further provides an O(
+√
+T)
+bound on the recurrent state norm under bounded values and
+zero initialization. Removing decay regulation preserves
+non-expansive transitions but need not admit an O(
+√
+T)
+bound with a constant independent of the gate values, as
+shown in Appendix C.3.
+4.3. Chunkwise Parallel Training
+Now we show that Stable GDN-2 can keep the same chunk-
+wise structure as GDN and KDA. Its transition remains
+Diagonal-Plus-Low-Rank (DPLR), while the residual path
+contributes an additional input-dependent write. Defining
+the modification vector δt = zt −(DtSt−1)⊤ut, then
+Eq. (14) becomes
+St = DtSt−1 + utδ⊤
+t + rtz⊤
+t .
+(18)
+Each token introduces a single state-dependent correction
+δt, while the residual write rtz⊤
+t is fully determined by
+the input. The residual contributions therefore enter the
+correction equations as known terms on the right-hand side.
+Since each correction depends only on earlier corrections,
+these equations form a single unit lower triangular system
+over the token positions within a chunk.
+Consider a chunk of C tokens, with local indices i =
+1, . . . , C and initial state Sin. Following the decay fac-
+torization used in GDN-2, write di = exp(gi) and define
+the cumulative decay vector γi = exp
+Pi
+j=1 gj
+
+, with
+γ0 = 1, where exponentials are applied elementwise. Let
+∆, Z ∈RC×dv contain rows δ⊤
+i and z⊤
+i , respectively, and
+define the decay-weighted factors
+Ei,: = (γi ⊙ui)⊤,
+¯Ui,: = (ui ⊘γi)⊤,
+¯Ri,: = (ri ⊘γi)⊤.
+(19)
+where ⊘denotes element-wise division. The causal interac-
+tions are
+L = tril
+ E( ¯U)⊤, −1
+
+,
+J = tril
+ E ¯R⊤, −1
+
+.
+(20)
+Here, the strictly lower triangular masks restrict interactions
+to earlier positions. Thus, L∆and JZ capture the effects
+of past delta corrections and residual writes, respectively,
+giving
+(IC + L)∆= (IC −J)Z −ESin.
+(21)
+The DPLR transition determines the coefficient matrix IC +
+L, while the residual path adds −JZ to the right-hand side.
+Since JZ depends only on inputs within the chunk, it can
+be precomputed independently of the incoming state and
+incorporated into the same triangular solve.
+To separate the incoming-state dependence, we define the
+erase-side and write-side WY auxiliaries W and U through
+(IC + L)
+W
+U
+=
+E
+(IC −J)Z
+.
+(22)
+Both auxiliaries depend only on chunk inputs and can there-
+fore be computed independently across chunks. Once the
+incoming state is available, the corrections are recovered as
+∆= U −WSin.
+The final state and all token outputs within the chunk are
+computed by aggregating contributions from the incoming
+state and both update paths. Define the factors propagated
+to the chunk boundary as Utail = ¯U Diag(γC) and Rtail =
+¯R Diag(γC). For output computation, let (Qγ)i,: = (γi ⊙
+qi)⊤and define
+Pu = tril
+ Qγ( ¯U)⊤
+,
+Pr = tril
+ Qγ ¯R⊤
+.
+(23)
+These masks include the diagonal because each output reads
+the state after the current update. The outgoing state and
+output block are then
+Sout = Diag(γC)Sin + (Utail)⊤∆+ R⊤
+tailZ,
+O = QγSin + Pu∆+ PrZ,
+(24)
+7
+Stable GDN-2
+where row i of O is o⊤
+i . Together, these expressions com-
+plete the forward computation within each chunk, yielding
+all token outputs and the state passed to the next chunk.
+Together, Eqs. (22) and (24) organize the complete Stable
+GDN-2 update into the standard chunkwise parallel frame-
+work. The auxiliary matrices can be prepared independently
+for each chunk, followed by recurrent state propagation
+across chunks and parallel computation of the output blocks.
+Within this schedule, residual writing contributes additional
+matrix products to the correction, state, and output computa-
+tions while retaining the same C × C triangular system size.
+Stable GDN-2 can therefore reuse the chunkwise training
+structure of delta-rule models, with linear complexity in
+sequence length for fixed chunk size and head dimensions.
+5. Experiments
+5.1. Experimental Setup
+5.1.1. DATASETS
+In this work, we train models through 64K-context pretrain-
+ing on Prolong dataset (Gao et al., 2025). We merge the
+64K and 512K ProLong data, retokenize the combined cor-
+pus with the TinyLlama (Zhang et al., 2024) tokenizer, and
+repack it into uniform sequences of 64K tokens. The result-
+ing training stream contains approximately 82.78B tokens
+and uses next-token prediction over all non-padding tokens.
+Recurrent states are reset at each training-sample boundary
+and propagate continuously across documents within each
+packed sequence.
+5.1.2. BASELINES
+We compare Stable GDN-2 with four baselines under the
+same training protocol. GDN-2 (Hatamizadeh et al., 2026)
+provides the direct reference for assessing the effect of stabi-
+lization, while KDA (Team et al., 2025) represents a related
+delta-rule model with channel-wise forgetting. D-Clip (Su,
+2026) caps each decay factor at 1/∥At∥2, making the full
+transition non-expansive through stronger decay while pre-
+serving the original erase gate. β-Guard (Hatamizadeh,
+2026) instead shrinks channel-wise deviations of the erase
+gate from its key-weighted mean when needed to satisfy a
+sufficient condition for non-expansive transitions, preserv-
+ing both this mean and the original decay. Both methods
+retain the original GDN-2 write term. In comparison, Stable
+GDN-2 combines symmetric erasure with decay-regulated
+residual writing, as described in Section 4.1.
+5.1.3. EVALUATION AND IMPLEMENTATION
+Evaluation. Following (Hatamizadeh et al., 2026), we
+assess zero-shot common-sense reasoning on nine tasks:
+PIQA (Bisk et al., 2020), HellaSwag (Zellers et al., 2019),
+WinoGrande (Sakaguchi et al., 2020), ARC-C and ARC-
+E (Clark et al., 2018), OpenBookQA (Mihaylov et al.,
+2018), SocialIQA (Sap et al., 2019), BoolQ (Clark et al.,
+2019), and LAMBADA (Paperno et al., 2016). We use
+normalized accuracy for PIQA, HellaSwag, ARC-C, ARC-
+E, and OpenBookQA, and accuracy for the remaining
+tasks. For language modeling, we report WikiText (Merity
+et al., 2016) perplexity at 8K, 16K, 32K, and 64K win-
+dows, together with LAMBADA perplexity. We evaluate
+long-context retrieval capabilities on 11 task types from
+RULER (Hsieh et al., 2024). Specifically, S1, S2, S3, and
+MK1 correspond to niah single 1, niah single 2,
+niah single 3, and niah multikey 1, respectively.
+The other tasks include Multi-Query (MQ), Multi-Value
+(MV), Common-Word Extraction (CWE), Frequent-Word
+Extraction (FWE), Question Answering on HotpotQA (QA-
+H) and SQuAD (QA-S), and Variable Tracking (VT). Eval-
+uation uses context lengths of 32K, 64K, and 128K.
+Implementation. We consider two distinct 20-layer archi-
+tectures with different attention configurations. The first is
+a recurrent model consisting exclusively of linear-attention
+layers, while the second adopts a hybrid design that repeats
+three linear-attention layers followed by one full-attention
+layer five times. Full attention covers the entire causal con-
+text. Both architectures use a hidden size of 2,304 and an
+FFN intermediate size of 6,208. Each linear-attention layer
+has 16 heads with 128-dimensional keys and values. GDN-2
+and Stable GDN-2 have equal parameter counts within each
+architecture, approximately 1.60B for the recurrent model
+and 1.55B for the hybrid model.
+All main-comparison models are randomly initialized and
+trained for one data epoch, comprising 39,473 optimizer
+steps with a global batch of 32 sequences, or approximately
+2.10M token positions per step. We use AdamW with β1 =
+0.9, β2 = 0.95, weight decay 0.1, and gradient clipping at
+1.0. The learning rate increases linearly over 500 warmup
+steps and then remains constant at 3 × 10−4. Training uses
+BF16 mixed precision and full activation recomputation
+on 16 NVIDIA H800 GPUs per run. Main performance
+comparisons use initialization seed 42 and data-order seed
+2026, and evaluate the final checkpoint at step 39,473.
+5.2. Main Results
+To demonstrate the effectiveness of Stable GDN-2, we com-
+pare it against four representative baselines, including GDN-
+2, KDA, D-Clip, and β-Guard, across both Recurrent and
+Hybrid architectures. We evaluate their downstream task
+performance, language modeling quality, and long-context
+retrieval capabilities. The results are reported in Table 2
+and 3.
+Downstream Performance and Language Modeling. Ta-
+ble 2 reports the downstream task accuracy and language
+8
+Stable GDN-2
+Table 2. Performance comparison on zero-shot common-sense reasoning and language modeling. Bold and underlined values indicate the
+best and second-best results within each setting, respectively.
+Method
+Accuracy (%) ↑
+WikiText PPL ↓
+LAMBADA
+PPL ↓
+Average PIQA Hella
+Swag
+Wino
+Grande ARC-C ARC-E
+Open
+BookQA
+Social
+IQA
+BoolQ LAMBADA
+8K
+16K
+32K
+64K
+Recurrent Setting
+GDN-2
+50.39
+71.27 52.21
+56.35
+30.29
+54.42
+35.20
+40.12
+58.04
+55.56
+7.849 7.838 7.825 7.804
+7.856
+D-Clip
+49.10
+70.67 51.65
+55.96
+28.41
+53.11
+34.60
+41.76
+51.99
+53.72
+7.889 7.877 7.873 7.871
+8.691
+β-Guard
+48.89
+70.29 51.46
+57.46
+29.69
+55.05
+32.80
+41.15
+50.89
+51.25
+7.858 7.835 7.820 7.806
+9.543
+KDA
+49.02
+71.60 52.95
+56.99
+31.31
+53.70
+37.00
+40.53
+44.13
+53.00
+7.697 7.695 7.688 7.677
+9.250
+Ours
+50.39
+71.44 51.57
+54.93
+30.20
+58.71
+34.80
+39.87
+59.69
+52.28
+7.801 7.788 7.776 7.759
+9.333
+Hybrid Setting
+GDN-2
+49.91
+70.95 52.05
+56.91
+28.67
+53.75
+34.80
+41.56
+56.91
+53.64
+7.546 7.507 7.495 7.493
+9.001
+D-Clip
+50.29
+72.09 52.50
+55.96
+31.31
+56.27
+35.00
+41.10
+54.07
+54.30
+7.542 7.515 7.518 7.519
+8.277
+β-Guard
+49.68
+71.00 51.76
+54.46
+30.29
+52.31
+32.60
+41.45
+57.83
+55.42
+7.601 7.572 7.562 7.561
+8.153
+KDA
+50.36
+71.65 52.59
+56.43
+30.63
+55.64
+34.00
+41.20
+55.38
+55.75
+7.544 7.510 7.504 7.504
+8.399
+Ours
+50.53
+70.73 52.29
+54.06
+29.78
+56.23
+35.00
+41.66
+59.42
+55.64
+7.594 7.564 7.557 7.558
+8.586
+modeling perplexity of different methods under the Re-
+current and Hybrid settings. Under the Recurrent setting,
+our method achieves an average downstream accuracy of
+50.39%, matching the original GDN-2 while outperform-
+ing D-Clip, β-Guard, and KDA. On WikiText, our method
+consistently achieves lower perplexity than GDN-2, D-Clip,
+and β-Guard across all evaluated context windows from 8K
+to 64K, with PPLs of 7.801, 7.788, 7.776, and 7.759, respec-
+tively. KDA, however, achieves lower perplexity, indicating
+that different stabilization designs exhibit distinct trade-offs
+in language modeling performance.
+Under the Hybrid setting, our method achieves the highest
+average downstream accuracy of 50.53%, improving over
+GDN-2 by 0.62 percentage points and slightly outperform-
+ing KDA (50.36%) and D-Clip (50.29%). On WikiText,
+our method exhibits slightly higher perplexity than GDN-2,
+D-Clip, and KDA, while remaining comparable to β-Guard,
+with relatively small differences across context windows.
+Long-Context Retrieval. Table 3 evaluates the ability of
+different methods to retrieve and utilize historical infor-
+mation at context lengths of 32K, 64K, and 128K. In the
+Recurrent setting, our method achieves the highest average
+RULER scores across all three context lengths, reaching
+17.35, 16.34, and 11.62, respectively. Notably, at 128K,
+our method achieves 11.62, outperforming GDN-2 (4.82),
+D-Clip (7.02), β-Guard (10.82), and KDA (9.96). A similar
+trend is observed on NIAH, where our method achieves the
+best results at 32K and 64K, with scores of 29.90 and 29.10,
+respectively. At 128K, however, β-Guard and KDA slightly
+outperform our method.
+For the Hybrid setting, our method achieves the highest
+average RULER score at 32K, reaching 31.72 and outper-
+forming D-Clip (30.37) and the other baselines. At 64K,
+our method achieves 18.69, slightly below β-Guard (19.13),
+while outperforming D-Clip, GDN-2, and KDA. At 128K,
+β-Guard and D-Clip achieve slightly higher scores of 10.52
+and 8.85, respectively, compared with 8.78 for our method.
+Furthermore, our method exhibits a particularly pronounced
+advantage on Variable Tracking, achieving scores of 31.88
+and 17.80 at 32K and 64K, respectively, substantially out-
+performing all other baselines. These results demonstrate
+that Stable GDN-2 maintains strong historical information
+retrieval capabilities across different context lengths and
+architectural settings, with particularly competitive long-
+context retrieval performance under the Recurrent setting.
+Overall Analysis. Taken together, Stable GDN-2 achieves
+a favorable balance between recurrent state stability and
+modeling capability. Compared with stabilization methods
+such as D-Clip and β-Guard, which constrain state propa-
+gation or erasure strength, our method retains channel-wise
+gating and flexible information writing while achieving com-
+petitive performance across multiple language modeling
+and long-context retrieval benchmarks. In particular, under
+the Recurrent setting, our method consistently achieves the
+highest average RULER scores across all three evaluated
+context lengths. These results suggest that effective con-
+trol of recurrent state amplification can be achieved without
+sacrificing the model’s ability to utilize long-term historical
+information through a carefully designed combination of
+state erasure and information writing mechanisms.
+Ablation Studies. To investigate the effectiveness of dif-
+ferent components of Stable GDN-2, we conduct ablation
+studies on different components. Figure 4 presents abla-
+tion results to examine the contributions of residual writing
+9
+Stable GDN-2
+Table 3. RULER benchmark results (%) at 32K, 64K, and 128K context lengths. NIAH denotes the average score across four needle-in-a-
+haystack tasks (S1, S2, S3, and MK1). The remaining metrics cover multi-query (MQ), multi-value (MV), common-word extraction
+(CWE), frequent-word extraction (FWE), question answering on HotpotQA (QA-H) and SQuAD (QA-S), and variable tracking (VT).
+Recurrent Setting
+Model
+Seq Len
+Avg.
+NIAH
+MQ
+MV
+CWE
+FWE
+QA-H
+QA-S
+VT
+GDN-2
+32K
+15.85
+28.65
+4.40
+10.00
+0.20
+19.73
+12.60
+7.95
+4.84
+64K
+12.95
+24.45
+2.25
+4.30
+0.20
+13.33
+11.60
+6.95
+6.04
+128K
+4.82
+2.35
+2.40
+2.55
+0.32
+12.87
+11.80
+6.15
+7.48
+D-Clip
+32K
+17.34
+27.80
+5.15
+11.40
+5.40
+35.40
+12.60
+6.93
+2.68
+64K
+11.94
+15.75
+3.35
+5.45
+1.60
+34.13
+10.60
+6.15
+7.08
+128K
+7.02
+6.45
+2.25
+3.00
+0.50
+29.53
+10.60
+5.42
+0.12
+β-Guard
+32K
+16.29
+29.60
+4.05
+11.90
+6.20
+16.33
+11.60
+7.40
+3.28
+64K
+15.27
+28.25
+2.15
+3.05
+2.04
+25.80
+11.40
+6.55
+4.00
+128K
+10.82
+17.95
+1.70
+2.40
+0.32
+18.20
+12.00
+5.93
+6.68
+KDA
+32K
+16.51
+27.75
+2.55
+5.70
+9.62
+31.33
+11.40
+7.60
+2.40
+64K
+14.55
+27.05
+2.00
+2.85
+3.14
+24.47
+8.60
+6.87
+3.88
+128K
+9.96
+17.85
+2.30
+2.35
+1.24
+11.53
+8.80
+6.07
+5.84
+32K
+17.35
+29.90
+7.15
+8.80
+2.70
+30.13
+10.40
+8.80
+3.28
+64K
+16.34
+29.10
+3.50
+5.10
+0.48
+32.33
+9.60
+6.13
+6.24
+Ours
+128K
+11.62
+17.30
+2.40
+2.55
+0.40
+27.20
+10.80
+6.42
+8.88
+Hybrid Setting
+Model
+Seq Len
+Avg.
+NIAH
+MQ
+MV
+CWE
+FWE
+QA-H
+QA-S
+VT
+GDN-2
+32K
+25.39
+50.80
+18.70
+23.20
+0.36
+4.53
+19.00
+10.27
+0.00
+64K
+15.50
+27.20
+10.15
+17.70
+0.08
+14.33
+12.40
+7.07
+0.00
+128K
+8.57
+11.85
+2.00
+6.50
+0.02
+20.27
+11.80
+6.33
+0.00
+D-Clip
+32K
+30.37
+62.00
+28.10
+25.50
+2.94
+4.60
+17.20
+6.73
+1.00
+64K
+18.65
+33.30
+18.25
+20.20
+0.56
+11.93
+12.80
+5.37
+2.84
+128K
+8.85
+13.70
+10.40
+12.10
+0.16
+4.07
+10.80
+4.93
+0.08
+β-Guard
+32K
+27.40
+51.45
+16.70
+19.85
+0.06
+25.87
+21.00
+8.87
+3.24
+64K
+19.13
+30.90
+12.95
+18.60
+0.04
+32.33
+14.00
+7.00
+1.92
+128K
+10.52
+13.30
+6.50
+10.50
+0.04
+25.27
+13.00
+7.22
+0.00
+KDA
+32K
+24.31
+42.55
+16.85
+22.35
+1.92
+22.47
+21.40
+6.93
+5.28
+64K
+14.49
+21.95
+9.80
+13.45
+0.30
+24.47
+14.80
+7.27
+1.48
+128K
+8.20
+8.00
+2.65
+4.20
+0.08
+31.73
+14.20
+5.22
+0.08
+32K
+31.72
+59.05
+22.60
+22.55
+4.34
+12.67
+12.20
+6.47
+31.88
+64K
+18.69
+29.90
+17.10
+18.90
+1.30
+14.53
+10.80
+5.57
+17.80
+Ours
+128K
+8.78
+11.75
+8.10
+10.80
+0.72
+13.53
+10.00
+3.67
+2.80
+(RW) and decay regulation (DR). Ours w/o RW removes
+residual writing by setting rt = 0 in Eq. (14), yielding
+St =
+
+I −ut(ut)⊤
+DtSt−1 + utz⊤
+t . Ours w/o DR re-
+moves the factor
+p
+1 −d2
+t from the residual write, giving
+rt = kt −ut. The total write key then becomes kt, re-
+sulting in St =
+
+I −ut(ut)⊤
+DtSt−1 + ktz⊤
+t . Figure 4(a)
+reports the average zero-shot accuracy across the nine bench-
+marks in Table 2, while Figure 4(b) reports WikiText-2 to-
+ken perplexity, both with an 8K context. Figure 4(c) reports
+the mean score over four RULER retrieval tasks (NIAH
+single-1/2/3 and multikey-1) at 32K, 64K, and
+128K context lengths, averaging all 12 task–length combi-
+nations equally.
+Removing either component consistently degrades perfor-
+mance across the evaluated metrics. Specifically, removing
+RW reduces the short-task average accuracy from 50.39% to
+49.43% and the RULER score from 25.43 to 22.22, accom-
+panied by an increase in WikiText perplexity from 7.8004
+to 7.8104. This demonstrates the importance of residual
+writing in recovering writing capacity suppressed by sym-
+metric erasure. Removing DR leads to a more pronounced
+degradation in long-context retrieval, with the RULER score
+dropping to 13.53, while also reducing short-task accuracy
+to 49.18%. These results highlight the importance of reg-
+ulating residual writes to control their cumulative effects
+and preserve long-term memory capabilities. Overall, the
+two components play complementary roles, with residual
+writing restoring flexible memory updates and decay regu-
+lation controlling the additional energy introduced by this
+pathway.
+10
+Stable GDN-2
+Ours
+Ours
+w/o RW
+Ours
+w/o DR
+45.0
+47.5
+50.0
+52.5
+Accuracy (%)
+(a) Commonsense reasoning
+50.39
+49.43
+49.18
+Ours
+Ours
+w/o RW
+Ours
+w/o DR
+7.7
+7.8
+7.9
+8.0
+Perplexity
+(b) WikiText token PPL
+7.8004 7.8104
+7.9001
+Ours
+Ours
+w/o RW
+Ours
+w/o DR
+10
+15
+20
+25
+30
+Score (%)
+(c) RULER average
+25.43
+22.22
+13.53
+Figure 4. Results for ablation studies.
+6. Related Work
+6.1. Linear Attention and Delta-rule Models
+Recent advances in linear attention have improved sequence
+modeling through more expressive gating mechanisms and
+recurrent state updates (Yang et al., 2024a; 2025; Team et al.,
+2025; Sun et al., 2026; Hatamizadeh et al., 2026). The ba-
+sic formulation uses kernel feature maps to summarize the
+prefix in a recurrent state of key–value outer products, al-
+lowing queries to retrieve information at a cost independent
+of context length (Katharopoulos et al., 2020). Interpreting
+this recurrence as a fast-weight programmer (Schlag et al.,
+2021) motivates replacing additive writes with delta-rule up-
+dates that selectively revise existing associations (Irie et al.,
+2021), while chunkwise parallel algorithms make these up-
+dates practical for training at scale (Yang et al., 2024b). A
+parallel thread governs how long the state retains its con-
+tents, through fixed exponential decay in RetNet (Sun et al.,
+2023), input-dependent per-channel decay in gated linear at-
+tention (Yang et al., 2024a), depth-wise gate floors and state
+expansion in HGRN and HGRN2 (Qin et al., 2023; 2024),
+and selective discretizations in the Mamba line (Gu & Dao,
+2024; Dao & Gu, 2024; Lahoti et al., 2026). Gated DeltaNet
+applied the delta correction to a decayed state (Yang et al.,
+2025), and Kimi Delta Attention refined the decay to a di-
+agonal (Team et al., 2025). GDN-2 (Hatamizadeh et al.,
+2026) then split the shared scalar gate into independent
+channel-wise erase and write gates, an asymmetry EDA
+approaches from the write-address side (Li et al., 2026),
+while DeltaProduct (Siems et al., 2025) and RWKV-7 (Peng
+et al., 2025) pursue expressive transitions by other means.
+In our work, we identify recurrent state amplification as a
+fundamental source of instability in GDN-2 and propose
+Stable GDN-2 to ensure non-expansive memory propaga-
+tion through symmetric erasure.
+6.2. Memory Capacity and Stabilization of Recurrent
+Models
+A fixed-size state bounds how much history a recurrent
+model can carry. Attention reads as associative memory (Bi-
+etti et al., 2023); capacity rather than parameter count sep-
+arates attention from gated convolution, and the resulting
+recall–throughput trade-off can be quantified (Arora et al.,
+2024a;b); no fixed latent state reproduces arbitrary inputs
+verbatim (Jelassi et al., 2024). Designs respond by widen-
+ing the state (Qin et al., 2024), letting it grow logarithmi-
+cally (Guo et al., 2026), or externalizing it (Behrouz et al.,
+2025). Whether a state of a given size propagates with-
+out numerical degradation is a separate question with older
+roots: long-range learning is tied to products of per-step Ja-
+cobians (Bengio et al., 1994), gradients are rescaled by their
+norm (Pascanu et al., 2013), and transitions may be confined
+to unitary matrices (Arjovsky et al., 2016). In transformers
+the analogue targets logits rather than states, via query–key
+normalization (Wortsman et al., 2024) or direct bounds on
+how far logits may move in one step (Anson & Aitchison,
+2025). Each of these constrains a single transition; accumu-
+lation is left implicit, which suffices for normal transitions
+but not for the non-symmetric erase matrix of GDN-2. In
+our work, we show that non-expansive state propagation of
+GDN-2 can be guaranteed through symmetric erasure, pre-
+venting cumulative amplification while preserving flexible
+memory updates.
+7. Conclusion
+In this work, we identify asymmetric erasure as a funda-
+mental source of recurrent state amplification in GDN-2,
+showing theoretically how non-normal state transitions can
+accumulate across tokens and lead to numerical instability.
+To address this issue, we propose Stable GDN-2, which
+combines symmetric erasure with decay-regulated residual
+writing to ensure non-expansive state propagation while pre-
+serving flexible memory updates and chunkwise parallel
+computation. Extensive experiments demonstrate that our
+method stabilizes long-context training and delivers strong
+long-context retrieval and downstream task performance,
+while maintaining competitive language modeling quality.
+These findings highlight the importance of controlling recur-
+rent state dynamics and demonstrate that numerical stability
+can be substantially improved without sacrificing the expres-
+sive capacity of recurrent memory.
