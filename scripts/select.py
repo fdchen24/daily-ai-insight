@@ -70,12 +70,16 @@ def select_daily(pools: dict[str, list[dict]], *, batch: date,
 
 def _allowances(batch: date, quotas: dict) -> dict[str, int]:
     """前沿按日配额；综述与经典按周账本均摊到本周剩余工作日。"""
-    out = {"frontier": int(quotas["frontier_per_day"])}
+    frontier = int(quotas["frontier_per_day"])
     if batch.weekday() >= 5:
-        # arXiv 周六周日不公告（DESIGN 3.1），当天没有新内容可投
-        log.info("%s 是周末，周配额本日不投放", batch)
-        return {"frontier": 0, "survey": 0, "classic": 0}
+        # arXiv 周六周日不公告（DESIGN 3.1），但候选池里还有工作日公告中尚未
+        # 推荐的论文。DESIGN 2.2 的周末安排是照发前沿，综述与经典留到工作日：
+        # 归零后 run_daily 会把"0 条入选"当故障，整个 run 每日刷红。
+        log.info("%s 是周末，只投放前沿 %d 篇，综述与经典留到工作日",
+                 batch, frontier)
+        return {"frontier": frontier, "survey": 0, "classic": 0}
 
+    out = {"frontier": frontier}
     ledger = _read_ledger(batch)
     cap = int(quotas["weekly_daily_cap"])
     left = _weekdays_left(batch)

@@ -16,6 +16,8 @@
 开头有一道公告闸门（`_announcement_missing`）：批次日的 arXiv 公告一条都没
 进候选池时直接退出，不调任何 LLM。Actions 的 schedule 会漂移几小时，跑在
 01:00 UTC 公告之前的那一期，内容全是前几日的，照常跑完就是按陈批次白付钱。
+选不出任何条目（候选已推荐完、配额为 0）同样按 `skipped` 退出：空批次不是
+故障，保留上一期即可。
 """
 
 from __future__ import annotations
@@ -96,6 +98,8 @@ def run(batch: date, args: argparse.Namespace, started: float) -> int:
     chosen = select_daily(ranked["pools"], batch=batch)
     stages["select"] = chosen["stats"]
     notes = list(chosen["notes"])
+    if batch.weekday() >= 5:
+        notes.append("周末加更：arXiv 周末不公告，本期从前几日公告的剩余候选里补选前沿")
     if args.dry_run:
         log.info("dry-run：到阶段五为止，选出 %s",
                  {k: len(v) for k, v in chosen["selected"].items()})
@@ -105,6 +109,13 @@ def run(batch: date, args: argparse.Namespace, started: float) -> int:
     if args.limit:
         selected = _truncate(selected, args.limit)
         notes.append(f"试运行：本期限制解读 {args.limit} 条")
+
+    # 选不出条目不是故障：候选已推荐完、或当天本来就没有配额（周末以外的空池
+    # 由上面的公告闸门拦）。与公告闸门一样按 skipped 退出，不要刷成失败。
+    if not any(selected.values()):
+        log.info("本期没有可投放的条目，保留上一期内容")
+        _metrics(batch, stages, {}, {}, started, "skipped", notes)
+        return 0
 
     # --- 阶段六：L2 深度分析与中文解读
     summarized = summarize_selected(selected, batch=batch)
