@@ -1,0 +1,819 @@
+Entangle: Scaling Human-Video In-Context World-Action
+Models across Unseen Tasks and Contexts
+Chendong Xiang∗, Chengwen Zhang∗, Ruowen Zhao, Zeyuan Wang, Shuhe Huang
+Rongxu Cui, Min Zhao, Fan Bao, Hengkai Tan, Jun Zhu
+Tsinghua University, GensPI Technology, Motubrain
+Abstract
+In-context learning (ICL) enables foundation models to perform unseen tasks from context without
+parameter updates. In robotic manipulation, a human video provides the context that specifies how a
+task should be performed. However, scaling human-video ICL on world-action models (WAMs) faces two
+challenges: task-level human–robot pairs are not temporally aligned with robot actions, and standard
+action losses allow policies to rely on initial-scene or task-identity shortcuts rather than tracking the
+context. We present Entangle, an in-context world-action model that maps a single human video
+and current robot observations to future visual states and executable actions. To scale temporally
+aligned training data, we convert recorded robot videos into matched human contexts via video-to-video
+generation, supplemented by real paired recordings. For model training, we combine variable-length
+video windows with an intra-task contrastive objective that distinguishes the paired action trajectory from
+other executions of the same task, preventing task-identity shortcuts. Without task-specific fine-tuning,
+Entangle improves steadily as aligned training data scales, reaching an average score of 83.5/100 across
+six unseen tasks on an Astribot S1 robot, and achieves a 69.5% average success rate on seven unseen
+RoboTwin tasks, outperforming Zero-WAM by 22.6 percentage points. Under Context-OOD, although
+trained only on scene-aligned pairs, Entangle transfers context-specified behaviors across rearranged
+layouts and substituted tools.
+Project page. https://entangle-robotics.github.io/
+INPUT
+Unseen-task
+context
+1
+2
+3
+Execution
+Task-OOD
+same objects
+1
+2
+3
+Execution
+Context-OOD
+substituted objects
+1
+2
+3
+Figure 1 Executing an unseen task. The input context (top) shows a human using a brush (1) to sweep a plastic block
+(2) into a dustpan (3), a task absent from training. Task-OOD (middle): conditioned on this context, the robot executes
+the unseen task with the same objects. Context-OOD (bottom): the robot executes the same interaction with objects that
+differ from those in the input context, using a banana (1) to sweep a wooden block (2) into a cardboard box (3); dashed
+outlines mark substituted objects.
+*These authors contributed equally and share first authorship.
+1
+arXiv:2611.28732v2  [cs.RO]  25 Nov 2026
+1
+Introduction
+In-context learning (ICL) enables foundation models to perform unseen tasks from context without updating
+model parameters [1]. In robotic manipulation, language instructions often underspecify multi-step order,
+spatial constraints, and fine-grained motion, whereas a single human demonstration video directly shows
+how a task should be performed [2–6]. World-action models (WAMs) [7–11], which jointly model future
+visual dynamics and robot control within a shared generative backbone, offer a natural foundation for such
+video-conditioned policies: given a single human demonstration video as context, a WAM can predict future
+visual states and executable actions for unseen manipulation tasks without parameter updates.
+However, scaling human-video ICL on WAMs faces two core challenges. First, human and robot videos are
+typically paired only at the task level. Whether collected independently or synthesized from an edited initial
+frame via text-to-video generation [9, 12], task-level pairs share a high-level goal but diverge in motion paths,
+contact timing, and execution speed. Without temporal alignment between the human video and ground-truth
+robot actions, the model cannot localize which segment of the demonstration corresponds to a target action
+chunk, reducing the video prompt to a coarse task label. Second, even when paired trajectories are aligned,
+standard action-prediction losses supervise each trajectory in isolation and leave room for shortcuts: when
+a task admits multiple valid executions (e.g., different manipulation orders or obstacle-avoidance paths), a
+policy can lower its loss by inferring the task identity or relying on the initial scene layout rather than tracking
+the specific progression shown in the demonstration.
+To address these challenges, we present Entangle, an in-context world-action model that maps a single
+human demonstration video and current robot observations to future visual states and executable actions.
+First, to scale temporally aligned training data, we convert recorded robot videos into matched human
+demonstrations via reference-conditioned video-to-video (V2V) generation, supplemented by real paired
+recordings (Fig. 2). Unlike first-frame editing followed by text-driven generation, V2V translation preserves
+the camera viewpoint, object interactions, and timing of the source robot trajectory, so each generated human
+video remains temporally aligned with the recorded ground-truth actions. Second, we encode the human
+demonstration and current robot observations in a shared video-action backbone and concatenate their tokens
+along the temporal axis (Fig. 3). For model training, we combine variable-length video windows with an
+intra-task InfoNCE contrastive objective [13] inspired by negative-aware fine-tuning [14]: by pulling predicted
+actions toward the video-paired trajectory while repelling other trajectories of the same task, it prevents
+task-identity shortcuts and forces the policy to follow the demonstrated motion.
+We evaluate Entangle on an Astribot S1 robot and the RoboTwin benchmark [15, 16]. Without task-specific
+fine-tuning, Entangle improves steadily as aligned training data scales, reaching an average score of 83.5/100
+across six unseen tasks on Astribot S1, and achieves a 69.5% average success rate on seven unseen RoboTwin
+tasks, outperforming Zero-WAM [9] by 22.6 percentage points. More surprisingly, although our training
+pairs are strictly scene-aligned, Entangle goes beyond unseen tasks with the same objects (Fig. 1, middle): it
+transfers the demonstrated behavior across rearranged layouts and substituted tools, such as using a banana
+to sweep a wooden block into a cardboard box from a brush-and-dustpan demonstration (Fig. 1, top and
+bottom).
+Our main contributions are as follows:
+• Scalable temporally aligned data: we turn recorded robot trajectories into temporally matched human
+demonstrations with reference-conditioned video-to-video generation, so alignment scales with the robot-
+video corpus without human reenactment.
+• In-context WAM training: we concatenate demonstration and robot-video tokens along time, train on
+variable-length windows, and add an intra-task InfoNCE loss that removes the task-identity shortcut.
+• Data scaling and cross-scene transfer: unseen-task scores grow monotonically with aligned data; scene-
+aligned training transfers to new layouts and tools.
+2
+Related Work
+2
+2.1
+In-Context Learning for Robotic Manipulation
+In-context learning enables a frozen robot policy to infer a task from deployment demonstrations, such as
+sensorimotor trajectories in ICRT [3], demonstration graphs in Instant Policy [4], or retrieved segments in
+RICL [5], extending one-shot policies based on task embeddings [17, 18], frame attention [19, 20], or skill
+priors [21–23]. To leverage human videos, prior works learn visual features [24], latent actions [25], or
+play plans [26], co-train on egocentric data in EgoMimic [27], retrieve play segments in RHyME [28] and
+MimicDroid [29], or condition deployment on a single human video via video retrieval in ViP [30], language
+grounding in BC-Z [31], and cross-attention in Vid2Robot [2]. However, reducing a demonstration to a
+task identifier limits policies to recalling training behaviors [32], whereas generalizing to unseen procedures
+and novel object uses requires tracking how the interaction unfolds, as explored through subgoal or trace
+prediction [33–35], temporal alignment [36–39], intra-task keyframe separation in JEDI [40], layout shifts in
+SimpleICL [41], and functional substitutions in The Imitator Game [42]. Entangle uses a single human video
+to specify the procedure within a world-action model, generalizing across unseen procedures (Task-OOD) and
+altered scenes or tools (Context-OOD).
+2.2
+World-Action Models
+World-action models jointly predict future observations and actions [10, 43–46], extending visual fore-
+sight [47], action recovery from visual plans [48–50], predictive representations for control [51–53], and
+video generators adapted for policy learning [7, 11, 54–56] or rollout synthesis [57]. Recent WAMs fur-
+ther incorporate context and demonstrations: ICWM [58] infers system properties from self-interaction,
+WATCH [59] pretrains on task-paired human videos, LingBot-VA 2.0 [8] and WorldScape Policy 2.0 [60] accept
+demonstration prompts, and Zero-WAM [9] generates task-matched human clips while predicting temporally
+spaced future chunks to encourage prompt usage. However, conditioning on a demonstration alone does not
+ensure that predicted actions follow the demonstrated execution over task-level cues; Entangle addresses
+this by combining temporally aligned training with intra-task action contrast [13] to distinguish different
+executions of the same task.
+2.3
+Test-Time Training
+Meta-imitation adapts policy parameters from a demonstration [61, 62], while test-time training adapts
+models or fast weights to test inputs [63–65]. WAM-TTT [66] updates fast weights from human videos before
+rollout, and RoboTTT [67] updates them as the robot’s visuomotor history grows. Entangle keeps its weights
+fixed at deployment, conditioning each prediction directly on the human demonstration and current robot
+observation.
+2.4
+Motion Retargeting and Paired Data
+Motion retargeting transfers object-relative motions [68, 69] or human hand trajectories [70–72] to a robot;
+BEHAVE [73] records human–object contact, and CORE4D [74] retargets two-person rearrangement motions
+to new object shapes. Robot training data can also come from paired human–robot recordings [75–77] or
+synthesizing robot demonstrations from human footage [78–81], whereas Gen2Act [82] generates a human
+video from an initial image and task description. Entangle uses the full robot recording as a motion reference,
+verifies the generated human video for temporal and interaction agreement with the source, and combines
+these clips with synchronized human reenactments so each sampled demonstration window pairs directly with
+the recorded robot actions.
+3
+Ent-Dataset Construction
+3.1
+Dataset Overview and Strict Pairing
+Each training example in the Ent-Dataset pairs a human demonstration video with a recorded robot trajectory
+containing camera observations, proprioceptive states, and actions (Fig. 2(c)). As summarized in Fig. 2(b),
+the dataset contains 21.3k pairs split across disjoint robot episodes for training and validation, comprising
+5.3k real pairs from Astribot S1 (Ent-Real) and 16.0k synthetic pairs from Astribot and AgiBot (Ent-Syn).
+3
+(a) Ent-Syn data construction pipeline
+Real Robot Dataset
+(1) Keyframe editing
+(2) Video generation
+(3) Verification
+Ent-Syn
+Astribot S1
+AgiBot
+Source robot trajectory
+Observations + actions
+Qwen3.8 · action annotation
+Full real-robot video
+HaGRID dataset
+Appearance ref.
+gpt-image-2
+Selected keyframes
+Editing prompt
+“Replace robot arms with human hands...”
+Frame QC
+passed
+Atomic action instruction
+From real-robot video annotation
+Video reference
+Full real-robot clip
+Image references
+Edited keyframes
+Video editor
+Seedance 2.5
+Wan 3.0
+Video prompt
+“Follow source actions & timing...”
+Generated human video sequence
+VLM Verifier
+Visual quality
+Original robot observations
+Recorded action chunks
+a(t)
+…
+grasp
+a(t+1)
+…
+transport
+a(t+H)
+…
+release
+Generated human demonstration
+Source-linked training pairs
+Original robot observations + actions
+Visual quality
+Complete arm replacement
+Natural hands and forearms
+Stable scene & coherent motion
+Action consistency
+Matched action & task phases
+Aligned object trajectories
+No extra manipulation
+Both checks pass
+Verification prompt
+“Verify hand realism & alignment...”
+(b) Dataset composition
+Ent-Real
+Human
+Astribot
+Seedance
+Wan
+AgiBot
+Seedance
+Wan
+21,269
+paired episodes
+Place a coaster and move a cup
+Robot
+observations
+Human
+demo
+Place potatoes on a plate
+Robot
+observations
+Human
+demo
+(c) Paired demonstrations
+Ent-Real
+Ent-Syn
+Source
+Ent-Real / Astribot
+AgiBot
+Generator
+Human / Seedance / Wan
+Split
+Train (19,115)
+Val (2,154)
+Task (outer)
+635 labels
+124 real / 511 synthetic
+Figure 2 Overview of the Ent-Dataset. (a) Ent-Syn pipeline: source robot trajectories undergo (1) keyframe hand
+editing, (2) motion-guided video generation, and (3) VLM verification for visual quality and action consistency, before
+pairing the generated human video with the original robot observations and actions. (b) Dataset composition: concentric
+rings (from inner to outer) break down all 21,269 paired episodes by data source (Ent-Real, Astribot, AgiBot), human-video
+source (Human, Seedance, Wan), train/validation split (19,115 / 2,154), and task category (635 tasks). (c) Paired
+demonstrations: examples from the Ent-Real and Ent-Syn subsets across five matched timestamps, illustrating temporally
+aligned robot and human executions.
+To supervise fine-grained action prediction from human video, each target action chunk requires a localized
+visual reference in the demonstration. When human and robot videos are paired only by task label or
+synthesized from an edited initial frame [9], subsequent motion paths and contact timing remain unaligned
+with the ground-truth robot actions. To provide unambiguous supervision, we enforce strict pairing: using the
+recorded robot trajectory as an anchor, the paired human video matches (i) the camera viewpoint and scene
+layout, (ii) the manipulated objects and sequence of interaction events (e.g., reaching, grasping, transporting,
+and releasing), and (iii) the timing of each event. This alignment requires the policy to track visual progression
+instead of relying on initial-scene or task-identity shortcuts; we ablate strict pairing in Table 2 and evaluate
+cross-scene transfer at deployment in Section 5.6.
+3.2
+Ent-Real
+We construct real pairs by having humans reenact recorded Astribot S1 trajectories in the same workspace
+under a viewpoint matched to the robot’s head camera. During recording, demonstrators watch the source
+robot video playback and perform the manipulation in synchrony, matching the object interactions, motion
+paths, and execution tempo.
+3.3
+Ent-Syn
+To scale the paired corpus without per-episode human reenactment, we convert existing robot videos into
+human demonstrations through a three-stage pipeline (Fig. 2(a)).
+Keyframe editing. We extract atomic action descriptions from the robot-video annotations (including Qwen3.8-
+4
+generated descriptions) and sample source keyframes for appearance editing. Using human-hand images from
+HaGRID [83] as appearance references, gpt-image-2 replaces visible robot arms and grippers with human
+hands and forearms while preserving the scene, task objects, viewpoint, and contact relationships. The edited
+frames pass visual quality checks before video generation.
+Video generation. Using Seedance 2.5 or Wan 3.0, the video editor takes the complete source robot clip
+as a motion reference, the edited keyframes as appearance references, and a text prompt with the atomic
+action description. Supplying the full robot clip anchors action timing, object trajectories, and state transitions
+throughout generation without requiring explicit segmentation masks, depth maps, or edge-map control.
+Verification and pairing. A vision–language model (VLM) verifier filters generated clips for visual quality
+(complete arm replacement and scene stability) and temporal action consistency with the source trajectory;
+verified clips are paired with the original robot observations and actions (details in Appendix E.4).
+4
+Methods
+We first formulate human-video-conditioned in-context manipulation, then present the Entangle architecture
+and its training recipe combining an intra-task InfoNCE contrastive objective with variable-length window
+training.
+4.1
+Preliminaries
+Problem formulation. We consider in-context robotic manipulation conditioned on a single human demon-
+stration video Vctx = (vctx
+1 , . . . , vctx
+K ) that specifies the target manipulation behavior. Given Vctx and the
+current robot visual observation It, the policy predicts future robot video frames V = (It+1, . . . , It+Tv) and an
+executable action chunk A = (at, . . . , at+Ta−1) by modeling their conditional joint distribution:
+pθ
+ V, A | It, Vctx
+.
+(1)
+Jointly modeling future visual states and actions couples visual dynamics prediction with control under the
+context demonstration. At test time, model parameters θ remain fixed: the robot executes a predicted action
+prefix and replans closed-loop from updated observations using the same demonstration Vctx.
+Conditional flow matching. We train the video–action backbone with conditional flow matching [84]. For
+each modality m ∈{v, a}, clean future video latents Xv
+0 = E(V ) or normalized actions Xa
+0 are interpolated
+with independent Gaussian noise ϵm ∼N(0, I) as Xm
+σm = (1−σm)Xm
+0 +σmϵm, where σm ∈[0, 1]. Conditioned
+on the human context and current robot observation, the model predicts the target velocity ϵm −Xm
+0 using
+Lm = E
+
+∥um
+θ −(ϵm −Xm
+0 )∥2
+Mm
+
+,
+LWAM = Lv + λaLa,
+(2)
+where Mm excludes clean conditioning tokens and λa weights the action loss. At inference, video and action
+samples are jointly denoised from noise and decoded into future frames and executable actions.
+4.2
+Model Architecture
+Figure 3(a) illustrates the Entangle architecture. The human demonstration Vctx and the robot video (It, V )
+are encoded by the shared 3D VAE E into spatiotemporal latent grids of Fc and Fq frames, respectively, where
+the demonstration latents and current observation It remain clean (σv = 0) while future robot latents Xv
+σv
+are noised. The patchified video tokens form a unified stream HV , processed alongside the projected action
+tokens HA.
+Mixture-of-Transformers with directional V →A attention. Following a Mixture-of-Transformers (MoT)
+design [9, 10, 46], our World–Action DiT backbone keeps modality-specific QKV projections, normalization
+layers, and feed-forward networks for the video and action streams, and couples the two only through shared
+attention. As in the base model, early blocks run the streams independently; in the remaining blocks, action
+queries attend to video keys, whereas video queries never attend to action keys (Fig. 3(a)). This asymmetry
+5
+lets the action stream read context-conditioned visual features without noisy action tokens perturbing video
+generation.
+Temporal RoPE alignment. Video tokens use 3D rotary positional embeddings (RoPE) over temporal, height,
+and width coordinates (t, h, w), alongside additive camera-view embeddings; action tokens use 1D temporal
+RoPE. The three layouts in Fig. 3(b) differ only in which axis is reset or offset per segment: temporal reset
+shares the spatial grid (h, w) but assigns both segments identical t; spatial offset makes (h, w) disjoint but
+breaks cross-segment correspondence; our temporal offset makes t disjoint while sharing (h, w). This layout
+assigns the human context (t ∈{0, . . . , Fc −1}) and robot video (t ∈{Fc, . . . , Fc + Fq −1}) sequentially along
+the time axis, preserving spatial correspondence without temporal collision. Correspondingly, action temporal
+positions are anchored to the start of the robot video segment instead of t = 0 (Fig. 3(b)):
+πA(k) = Fc + k
+ρ,
+(3)
+where k is the action step index and ρ is the action-to-latent temporal ratio. Dynamically shifting πA(k) by Fc
+keeps action tokens temporally aligned with the robot video segment across variable context lengths.
+inner loop · joint denoising  (σ:1→0)
+(a) Architecture
+Human Context
+Current Obs It
+Future Frames
+Action
+Shared VAE Encoder  
+Action Proj.
+clean
+clean
+noise
+σv
+noise
+σa
+3D Patch RoPE  (t, h, w)
+1D RoPE  πA
+World–Action DiT Blocks  (×N)
+Video
+Action
+V→A
+VAE Decoder
+Action Head
+Future Robot Video
+Action Chunk
+attention mask
+queries
+early blocks
+V
+A
+V
+A
+later blocks
+V
+A
+V
+A
+action reads video;
+video never reads action
+(b) 3D Video RoPE Layouts & Action-Anchored Temporal RoPE
+temporal reset
+collide at (0, 0, 0)
+(0, 0, 0)
+(0, 0, 0)
+=
+context
+robot
+spatial offset
+spatial shift, same t
+(0, 0, 0)
+(0, H, W)
+temporal offset (ours)
+sequential t, local (h, w)
+(0, 0, 0)
+(Fc, 0, 0)
++Fc in t
+⋯
+⋯
+Human Context  Fc ∈{4, 7, 10}
+Robot Query  Fq
+(0, 0, 0)
+(Fc−1, 0, 0)
+(Fc, 0, 0)
+t
+0
+1
+Fc−1
+Fc
+Fc+1
+Fc+Fq−1
+k=0
+Ta−1
+Action tokens
+πA(k) = Fc + k/ρ
+(c) Inference: joint denoising, execute, replan
+window k
+window k+1
+window k+2
+…
+Human context video
+cursor advances one
+window per round
+context, window k
+current obs It
+σ=1
+σ=0.6
+σ=0.3
+σ=0
+future video
+chunk
+action chunk:
+execute prefix
+outer loop:
+one round k
+replan: new obs It′, next window k+1
+Figure 3 Overview of Entangle. (a) Human context and the current robot observation condition joint video–action
+prediction, with action tokens attending to video tokens. (b) Temporal RoPE places context and robot video sequentially
+while preserving local spatial coordinates, and anchors action positions to the robot segment. (c) Each inference round
+jointly denoises future video and actions, executes an action prefix, and replans with updated observations and context.
+4.3
+Training
+We initialize from MotuBrain [10] and continue training (CT) on the full Ent-Dataset (Sec. 3) with the
+objectives below. We evaluate CT directly on the real robot; RoboTwin uses multi-task supervised fine-tuning
+(SFT) for simulator adaptation.
+Intra-task InfoNCE contrastive objective. The flow-matching loss LWAM (Eq. 2) supervises each trajectory
+in isolation: when a task admits multiple valid executions (e.g., different visiting orders or obstacle-avoidance
+paths), it does not explicitly penalize predictions that drift toward other valid trajectories of the same
+task, allowing the policy to rely on coarse task identity inferred from It without tracking Vctx. Inspired by
+negative-aware fine-tuning [14], we introduce an intra-task InfoNCE objective [13] that contrasts the one-step
+6
+clean-action estimate bAi = Xi −σiua
+θ,i (from noised action input Xi = Xa
+σi,i at noise level σi) against other
+trajectories of the same task in the batch. Let Gi denote same-task samples in the batch (|Gi| ≥2) and d( bAi, Aj)
+the mean squared distance between bAi and clean trajectory Aj. We pull bAi toward its context-paired trajectory
+Ai while repelling same-task alternatives {Aj}j∈Gi\{i} so task identity alone provides no shortcut:
+LInfoNCE = 1
+|B|
+X
+i∈B
+−log
+exp[−d( bAi, Ai)/τ]
+P
+j∈Gi exp[−d( bAi, Aj)/τ]
+,
+(4)
+where τ is a temperature and B the set of valid anchors, giving the total loss L = LWAM + λInfoNCELInfoNCE.
+Variable-length window training. Context window duration governs a trade-off between procedural following
+and generalization: conditioning on full-episode clips encourages the model to infer global task identity and
+complete the task semantically instead of following the context, whereas training only on short clips limits
+temporal context and hurts generalization. To balance this trade-off, we randomly sample synchronized human
+and robot windows across multiple durations (13, 25, or 37 frames, encoding to Fc ∈{4, 7, 10} latent frames)
+with the matching action segment; the anchored RoPE in Eq. 3 keeps actions aligned at every window length.
+Closed-loop inference with Adaptive Horizon (AH). When executing a predicted action chunk open-loop,
+later steps can lose grounding in the human reference as future uncertainty grows, accumulating contact and
+trajectory errors before the next observation. In each replanning round (Fig. 3(c)), we therefore monitor V →A
+attention from predicted actions to the reference tokens: when later steps exhibit low reference-attention
+weight and high temporal entropy (indicating weak, diffuse grounding in the demonstration), Adaptive
+Horizon (AH) truncates execution to the reliable prefix (6–24 steps), advances the context window by the
+executed duration, and replans from fresh observations. Appendix E.3 details AH and context synchronization.
+Group
+Method
+OS
+SS
+OM
+MP
+BB
+EC
+SB
+Overall
+Baselines
+WAN-Action [9]
+3.00 ± 2.16
+7.33 ± 1.25
+2.26 ± 1.60
+10.67 ± 1.70 15.26 ± 2.55 38.33 ± 2.05
+0.00 ± 0.00
+10.98 ± 1.07
+LingBot-VA [55]
+6.17 ± 4.87
+3.67 ± 2.49
+29.33 ± 10.66 23.33 ± 8.22 17.33 ± 6.18 42.33 ± 7.85
+0.00 ± 0.00
+17.45 ± 1.40
+Zero-WAM [9]
+24.67 ± 2.05 47.00 ± 4.55 59.00 ± 2.83 69.14 ± 2.93 35.00 ± 3.74 84.87 ± 0.18
+9.00 ± 2.16
+46.95 ± 0.72
+RoboICL∗[85]
+53.33 ± 25.17 66.67 ± 5.77
+3.33 ± 5.77
+70.00 ± 26.46 20.00 ± 10.00 13.33 ± 5.77
+0.00 ± 0.00
+32.38 ± 6.44
+Ablations
+Temporal reset
+62.00 ± 2.65 77.67 ± 5.03
+3.00 ± 1.73
+82.33 ± 4.73 94.00 ± 3.00 73.33 ± 7.09 61.00 ± 1.73
+64.76 ± 2.65
+Spatial offset
+43.33 ± 4.62 71.33 ± 2.31
+2.00 ± 0.00
+75.67 ± 3.06 83.67 ± 1.53 65.33 ± 1.15
+0.00 ± 0.00
+48.76 ± 1.25
+w/o ICL
+25.33 ± 2.89 56.33 ± 8.08 19.67 ± 4.16 57.67 ± 3.06 92.67 ± 2.08 69.33 ± 4.51
+2.33 ± 1.15
+46.19 ± 1.92
+Ours
+Entangle (Ours) 46.00 ± 0.00 91.67 ± 3.21 27.33 ± 4.16 86.67 ± 1.53 90.33 ± 1.53 74.33 ± 2.08 70.33 ± 3.79 69.52 ± 0.64
+Table 1 RoboTwin success (%, ↑): mean ± SD over three seeds; best/second-best means bold/underlined. Tasks: OS,
+object on scale; SS, stamp seal; OM, open microwave; MP, stapler to pad; BB, bread in basket; EC, empty cup on coaster;
+SB, stack three blocks. WAN-Action, LingBot-VA, and Zero-WAM results come from Zero-WAM Table 2 [9]; ∗RoboICL
+reports first-attempt success (Appendix E.2).
+5
+Experiments
+We evaluate Entangle on the RoboTwin benchmark [15, 16] and a physical Astribot S1 robot across two
+generalization axes: Task-OOD, where the complete goal and multi-step procedure are absent from training
+data, and Context-OOD, where the execution scene departs from strictly aligned training pairs through
+rearranged layouts or substituted objects and tools.
+5.1
+Experimental Setup
+Inference protocol. Both simulation and real-robot inference condition purely on a 13-frame human-video
+window without language input, using 50 denoising steps and video/action guidance scales of 5 and 1.
+Simulation (RoboTwin). We address the simulator domain shift with joint SFT on 43 RoboTwin training
+tasks, then evaluate on seven unseen tasks. Context advances 13 frames per prediction round. Real robot
+7
+(Astribot S1). We evaluate the CT model directly without downstream SFT, predicting 24 action steps at
+10 Hz (2.4 s) and executing 6–24 steps per round via AH (or all 24 steps without AH; Appendix E.3).
+Metrics. We report binary success rates in simulation and graded task scores (0–100) on the real robot.
+Real-robot scores are averaged over 10 trials per task and configuration, measuring completion of both the
+demonstrated goal and procedural constraints (rubrics in Appendix A.3).
+5.2
+RoboTwin Benchmark Evaluation
+We evaluate seven RoboTwin tasks excluded from SFT training under the Zero-WAM demo_clean protocol [9]:
+three seeds and 100 episodes per task per seed, with one fixed generated human context per task. Entangle
+reaches 69.52%, exceeding Zero-WAM (46.95%) by 22.57 percentage points (Table 1) and the agent-based
+RoboICL (32.38%) by 37.14 points. While Zero-WAM competes well on single-object tasks (e.g., opening a
+microwave, placing a cup), it scores 9.00% on three-block stacking (SB), versus Entangle’s 70.33%. This gap
+indicates that task-matched clips generated from an edited initial frame suffice for short, single-stage actions,
+whereas frame-aligned correspondence is critical for multi-step sequences.
+5.3
+Real-Robot Task-OOD Evaluation
+The six Astribot S1 tasks are absent from pretraining and CT. They test block manipulation (object roles and
+ordering), mouse use (novel grasping, surface motion, and clicks), towel wringing (bimanual coordination),
+counterintuitive goals (unconventional destinations), sweeping (using a cup as a tool), and obstacle
+avoidance (following a specified passage beyond reaching the goal; Fig. 4). Appendix A gives task definitions,
+and Appendix C pairs human contexts with robot executions.
+Figure 4 Six real-robot tasks with execution frames in chronological order. The cyan arrow in (f) marks the required left
+opening.
+Component controls.
+Table 2 ablates strict pairing, same-task trajectory contrast (InfoNCE), variable-length
+training (VL), and adaptive horizon (AH); the full model leads on five of six tasks (83.5 mean). Replacing a
+reference with another same-task episode at training time (w/o pairing, 41.3) conveys coarse intent on Blocks,
+but collapses fine bimanual twisting (Towel), trajectory tracking (Mouse), and counterintuitive placement:
+task-level pairing cannot supervise fine motion or counter-prior goals. Without InfoNCE (64.7), the policy drifts
+toward an average path that collides with the obstacle, degrading multi-route tasks (Avoidance and Mouse).
+Fixed 13-frame training (w/o VL, 62.7) restricts the model to myopic local mappings that fail to connect the
+detour passage to the goal, reducing Avoidance to zero. Finally, executing all 24 steps open-loop (w/o AH,
+61.3) hurts Avoidance and Towel, as executing later steps after reference attention weakens accumulates route
+and contact errors. Thus, data-level alignment, training-level contrast, and deployment-level replanning are
+all essential.
+5.4
+Ablations
+Positional encoding. Under the same protocol, our temporal-offset layout reaches 69.52%, versus 64.76%
+for temporal reset and 48.76% for spatial offset (zero on SB; Table 1). The 20.76-point penalty is consistent
+with shared 2D coordinates across matched viewpoints being important: temporal offsets separate the two
+segments while preserving that correspondence.
+8
+Table 2 Astribot S1 ablations: 10-trial mean scores (0–100, ↑). Best/second-best per column: bold/underlined. Counter.:
+counterintuitive goals; Avoid.: obstacle avoidance.
+Configuration
+Blocks
+Mouse
+Towel
+Counter.
+Sweep
+Avoid.
+Avg.
+w/o AH
+89
+71
+55
+60
+65
+28
+61.3
+w/o InfoNCE
+89
+53
+83
+79
+64
+20
+64.7
+w/o VL
+84
+80
+71
+66
+75
+0
+62.7
+w/o pairing
+76
+26
+7
+35
+66
+38
+41.3
+Full
+92
+96
+76
+91
+84
+62
+83.5
+Role of video context. A separately trained baseline without human-video context (w/o ICL) reaches 46.19%
+overall: it is strong when the goal is evident from the initial scene (92.67% on BB, above the full model’s
+90.33%), but falls to 2.33% on SB, where Entangle reaches 70.33%. This pattern is consistent with scene priors
+sufficing for single-stage routines, but not for procedures inferred from the demonstration.
+5.5
+Data Scaling on Real-Robot Task-OOD
+0
+10
+25
+50
+100
+CT data fraction (%)
+0
+20
+40
+60
+80
+100
+Score
+Mean
+Avoid.
+Counter.
+Towel
+Blocks
+Mouse
+Sweep
+0.0
+40.8
+53.7
+66.8
+83.5
+Figure 5 CT-data scaling on six real-robot tasks (10
+trials each). Faint curves: task scores; dark:
+unweighted mean. Positive data fractions are
+log-spaced.
+We evaluate five nested CT-data fractions (0%, 10%, 25%,
+50%, and 100%) on the six real-robot tasks (Fig. 5), where
+0% evaluates the pretrained backbone directly and nonzero
+fractions train for 4,000 CT steps. Without aligned CT data
+(0%), the pretrained backbone scores zero across all tasks;
+as aligned data scales from 10% to 100%, the mean score
+rises monotonically from 40.8 to 83.5. Across tasks, a
+small fraction (10%–25%) already suffices to ground high-
+level intent such as object ordering (Blocks), counterintu-
+itive destinations (Counterintuitive), and tool repurposing
+(Sweeping), whereas continuous bimanual coordination
+(Towel) and strict route adherence (Avoidance) require
+50%–100% of the corpus. This indicates that while modest
+paired data teaches the policy what object or goal to target,
+scaling temporally aligned data via our synthetic pipeline
+is essential for translating how a human moves into fine-grained robot control.
+5.6
+Context-OOD Evaluation
+Because all training pairs are strictly scene-aligned, we evaluate four progressively harder Context-OOD
+shifts (Fig. 6) to examine how Entangle establishes correspondence when the workspace departs from the
+reference. Under spatial layout shift (reoriented pens) and within-category substitution (black to white
+mouse), the policy adapts its grasp orientation and reproduces the same letter-tracing trajectories across mouse
+appearances. Under affordance-preserving cross-object transfer and affordance repurposing, the policy
+transfers interactions across object categories, adapting hold-and-wipe from a picture frame to a stand and
+using a banana to sweep a wooden block into a box when a brush and dustpan are absent. Thus, supervising
+strict temporal alignment on a world-action prior does not lock the policy into pixel-level copying; instead,
+Entangle exhibits an emergent ability to transfer demonstrated interactions to novel objects and scenes, freeing
+deployment from strict scene alignment to accommodate diverse demonstrations.
+5.7
+Qualitative Analysis
+5.7.1
+With and Without InfoNCE
+Cloth rotation and toss. Both policies receive the same reference, in which the human lifts a cloth, moves
+it in a circle, and tosses it toward the picture frame. With InfoNCE, the wrist rotation more closely matches
+9
+Figure 6 Four types of Context-OOD, shown as compact process sequences. (a) Pen placement with changed spatial
+layout; selected frames show the initial scene and the first two placements. (b) Black-to-white mouse substitution: lines
+denote mouse writing strokes. (c) Picture-frame-to-stand transfer preserves the hold-and-wipe interaction. (d) A banana
+takes the unconventional role of a sweeping tool.
+the demonstration. The robot opens its gripper but fails to toss the cloth. Without InfoNCE, the robot only
+partially follows the demonstrated circular motion but successfully tosses the cloth (Fig. 7).
+Setup
+Lift
+Turn 1
+Turn 2
+Turn 3
+Turn 4
+Release
+After release
+Human
+Reference
+With InfoNCE
+Robot execution
+w/o InfoNCE
+Robot execution
+Figure 7 Cloth rotation and toss in two rollouts conditioned on the same human video. Schematic arrows show circular
+or side-to-side motion during the turning phase and the toss or drop direction in the final column. The cloth color differs
+across the rollouts.
+Wiping the back of a picture frame. Both policies receive the same reference, in which the human flips the
+frame, steadies it with the left hand while wiping with the right, and withdraws both hands. With InfoNCE,
+the left gripper holds the frame throughout wiping. The robot then retracts its arms as shown in the context
+video. During retraction, the frame gets snagged on one of the grippers. Without InfoNCE, the left gripper
+withdraws early and the right wipes near the edge without the demonstrated support (Fig. 8).
+Intra-task InfoNCE favors the trajectory paired with the current video among alternatives for the same task. In
+these examples, the policy trained with InfoNCE follows the demonstrated procedure more closely. The runs
+without it show both the flexibility and the cost of taking alternative trajectories. A different wrist motion
+produces a successful toss, while the early withdrawal during wiping omits the demonstrated support.
+5.7.2
+Deployment with Generated Video Context
+We condition Astribot S1 on a Seedance-generated video. The video shows the left hand pushing the pen
+holder forward and the right hand gathering three pens beside it. The robot successfully follows the two-step
+procedure zero-shot (Fig. 9).
+This example illustrates how a video generation model can serve as a zero-shot visual planner [12, 82]. The
+generator produces a visual plan, and the policy grounds that plan in the robot’s workspace, allowing task
+10
+Initial scene
+Flip frame
+Begin wiping
+Continue wiping
+After wiping
+Human
+Reference
+With InfoNCE
+Robot execution
+w/o InfoNCE
+Robot execution
+Figure 8 Circles mark the frame snag (middle row) and early left-gripper withdrawal (bottom row).
+Initial
+Move holder
+Gather pens
+Final
+Seedance-generated context
+Robot execution
+Figure 9 Deployment from Seedance-generated context without a recorded human demonstration. Astribot S1 first
+pushes the pen holder, then gathers three pens. Yellow arrows indicate motion.
+specification without recording a human demonstration. It could scale real-robot data collection by enabling
+robots to autonomously execute a diverse range of tasks beyond those seen during policy training.
+5.7.3
+Execution Without Task Objects
+The human picks up a pen with the right hand, passes it to the left hand, and places it in a holder. On an
+empty tabletop, the robot closes its right gripper, brings both grippers together, and opens the right gripper
+while the left remains closed. It then opens the left gripper at the end of the placement motion, preserving the
+order and hand roles of the demonstration (Fig. 10).
+Initial scene
+Right hand closes
+Hands converge
+Left-hand motion
+Left hand opens
+Human
+With objects
+Robot
+Empty tabletop
+Figure 10 The robot reproduces the demonstrated handover motions on an empty tabletop.
+With the pen and holder absent, the scene provides no object-state cues for the transfer. The preserved
+handover sequence and release order demonstrate the policy’s ability to follow the context video.
+11
+6
+Limitations and Future Work
+Our real-robot evaluation is limited to one embodiment, and the data pipeline relies on the fidelity of generated
+human videos. Cross-scene transfer and generated-context deployment are demonstrated through qualitative
+cases; broader quantitative evaluation is needed. Future work will explore cross-embodiment transfer, more
+reliable data generation, and failure recovery for longer tasks.
+7
+Conclusion
+We presented Entangle, which uses human video as an interface for specifying robot behavior without task-
+specific parameter updates. Our findings suggest that learning from aligned human–robot experience can
+support transferable demonstration following beyond familiar tasks and scenes. This offers a path toward
+more accessible robot adaptation, where people can communicate new behaviors by showing how they should
+be performed.
