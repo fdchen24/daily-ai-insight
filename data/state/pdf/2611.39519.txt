@@ -1,0 +1,1960 @@
+Omni-modal Compression can be Surprisingly Simple
+Zhiyuan Liang1
+Pengcheng Wang2
+Jianyu Zhang3
+Jiashu Yang3
+Wangbo Zhao4
+Yang You1
+1National University of Singapore
+2USC
+3Independent
+4HKUST
+Abstract
+Omni-modal large language models (OLLMs) convert
+audio-visual clips into thousands of tokens, inducing sub-
+stantial inference overhead.
+Existing compression meth-
+ods rely on heuristics such as key-frame selection, cross-
+modal token pairing, and additional scoring passes within
+the model. However, these procedures also introduce non-
+negligible bottlenecks that can hinder or even erase accel-
+eration. We revisit if these techniques are necessary through
+a series of controlled experiments, finding that handcrafted
+metrics offer no consistent advantage over simple selection
+guided by the model’s intrinsic attention saliency. These
+observations motivate Simple Omni Compression (SOC), a
+training-free framework that allocates token budgets uni-
+formly across time, retains salient and diverse tokens within
+each frame, and uses attention from question tokens to
+refine the visual context at the middle layer.
+We imple-
+ment SOC with custom Triton kernels and integrate it with
+vLLM. Across audio-visual question answering, long-form
+generation, and multi-turn dialogue, SOC outperforms or
+matches six state-of-the-art compression methods across to-
+ken retention ratios from 15% to 45%, with particularly
+strong performance under aggressive compression. SOC
+also translates reduced computation into practical acceler-
+ation, achieving a 1.66× inference speedup on LongShOT
+with 30B-A3B model at 35% retention, while more elabo-
+rate methods can run slower than the uncompressed model.
+Our code is available at Simple-Omni-Compression.
+1. Introduction
+Advances
+in
+foundation
+models
+have
+sparked
+the
+emergence
+of
+Omni-modal
+Large
+Language
+Models
+(OLLMs) [5, 12, 16, 24, 27, 34]. Combining pretrained
+language backbone with modality encoders, these models
+integrate zero-shot question answering with visual and au-
+dio perception ability in one unified framework, supporting
+complex real-world understanding [4, 7, 10, 21, 30, 37].
+Despite their capacity, OLLMs are hindered by heavy
+computational burden, which stems from injecting mas-
+saliency
+layer 0
+layer 17
+layer 35
+relative video time
+0
+25
+50
+75
+100
+top-selected tokens (%)
+0
+25
+50
+75
+100
+attention mass (%)
+layer 0
+layer 17
+layer 35
+Uniform
+Figure 1. Top reveals OLLMs do not exhibit strong temporal selec-
+tive bias until very deep layers. Bottom indicates OLLM’s token-
+level sparsity begins at a very early stage. These suggest omni-
+modal compression can simply rely on model-derived saliency,
+without requiring elaborate, handcrafted inductive biases.
+sive modality tokens into LLM layers. Prior works [2, 14,
+17, 20, 28, 33, 36] have explored omni-modal compression
+from multiple angles: attention-based saliency, cross-modal
+similarity, spatio-temporal redundancy, and external model
+guidance. Though effective, these methods may introduce
+extra computations and lower the end-to-end speedup ef-
+fect. Moreover, modern hardware accelerations [3, 11] do
+not materialize attention score matrices, thus making end-
+to-end efficient and hardware-friendly algorithms crucial.
+Evaluation gap remains another field to explore. Exist-
+ing methods primarily target multiple-choice QA [4, 21, 30,
+37], whose short outputs reveal little about decoding effi-
+ciency. More challenging tasks, including long-form gener-
+ation [7] and multi-turn conversation [10], remain underex-
+plored. Prior evaluations also largely focus on 3B/7B mod-
+els at 35%–45% token retention, leaving aggressive com-
+pression and scalability to larger models insufficiently stud-
+ied. Collectively, these limitations motivate broader evalua-
+tion across tasks, compression budgets, and model scales.
+Despite the above, we find that omni context compres-
+1
+arXiv:2611.39519v1  [cs.LG]  29 Nov 2026
+0.6
+0.8
+1.0
+throughput (samples/s)
+30.0
+31.0
+32.0
+33.0
+accuracy (%)
+OmniPack 32.8
+OmniPrune 32.8
+OmniZip 30.9
+SOC (ours) 33.2
+SparseVLM 32.1
+166.4
+170.9
+0.6
+0.8
+1.0
+1.2
+throughput (samples/s)
+45.2
+45.4
+45.6
+45.8
+46.0
+accuracy (%)
+SOC (ours) 45.7
+OmniPack 45.6
+OmniPrune 45.5
+OmniZip 45.7
+SparseVLM 45.3
+180.5
+185.7
+0.2
+0.3
+throughput (turns/s)
+20.0
+22.5
+25.0
+27.5
+30.0
+rubric score
+SOC (ours) 28.2
+OmniPack 24.4
+OmniPrune 20.9
+random 23.5
+246.4
+257.9
+3B · LVOmniBench
+7B · WorldSense
+30B · LongShOT
+TFLOPs
+Figure 2. Performance and efficiency illustration across three model sizes. At the 35% reference retention tier, SOC achieves the
+highest task scores among the compared methods in all three settings while yielding top-tier throughput and theoretical FLOPs.
+sion can be surprisingly simple. Leveraging the intrinsic
+representations learned by OLLM itself, we can avoid ex-
+tra computation overhead and enable practical end-to-end
+inference acceleration. Specifically, we uncover three im-
+portant but often overlooked observations:
+i) OLLMs exhibit little temporal preference in shallow
+layers. It is often assumed that key events concentrate in a
+small subset of video frames, motivating the use of hand-
+crafted metrics to locate the “important” frames [6, 15, 18].
+However, Figure 1 top shows that attention across temporal
+windows is nearly identical in the shallow layers of OLLMs.
+For instance, the 8-th window is prominent at layer 35 but
+indistinguishable from others at layer 0. Therefore, early
+heuristic frame selection may discard information needed
+in deeper layers, degrading performance.
+ii) OLLMs exhibit token-level attention sparsity even in
+the earliest layers. Although temporal redundancy is hard
+to determine in shallow layers, OLLM’s token-level sparsity
+is already pronounced. As illustrated in Figure 1 bottom, a
+small fraction of tokens receives the majority of attention
+mass, even in the first LLM layer. This observation suggests
+that token-level redundancy can be identified early without
+other handcrafted priors and extra computations.
+iii) Temporal attention becomes concentrated only after
+substantial model processing. Figure 1 top shows that atten-
+tion shifts toward fewer temporal windows in deeper layers.
+This motivates revisiting token selection after contextual in-
+teractions, rather than performing massive token-pruning
+early.
+Together, these observations motivate our design:
+preserve temporal coverage during early compression, then
+refine the retained context within the LLM.
+Based on these observations, we propose Simple Omni
+Compression (SOC), a training-free framework for reduc-
+ing multi-modal context during OLLM inference. SOC first
+retains salient and diverse tokens within each frame through
+model-intrinsic attention saliency and feature diversity, pre-
+serving temporal coverage with minimal extra overhead.
+After contextual interactions develop within the LLM, SOC
+further refines the visual context using middle-layer atten-
+tion, enabling more aggressive compression. To translate
+token reduction into practical inference speedups, we im-
+plement custom Triton kernels for saliency scoring, which
+accelerates by up to 9.8× over naive PyTorch hooks and
+recomputation. For 30B-scale inference, we integrate SOC
+with vLLM [11], delivering a 1.66× inference speedup at
+35% retention. We further extend evaluation beyond short-
+answer QA to long-form generation and multi-turn conver-
+sation, demonstrating SOC’s effectiveness across diverse
+tasks and compression budgets.
+This paper’s contribution is multi-fold:
+Simple yet scalable method. We introduce SOC, which
+combines encoder-based saliency and diversity selection
+with middle-layer refinement. Despite its simplicity, SOC
+achieves a strong accuracy-latency trade-off across model
+scales and benchmarks as in Figure 2.
+Broader evaluation scenarios. We extend evaluation to
+long-form generation, multi-turn conversation, a 30B-A3B
+model, and more aggressive compression budgets, which
+are settings relatively underexplored in prior work.
+Hardware-compatible implementation.
+Our Triton
+kernels and vLLM integration complement SOC’s algorith-
+mic design, further boost practical inference acceleration.
+Comprehensive empirical study. Through a series of
+rigorous studies, we examine common compression as-
+sumptions and strategies to guide SOC’s development. Ex-
+tensive experiments across tasks, model scales, and reten-
+tion budgets assess SOC’s quality and inference cost, while
+controlled ablations clarify each component’s contribution
+and substantiate our design choices.
+We also open-source our code to support future research.
+2
+0.00
+0.25
+0.50
+0.75
+1.00
+top-20% window's attention mass
+Daily-Omni
+WorldSense
+Video-MME
+AVUT
+LVOmniBench
+0
+5
+10
+15
+20
+25
+30
+35
+LLM layer
+0.00
+0.25
+0.50
+0.75
+1.00
+windows needed for 80% mass
+Figure 3. Capturing majority of visual attention requires most tem-
+poral windows, while the top-ranked grids capture only a modest
+share, indicating broadly distributed attention in early layers.
+2. Analysis
+We begin by examining the key factors in omni-modal con-
+text compression, providing empirical insights that guide
+the design of SOC. Unless otherwise stated, the following
+results use Qwen2.5-Omni-3B on Daily-Omni benchmark.
+In this section, a frame denotes one visual temporal grid,
+comprising two consecutive video frames. All frame-level
+scores, budgets, and selection decisions operate on this unit.
+2.1. Visually-Salient Frame Hypothesis
+Do OLLMs distinguish salient frames?
+A widely-held
+belief is that a small subset of frames captures most of
+the salient information in video inputs. Motivated by this,
+many compression methods have devised heuristics to iden-
+tify salient frames and allocate more computation accord-
+ingly. But does the OLLM itself preferentially attend to
+partial temporal windows when answering questions?
+Setup. We run Qwen2.5-Omni-3B on the five QA bench-
+marks in Section 4.1 and extract the attention that visual to-
+kens receive from the answer tokens A at every layer ℓ. For
+temporal window Wt, we compute its saliency St by aver-
+aging the attention scores across answer tokens and heads:
+S(ℓ)
+t
+=
+1
+|A|
+X
+i∈A
+X
+j∈Wt
+softmaxj
+ 
+q(ℓ)
+i (k(ℓ)
+j )⊤
+√
+d
+!
+.
+(1)
+Appendix G provides audio attention patterns, distribu-
+tions across time and layers, and per-benchmark values.
+Results and Conclusions.
+Figure 3 shows broadly dis-
+tributed attention in early layers, with sharp concentration
+only from layer 31 onward. Capturing 80% of visual atten-
+tion requires 60–75% of temporal windows in layers 0–5,
+and this pattern persists through layers 6–30. At the last
+layer, only 15–33% of grids are needed, while the top 20%
+capture 73–84% of attention mass. Thus, early-layer atten-
+tion provides limited guidance for whole-frame selection.
+Takeaway 1
+Visual attention becomes sharply concentrated only
+in deep layers, with broad distribution across temporal
+windows in shallow and intermediate layers.
+method
+importance
+note
+encoder saliency TopKj∈Wt(sj)
+TopK saliency for window Wt
+saliency JS
+DJS(Pt, Pt−1)
+Pt: normalized saliency of Wt
+feature change
+1 −cos(ft, ft−1)
+ft: visual feature of the Wt
+LLM saliency
+P
+j∈Vt ˜sj
+rank Wt via LLM saliency
+Table 1. Frame-scoring rules and intra-frame reference.
+selection rule
+Hnorm
+accuracy
+∆
+base model
+–
+62.5
+–
+token-level, encoder saliency
+per-frame top-k (uniform)
+1.000
+61.7
+−0.8
+whole-frame salient-frame selection
+adjacent feature change (Omni encoder)
+0.849
+58.7
+−3.8
+saliency JS divergence
+0.966
+57.8
+−4.7
+saliency KL divergence
+0.965
+56.9
+−5.6
+DINOv3-B adjacent similarity
+0.902
+58.6
+−3.9
+LLM layer-0 saliency
+0.970
+55.6
+−6.9
+Table 2.
+Uniform per-frame token allocation outperforms
+whole-frame selection. Per-frame top-k saliency surpasses all
+whole-frame selection rules by 3.0–6.1 percentage points.
+Does keeping visually-salient frames improve compres-
+sion?
+Despite the limited guidance from OLLM attention,
+identifying salient temporal regions using other signals may
+be feasible. For example, rapid changes in visual represen-
+tations may indicate crucial video segments. Such changes
+can be quantified using cosine distance between hidden rep-
+resentations or external visual features [15]. We evaluate
+token fusion [6, 35] and token pairing [17, 20, 36] in Ap-
+pendices H.2 and H.1, respectively.
+Setup. We evaluate encoder and LLM saliency, saliency-
+map JS/KL divergence, and cosine distance between Omni
+encoder/DINOv3-B features; Table 1 summarizes the core
+estimators. Before the OLLM backbone, we retain all visual
+tokens from the top-k frames ranked by St and discard the
+rest, keeping audio intact and adjusting k to achieve 35%
+total token retention. We characterize frame-score distribu-
+tions using normalized entropy Hnorm:
+pt =
+St
+PT
+i=1 Si
+,
+Hnorm = −
+PT
+t=1 pt log pt
+log T
+,
+(2)
+3
+Higher entropy indicates a more uniform score distribu-
+tion, for uniform distribution, pt = 1
+T and Hnorm = 1. This
+assigns the same token budget for every temporal frame.
+Results. Table 2 reveals two patterns: i) All frame-level
+selection rules incur substantial accuracy losses (−3.8 to
+−6.9). Their high normalized entropy indicates limited dif-
+ferentiation between frames. Applying these flat scorers
+may remove information and degrade performance. ii) Uni-
+form per-frame top-k selection achieves the highest accu-
+racy, suggesting that token-level saliency preserves useful
+information without frame-level inductive biases.
+Conclusions. Whole-frame selection offers no consistent
+advantage over intra-frame token selection.
+The evi-
+dence favors allocating tokens broadly throughout the se-
+quence over focusing on certain frames.
+ρ
+δ
+Hnorm
+acc.
+∆
+base model
+–
+62.5
+–
+uniform
+1.000
+61.7
+−0.8
+mild grading
+0.4
+0.1
+0.996
+61.9
+−0.6
+0.5
+0.1
+0.996
+61.5
+−1.0
+0.3
+0.2
+0.987
+61.2
+−1.3
+0.4
+0.2
+0.984
+61.8
+−0.7
+0.5
+0.2
+0.983
+61.9
+−0.6
+strong grading
+0.1
+0.6
+0.962
+61.7
+−0.8
+0.2
+0.6
+0.924
+61.5
+−1.0
+whole-frame
+0.657
+58.7
+−3.8
+Table 3. Grading mitigates whole-frame pruning losses but offers no
+consistent gain over uniform allocation.
+Can milder allocation help salient-frame selection?
+Preceding results show no consistent benefit from whole-
+frame decisions. Could a more balanced per-frame token
+budget while still favoring salient frames be more effective?
+Setup. At visual retention ratio q, we retain a fraction d of
+tokens in top ρ salient frames and d −δ tokens for the rest:
+q = ρd + (1 −ρ)(d −δ).
+(3)
+Thus, d = q + (1 −ρ)δ and d −δ = q −ρδ. The allocation
+gap δ interpolates between uniform allocation (δ = 0) and
+whole-frame selection (δ = d).
+We use adjacent-frame cosine distance to select visual
+tokens within each frame, retaining 35% of total tokens
+while preserving all audio tokens. Allocation uniformity
+is measured by normalized entropy as in Equation 2.
+Results and Conclusions. Table 3 highlights that: i) Graded
+allocation limits accuracy losses within −1.3 to −0.6, ver-
+sus −3.8 for whole-grid selection, supporting token cov-
+erage in non-salient frames. ii) Neither grading strategy
+consistently improves on uniform selection: all settings fall
+within −0.5 to +0.2. These results favor preserving tokens
+across frames over prioritizing salient frames.
+benchmark
+full
+uniform
+graded
+Daily-Omni
+62.5
+61.7
+61.9
+WorldSense
+46.4
+45.5
+45.2
+AVUT
+63.4
+63.2
+62.8
+Video-MME
+62.4
+59.4
+59.2
+LVOmniBench
+33.0
+30.8
+31.0
+Table 4. Transfer experiments also favor uniform selection. Across
+five QA benchmarks, graded allocation shows no consistent improvement.
+We further assess transfer across benchmarks using ρ =
+0.4, δ = 0.1 on WorldSense [9], AVUT [30], Video-
+MME [4], and LVOmniBench [21] and report in Table 4.
+The results also support milder frame budget offers no
+consistent advantage over uniform selection.
+Takeaway 2
+Salient-frame selection and enforced frame budget
+allocation offer no consistent advantage.
+Simple
+intra-frame token selection with uniform temporal cov-
+erage suffices for omni-modal compression.
+2.2. Token Budget Allocation
+Beyond temporal distribution, we examine the audio token
+budget and how we balance token allocation across layers.
+Do we need to preserve most audio tokens? At 35% re-
+tention, OmniPrune [36] retains 99.2% of audio tokens and
+OmniZip [20] retains 75%. Is preserving such a large frac-
+tion of audio tokens necessary?
+Setup. We sweep 25%–55% audio retention on Qwen2.5-
+Omni-3B/7B across five benchmarks while retaining all vi-
+sual tokens.
+At 35% total retention, we also reduce audio
+in OmniPrune and OmniZip and analyze performance.
+benchmark
+base model
+25%
+35%
+45%
+55%
+Daily-Omni
+62.5
+61.3 (-1.2)
+62.7 (+0.2)
+62.9 (+0.4)
+63.1 (+0.6)
+AVUT
+63.4
+62.2 (-1.2)
+63.4 (0.0)
+63.9 (+0.5)
+63.8 (+0.4)
+Video-MME
+62.4
+62.3 (-0.1)
+62.9 (+0.5)
+62.8 (+0.4)
+62.7 (+0.3)
+WorldSense
+46.4
+44.8 (-1.6)
+46.0 (-0.4)
+46.3 (-0.1)
+46.5 (+0.1)
+LVOmniBench
+33.0
+32.5 (-0.5)
+33.0 (0.0)
+32.9 (-0.1)
+32.6 (-0.4)
+(a) Audio tokens can tolerate substantial pruning with moderate per-
+formance degradation, with at most a 1.6 accuracy drop.
+benchmark
+base model
+25%
+35%
+45%
+55%
+Daily-Omni
+63.9
+61.7 (-2.2)
+62.9 (-1.0)
+63.1 (-0.8)
+63.2 (-0.7)
+AVUT
+65.6
+61.7 (-3.9)
+64.1 (-1.5)
+64.7 (-0.9)
+65.2 (-0.4)
+Video-MME
+64.8
+64.6 (-0.2)
+64.9 (+0.1)
+65.0 (+0.2)
+65.0 (+0.2)
+WorldSense
+46.6
+45.0 (-1.6)
+45.8 (-0.8)
+46.4 (-0.2)
+46.4 (-0.2)
+LVOmniBench
+32.5
+32.6 (+0.1)
+32.6 (+0.1)
+33.2 (+0.7)
+32.4 (-0.1)
+(b) Audio redundancy also holds on 7B model across benchmarks.
+Table 5. Audio pruning is robust across benchmarks and model scales.
+Results and Conclusions. Tables 5a and 5b show that audio
+redundancy persists across benchmarks and model scales.
+On 3B, retaining 25% of audio tokens incurs at most a 1.6-
+point accuracy drop; the loss falls below 0.5 at 35% and
+becomes negligible at 45%. Table 6 further shows that re-
+ducing OmniPrune and OmniZip’s audio token does not
+4
+Stage II: Context information refinement 
+1. contextual interaction
+2. global visual token ranking
+3. keep salient tokens and prune again
+frame 2
+Stage I: Modality redundancy removal using specific encoder saliency
+1. uniform temporal allocation
+2. intra-frame selection
+3. diversity coverage
+frame 1
+frame 2
+…
+frame T
+encoder attention received
+low
+high
+1
+2
+sampled
+largest distance
+farthest from the nearest sample
+d(x, y) = 1 − cos(x, y)
+audio selection
+encoder saliency
+top-Kₐ
+select
+visual selection
+ layer L/2 − 1
+video encoder
+audio encoder
+video frames
+audio sequence
+Stage I: modality redundancy removal
+LLM layers
+0 … L/2 − 1
+stage I tokens
+input tokens
+Stage II: context information refinement
+stage II tokens
+...
+LLM layers
+L/2 … L − 1
+visual token
+text token
+pruned token
+layer 0
+layers L/2 … L − 1
+LLM attention received
+low
+high
+audio token
+cj =
+1
+|Q|
+X
+i∈Q
+softmaxu≤i
+qik⊤
+u
+√
+d
+
+j
+cj = 1
+|Q|
+X
+qi∈Q
+softmaxu≤i
+qik⊤
+u
+√
+d
+
+j
+Figure 4. Simple Omni Compression (SOC). Stage I removes modality-specific redundancy using encoder saliency, uniform temporal
+allocation, and diversity coverage. Stage II refines the visual context via textual query attention after sufficient multimodal interaction.
+necessarily impair performance. Thus, substantial audio
+pruning is possible, and preserving most audio tokens can
+overallocate the budget even in existing methods.
+video retention audio retention accuracy
+OmniPrune
+28.6%
+99.2%
+61.7
+audio 95%
+29.0%
+94.4%
+61.8
+audio 75%
+32.2%
+75.0%
+61.8
+audio 40%
+35.1%
+40.0%
+61.3
+OmniZip
+31.8%
+75.0%
+59.5
+audio 45%
+34.9%
+45.0%
+59.6
+Table 6. Existing methods may retain more audio tokens than
+necessary. Empirical results demonstrate reducing audio tokens
+does not necessarily degrade performance.
+Can
+contextualized
+representations
+inside
+OLLM
+improve token selection?
+Encoder saliency captures
+modality-intrinsic information, but may overlook task-
+relevant information. We examine whether OLLM attention
+saliency, which features multi-modal correlations and task
+dependencies, better guides token selection.
+retention
+r1 →r2
+stage I (r1)
+direct ((r1 + r2)/2)
+stage II (r2)
+15%
+20→10
+59.2
+57.2
+59.1
+20%
+30→10
+61.4
+59.2
+60.9
+35%
+50→20
+63.1
+62.0
+62.9
+45%
+50→40
+63.3
+63.3
+63.4
+Table 7. Contextual refinement surpasses direct pruning, highlighting
+the importance of task-relevant token selection. The listed token budgets
+are used as default setting throughout our experiments.
+Setup. We compare direct encoder-based pruning with a
+two-stage strategy: encoder-based selection (stage I) and
+attention-based refinement at the middle LLM layer (stage
+II), under matched layer-average retention.
+Results and Conclusions. Table 7 shows that two-stage
+refinement consistently outperforms direct pruning across
+15%–45% retention, suggesting contextualized attention
+improves task-relevant token selection beyond employ-
+ing modality-intrinsic saliency alone.
+Takeaway 3
+Effective compression requires balancing audio re-
+dundancy and contextual relevance. Audio tokens
+tolerate substantial pruning, while further contextual re-
+finement exceeds pure modality saliency.
+3. Method
+Section 2 motivates uniform temporal coverage and token
+selection via modality encoder’s saliency.
+Simple Omni
+Compression (SOC) (Figure 4) follows these rules in two
+training-free stages: i) Modality-specific redundancy re-
+moval using encoder saliency. ii) Further visual context re-
+finement via intermediate-OLLM attention.
+3.1. Token Budgets
+Consider an audio-visual sequence consisting of Na audio
+tokens U and Nv visual tokens V, with N = Na + Nv.
+Given an overall retention ratio r and an audio retention ra-
+tio a, we determine the total token budget K and the corre-
+sponding audio and visual budgets, Ka and Kv, as follows:
+K =round(rN), Ka =round(aNa), Kv =K −Ka. (4)
+For two-stage pruning, layers 0 to L/2−1 process K1 =
+round(r1N) multi-modal tokens and layers L/2 to L −1
+process K2 = round(r2N). The retention ratio we report is
+the average of L layers: ¯r = 1
+L
+PL−1
+l=0 r(l) = (r1+r2)/2. In
+5
+our experiment, we match all methods’ layer-average token
+retention for fair comparison.
+3.2. Encoder Saliency
+SOC ranks tokens by the attention they receive in the final
+layer of respective modality encoder. For token j, we sum
+the attention over queries and average across heads:
+ej =
+X
+i∈B(j)
+softmaxu∈B(j)
+ 
+qiku
+⊤
+√
+d
+!
+j
+.
+(5)
+Since Qwen’s encoders use block-wise attention, we ag-
+gregate only over B(j): queries in the same block as kj.
+For visual encoder, each block corresponds to a tempo-
+ral frame; regarding audio encoder, B(j) comprises audio
+tokens within a 2-second chunk. Since FlashAttention-2
+does not materialize attention matrices, we devise a GPU-
+accelerated Triton kernel that computes saliency scores tile
+by tile, reusing FlashAttention-2’s row-wise log-sum-exp
+for normalization without producing the full attention ma-
+trix. More details in Appendix B.
+3.3. Diversity Feature Coverage (DFC)
+Motivated by Section 2.1, SOC preserves temporal cover-
+age by spreading budget Kv uniformly across T grids. Each
+grid receives kt = round(Kv/T) visual tokens.
+Within each grid, SOC combines saliency with feature
+diversity. We first retain the round(αkt) tokens with the
+highest saliency ej. DFC fills the remaining slots by itera-
+tively selecting tokens with the largest cosine distance:
+j⋆= arg
+max
+j∈Rt\Dt min
+u∈Dt
+
+1 −cos(xj, xu)
+
+,
+(6)
+where Rt is the pool left by saliency selection and Dt is
+the set selected so far by DFC. We initialize Dt with token
+xj0 that is farthest from its nearest neighbor in Rt:
+j0 = arg max
+j∈Rt
+min
+u∈Rt,u̸=j
+
+1 −cos(xj, xu)
+
+.
+(7)
+In our default implementation, we select α = 0.7 of
+retained tokens using encoder saliency and the rest using
+DFC. We initialize DFC with the token farthest from its
+nearest neighbor among the remaining tokens. We ablate
+both α and the initialization strategy in Section 4.6.
+3.4. Progressive Pruning
+Modality redundancy removal.
+SOC selects tokens be-
+fore the LLM using modality-encoder saliency. Within each
+visual grid, it selects round(αkt) tokens by saliency and
+rest tokens with DFC. Audio tokens are selected by global
+top-Ka ranking of the window-wise normalized scores in
+Equation 5. This stage exploits solely modality-intrinsic
+representations and is independent of the current question.
+Contextual refinement of visual context.
+After cross-
+modal interaction establishes semantic relationships, SOC
+further refines visual context via middle-layer attention,
+scoring visual token j by the average attention from queries
+Q of the textual question (cross-head average omitted):
+cj =
+1
+|Q|
+X
+qi∈Q
+softmaxu≤i
+ 
+qiku
+⊤
+√
+d
+!
+j
+.
+(8)
+SOC retains K(2)
+v
+= K2 −Ka visual tokens by cj, while
+keeping all audio tokens from the first stage. Since audio
+occupies 78% of input tokens on LongShOT [10], we in-
+stead refine audio context at the middle layer. For multi-
+turn conversation, we share stage-I compression and apply
+stage-II independently for each turn of question. We also
+ablate the refinement layer and the budget split between
+stages I and II in Appendices I.1 and I.2.
+4. Experiment
+4.1. Settings
+Benchmarks.
+We evaluate SOC on: omni-modal ques-
+tion answering (Daily-Omni [37], WorldSense [9], Video-
+MME [4], AVUT [30], and LVOmniBench [21]); long-form
+generation (LongVALE [7]); and multi-turn conversation
+(LongShOT [10]). Details are provided in Appendix A.1.
+Baselines.
+We
+compare
+SOC
+with
+DyCoke
+[19],
+FastV [2], SparseVLM [33], OmniPrune [36], Omni-
+Pack [17], and OmniZip [20]. Since visual-only pruning
+prevents FastV and SparseVLM from reaching several
+target retention ratios, we extend their pruning mechanisms
+to audio tokens and jointly prune both modalities.
+All
+experiments are conducted on NVIDIA H200 GPUs.
+Implementation.
+Omni-QA
+benchmarks
+use
+BF16,
+FlashAttention-2, and greedy decoding with a maximum
+of eight generated tokens.
+We sample videos at 2 FPS
+with at most 240 frames. For Qwen3-Omni-30B-A3B [27],
+we use vLLM for inference. LongVALE [7] uses greedy
+decoding with up to 1,024 new tokens and a repetition
+penalty of 1.1. LongShOT [10] uses 32 uniformly sam-
+pled frames and generates up to 4,096 new tokens at a
+temperature of 0.1, with reference-answer history for
+each target turn.
+We evaluate the random baseline with
+three seeds. SOC retains 35%/35%/45%/55% of audio at
+15%/20%/35%/45% overall retention and allocates the rest
+to video. Since audio takes 78% of tokens on LongShOT,
+we retain 20%/35%/40%/45% of visual tokens, assign the
+rest to audio, and refine audio at the middle layer.
+6
+method
+Daily-Omni
+WorldSense
+Video-MME
+AVUT
+LVOmniBench
+retained ratio
+35%
+15%
+35%
+15%
+35%
+15%
+35%
+15%
+35%
+15%
+Qwen2.5-Omni-3B
+62.5
+46.4
+62.4
+63.4
+33.0
+random
+56.8
+48.5
+42.8
+39.7
+59.5
+55.7
+59.0
+53.2
+31.6
+31.6
+DyCoke
+59.2
+53.9
+45.1
+N/A
+58.9
+N/A
+61.8
+56.2
+30.7
+N/A
+FastV
+60.9
+51.4
+45.2
+42.2
+59.5
+53.0
+59.6
+53.5
+31.2
+32.2
+SparseVLM
+62.5
+55.6
+45.2
+41.7
+61.3
+56.1
+62.1
+54.6
+32.1
+33.4
+OmniPrune
+61.7
+56.9
+45.4
+42.5
+61.8
+57.0
+62.6
+59.1
+32.8
+33.2
+OmniPack
+59.6
+52.1
+45.5
+42.1
+61.1
+58.4
+61.5
+57.0
+32.8
+31.6
+OmniZip
+59.5
+54.7
+45.8
+43.7
+58.7
+N/A
+61.4
+58.0
+30.9
+31.7
+SOC (Ours)
+62.9
+59.1
+45.8
+43.9
+62.1
+58.9
+62.8
+61.1
+33.2
+33.4
+Qwen2.5-Omni-7B
+63.9
+46.6
+64.8
+65.6
+32.5
+random
+56.7
+48.0
+43.2
+39.0
+62.7
+58.5
+60.4
+54.5
+31.0
+30.5
+DyCoke
+59.9
+54.7
+45.4
+N/A
+60.3
+N/A
+64.9
+60.2
+29.4
+N/A
+FastV
+61.8
+54.5
+44.2
+39.5
+61.1
+52.0
+63.0
+53.4
+31.7
+30.3
+SparseVLM
+62.2
+57.6
+45.3
+43.2
+63.1
+56.9
+64.5
+57.9
+32.1
+31.3
+OmniPrune
+62.9
+58.9
+45.5
+42.2
+63.5
+60.6
+64.6
+61.1
+31.8
+31.0
+OmniPack
+62.4
+55.2
+45.6
+41.0
+63.7
+61.5
+63.2
+59.2
+31.9
+30.8
+OmniZip
+61.8
+56.9
+45.7
+43.1
+60.2
+N/A
+64.5
+60.6
+30.8
+29.3
+SOC (Ours)
+62.2
+59.1
+45.7
+43.7
+64.9
+62.0
+64.8
+61.6
+32.1
+30.6
+Table 8. Performance on omni-modal question answering benchmarks. The best result is in bold, and the second-best is underlined.
+N/A indicates that the target token budget is unreachable due to method-specific constraints. Our method achieves strong performance at
+standard 35% retention ratio, and remains competitive under more aggressive compression with only 15% tokens retained.
+4.2. General Omni-modal Question Answering
+We evaluate SOC on five omni QA benchmarks using
+Qwen2.5-Omni-3B [26] and 7B and report accuracy at 35%
+and 15% token retention ratio, more results can be found in
+Appendix C. We can conclude from Table 8 that:
+i) SOC is competitive across benchmarks and model
+sizes. At 35% retention, SOC achieves the highest scores
+among compression methods across all benchmarks with
+the 3B model. For 7B scale, it leads on WorldSense, Video-
+MME, and LVOmniBench and ranks second on AVUT.
+These results show that SOC’s simple design is competitive
+with more elaborate frameworks across tasks and scales.
+ii) SOC is more robust under aggressive compression.
+At 15% retention, SOC surpasses all baselines among most
+tasks at both model scales. These demonstrate that sim-
+ple design can remain robust under severe compute con-
+straints, supporting the building philosophy of SOC.
+4.3. Efficiency Analysis
+To compare SOC’s efficiency gains with other baselines, we
+report inference latency, FLOPs, accuracy, and peak mem-
+ory usage at 35% retention using LVOmniBench for both
+3B and 7B. Results on all benchmarks and token budgets
+are provided in Appendix D. Table 9 shows:
+i) SOC translates token compression into practical in-
+ference gains. On LVOmniBench, SOC reduces FLOPs by
+50%/57% and achieves 1.26×/1.48× speedups on 3B/7B.
+Despite similar FLOPs, OmniPrune and OmniPack take
+1.785 s and 1.320 s, exceeding base 3B model’s 1.263 s.
+This highlights simple compression method with minimal
+extra overhead is key to practical efficiency gains.
+ii) SOC offers a strong quality-latency balance. SOC
+achieves the highest accuracy at both scales, exceeding base
+method
+FLOPs↓
+latency (s)↓
+accuracy ↑
+peak mem.↓
+base 3B model
+336.2 T
+1.263 (1.00×)
+33.0
+12.18 G
+DyCoke
+167.3 T
+0.859 (1.47×)
+30.7
+11.59 G
+FastV
+169.6 T
+0.858 (1.47×)
+31.2
+11.59 G
+SparseVLM
+170.9 T
+1.161 (1.09×)
+32.1
+11.59 G
+OmniPrune
+167.3 T
+1.785 (0.71×)
+32.8
+11.59 G
+OmniPack
+166.4 T
+1.320 (0.96×)
+32.8
+13.46 G
+OmniZip
+169.3 T
+0.967 (1.31×)
+30.9
+11.59 G
+SOC (Ours)
+167.4 T
+1.005 (1.26×)
+33.2
+11.59 G
+base 7B model
+555.4 T
+1.657 (1.00×)
+32.5
+22.12 G
+DyCoke
+237.0 T
+0.978 (1.69×)
+29.4
+19.56 G
+FastV
+241.2 T
+0.980 (1.69×)
+31.7
+20.72 G
+SparseVLM
+244.6 T
+1.269 (1.31×)
+32.1
+20.72 G
+OmniPrune
+237.3 T
+1.876 (0.88×)
+31.8
+19.56 G
+OmniPack
+238.5 T
+1.582 (1.05×)
+31.9
+21.66 G
+OmniZip
+241.0 T
+1.088 (1.52×)
+30.8
+19.94 G
+SOC (Ours)
+237.3 T
+1.123 (1.48×)
+32.1
+19.56 G
+Table 9. SOC yields promising efficiency gains while remaining
+capable, whereas faster methods incur greater accuracy losses.
+3B model by 0.2 and trailing 7B model by 0.4. It runs faster
+than half or more baselines, while FastV, DyCoke, and Om-
+niZip yield lower latency with worse accuracy. Thus, SOC
+preserves response quality while accelerating inference.
+4.4. Scaling to 30B Model with More Complex Tasks
+We scale SOC to Qwen3-Omni-30B-A3B [27] model for
+complex long-form generation and multi-turn conversation.
+We report prefill time for LongVALE to avoid influence of
+response lengths (More in Appendix E) and total model la-
+tency for LongShOT. Table 10 highlights two observations:
+i) SOC remains competitive for long-form generation at
+the 30B scale. SOC scores the best on at least one met-
+ric across all budgets on LongVALE, extending its capacity
+to extended generation. It also substantially reduces prefill
+time relative to the base model. Faster methods, including
+OmniZip and random selection, yield lower accuracy, high-
+lighting SOC’s favorable quality-efficiency trade-off.
+7
+method
+SODA_c CIDEr METEOR FLOPs (T)
+prefill (s)
+30B-A3B
+3.2
+1.4
+3.2
+308.8
+1.55 (1.00×)
+45%
+random
+3.1
+1.2
+3.0
+137.0
+0.90 (1.72×)
+OmniPrune
+3.1
+1.2
+3.0
+137.6
+1.60 (0.97×)
+OmniPack
+2.9
+0.3
+2.3
+139.6
+1.49 (1.04×)
+OmniZip
+3.2
+1.1
+3.0
+138.5
+0.97 (1.60×)
+SOC (Ours)
+3.3
+1.1
+3.1
+138.1
+1.15 (1.34×)
+35%
+random
+3.0
+1.1
+2.9
+115.3
+0.80 (1.93×)
+OmniPrune
+3.0
+1.2
+2.9
+114.7
+1.55 (1.00×)
+OmniPack
+2.8
+0.4
+2.3
+117.2
+1.22 (1.27×)
+OmniZip
+3.0
+0.8
+2.9
+117.4
+0.88 (1.75×)
+SOC (Ours)
+3.1
+1.2
+3.0
+119.2
+1.10 (1.41×)
+20%
+random
+2.8
+0.9
+2.8
+88.2
+0.69 (2.24×)
+OmniPrune
+2.9
+0.7
+2.6
+88.5
+1.46 (1.06×)
+OmniPack
+2.7
+0.4
+2.2
+88.5
+0.91 (1.71×)
+OmniZip
+3.0
+0.8
+2.8
+90.4
+0.77 (2.02×)
+SOC (Ours)
+3.0
+1.0
+2.8
+89.7
+0.86 (1.79×)
+15%
+random
+2.7
+0.8
+2.8
+80.7
+0.64 (2.42×)
+OmniPrune
+2.9
+0.6
+2.6
+80.5
+1.45 (1.07×)
+OmniPack
+2.7
+0.3
+2.2
+80.8
+0.83 (1.87×)
+OmniZip
+2.9
+1.0
+2.8
+82.3
+0.72 (2.14×)
+SOC (Ours)
+3.0
+1.0
+2.7
+81.0
+0.78 (1.99×)
+(a) LongVALE: SOC adapts seamlessly to long-form generation, main-
+taining competitive quality across settings while saving prefill time.
+method
+Rubric Percep.Reason. Info. Multi. FLOPs (T)
+latency (s)
+30B-A3B
+33.2
+23.7
+40.1
+27.7 41.4
+1009.9
+4.95 (1.00×)
+45%
+random
+26.3
+19.7
+31.3
+23.0 31.3
+324.7
+3.78 (1.31×)
+OmniPrune
+20.6
+17.1
+25.4
+18.8 20.9
+323.7
+4.78 (1.04×)
+OmniPack
+25.9
+19.9
+29.8
+20.8 33.4
+338.6
+5.04 (0.98×)
+SOC (Ours) 28.9
+23.8
+36.5
+25.8 29.7
+327.1
+3.21 (1.54×)
+35%
+random
+23.5
+18.1
+27.3
+19.6 28.9
+246.4
+4.19 (1.18×)
+OmniPrune
+20.9
+16.7
+23.8
+16.4 26.6
+248.6
+4.73 (1.05×)
+OmniPack
+24.4
+18.9
+27.6
+20.7 30.5
+257.9
+4.42 (1.12×)
+SOC (Ours) 28.2
+23.2
+33.8
+24.6 31.3
+256.6
+2.98 (1.66×)
+20%
+random
+20.5
+15.9
+23.2
+16.7 26.1
+155.1
+3.67 (1.35×)
+OmniPrune
+21.1
+15.7
+25.1
+15.5 28.0
+154.7
+4.69 (1.06×)
+OmniPack
+23.1
+17.0
+25.5
+18.4 31.4
+157.7
+5.03 (0.98×)
+SOC (Ours) 23.7
+18.2
+25.9
+19.4 31.3
+158.2
+2.72 (1.82×)
+15%
+random
+20.9
+15.8
+23.8
+16.6 27.6
+131.6
+3.01 (1.64×)
+OmniPrune
+20.3
+16.3
+25.6
+16.1 23.2
+130.9
+4.66 (1.06×)
+OmniPack
+21.6
+16.2
+23.6
+16.9 29.7
+133.8
+3.60 (1.38×)
+SOC (Ours) 22.6
+17.7
+24.7
+17.8 30.2
+132.8
+2.58 (1.92×)
+(b) LongShOT: Our method scales well to multi-turn conversation, with highest
+rubric score at every budget and significant latency reduction.
+Table 10. Scaling SOC to 30B. SOC maintains competitive generation quality on LongVALE and LongShOT, extending its capacity to
+long-form generation and complex multi-turn interaction while offering desirable efficiency. OmniZip is omitted on LongShOT because
+minimum achievable audio-visual retention fails to reach the target budgets under the audio-dominant setting.
+ii) SOC supports complex multi-turn interaction. SOC
+achieves the highest rubric score at every retention tier on
+LongShOT, preserving effective context for diverse follow-
+up questions. At 35% retention, it delivers a 1.66× speedup
+over base model versus at most 1.18× for other baselines.
+These demonstrate that SOC scales effectively to 30B,
+combining generation quality with notable acceleration.
+4.5. Hardware Implementation
+Scoring
+without
+attention
+matrices.
+Naive
+saliency
+scoring
+materializes
+the
+full
+attention
+ma-
+trix,
+adding
+computation
+and
+memory
+overhead.
+Our
+Triton
+kernel
+instead
+computes
+scores
+tile
+by
+tile,
+reusing
+the
+log-sum-exp
+statistics
+returned
+by
+FlashAttention-2
+[3]
+for
+softmax
+normalization.
+module
+naive kernel
+gain
+L1
+audio
+0.691
+0.138 5.01×
+1.8
+visual
+6.607
+0.843 7.84×
+4.6
+LLM
+28.424
+2.887 9.85× 17.0
+Table 11. Triton accelerates saliency
+scoring with minor errors. Timing in
+ms; relative L1 in units of 10−7.
+This avoids storing the full
+attention matrix and accel-
+erates scoring by 5.01×,
+7.84×, and 9.85× in the
+audio/visual encoder, and
+LLM as in Table 11. Appendix B provides pseudocode.
+Integration
+with
+vLLM.
+We
+integrate
+SOC
+with
+vLLM
+for
+30B
+model.
+Stage
+I
+compresses
+to-
+kens before vLLM request.
+Stage II runs inside
+the engine:
+a paged-attention controller tracks the ef-
+fective
+context
+lengths
+for
+each
+request
+and
+layer.
+LongShOT
+LongVALE
+base
+SOC
+base
+SOC
+HF 1
+0.199
+–
+0.091
+–
+vLLM 1
+0.179
+0.310
+0.077
+0.095
+vLLM 4
+0.238
+0.540
+0.190
+0.287
+vLLM 16 0.242
+0.633
+0.337
+0.452
+Table 12. SOC improves vLLM
+throughput across batch sizes.
+Table 12 compares model
+throughput (turn/s) under
+vLLM and Hugging Face.
+SOC
+achieves
+higher
+vLLM throughput as the
+batch size increases,
+reaching 2.62×/1.51× speedup on LongShOT/LongVALE.
+4.6. Ablation Studies
+We evaluate the contributions of SOC’s components and use
+Qwen2.5-Omni-3B on Daily-Omni unless otherwise stated.
+α
+0
+0.1
+0.3
+0.5
+0.7
+0.9
+1.0
+35%
+60.4
+60.6
+61.1
+62.2
+62.4
+61.8
+61.7
+45%
+61.7
+61.3
+62.6
+62.9
+62.9
+63.0
+62.7
+Table 13. Saliency and DFC work well together.
+We set α = 0.7 by default in our experiments.
+Diversity
+feature
+coverage.
+Table 13
+varies the saliency-
+DFC mixing ratio.
+Combining the two outperforms either alone, with α = 0.7
+offering a good trade-off; we adopt it as the default. We use
+only Stage I to isolate the effect of the selection rule.
+DFC initialization
+accuracy
+independent
+62.41
+saliency set
+62.24
+farthest from saliency
+62.16
+Table 14. Independent DFC
+initialization remains effective.
+DFC
+initialization.
+By
+default, DFC starts from
+the farthest token among
+those remaining after
+stage I. We compare two alternatives: i) starting with far-
+thest token from saliency selection, and ii) directly using
+saliency-selected tokens as initialization. Table 14 shows
+our default independent initialization yields the best result.
+8
+audio selector
+acc.
+w/ norm. saliency
+62.4
+w/o norm. saliency
+62.2
+DFC
+62.0
+0.7 w/ norm. saliency + 0.3 DFC
+62.2
+0.7 w/o norm. saliency + 0.3 DFC
+61.4
+adjacent feature change (cosine)
+59.7
+Table 15. Additional heuristics do
+not improve over audio saliency.
+Audio
+selection
+rules.
+Our
+ablation
+on
+audio
+selection
+examines
+its
+integration
+with
+DFC,
+the role of window-wise
+normalization,
+and
+the
+effectiveness of adjacent
+feature changes as a selection criterion. Table 15 shows that
+these additional priors again, as anticipated, offer no con-
+sistent advantage over simple encoder saliency.
+3B, 35% retention
+T
+A+V
+all
+Daily-Omni
+62.9
+62.7
+62.7
+WorldSense
+45.8
+45.3
+45.3
+Video-MME
+62.1
+61.5
+61.6
+AVUT
+62.8
+63.0
+62.8
+LVOmni
+33.2
+32.6
+32.8
+30B, LongShOT
+T
+A+V
+all
+15% retention
+22.6
+21.8
+21.4
+35% retention
+28.2
+27.8
+27.4
+Table 16.
+Text-guided refine-
+ment generally exceeds multi-
+modal queries at stage II.
+Refinement
+attention
+source.
+Equation 8 ag-
+gregates
+attention
+from
+text queries (T), and we
+further
+evaluate
+audio-
+visual
+(A+V)
+queries
+and all prefill tokens for
+contextual
+refinement.
+Table 16 shows that text-
+only guidance matches or
+exceeds the alternatives,
+with evident gains on LongShOT. This grasp of task-related
+information is imperative in multi-turn dialogues, where
+context need varies across turns.
+4.7. Visualizations
+Figure 5 illustrates SOC’s two-stage visual token selection
+on Daily-Omni, WorldSense, and Video-MME. It preserves
+semantically important regions: the statistics of the basket-
+ball team, the glass bowl, and colors of the clothes, respec-
+tively. More visualizations are in Appendix F.
+5. Related Work
+Omni-modal language models.
+Omni-modal language
+models extend LLMs to multi-modal perception and gen-
+eration. OneLLM [8] aligns eight modalities, while NExT-
+GPT [24] integrates LLM with modality encoders and dif-
+fusion decoders. AnyGPT [32] and MIO [23] unify modal-
+ities through discrete autoregressive modeling. Qwen2.5-
+Omni [26] introduces a Thinker-Talker architecture, and
+Qwen3-Omni [27] scales it with mixture-of-experts. Om-
+niVinci [31] improves audio-visual alignment and temporal
+modeling, while NExT-OMNI [13] unifies understanding
+and generation via discrete flow matching. These advances
+in omni-modal capabilities also motivate efficient solutions
+of increasingly long multi-modal contexts.
+Omni-modal token compression.
+Compressing multi-
+modal context accelerates OLLM inference.
+FrameFu-
+sion [6] and AIM [35] merge similar visual tokens, while
+DyCoke [19] additionally employs KV cache compres-
+50%
+100.0%
+50.5%
+30.1%
+100.0%
+50.5%
+21.7%
+100.0%
+51.1%
+22.6%
+visual tokens retained per-frame
+Daily-Omni
+How's the Celtics' offensive
+and defensive ratings?
+Offense is record-breaking and
+defense ranks below average
+WorldSense
+What is the position of the glass
+bowl at the end of the video?
+The glass bowl is in front of
+the iron plate.
+Video-MME
+What color do the clothes of the
+two players have in common?
+Yellow.
+stage I
+stage II
+Figure 5. SOC’s two-stage selection progressively removes visual
+redundancy while keeping crucial information intact.
+sion. AKS [18] and LongVU [15] prioritize selected frames
+based on estimated importance. FastV [2] prunes visual to-
+kens using model attention, while VisionZip [29] employs
+encoder attention. Prune2Drive [25] and DivPrune [1] re-
+move visual tokens using diversity. OmniZip [20] guides
+compression with audio. OmniPrune [36], OmniPack [17],
+and OmniFit [22] use token-pairing, while OmniSelect [28]
+relies on external model guidance. These overheads can
+limit speedups. SOC avoids complex recomputation and
+yields excellent performance with practical acceleration.
+6. Conclusion
+This paper introduces Simple Omni Compression (SOC),
+a method that eliminates complex inductive biases and fo-
+cuses on retaining crucial information with minimal extra
+overhead. SOC uses each modality’s own encoder to select
+tokens, distributes visual budget evenly over time, while en-
+suring feature diversity coverage. Once multimodal repre-
+sentations are sufficiently contextualized, it further refines
+the visual context via middle-layer attention from ques-
+tion tokens.
+Extensive experiments on omni-modal QA,
+long-form generation, and multi-turn dialogue demonstrate
+SOC’s capacity across model scales and retention ratios.
+By avoiding elaborate heuristics and costly computations, it
+translates token reduction into practical inference speedups.
+Our work encourages a first-principles approach to omni-
+modal compression: identify which information matters be-
+fore imposing structural assumptions. We hope this per-
+spective inspires future research.
+Acknowledgement
+We appreciate the valuable discussion, support and inspi-
+ration from Jiaxin Wu, Junhao Huang, Haoyang Chen, and
+Jingle Fu throughout this work.
+9
+LLM Usage Statement
+We use OpenAI Codex to assist with polishing the
+manuscript’s writing, debugging code implementation, and
+improving the aesthetics of figures and diagrams. All sci-
+entific contributions, experimental results, and conclusions
+were produced and verified by the authors, who take full
+responsibility for the content of this paper.

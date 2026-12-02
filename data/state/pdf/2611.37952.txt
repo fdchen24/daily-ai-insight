@@ -1,0 +1,1325 @@
+Native Position Reindexing for Sparse Attention
+Lei Zhu1,∗, Zexuan Qiu1,2,∗, Zhiwei Li1,3,∗, Zhongwei Wan1, Tong Che4, Huayang Li1, Tian Liang1, Hao
+Gu1,5, Zhijiang Guo3, Irwin King2, Leo Liang1
+1Tencent HY Team 2The Chinese University of Hong Kong 3Hong Kong University of Science and
+Technology (Guangzhou) 4Nvidia Inc. 5Hong Kong University of Science and Technology
+Sparse attention typically inherits positional encodings designed for dense attention, despite chang-
+ing the context available to each query. Sparse attention bounds the number of attended keys, but
+these encodings can retain large original-sequence distances that are poorly covered or unseen during
+training. We argue that positional distances should instead be co-designed with sparse attention
+to improve long-context modeling by allowing long-range interactions to share positional represen-
+tations with short-range ones.
+To realize this co-design, we make position reindexing native to
+sparse-attention training: each query’s selected tokens receive consecutive positions in their original
+order during both training and inference, ignoring the gaps left by unselected tokens. Reindexing lim-
+its relative positional distances to the attention budget rather than the full sequence length. Unlike
+inference-time reindexing in StreamingLLM, native training lets the model adapt to these reassigned,
+query-dependent positions rather than merely tolerate them. Applying this indexing rule to the com-
+monly used rotary position encoding (RoPE) yields ReIndexing RoPE (RiRoPE). However, a technical
+challenge is that query-dependent rotations hinder reuse of rotated keys, erasing the efficiency gains
+of sparse attention in naive training implementations. We address this challenge with structure-aware
+rotation reuse and fused kernels that preserve tensor-core matrix multiplication without materializ-
+ing per-pair rotated keys. With matched OLMo-3-7B continued pretraining, RiRoPE outperforms a
+sparse-attention baseline using RoPE with YaRN at 64K by 6.14 RULER points (74.10 →80.24) and
+4.40 HELMET points (42.97 →47.37). At 512K—eight times the training length—it retains approxi-
+mately 90% of its 64K RULER score without further training or positional retuning. Native training
+also outperforms inference-only switching by 21.24 RULER points at 256K. Our work motivates a
+shift from inheriting positional encodings to co-designing them with sparse attention, reframing spar-
+sity as not merely a computational constraint but an opportunity for better long-context modeling.
+Date: November 30, 2026
+Code: https://github.com/Tencent-Hunyuan/RiRoPE
+1
+Introduction
+Long-context attention faces two distinct length-dependent pressures. As more keys enter the softmax, its
+entropy grows with the size of the normalization axis, raising the risk of diffuse attention [33, 42]. At the
+same time, positional encodings must handle relative distances that are rare or unseen during training [6, 34].
+Sparse attention bounds the number of keys normalized over for each query, limiting the first pressure –
+entropy inflation as input length increases – while reducing computation [22, 30, 55]. Yet it typically leaves
+the second intact: selected keys retain their original indices, so under Rotary Position Encoding (RoPE) [41],
+a faraway selected key can still be separated from its query by a large positional distance even when few
+keys are attended. The model must therefore still handle relative distances that are poorly covered or unseen
+during training, which can hinder its use of distant context. Bounding the attention budget does not by itself
+bound the positional range; we instead seek positional coordinates defined by each query’s selected context.
+A precedent for such context-dependent positional coordinates comes from streaming inference, where cache
+eviction leaves only a subset of earlier tokens available for continued text generation beyond the context
+window: retained tokens can remain far apart in their original positions. Streaming methods address the
+arXiv:2611.37952v1  [cs.AI]  27 Nov 2026
+Same selected keys, viewed by query q7
+Original indices
+x0
+0
+x1
+1
+x2
+2
+x3
+3
+x4
+4
+x5
+5
+x6
+6
+x7
+query
+7
+Skip gaps; preserve token order
+Query-specific indices
+x0
+0
+x1
+1
+x3
+2
+x5
+3
+x6
+4
+x7
+query
+5
+During training—not just inference
+Relative distance ≤B −1, regardless of sequence length
+8K
+16K
+32K
+64K
+128K
+256K
+512K
+Context length (tokens)
+0
+20
+40
+60
+80
+100
+RULER score
+64K train
+Extrapolation
+2.81
+15.21
+72.17
+Full w/ RoPE+YaRN
+Sparse w/ RoPE+YaRN
+Sparse w/ RiRoPE
+(a) Training-time position indexing
+(b) Long-context performance
+Figure 1 Position reindexing for sparse attention and its long-context performance. (a) For one query, the selected keys
+(colored tokens, including the key corresponding to the query token) receive consecutive indices in their original order,
+skipping unselected positions (dashed tokens). The model uses these query-specific indices during training, not only at
+inference; with at most B selected tokens, relative distances stay within [0, B −1] independently of sequence length.
+(b) RULER [15] scores for models with the same continued-pretraining recipe. The dashed line marks the 64K training
+length; shading denotes evaluation beyond it, without further training or changes to positional-encoding settings.
+position out-of-range problem by re-indexing the surviving keys consecutively during decoding [23, 49]. But
+this is a post-hoc adaptation of models trained without the re-indexed positions; to learn to use these positions,
+the model needs to encounter them during training.
+We make position reindexing native to sparse-attention training: as illustrated in Figure 1(a), each query’s
+selected keys receive consecutive indices in their original order during both training and inference. Skipped
+tokens no longer contribute to the distance between an attended pair; if each query attends to at most B
+tokens, that distance lies between 0 and B −1, independently of the full sequence length. The rule strictly
+generalizes ordinary position indexing: when no tokens are skipped, as for short sequences attended in full
+within the attention budget, the rule reduces to ordinary position indexing. Training with these positions lets
+the model learn to use distances defined by the sparse pattern, rather than tolerating them only at inference.
+This reindexing rule changes how selected tokens are positioned, but does not prescribe a particular positional
+encoding.
+We instantiate this rule with RoPE to obtain ReIndexing RoPE (RiRoPE), motivated by its
+widespread use and compatibility with OLMo-3’s pretrained weights [45]. Continued pretraining of OLMo-
+3 keeps compute costs manageable, while its fully open training pipeline supports transparent, controlled
+experiments. Efficient training is challenging: unlike decoding, which handles one query at a time, sparse-
+attention training processes many queries in parallel, each with a potentially different selection. The same key
+may therefore require different positional indices for different queries in one forward pass. With RoPE, a naive
+implementation rotates each key separately for every query that selects it. Materializing these rotations incurs
+substantial memory overhead; fusing them avoids this overhead but does not by itself restore efficient matrix
+multiplication. We instead exploit structure already present in sparse attention. For block-sparse multi-head
+attention (MHA) [46], we separate within-block offsets from the number of selected blocks between a key and
+its query: keys retain reusable within-block rotations, while queries accumulate the rotations associated with
+selected blocks. This yields fused attention kernels that preserve tensor-core matrix multiplication without
+materializing per-pair rotated keys.
+For shared-KV attention (e.g., MQA [40] or MLA [9]) with shared
+selections across heads, we derive a strategy that reuses key rotations across those heads.
+Our experiments use the block-sparse implementation to retain compatibility with OLMo-3’s MHA architec-
+ture. After 8K mid-training, RiRoPE retains broadly competitive general capabilities and already shows gains
+2
+in length extrapolation (Figure 4). After extension to 64K, it improves over sparse RoPE with YaRN [34]
+at the training length by 6.14 points (74.10 →80.24) on RULER [15] and 4.40 points (42.97 →47.37) on
+HELMET [53] (Table 2). The RULER advantage persists beyond the training context (Figure 1(b)): with-
+out further training or changes to positional-encoding settings, RiRoPE leads all evaluated variants at 128K,
+256K, and 512K. At 512K—eight times the training length—it scores 72.17, retaining approximately 90% of
+its 64K score, versus 15.21 for sparse RoPE with YaRN and 70.63 for NoPE [20], the strongest extrapolation
+baseline (Table 3). Controlled ablations further show that training with RiRoPE outperforms switching to
+it only at inference, with a 21.24-point RULER advantage at 256K, supporting the importance of learning
+the re-indexed geometry during training.
+Our contributions are threefold:
+• Native co-design of position encoding and sparse attention. To our knowledge, we are the first to co-design
+position encoding with sparse attention by making position reindexing native to training. The encoding-
+agnostic rule preserves selected-token order, bounds relative distances by the attention budget, and recovers
+ordinary indexing when no tokens are skipped.
+• A trainable RoPE instantiation. We develop RiRoPE and derive rotation-reuse strategies for block-sparse
+MHA and shared-KV attention with shared selections. Our fused block-sparse implementation supports
+parallel training with tensor-core matrix multiplication, without materializing per-pair rotated keys.
+• Controlled evidence for native training. Through OLMo-3-7B continued pretraining, we demonstrate that
+RiRoPE improves long-context performance over RoPE-based baselines and extrapolates to eight times
+the training length without additional positional scaling. Ablations isolate the benefit of training with the
+reindexed positions over inference-only adaptation.
+2
+Related Work
+PositionEncoding. Since the sinusoidal absolute encodings of Vaswani et al. [46], much of the work on position
+encoding has aimed at making positions easier to extend to longer sequences. Although dropping the explicit
+encoding has been reported to maintain the in-length performance and improve out-of-length generalization
+[11, 20], Rotary Position Encoding (RoPE) [41] is still what most frontier open-weight models [12, 26, 36,
+44, 52] ship with—so it is where we start. RoPE gives every token a integer position id and turns that id
+into a rotation of the token’s query and key, using a fixed set of frequencies. Length extension methods for
+RoPE-based LLMs can be thus divided into two lines: those that keep the id and reschedule the frequencies,
+and those that change the id itself.
+The first line keeps the id that enumeration assigns and changes only the schedule that turns it into a rotation:
+positional interpolation [6] linearly interpolates all the frequencies according to the target length, YaRN [34]
+applies an NTK-aware correction to the base frequency, LongRoPE [10] and LongRoPE2 [39] search for a
+separate factor per frequency band, and Context-Aware RoPE [47] lets the context modulate the frequencies.
+These methods, however, are typically tailored to a target length: the scaling factors depend on the intended
+extension and may need adjustment when the target changes; rescaling can affect even the short distances
+the model was trained on, so performance inside the original window can drop [10, 28]; and coverage up to
+the fitted length does not by itself establish length generalization beyond it.
+By contrast, the second line changes the position indices themselves, and with them what a distance measures.
+As a training-time data augmentation, Ruoss et al. [38] sample random, order-preserving ids so that training
+covers a wider range of gaps than enumeration provides, and then revert to enumeration at inference. Such a
+strategy incurs training-inference inconsistency, while it enlarges the context window that the model can use.
+As an inference-time adaptation, StreamingLLM [49] and InfiniteHiP [23] apply position reindexing on top of
+a model trained with contiguous ids: during generation, a subset of historical tokens are retained and assigned
+consecutive position ids. Such a post-hoc repair enables generation past the training window, but it leaves
+the model on a position assignment it was never trained on—gaps between consecutive ids are now set by the
+eviction policy rather than by the text—so the model at best tolerates the re-indexing rather than exploiting
+3
+it. The mismatch compounds: ids drift from step to step as tokens are evicted, and which tokens survive is
+fixed by a heuristic that was never optimized jointly with the indexing. We therefore propose native position
+reindexing, an encoding-agnostic rule used during both training and inference with sparse attention. The
+selector chooses which tokens to attend to; our reindexing rule assigns the selected tokens consecutive indices
+in their original order. We instantiate this rule with RoPE as RiRoPE (see section 3.2). Other contextual-
+position methods construct coordinates differently: RePo [24] learns a flexible position mapping that must
+itself generalize to longer contexts, while CoPE [13] adds content-dependent query–key gate accumulation
+to attention. Given the sparse selection, our reindexing rule instead obtains distinct, ordered indices and
+budget-bounded distances by construction, using simple integer arithmetic on selected-token ranks rather
+than learned position prediction or gate accumulation.
+Sparse Attention. Early sparse patterns were fixed by design: strided and dilated patterns in Sparse Trans-
+former [8], sliding windows with global tokens in Longformer [4], the window-plus-random-plus-global com-
+bination of Big Bird [56]. These patterns are static with respect to the content.
+For LLM inference, dynamic sparsity that depends on the query has become the norm. Training-free methods
+keep a small subset of tokens in the cache, selected by accumulated attention scores [37, 43, 57], by off-line
+classification of attention heads and patterns [19, 50], or by retrieval from an external context memory [48].
+More recently, sparsity has moved into training. Pioneering explorations include BiFormer [58], NSA [55], and
+MoBA [30], all train the model to adapt to heuristic content-aware sparsity from scratch. Following this line,
+a trend is to also optimize the sparse pattern in an end-to-end, fully differentiable manner [16, 18, 25]. For
+frontier open-weight models, however, efforts to date have taken a more incremental route: distillation-based
+continued pretraining (CPT) rather than training from scratch, with the selector trained to match the full-
+attention score distribution—the route taken by DeepSeek Sparse Attention (DSA) [26, 52], MiniMax Sparse
+Attention (MSA) [22], and the Qwen Sparse Attention (QSA) [36]. What these share with the training-free
+line is that the position encoding is inherited unchanged from full attention: the tokens that survive selection
+keep the absolute indices they had in the original sequence, so the index range an attention head must handle
+still grows with the input length. Native position reindexing is orthogonal and complementary to these sparse
+attention methods—it changes which indices the selected tokens carry, not which tokens are selected—and
+can in principle be layered on any selector above.
+Long Context Modeling. Progress has been measured by both synthetic and realistic benchmarks: RULER
+[15] probes retrieval over controlled lengths with synthetic tasks, while LongBench [2] and HELMET [53]
+target realistic ones; Liu et al. [27] document the positional bias that makes such evaluations sensitive to
+where the evidence sits.
+Beyond the position encoding, length generalization has been attacked through the attention computation
+itself. SSMax [33] and stick-breaking attention [42] change the normalizer so that attention does not degen-
+erate as the number of keys grows; Golowich et al. [14] give evidence that sparsity itself can help. On the
+data side, continued pretraining on longer sequences remains the main recipe for context scaling [51], at a
+cost that grows with the long tail of the length distribution.
+Our work sits at the intersection of the three lines above. We train models with consecutive indices assigned
+to each query’s selected tokens in their original order, bounding relative distances by the sparse budget. This
+lets the context grow without expanding the positional range. Unlike inference-time cache re-indexing, this
+geometry is used during both training and inference. To our knowledge, this is the first work to co-design
+position encoding with sparse attention by making position reindexing native to training.
+3
+Method
+Our approach brings position reindexing into the training of natively sparse attention models. For each query,
+it uses the selection map to assign the selected keys consecutive indices in their original order. The resulting
+query-specific distances compress the gaps left by unselected tokens and are bounded by the attention budget
+4
+rather than the sequence length. Training with these indices lets the model learn the position assignments
+induced by sparse attention.
+We develop the method in three parts. §3.1 first defines the sparse selection setup, then reviews RoPE and
+formalises parallel position reindexing for a general selection map. §3.2 instantiates this rule as RiRoPE
+and derives structure-aware algorithms that preserve tensor-core computation through rotation reuse across
+queries in block-sparse MHA or across heads sharing KV and selection. Finally, §3.3 describes the block-sparse
+model used in our experiments, with a learned block selector trained end to end through a count-corrected
+LogGate scheme [25]. This sparse backbone is held fixed across positional-encoding comparisons.
+3.1
+Preliminaries: RoPE and Position Reindexing
+Sparse attention setup. For a sequence of length L, a selection map A assigns each query i a set of keys
+A(i) ⊆{0, . . . , i}, with i ∈A(i) and |A(i)| ≤B ≪L, where B is the per-query attention budget, i.e., the
+maximum number of keys each query may attend to. Position reindexing takes this map as input and assigns
+consecutive indices to the selected keys in their original order. This indexing rule is independent of both the
+selection mechanism and the positional encoding; we use RoPE as a concrete instantiation below.
+RoPE. Let x0, . . . , xL−1 be the input and let qi, kj ∈RD be the query of token i and the key of token j in
+one attention head. RoPE [41] encodes position as a rotation applied to the query and the key before the
+score is taken. For an integer position p, the rotation is block-diagonal, with one 2×2 block per channel pair:
+R(p) = diag
+ R0(p), . . . , RD/2−1(p)
+
+,
+Rd(p) =
+cos pθd
+−sin pθd
+sin pθd
+cos pθd
+
+,
+θd = Θ−2d/D,
+(1)
+where Θ is a fixed, predefined base and d = 0, . . . , D/2 −1; the d-th block rotates channels 2d and 2d + 1.
+Applying RoPE to the query and key gives the pre-softmax attention score aij:
+˜qi = R(i)qi,
+˜kj = R(j)kj,
+aij = ⟨˜qi, ˜kj⟩
+√
+D
+= q⊤
+i R(j −i)kj
+√
+D
+,
+(2)
+where the last equality holds because R is orthogonal and a homomorphism, R(p)⊤R(p′) = R(p′ −p). Two
+structural properties of RoPE matter below: the first says what may be changed, the second what it costs.
+(P1) Relative. Only the distance j −i enters the score, so re-indexing the pair, (i, j) 7→(i′, j′), can edit
+nothing but the distance j′ −i′. The same fact lets the two indices be shifted by a common amount without
+changing any score—a freedom §3.2 spends. (P2) Local and inexpensive. RoPE rotates each pair of channels
+independently, requiring O(D) arithmetic for a D-dimensional vector. These rotations can be performed
+within the attention kernel, avoiding global-memory writes and reads of intermediate results.
+Position reindexing. Position reindexing was introduced as an inference-time repair [23, 49] for streaming
+inference: the tokens surviving in the KV cache eviction are re-indexed by their ordinal rather than by their
+original position, so the indices used for the attention score (equation 2) stay bounded by the number of
+retained tokens however long the stream is. Decoding appends one token at a time and re-indexes the cache
+at each step: the ids of the cached keys move, but every key still has a single id—only one query is active
+per sequence at each decoding step and reads the cached keys. Training instead evaluates all L queries at
+once, each attending to its own selected set A(i). A key is then read by many queries at once, each through a
+different subset, so it no longer has a single id: the index has to be stated per query, as illustrated in figure 2
+and formalised in Definition 3.1.
+Definition 3.1 (Position reindexing, in parallel form) Given a selection map A, the reassigned posi-
+tion index of key j ∈A(i) as seen by query i is its ordinal in that query’s active set,
+πi(j) =
+j
+X
+j′=0
+I[j′ ∈A(i)] −1 ∈{0, . . . , |A(i)| −1},
+(3)
+5
+(a) Inference / serial decoding
+One query reads the current cache at each step
+step 6
+q6
+k0
+k2
+k4
+k6
+0
+1
+2
+3
+keys
+Reindexed ids
+next step : evict k2; append k7
+step 7
+q7
+k0
+k4
+k6
+k7
+0
+1
+2
+3
+keys
+Reindexed ids
+k4: id 2 ⟶ 1 across steps
+(b) Training / parallel evaluation
+Many queries read their own subsets in one forward pass
+Shared keys (original token order)
+k0
+k1
+k2
+k3
+k4
+k5
+k6
+k7
+q6
+k0
+k2
+k4
+k6
+0
+1
+2
+3
+π6(j)
+q7
+k0
+k4
+k6
+k7
+0
+1
+2
+3
+π7(j)
+π6(4) = 2　 and　 π7(4) = 1 simultaneously
+same key k4
+kj : original token identity　　r : ordinal in the selected set
+Figure 2 Position reindexing: serial versus parallel. (a) A cached key has one id per decoding step, which may change
+after eviction. (b) The same key can have different query-specific ids simultaneously: π6(4) = 2 and π7(4) = 1. Yellow
+highlights k4; overbars denote reassigned ids. Query-specific rows are logical views, not KV copies.
+where I[·] equals 1 if its condition holds and 0 otherwise. In particular, πi(i) = |A(i)| −1. The relative
+distance seen by the pair is
+δij = πi(i) −πi(j) =
+i
+X
+j′=j+1
+I[j′ ∈A(i)] ∈{0, . . . , |A(i)| −1} ⊆{0, . . . , B −1}.
+(4)
+equation 3 is the same trick, generalised from one numbering for a single decoding query to one numbering
+per query, and it refers to no encoding or sparsity pattern in particular; on RoPE it is exactly the re-indexing
+(P1) permits, replacing j −i by −δij, so reindexing redefines distance and nothing else. Three properties
+follow directly. (a) Dense-limit identity. If nothing is dropped, A(i) = {0, . . . , i}, then πi(j) = j: the rule
+degenerates exactly to ordinary indexing, hence is a strict generalisation of it and costs nothing in the dense
+regime. (b) Monotone skip-compression. πi is increasing in j, so order and causality are untouched, and what
+is contracted is exactly the gaps attention skips—window near, retrieved blocks in the middle, sinks [49] at
+the far end, all inside [0, B −1] whatever L is. (c) Query-dependent. The same key carries different indices
+under different queries in the same forward pass, which is what makes a per-pair encoding look unavoidable;
+whether it is, and what it costs, is §3.2. The bounded range is the point: with contiguous indices it is the
+corpus that decides how much supervision each distance d gets, and that tails off as d grows—a 64k-token
+document supplies ≈64k pairs at distance 1 but exactly one at distance 64k −1; with equation 4 each query
+contributes one pair at every distance in [0, |A(i)|), and there is no distance at or beyond B.
+3.2
+RiRoPE: RoPE with Native Position Reindexing
+Instantiating RoPE with the indices of Definition 3.1 gives RiRoPE. We train with it rather than apply it
+only at inference, allowing the model to learn the re-indexed geometry (§2). The query and its selected keys
+are rotated by their ordinals in the query’s active set:
+˜qi = R
+ πi(i)
+
+qi,
+˜k (i)
+j
+= R
+ πi(j)
+
+kj,
+aij = q⊤
+i R
+ πi(j) −πi(i)
+
+kj
+√
+D
+= q⊤
+i R(−δij)kj
+√
+D
+.
+(5)
+The score thus depends on the position indices only through δij ∈{0, . . . , B −1} alone: RiRoPE is a relative
+positional encoding whose entire domain has width B, independent of the sequence length L. This simple
+reindexing fully specifies RiRoPE. Making it practical for parallel training, however, is non-trivial. Note the
+6
+superscript on ˜k (i)
+j : the rotated key now depends on the query. Consequently, a rotation can no longer be
+computed once per token and reused: one key now carries one rotation per query that selects it.
+A direct implementation, which materialises B rotated active keys for all L queries, is accordingly expensive:
+it costs O(LBD) memory plus a second O(LBD) round trip to high bandwidth memory (HBM). Appendix A
+lists a reference implementation from which this accounting is immediate. Fusing the rotation saves memory,
+but each query still needs its own rotated keys. Without additional structure, scores must be computed pair by
+pair with slow vector operations rather than a fast tensor-core matmul. Kernel fusion alone therefore cannot
+resolve the computational inefficiency of general per-pair RiRoPE. Under structural constraints common in
+sparse attention, however, we can design algorithms that reorganise the rotations onto individual matmul
+operands, preserving dense tensor-core computation; combining these structure-aware algorithms with kernel
+fusion makes RiRoPE practical. Two common settings provide the required structure through different routes:
+block-sparse MHA through the selection map (Case I), and shared-KV attention (MLA, MQA) with shared
+selections through the head axis of the matmul (Case II). GQA lies between these settings and combines the
+two strategies. Figure 3 contrasts the selection supports and sharing constraints of the two settings.
+(a) Case I · Block-sparse MHA
+(b) Case II · Shared-KV attention
+Fixed head ; rows vary query 
+Fixed query 
+; rows vary head 
+: same rotated keys across queries
+: one rotation per key, for all heads
+0
+4
+8
+12
+16
+19
+0
+4
+8
+12
+16
+19
+original keys 
+original keys 
+Figure 3 Sparse selection and sharing constraints for RiRoPE (schematic). (a) Reuse of intra-block-rotated keys across
+query rows is restricted to the same head in MHA and requires whole-block selection (b = 4); different queries may
+select different blocks. (b) Reuse of query-specific rotated keys across head rows is restricted to the same query token
+and requires those heads to share both KV and the same tokenwise selection; different queries may use different
+selections and rotations. Blue denotes selected pairs; gray denotes causally masked future keys. Appendix B gives
+the detailed tilings.
+Case I: block-sparse MHA—reuse keys across queries. Block-sparse attention partitions the key sequence into
+contiguous blocks and selects whole blocks rather than individual tokens, as in NSA [55] and MoBA [30].
+Different queries may select different blocks, but each attends to all causally visible keys within its selected
+blocks. RiRoPE removes gaps between selected blocks but preserves token spacing within each block. This
+separates the positional rotation into an intra-block part, determined by the token’s offset within its block,
+and an inter-block part, determined by how many selected blocks lie closer to the query. The intra-block
+key rotation is independent of the query’s selection; the inter-block part can be applied entirely to the query,
+allowing rotated keys to be reused.
+Formally, for fixed block size b, token p belongs to block βp = ⌊p/b⌋with offset p mod b. Let B(i) be the
+blocks selected by query i, including its own block βi, causally truncated at i. For a selected block β, let
+ni,β = |{γ ∈B(i) : γ > β}| count the selected blocks nearer to i. For j ∈A(i) in block β, δij counts selected
+tokens after j up to and including i, by equation 4. For a historical block, we count b −1 −(j mod b) tokens
+in the key block, ni,β −1 full intervening selected blocks, and (i mod b) + 1 in the query block, giving
+δij = (i mod b)
+|
+{z
+}
+query offset
++
+b ni,β
+| {z }
+selected-block
+distance
+−(j mod b)
+|
+{z
+}
+key offset
+.
+(6)
+In the query’s own block, ni,βi = 0, so the distance is just the difference of intra-block offsets. Moving to
+7
+Algorithm 1 RiRoPE fused into a FlashAttention-style block-sparse MHA kernel (Case I), one head shown.
+marks what RiRoPE changes relative to standard RoPE: The intra-block rotations use token offsets:
+R(j mod b) for cached keys and R(i mod b) for the initial query. Walking blocks from near to far, the inter-
+block rotation updates only the query by R(b) after each selected block; skipped blocks cause no update.
+Figure 7 in Appendix B illustrates the sparse pattern and query-major tiling.
+1: pre-pass (separate elementwise kernel)
+2: for all token p and channel pair (2r, 2r+1) do
+▷grid-parallel; one thread per element
+3:
+˜kp ←R(p modb ) kp
+▷intra-block rotation; written into the KV cache once, reused by every query
+4:
+ˆqp ←R(p modb ) qp
+▷intra-block rotation; the position the query has in its own block
+5: end for
+6:
+7: main kernel (fused block-sparse multi-head attention)
+8: for all CTA indexed by (batch, head, query tile I of M rows) do
+▷grid-parallel; one CTA per tile, no sharing
+9:
+load ˆ
+Q, V base pointers; oi ←0, ℓi ←0, µi ←−∞for i ∈I
+10:
+B ←S
+i∈I B(i), restricted to causally visible blocks, decreasing block id
+▷tile-level union, precomputed
+11:
+mβ ←bitmask of β over the M rows
+▷precomputed once per tile; drives both the mask and the rotation
+12:
+for each block β ∈B do
+▷sequential: carries (µi, ℓi, oi) and the rotation
+13:
+issue async loads of ˜
+Kβ, Vβ into shared memory
+▷overlaps the MMA of the previous block
+14:
+A ←ˆ
+Q ˜
+K⊤
+β /
+√
+D
+▷MMA on tensor cores; all M rows, warp-parallel
+15:
+A[i, j] ←−∞where mβ[i] = 0, and where β is diagonal and j > i
+▷elementwise, warp-parallel
+16:
+µnew
+i
+←max
+ µi, maxj A[i, j]
+
+, ∀i ∈I
+▷row-parallel
+17:
+P ←exp
+ A −µnew
+i
+1⊤
+; ℓi ←ℓi eµi−µnew
+i
++ P
+j P [i, j]
+18:
+oi ←oi eµi−µnew
+i
++ P [i, :] Vβ; µi ←µnew
+i
+▷accumulate on tensor cores
+19:
+ˆqi ←R(b) ˆqi if mβ[i] = 1, ∀i ∈I
+▷inter-block rotation; vector units, in the shadow of the next MMA
+20:
+end for
+21:
+oi ←oi/ℓi; write oi and Li = µi + log ℓi, ∀i ∈I
+▷row-parallel epilogue
+22: end for
+the next farther selected block increases ni,β by one, adding b regardless of how many unselected blocks are
+skipped. Using RoPE’s rotation composition, the score factorises as
+˜kj = R(j mod b)kj,
+ˆq(β)
+i
+= R(b)ni,βR(i mod b)qi,
+aij
+=
+
+ˆq(β)
+i
+, ˜kj
+
+√
+D
+.
+(7)
+The key carries only its fixed intra-block rotation; the query combines its intra-block rotation with one inter-
+block rotation R(b) per nearer selected block. All keys in block β share the same query rotation, so their
+scores remain an ordinary matmul. Algorithm 1 implements equation 7 in a fused kernel.
+Case II: shared-KV attention—reuse rotations across heads. In MQA or MLA, suppose the H heads of query
+token i share the same selected keys. Each key then has the same distance δij for every head. We can
+therefore rotate each key once and reuse the rotated key across all H heads. The matmul rows are the H
+query vectors of a single token, rather than query vectors from different tokens. For MQA, writing qh for
+head h’s query at token i, the score is
+ˆk(i)
+j
+= R(−δij)kj,
+a(h)
+ij
+=
+⟨qh, ˆk(i)
+j ⟩
+√
+D
+.
+(8)
+The cache holds unrotated keys and values; query-specific key rotations are fused into the kernel before the
+matmul. For MLA [9] that uses partial RoPE, the same rotation reuse applies to the shared rotary-key
+component, leaving the latent-content contribution unchanged. Keys need not be contiguous: visiting them
+from near to far makes δij a running count of selected keys already visited (Algorithm 2). Unlike Case I, this
+route supports arbitrary tokenwise selection, provided enough heads share it to amortise the rotation.
+Discussion. RiRoPE changes position indexing, not token selection, and adds no parameters. It is defined
+for any selector, but efficient execution requires reusable blocks (Case I) or enough heads sharing KV and
+8
+Algorithm 2 RiRoPE in shared-KV attention, illustrated in MQA form (Case II), for one query token i; all
+H heads share its selected keys and values.
+marks the changes to standard RoPE: cache unrotated keys,
+then rotate each selected key once inside the kernel and reuse it across heads. Keys are visited nearest-first.
+Figure 8 in Appendix B illustrates the sparse pattern and head-major tiling.
+1: KV cache layout (what the cache holds)
+2: for all token p do
+▷grid-parallel; one thread per element
+3:
+store unrotated key kp and value vp
+▷key rotation is query-dependent
+4: end for
+5:
+6: main kernel (fused MQA with RoPE)
+7: for all CTA indexed by (batch, query token i) do
+▷grid-parallel; one CTA per query, no sharing
+8:
+load Q ∈RH×D with rows qh; oh ←0, ℓh ←0, µh ←−∞for h = 1, . . . , H
+9:
+s ←0
+▷rotation counter, carried by the tile loop; δii = 0
+10:
+for each key tile B ⊆A(i), nearest first do
+▷sequential: carries (µh, ℓh, oh) and s
+11:
+issue async loads of {kj, vj}j∈B, packed near-to-far
+▷tokenwise selection; no contiguity
+12:
+for all key j at zero-based rank t in the tile, nearest first do
+▷vector units, warp-parallel
+13:
+ˆk(i)
+j
+←R(−s −t) kj
+▷δij = s + t: one rotation per key
+14:
+end for
+15:
+s ←s + |B|
+▷keys consumed so far; carried to the next (farther) tile
+16:
+A ←Q
+  ˆ
+K(i)
+B
+⊤/
+√
+D
+▷single MMA, M = H rows
+17:
+µnew
+h
+←max
+ µh, maxj A[h, j]
+
+▷row-parallel
+18:
+P ←exp
+ A −µnew
+h
+1⊤
+; ℓh ←ℓh eµh−µnew
+h
++ P
+j P [h, j]
+19:
+oh ←oh eµh−µnew
+h
++ P [h, :] VB; µh ←µnew
+h
+▷values shared by all H rows
+20:
+end for
+21:
+oh ←oh/ℓh; write oh and Lh = µh + log ℓh
+▷row-parallel epilogue
+22: end for
+a selection (Case II). GQA lies between MHA and MQA and supports efficient block-sparse execution with
+sequence-major, head-minor tiling: each tile batches query tokens, grouping each token’s KV-sharing heads
+in adjacent rows. Small groups provide less head-wise amortisation; without block structure or head sharing,
+computation remains per-pair and thus impractical. §4 reports measured overhead.
+RiRoPE is an instantiation of native position reindexing with the RoPE encoding. However, the reindexing
+rule specifies position indices, not the encoding that uses them, and is therefore not tied to RoPE. We choose
+RoPE for its predominant use in current LLMs and because continued pretraining of OLMo-3 enables fully
+transparent experiments with clear attribution and manageable compute costs.
+Other encodings remain
+future work (see §5).
+3.3
+End-to-End Sparse Attention via LogGate
+Native position reindexing is designed for sparse attention, whereas the released OLMo-3 checkpoint is dense.
+We therefore convert it to block-sparse attention during continued pretraining, retaining its MHA architecture
+and enabling the efficient Case I implementation in §3.2.
+We use the lightweight indexer design of MiniMax Sparse Attention [22]. Learned query/key projections
+produce index vectors of dimension didx; their scaled dot products are max-pooled within each KV block to
+obtain its score. Suppressing head indices,
+sic =
+max
+j∈Ablock(c), j≤i
+⟨qidx
+i
+, kidx
+j
+⟩
+√didx
+.
+(9)
+We first trained the indexer and inherited backbone with MSA’s two-stage distillation recipe [22], but did not
+reach full-attention parity (Appendix E). Keeping the indexer, we instead use a modified LogGate scheme
+[25], obtaining a competitive sparse baseline for integrating RiRoPE.
+9
+Let Ii contain the top-scoring historical blocks, up to k blocks of size b, and let κi = |Ii|. Together with the
+causally visible self-block that the ith query resides in, they define
+A(i) = Aself(i) ∪
+[
+c∈Ii
+Ablock(c),
+|A(i)| ≤B = (k + 1)b.
+(10)
+For κi > 0, LogGate injects the selected block scores into attention as additive log-biases:
+ηic =
+
+
+
+
+
+
+
+
+
+sic −log
+X
+d∈Ii
+exp(sid)
+|
+{z
+}
+log-softmax
++
+log κi
+| {z }
+block-count
+correction
+,
+c ∈Ii,
+0,
+c = c(i),
+pij =
+exp(aij + ηi,c(j))
+P
+v∈A(i) exp(aiv + ηi,c(v)),
+j ∈A(i).
+(11)
+Here c(j) identifies key j’s block, so c(i) is the self-block; when κi = 0, only the self-block is used. Top-k
+indices remain discrete, but the language-modeling loss trains the indexer through the selected log-gates.
+Our + log κi correction restores unit historical gates when selected scores are equal, removing count-induced
+self-block bias (Appendix C).
+All components share a fixed KV-block grid, with the query’s own block causally truncated, so RiRoPE
+uses Algorithm 1. Our positional-encoding comparisons hold the LogGate scheme, attention budget B, and
+training recipe fixed.
+4
+Experiments
+We evaluate RiRoPE through matched continued-pretraining experiments on OLMo-3-7B, asking three ques-
+tions: (1) Can it improve long-context performance while preserving general capabilities? (2) How well does
+it extrapolate beyond the training context without further training or positional retuning? (3) What does
+native training offer beyond inference-only reindexing? We also examine training dynamics and measure the
+incremental forward-kernel cost of inter-block rotation.
+4.1
+Experimental Setup
+Training and evaluation setup. We initialize all models from the publicly released OLMo-3-7B Stage-1 check-
+point, pretrained on approximately 5.93T tokens [45]. Following the OLMo-3 recipe, we conduct Stage 2
+(mid-training) on approximately 50B tokens at an 8K context length. We halve the official Stage-2 token
+budget from 100B to 50B to fit mid-training within a one-week compute budget on 64 NVIDIA H20 GPUs.
+Stage 3 (long-context extension) continues training from the corresponding Stage-2 checkpoints on an addi-
+tional 50B tokens at 64K. Within each stage, the models share the data mixture, training-token budget, and
+optimizer schedule. We use 200 warmup steps to a peak learning rate of 2.07×10−4, followed by linear decay.
+We follow the OLMo-3 base-model evaluation setup for math, general, and code benchmarks, and evaluate
+long-context performance on RULER and HELMET.
+Model variants. We compare Full-RoPE, our baseline retaining full attention in OLMo-3’s global layers and
+RoPE with no architectural modifications, with four sparse variants. All models retain OLMo-3’s 32-layer
+MHA architecture, including 24 sliding-window layers with a 4,096-token window. Full-RoPE retains dense
+attention in the remaining eight global layers, while the sparse variants use the same LogGate-based block-
+sparse architecture (§3.3) and attention budget in these layers.
+(1) Sparse-RoPE applies standard RoPE
+using the original token positions in both the main attention and the indexer. (2) Sparse-HoPE [7] retains
+the higher-frequency components of RoPE and sets lower-frequency components to zero, with the cutoff
+determined by the training context length; this encoding is applied to both the main attention and the
+10
+Table 1 Stage-2 (8K mid-training) results. All models start from the same OLMo-3-7B pre-training checkpoint and are
+trained on 50B tokens of 8K mid-training data. They share OLMo-3’s architecture and differ only in the 8 global-
+attention layers (dense or block-sparse) and their position encoding; ours is shaded. Sparse attention uses the LogGate
+scheme described in Section 3.3. Avg. is the mean over all 15 benchmarks. Best per row in bold, second underlined.
+Full Attn.
+Sparse Attn.
+Benchmark
+RoPE
+RoPE
+HoPE [7]
+NoPE [20]
+RiRoPE
+Math
+GSM8K
+73.35
+74.48
+74.58
+74.58
+74.83
+Minerva MATH
+35.99
+36.96
+37.04
+36.04
+36.52
+MATH-500
+36.77
+38.60
+38.73
+38.24
+39.56
+General
+MMLU
+65.48
+65.76
+65.72
+65.67
+65.86
+MMLU-Pro
+34.80
+34.70
+34.75
+34.23
+35.21
+BBH
+64.80
+63.75
+63.54
+63.39
+61.66
+HellaSwag
+77.57
+77.67
+77.63
+77.41
+77.76
+ARC-C
+84.32
+84.02
+83.67
+83.47
+84.59
+WinoGrande
+85.84
+85.74
+85.68
+85.47
+86.49
+DROP
+60.40
+63.30
+64.33
+64.89
+62.35
+Code
+HumanEval
+45.33
+41.29
+43.46
+42.93
+42.21
+MBPP
+49.01
+48.62
+47.84
+45.68
+48.06
+Long context
+RULER 4K
+92.65
+93.74
+92.52
+93.02
+93.20
+RULER 8K
+80.35
+82.03
+81.04
+83.53
+85.17
+HELMET 8K
+46.47
+45.93
+43.43
+44.63
+44.99
+Avg.
+62.21
+62.44
+62.26
+62.21
+62.56
+indexer. (3) Sparse-NoPE [11, 20] removes explicit positional encoding from both components. (4) Sparse-
+RiRoPE assigns consecutive indices to each query’s selected tokens in their original order and applies RoPE
+using these query-specific indices, while its indexer uses NoPE. In Stage 3, Full-RoPE and Sparse-RoPE apply
+YaRN [34] with a scaling factor of 8 over the 8K context to their global layers, to adapt these RoPE baselines
+to the eightfold context extension from 8K to 64K. Sparse-HoPE and Sparse-RiRoPE use no positional scaling.
+All sliding-window layers retain RoPE with unscaled frequencies because their 4,096-token window, and hence
+their relative-distance range, remains unchanged. Full training, implementation, and evaluation details are
+provided in Appendix D.
+4.2
+Results
+General capability after mid-training (8K-token context window).
+Table 1 reports the results after 50B to-
+kens of 8K mid-training. Sparse-RiRoPE matches or exceeds Full-RoPE and Sparse-RoPE on most general
+benchmarks, obtaining the highest scores on MMLU, MMLU-Pro, ARC-C, and WinoGrande, while trailing
+Full-RoPE on BBH and code generation. It also performs competitively on math, with the highest scores on
+GSM8K and MATH-500. These results show that native training with position reindexing preserves broad
+task capability under sparse attention. The advantage of RiRoPE becomes clearer at longer contexts: at
+RULER 4K, all five models score between 92.52 and 93.74 (4K fits within one sliding window), but at 8K
+Sparse-RiRoPE reaches 85.17, exceeding Full-RoPE and Sparse-RoPE by 4.82 and 3.14, respectively. Thus,
+the benefit of RiRoPE is already visible during mid-training: it preserves general capability while improving
+retrieval at the upper end of the training context.
+Long-context performance after extension (64K-token context window). Table 2 reports the results after 50B
+tokens of 64K long-context extension. Sparse-RiRoPE stays within 0.16 of Full-RoPE on RULER at 4K and
+within 0.08 at 8K, and achieves the highest scores at 16K, 32K, and 64K. Its margin over Full-RoPE grows from
+11
+Table 2 Stage-3 (64K long-context extension) results on RULER and HELMET. Each model continues from its own Stage-2
+checkpoint (Table 1) on 50B tokens of 64K long-context data. The RoPE models are extended with YaRN (factor
+8 over the 8K Stage-2 length), whereas HoPE and RiRoPE (ours, shaded) use no scaling. Best per column in bold,
+second underlined.
+RULER
+HELMET
+Attention
+Position
+4K
+8K
+16K
+32K
+64K
+8K
+16K
+32K
+64K
+Full Attn.
+RoPE + YaRN [34]
+93.87
+89.86
+84.53
+80.04
+71.95
+47.98
+47.10
+44.75
+43.32
+RoPE + YaRN [34]
+93.61
+87.75
+83.07
+80.70
+74.10
+48.56
+47.28
+46.78
+42.97
+HoPE [7]
+94.90
+89.92
+83.45
+77.36
+71.37
+46.10
+44.90
+45.14
+43.88
+NoPE [20]
+94.16
+89.37
+86.28
+83.39
+78.86
+47.81
+48.07
+48.13
+49.20
+RiRoPE
+94.03
+89.78
+87.14
+84.40
+80.24
+48.09
+47.41
+46.35
+47.37
+Sparse Attn.
+Table 3 Length extrapolation beyond the 64K training length. The same Stage-3 models as Table 2, evaluated at context
+lengths above the 64K they were trained on.
+The grey 64K columns provide in-range reference scores and are
+excluded from ranking. Best per extrapolation column in bold, second underlined. †Five-category HELMET extension
+(Appendix D).
+RULER
+HELMET
+Attention
+Position
+64K
+128K
+256K
+512K
+64K
+128K
+256K†
+Full Attn.
+RoPE + YaRN [34]
+71.95
+13.06
+5.58
+2.81
+43.32
+23.45
+17.30
+RoPE + YaRN [34]
+74.10
+42.23
+23.30
+15.21
+42.97
+30.41
+28.07
+HoPE [7]
+71.37
+68.04
+59.78
+56.93
+43.88
+42.38
+39.50
+NoPE [20]
+78.86
+75.18
+72.44
+70.63
+49.20
+46.45
+45.99
+RiRoPE
+80.24
+77.53
+75.19
+72.17
+47.37
+46.61
+51.13
+Sparse Attn.
+2.61 at 16K to 4.36 at 32K and 8.29 at 64K. At the 64K training limit, Sparse-RiRoPE scores 80.24, improving
+on Sparse-RoPE’s 74.10 by 6.14. The advantage of RiRoPE thus becomes more pronounced as retrieval spans
+a longer context. The gains also extend to HELMET’s broader long-context tasks. At 64K, Sparse-RiRoPE
+scores 47.37, exceeding Full-RoPE and Sparse-RoPE by 4.05 and 4.40, respectively. These improvements are
+obtained with YaRN applied to both RoPE baselines, while RiRoPE uses no additional positional scaling.
+Together, the Stage-2 and Stage-3 results show that RiRoPE preserves broad task capability through mid-
+training and develops stronger long-context performance through context extension.
+Length extrapolation beyond the training context. Table 3 evaluates the Stage-3 models beyond their 64K
+training context, without further training or changes to their positional-encoding settings. Sparse-RiRoPE
+achieves the highest RULER scores among all five models at both 128K and 256K, reaching 77.53 and
+75.19, respectively. At 256K, both RoPE baselines degrade sharply (Full-RoPE to 5.58, Sparse-RoPE to
+23.30), leaving Sparse-RiRoPE ahead by 69.61 and 51.89, respectively; it also exceeds Sparse-HoPE by 15.41.
+Sparse-NoPE is the strongest sparse baseline at these lengths; RiRoPE’s advantage over it grows from 2.35 at
+128K to 2.75 at 256K. At 512K, eight times the training context, Sparse-RiRoPE still scores 72.17, retaining
+approximately 90% of its 64K score. HELMET likewise shows strong retention: Sparse-RiRoPE scores 46.61
+at 128K, only 0.76 below its 64K result, while Full-RoPE and Sparse-RoPE drop to 23.45 and 30.41. On
+the five-category HELMET extension at 256K (excluding RAG and reranking; Appendix D), Sparse-RiRoPE
+scores 51.13, exceeding Sparse-NoPE by 5.14 points. Together, the RULER and HELMET results show that
+RiRoPE’s long-context gains extend beyond the training context.
+Benefits of native training for position reindexing. Figure 4 compares using position reindexing throughout
+continued pretraining (RiRoPE) with introducing it only at inference in a RoPE-trained model, without
+updating its weights. All configurations use a NoPE indexer and follow the same training recipe. At the
+Stage-2 training length of 8K, the model trained with RiRoPE reaches a RULER score of 85.17, exceeding the
+inference-only switch’s 71.03 by 14.14. The benefit of training therefore already appears within the context
+12
+4K
+8K
+16K
+32K
+0
+20
+40
+60
+80
+100
+RULER score
+Training limit
+(a) Stage 2 · 8K training
+4K
+8K
+16K
+32K
+64K
+128K
+256K
+0
+20
+40
+60
+80
+100
+Training limit
+(b) Stage 3 · 64K training
+Δ
++3.13
++14.14
++11.68
++11.39
+Δ
++1.31
++3.23
++9.97 +17.07 +15.39 +19.85 +21.24
+Training with RiRoPE versus switching at inference
+Evaluation context length
+Δ = score(RiRoPE → RiRoPE) −score(RoPE → RiRoPE)
+Training → inference position encoding
+RoPE → RoPE
+RoPE → RiRoPE
+RiRoPE → RiRoPE
+Figure 4 Training with RiRoPE versus switching at inference. All configurations use a NoPE indexer; arrows in the legend
+denote training and inference encodings. The ∆row reports trained RiRoPE minus inference-only switching at each
+length. Shading marks evaluation beyond the training length. RoPE uses YaRN in Stage 3.
+0
+10
+20
+30
+40
+50
+Training tokens in this stage (B)
+1.1
+1.3
+1.5
+1.7
+LM loss
+(a) Stage 2 · 8K training
+49.4
+49.8
+50.2
+0
+1
+2
+RiRoPE − Full (×10⁻³)
+0
+10
+20
+30
+40
+50
+Training tokens in this stage (B)
+1.1
+1.3
+1.5
+1.7
+(b) Stage 3 · 64K training
+49.0
+49.4
+49.8
+0
+1
+2
+RiRoPE − Full (×10⁻³)
+Full-RoPE
+Sparse-RiRoPE
+Figure 5 LM loss during continued pretraining. Full-RoPE and Sparse-RiRoPE follow the Stage-2 (8K, left) and Stage-3
+(64K, right) recipes. Curves show trailing moving averages over 1B training tokens. Insets show the LM-loss gap
+(RiRoPE minus Full-RoPE) over the boxed final 1B-token regions on a shared vertical scale; the dashed zero line
+denotes equal loss. Full-RoPE uses YaRN in Stage 3.
+length covered during training. At 16K and 32K, inference-only switching improves the original RoPE model’s
+extrapolation performance, while training with RiRoPE delivers further gains of 11.68 and 11.39, respectively.
+The same pattern persists after the Stage-3 extension to 64K: the model trained with RiRoPE scores 80.24
+at the training length, exceeding inference-only switching by 15.39. The margin grows to 19.85 and 21.24
+at 128K and 256K, respectively, showing that the benefits of training extend to longer contexts.
+These
+results strongly support incorporating position reindexing during training rather than introducing it only at
+inference: it allows the model to learn the positional relationships induced by sparse selection, which benefits
+both in-range and extrapolation performance.
+Training loss dynamics. Figure 5 compares the LM-loss trajectories of Full-RoPE and Sparse-RiRoPE during
+8K mid-training and 64K long-context extension. Sparse-RiRoPE closely tracks Full-RoPE across both stages.
+The insets zoom in on the final 1B tokens of each stage, revealing slightly higher LM loss for Sparse-RiRoPE
+than for Full-RoPE. Over the final 5B training tokens of each stage, the mean loss gap is 3.37×10−4 in Stage 2
+13
+4K
+8K
+16K
+32K
+64K
+128K
+256K
+Sequence length
+0
+4
+8
+12
+16
+Additional forward GPU time (%)
+12.0
+12.8
+12.5
+11.6
+10.4
+9.5
+8.6
+7.5
+9.2
+9.8
+9.4
+8.4
+7.5
+6.4
+(a) Real checkpoint: 32-head MHA
+Core attention
+Indexer + preparation + core attention
+4K
+8K
+16K
+32K
+64K
+128K
+256K
+Sequence length
+5.16%
+6.24%
+(b) Calibrated synthetic: core attention only
+G=1 (MHA)
+G=2
+G=4
+G=8
+Figure 6 Forward overhead of incremental inter-block rotation on NVIDIA H20: the overhead decreases with context
+length and is lower for GQA with group sizes G=4 and G=8 than for MHA. (a) Real OLMo-3 MHA workloads at
+4K–256K, relative to core attention or indexer+preparation+core attention baselines, where preparation comprises
+gate processing, block-union construction, and output initialization. (b) Calibrated synthetic workloads with 32 query
+heads and G=Hq/Hkv ∈{1, 2, 4, 8}; each configuration uses its own PE-off baseline. Error bars: 95% bootstrap CIs.
+Q/K pre-rotation excluded; lengths above 64K exceed training.
+and 1.52×10−3 in Stage 3. Despite this residual loss gap, Sparse-RiRoPE outperforms Full-RoPE on RULER
+and HELMET at 64K and retains stronger performance beyond the training context (Tables 2 and 3). Thus,
+slightly higher LM loss can coexist with stronger long-context task performance and length extrapolation,
+consistent with prior findings that LM loss alone does not fully capture downstream performance [36].
+Overhead of RiRoPE. The additional cost of RiRoPE comes from online inter-block query rotation within the
+sparse attention kernel (Algorithm 1). Figure 6 reports this forward overhead on an NVIDIA H20. Our
+kernel provides a unified implementation of GQA and MHA. The group size G = Hq/Hkv is the number of
+query heads sharing each key/value head, with MHA corresponding to the special case G = 1. The overhead
+decreases with context length: across 4K–256K, the MHA percentage falls from 12.75% to 8.36%, and on
+real OLMo-3 workloads at 256K it is 8.62% of core attention time and 6.42% when including indexer and
+preparation costs. GQA group sharing further reduces the cost: with 32 query heads, increasing G from
+1 (MHA) to 8 lowers the overhead to 6.24%–9.25%, and both G=4 and G=8 remain below MHA at every
+length. The added core-attention overhead is thus already modest, even with a kernel that has not yet been
+fully tuned. At longer contexts, the more important scaling concern is the indexer: with a fixed selection
+budget, the useful core-attention work per query is bounded independently of context length, whereas indexer
+scoring grows with the visible history. This makes the indexer the asymptotic bottleneck, consistent with the
+long-context profiling results reported in IndexCache [3]. Absolute increments and measurement details are
+in Appendix F.
+5
+Limitation and Future Work
+Beyond RoPE. Our reindexing rule specifies how positions are indexed, independently of the encoding that
+consumes those indices. Our experiments instantiate it only with RoPE as RiRoPE, preserving compatibility
+with OLMo-3’s pretrained weights and continued-pretraining (CPT) pipeline. Future work could explore
+more position encoding schemes, such as ALiBi [35] and learned relative-position mechanisms, including
+Inkling’s relative attention [5] and Swin Transformer’s relative position bias [29]. Their effectiveness under
+native position reindexing remains untested in this work.
+MLA/MQA/GQA models. Although our method describes efficient implementation strategies for RiRoPE with
+MLA [9] and MQA [40] through cross-head reuse when heads share selected keys, our model experiments
+14
+are limited to OLMo-3’s MHA architecture. Compared with OLMo-3, the MLA models we considered, such
+as those in the DeepSeek [9] and Kimi [21] families, are much larger and provide open weights without
+the accompanying pretraining data and complete training pipelines, making similarly controlled, affordable
+experiments difficult. End-to-end validation of both efficiency and downstream performance on MLA/MQA
+and GQA [1] models remains future work.
+Training from scratch. We validate RiRoPE through CPT rather than pretraining from scratch. Starting from
+a capable pretrained model enables meaningful downstream evaluation within a controlled compute budget.
+From-scratch studies face both higher training costs and evaluation challenges: reducing the model scale and
+relying on language-modeling loss alone may obscure downstream differences [32]. From-scratch training may
+differ in dynamics from CPT [11], so generalization to that setting requires further validation.
+Modeling skipped gaps. Native position reindexing encodes relative order and distance within each query’s
+selected token set, but does not explicitly represent the gaps skipped in the original sequence. Consequently,
+adjacent selected tokens receive adjacent position indices even when they were far apart before selection. An
+open question is whether auxiliary gap information offers benefits beyond selected-token geometry, and how
+to incorporate it without sacrificing compact indexing.
+Causalvideogeneration. Causal video DiTs such as CausVid [54] and Self Forcing [17] provide a natural setting
+for extending RiRoPE beyond language models. The goal is to train on short clips yet generate longer videos
+in real time under a fixed active-context budget. Key questions are whether to apply position reindexing
+only along the temporal axis or across all spatiotemporal axes, and how to preserve spatial structure and
+efficient KV reuse. Long-horizon quality, temporal consistency, and latency require validation, since positional
+extrapolation alone does not resolve autoregressive error accumulation.
+6
+Conclusion
+We introduced native position reindexing, co-designing position assignment with sparse attention by making
+position reindexing native to training. Consecutive indexing of selected tokens preserves their order while
+bounding relative distances by the attention budget rather than sequence length. Our RoPE instantiation,
+RiRoPE, supports parallel training through rotation reuse and fused kernels that preserve tensor-core ma-
+trix multiplication. Controlled OLMo-3-7B continued-pretraining experiments demonstrate improved long-
+context performance and length extrapolation: at 512K, eight times the training length, RiRoPE retains
+approximately 90% of its 64K RULER score without further training or positional retuning. Ablations show
+that inference-only reindexing does not recover the benefits of training with reindexed positions. Together,
+these findings show that sparse attention should shape not only which tokens interact, but also the relative
+distances used in those interactions.
+Acknowledgments
+We thank Xiang Hu and Xinyu Wei for integrating RiRoPE into HiLS [16] and testing the integration after
+we had completed the initial validation of RiRoPE and before we aligned our training setup with the official
+OLMo3 training pipeline. Their experiments further strengthened our confidence in pursuing this work.

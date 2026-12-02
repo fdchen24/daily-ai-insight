@@ -1,0 +1,2425 @@
+Accelerating Inference in Diffusion and Flow-Matching
+Models: A Cross-Task Survey from Sampling to System
+Execution
+Huanlin Gao1,2, Yantao Li1,2,3, Shuting Liu1,2, Xueqiang Guo1,2, Xinpei Su1,2, Fang Zhao1,2,†,
+Kai Wang1,2,‡, Shiguo Lian1,2,†
+1Data Science & Artificial Intelligence Research Institute, China Unicom
+2Unicom Data Intelligence, China Unicom
+3National Key Laboratory for Novel Software Technology, Nanjing University
+Abstract
+Diffusion and flow-matching models underpin generation across images, video, audio, 3D content,
+world models, and text, yet their iterative inference incurs coupled bottlenecks across evaluation
+count, per-step computation, memory traffic, and system execution. Reductions in algorithmic work,
+such as fewer model evaluations or lower attention density, rarely yield proportional end-to-end
+speedups. Acceleration methods also often fail to transfer across tasks with distinct structural
+dependencies. To bridge algorithmic savings and deployment performance, this survey reviews
+over 300 methods under a mechanism-oriented framework from sampling to system execution. For
+continuous models, we organize acceleration into five complementary categories by target cost:
+(i) sampling and trajectory optimization (solvers, step distillation, and trajectory reconstruction) to
+reduce evaluations; (ii) efficient attention and sparsity (structured/adaptive masks and linear/hybrid
+operators), (iii) caching and computation reuse (cross-step features, historical KV, and cross-request
+reuse), and (iv) model compression and low-precision computation (quantization, pruning, and
+compact latents) to lower per-step cost; and (v) system optimization and parallel execution (IO-aware
+kernels, offloading, distributed parallelism, and serving/streaming schedules) to minimize exposed
+memory, communication, and scheduling overhead. Across categories, we analyze work saved,
+adaptation requirements, and trade-offs among quality, latency, and memory. We extend this analysis
+to diffusion language models (dLLMs), in which bidirectional attention allows the representations
+of committed tokens to evolve across rounds. We examine parallel commitment, selective state
+reuse, speculative verification, and specialized serving. Across tasks, structural dependencies
+determine which approximations preserve properties such as temporal coherence in video and
+geometric fidelity in 3D. The pipeline’s critical path, including decoding and communication,
+determines the end-to-end gains achieved in practice. Accordingly, rigorous evaluation requires
+stated baselines, matched workloads, explicit timing boundaries, and task-specific quality criteria.
+Finally, we analyze error interactions under composed optimizations and outline open challenges
+in joint computation allocation, cross-task transfer, hardware-aware serving, and reliable parallel
+progress for long-horizon, real-time, and multimodal generation.
+Keywords Diffusion Models, Efficient Generation, Accelerated Sampling, Cross-Task Analysis, Diffusion Language Models.
+†Corresponding author. ‡Project leader.
+1
+arXiv:2611.40667v1  [cs.AI]  30 Nov 2026
+1 Introduction
+1.1 Development of Diffusion Models and Efficiency Bottlenecks
+Diffusion models formulate generation as a sequence of learned refinement steps, transforming a noisy
+state into a structured sample. Denoising diffusion probabilistic models established this approach for
+image synthesis Ho et al. (2020), while latent diffusion reduced the dimensionality of the space in
+which refinement is performed Rombach et al. (2022). Transformer-based denoisers further extended the
+architectural design space Peebles & Xie (2023). These developments make efficiency a question about
+both the generation procedure and the model that executes each step.
+The computational burden has several sources. Repeated model evaluations accumulate along the
+sampling trajectory; high-resolution or long-duration outputs increase the amount of data processed at
+each evaluation; and intermediate activations, attention operations, and data movement place pressure
+on memory and hardware utilization. Reducing the number of sampling steps addresses only part of this
+burden. A shorter trajectory can still be expensive if each evaluation processes a large sequence, and a
+lower operation count may produce little latency improvement when memory access or communication
+dominates execution.
+The balance between these costs varies across tasks. Image generation must preserve spatial detail and
+prompt alignment, whereas video generation must also maintain motion and temporal consistency over
+longer contexts Ho et al. (2022b). Audio generation introduces continuity constraints over time, and
+3D generation requires consistency across the underlying geometry and its rendered views Liu et al.
+(2023b); Jun & Nichol (2023). Diffusion world models add a further requirement: predictions condition
+subsequent interaction and must support coherent environment dynamics Alonso et al. (2024). These
+differences motivate a review that connects acceleration mechanisms to task-specific dependencies and
+quality constraints.
+We therefore treat efficient generation as a constrained design problem: reduce latency, memory use,
+or resource consumption while retaining the properties required by the application. This perspective
+distinguishes an algorithmic reduction in work from a deployment-level improvement, and makes the
+quality cost of approximation part of the comparison.
+Figure 1 summarizes this design space through five complementary mechanisms: changing the sampling
+trajectory, reducing per-evaluation work, reusing intermediate states, compressing models and numerical
+representations, and reorganizing execution. These mechanisms are shared across generation tasks, while
+their applicability depends on model architecture, state dependencies, quality requirements and available
+hardware.
+[frozen]
+[trained]
+f ϕ
+Gθ
+Teacher
+Few-step model
+Distillation
+Solvers / schedules / distillation
+Attention interactions
+Dense
+Selected
+Sparse attention / token selection
+Per-evaluation work [reduce]
+Intermediate features / attention states
+j
+j+1
+↺
+↺
+j+2
+↺
+↺
+[refresh]
+[reuse]
+Refresh policy + feature reuse
+Weights / activations / model structure
+fθ̃
+fθ
+Original model
+Compressed model
+High-bit
+Low-bit
+Quantization / pruning / compact models
+Multi-GPU communication
+GPU0
+GPU1
+GPU3
+GPU4
+Exchange
+Partition / exchange / synchronize
+Kernels / memory / communication
+Sampling & trajectory
+optimization
+Efficient attention
+& sparsity
+Caching &
+computation reuse
+Model compression
+& low precision
+System optimization
+& parallel execution
+Five complementary acceleration mechanisms; their implementations and quality constraints depend on the model and task.
+Figure 1. Five complementary mechanisms for diffusion inference acceleration. From left to right: sampling and
+trajectory optimization reduces network evaluations through solvers, schedules or distillation; efficient attention and
+sparsity reduce interactions and active computation; caching reuses intermediate states under a refresh policy; model
+compression reduces structural or numerical costs; and system optimization coordinates execution and multi-GPU
+communication. The exchange block denotes logical communication, not a dedicated central device. The schematics
+illustrate mechanisms rather than measured speedups; preparation requirements and quality trade-offs depend on the
+specific method.
+2
+1.2 Related Surveys and Scope of This Review
+Existing reviews provide complementary views of diffusion efficiency. The cache-focused survey by Liu
+et al. organizes methods into static and dynamic caching and examines their applications across generation
+tasks Liu et al. (2025b). Efficient Diffusion Models: A Comprehensive Survey from Principles to Practices
+discusses efficiency across multiple stages of model development and deployment Ma et al. (2025e). The
+video-focused review by Shao et al. organizes acceleration around step distillation, efficient attention,
+model compression, and cache/trajectory optimization, with particular attention to video deployment Shao
+et al. (2026). Table 1 summarizes the scope and organizing perspective of these reviews. The present
+review adopts a mechanism-oriented perspective across tasks and separates system execution from the
+model and sampling modifications with which it is often combined.
+Table 1. Scope and emphasis of related diffusion efficiency surveys.
+Survey
+Scope
+Emphasis
+Cache survey (Liu et al., 2025b)
+Cross-task caching
+Static and dynamic cache policies
+Efficient diffusion (Ma et al., 2025e)
+Model lifecycle
+Model design, training, inference, deployment
+Video diffusion (Shao et al., 2026)
+Video inference
+Distillation, attention, compression, reuse
+This review
+Cross-task inference
+Five cost targets, transfer limits, dLLMs
+Our main scope covers inference acceleration for continuous diffusion and related flow-based generation,
+with visual generation as the main body and audio, 3D, world-model, and joint-multimodal tasks providing
+cross-task comparisons. Flow matching is included because its iterative neural evaluation shares important
+computational questions with diffusion sampling, although the formulations and training objectives are
+distinct Lipman et al. (2022). Training procedures are discussed when they create a faster generator or
+change the cost of inference. Diffusion language models (dLLMs) are examined separately in Section 9.
+Building on the collected literature Lin et al. (2026a), that section selects methods that reveal the
+consequences of discrete commitment, parallel prediction, and bidirectional state reuse, rather than
+reproducing a complete dLLM taxonomy.
+Throughout the review, each method is examined through the same sequence of questions: which cost does
+it target, what mechanism removes or reorganizes that cost, what additional training or implementation is
+required, and under which conditions is the resulting efficiency gain useful? Cross-task comparison then
+asks whether those conditions survive a change in output structure or deployment setting.
+1.3 Contributions and Organization
+This review makes three connected contributions:
+• A mechanism-oriented cross-task framework. Five categories link acceleration to sampling
+and trajectory design, attention and sparse computation, caching and reuse, compression and
+numerical precision, and system execution. Their comparison identifies the costs reduced and the
+task conditions under which those reductions are useful.
+• A focused account of efficient dLLM inference. Representative methods are organized around
+token decisions, state reuse, and speculative verification or AR collaboration. This perspective
+makes the special requirements of discrete generation explicit within a broader review of diffusion
+acceleration.
+• An analysis of transfer and its limits. We compare continuous and discrete generation through
+evolving states, iteration dependencies, redundant computation, and quality control. Shared princi-
+ples are connected to the mechanisms that require redesign when the task or generation paradigm
+changes.
+3
+Section 2 introduces the foundations, cost definitions, categories, and evaluation criteria. Section 3
+examines the research landscape and emerging questions across tasks. Sections 4–8 review the five
+acceleration categories. Section 9 focuses on efficient diffusion language inference, followed by open
+problems in Section 10 and a synthesis in Section 11.
+2 Preliminaries and Categorization
+2.1 Diffusion Processes and Flow Matching
+Let x0 denote a clean sample and c its conditioning information. In a latent-space model, an encoder maps
+the sample to z0 = E(x0), and an output decoder reconstructs the generated sample after sampling. A
+common Gaussian perturbation representation is
+zt = αtz0 +σtε,
+ε ∼N (0,I),
+(1)
+where t indexes noise level and αt and σt specify the signal and noise schedules. A neural denoiser
+estimates a quantity such as the clean state or added noise, and a sampler uses this estimate to update
+the current state. Pixel-space models follow the same notation by taking z0 = x0. The representation and
+sampler jointly determine the amount and organization of inference work Ho et al. (2020); Rombach et al.
+(2022).
+Flow matching instead learns a vector field along a prescribed probability path. Let (zs,zd,c) be drawn
+from the endpoint and conditioning distribution, let t be sampled over the path, and let zt be drawn from
+the conditional path given the endpoints. A representative objective is
+LFM = Ezs,zd,c,t,zt
+h
+∥vθ(zt,t,c)−ut(zt | zs,zd)∥2
+2
+i
+,
+(2)
+where ut is the conditional target velocity and vθ is the learned field. Generation integrates the learned
+field from the source distribution toward data Lipman et al. (2022). The direction assigned to t is a
+convention: the perturbation in Equation 1 and a source-to-data flow need not use the same orientation.
+Their common efficiency concern is repeated neural evaluation along a numerical trajectory, rather than
+an identical stochastic process.
+We distinguish the number of sampler updates S from the number of function evaluations (NFE), denoted
+by K. A solver can evaluate the model more than once per update or reuse earlier estimates. Guidance can
+also require conditional and unconditional predictions, whether executed separately or batched together.
+Consequently, NFE must be reported with its counting convention and cannot be inferred from the update
+count alone. DDIM and DPM-Solver illustrate how sampling design can change the evaluation budget
+without retraining the underlying denoiser Song et al. (2021); Lu et al. (2022).
+2.2 Model Architectures, Task Scope, and Computational Costs
+Architectures determine where each evaluation spends its resources. U-Net denoisers combine multi-
+scale feature processing with skip connections, while diffusion transformers (DiTs) process spatial or
+spatiotemporal tokens through repeated transformer blocks Peebles & Xie (2023). For a dense attention
+layer with N tokens and head dimension d, attention interactions involve an O(N2d) term. This does not
+imply that attention always dominates a complete denoiser: projections, feed-forward layers, convolutions,
+and memory movement may remain substantial. Likewise, an exact attention kernel can reduce memory
+traffic without changing the dense attention pattern or its arithmetic scaling Dao et al. (2022).
+For a specified sequential workload, a useful latency decomposition is
+Ttotal = Tcondition +
+K
+∑
+j=1
+τ j +Tdecode +Texposed,
+(3)
+4
+where τj is the time attributed to the jth model evaluation, including its local computation and memory
+access. Texposed accounts only for additional execution, transfer, or coordination time not already included
+in those measurements. The terms depend on model, precision, token count, batch size, and hardware.
+Under asynchronous execution, overlapping activities must be measured on the critical path rather than
+added twice. Equation 3 is therefore an accounting framework, not a universal predictor of speedup.
+Memory provides a second cost axis. At peak execution, device memory holds parameters, active
+intermediate tensors, cached states, and implementation workspaces. Their relative sizes depend on the
+execution schedule: reducing parameters does not necessarily resolve an activation bottleneck, while a
+cache that saves arithmetic can increase persistent storage. We therefore treat latency and peak memory as
+separate objectives rather than using either as a proxy for the other.
+Table 2 summarizes the task characteristics used in this review. These are analytical considerations for
+comparing methods, not measurements showing that a particular bottleneck dominates every model in a
+task. A world model may generate video, and a multimodal generator may emit image or audio outputs;
+these labels can overlap. Joint multimodal generation here refers to explicit coordination between multiple
+modalities or output streams; ordinary text conditioning does not automatically place every text-to-image
+method in that category.
+Table 2. Computational and quality considerations by generation task.
+Task
+Main cost sources
+Quality constraints
+Image
+Resolution, latent size, denoiser calls
+Detail, layout, condition alignment
+Video
+Space–time context, memory, communication
+Motion, temporal consistency, drift
+Audio
+Duration, temporal context, decoding
+Continuity, fidelity, alignment
+3D
+Representation size, geometry, rendering
+Topology, shape, view consistency
+World modeling
+Rollout horizon, recurring inference
+State consistency, useful dynamics
+Joint multimodal
+Stream processing, fusion
+Synchronization, semantic consistency
+2.3 Categorization of Acceleration Methods
+We classify a method by the principal mechanism through which it changes inference cost. The categories
+are complementary: a deployed pipeline may combine several of them, and a paper can receive secondary
+labels when it introduces multiple mechanisms. Figure 1 provides a conceptual overview of these
+mechanisms, while Table 3 connects the classification to Equation 3. Trajectory methods primarily change
+the evaluation budget or the states visited; sparse computation, reuse, and compression primarily change
+the cost of an evaluation; system methods change how these operations and their overheads appear on the
+execution path. This mapping describes the primary effect, since combinations can alter more than one
+term.
+Sampling steps and generation trajectories.
+These methods change the evaluation budget or the path
+followed by the generator. Training-free solvers modify numerical integration, whereas distillation trains
+a generator to reproduce a more expensive sampling procedure with fewer evaluations Lu et al. (2022);
+Salimans & Ho (2022). They share a cost target but differ in training requirements and approximation.
+A distillation method whose main result is a shorter trajectory belongs here; distillation into a smaller
+network can additionally receive a compression label.
+Efficient attention and sparse computation.
+These methods reduce the work performed within an
+evaluation by changing attention interactions, selecting tokens, or exploiting a more economical attention
+formulation. Their effectiveness depends on whether the removed interactions are unnecessary for the
+task and whether the retained pattern maps efficiently to hardware. Exact IO-aware kernels are discussed
+5
+primarily under systems, with cross-references here, because they change execution rather than remove
+attention dependencies Dao et al. (2022).
+Caching and computation reuse.
+These methods replace selected recomputation with stored or pre-
+dicted intermediate states. DeepCache, for example, uses redundancy across denoising steps to reuse
+high-level U-Net features while updating lower-level features Ma et al. (2023). A cache policy must
+specify what is stored, when it is refreshed, and whether reuse is exact or approximate. Unchanged inputs
+do not by themselves guarantee unchanged hidden states when the surrounding generated context evolves.
+Model compression and low precision.
+These methods reduce parameter, activation, or representation
+costs through lower precision or structural compression. Their utility depends on numerical sensitivity and
+available execution kernels. Q-Diffusion demonstrates why calibration must account for the multi-timestep
+behavior of a diffusion network Li et al. (2023). Lower bitwidth does not automatically yield proportional
+latency reduction. We distinguish persistent model or representation compression from inference-time
+sparse selection, while recording overlapping mechanisms explicitly.
+System optimization and parallel execution.
+These methods reorganize kernels, memory, work
+placement, and scheduling. Parallelism can distribute a single generation workload, overlap pipeline
+stages, or increase throughput across requests. DistriFusion combines patch distribution with reuse of
+previous-step context to support asynchronous communication Li et al. (2024b); it therefore spans both
+systems and reuse. This example also shows why distributed execution must be characterized by its
+numerical assumptions and hardware budget, rather than treated as an automatically exact acceleration.
+Table 3. Primary cost targets and trade-offs of the five acceleration mechanisms.
+Mechanism
+Cost target
+Main trade-off
+Sampling and trajectories
+Evaluations and trajectory
+Quality, training or calibration
+Attention and sparsity
+Token interactions
+Dependency coverage, routing cost
+Caching and reuse
+Repeated state computation
+State drift, refresh overhead
+Compression and precision
+Arithmetic, model or latent size
+Fidelity, hardware support
+Systems and parallelism
+Execution and data movement
+Coordination, resource cost
+2.4 Efficiency and Quality Evaluation
+Efficiency comparisons should report both the amount of work and the time or resources needed to
+execute it. NFE and operation counts help explain algorithmic changes, whereas latency, throughput, and
+peak memory describe their realization on a specified platform. For real-time or streaming generation,
+first-output delay and steady-state throughput answer different questions. Distributed results additionally
+require device count and communication conditions; shorter single-sample latency with more devices is
+not evidence of improved resource efficiency by itself.
+A reported speedup is meaningful only relative to a stated baseline. We use η = Tbase/Tmethod for matched
+timing boundaries, and retain the model checkpoint, input/output size, sampler, precision, batch size,
+hardware, and implementation alongside each value. Measurements limited to a denoiser must be
+distinguished from end-to-end measurements that include conditioning and decoding. If an unchanged
+component consumes fraction p of baseline latency and the remaining component is accelerated by factor
+r, the ideal sequential end-to-end gain is 1/[p+(1−p)/r]. This relation explains why strong kernel or
+denoiser gains can have a smaller application-level effect; it assumes fixed workload and no new overhead.
+6
+Quality must be evaluated in the terms of the task. Distributional and perceptual image measures do not
+fully capture temporal coherence, audio intelligibility, geometric validity, or interactive state consistency.
+We therefore retain task-appropriate quality metrics and, where available, condition alignment and human
+evaluation. An approximate method should be compared at an explicitly stated quality tolerance rather
+than described as universally lossless. For methods requiring calibration, fine-tuning, or distillation, the
+adaptation cost is recorded separately from inference performance.
+3 Research Landscape and Emerging Trends
+The research landscape is shaped by two changes: diffusion generators operate on increasingly demanding
+output structures, and acceleration extends from shortening the sampling trajectory to reducing the cost
+of each evaluation and its execution. We examine these changes through representative work and the
+task distinctions defined in Section 2. Figure 2 summarizes the method inventories for Sections 4–9, and
+Figure 3 shows the task coverage of the methods in Sections 4–8.
+Literature selection and coding.
+The inventory draws on related surveys and the primary papers cited
+in Sections 4–9. It includes work that changes the cost or execution of diffusion, flow-based, or masked
+diffusion language inference, including training or adaptation that enables faster inference. Background
+papers are used to describe the tasks and models. We assign each entry to a primary mechanism within
+its chapter and take its year from the bibliography. Task labels follow the reported evaluation setting
+and, where needed, the cited title. Entries without a specific task are coded as task-agnostic. Cross-listed
+methods count once per listed row and once per citation key in the unique-key total. The inventory reflects
+the scope of this review.
+3.1 Research across Generation Tasks
+Images and video.
+Image generation provides representative examples across several mechanisms.
+DDIM and DPM-Solver change sampling trajectories, progressive distillation learns shorter ones, Deep-
+Cache reuses intermediate features, and Q-Diffusion adapts numerical precision Song et al. (2021); Lu
+et al. (2022); Salimans & Ho (2022); Ma et al. (2023); Li et al. (2023). These methods establish com-
+plementary controls over inference cost. Video extends generation along time Ho et al. (2022b), making
+efficiency depend on both spatial detail and temporal dependencies. The video-focused survey Shao et al.
+(2026) accordingly brings attention, memory, and repeated denoising into the same discussion. A useful
+cross-task question is whether a mechanism that preserves individual frames also preserves their motion
+and consistency over longer outputs.
+Audio and 3D.
+AudioLDM demonstrates latent diffusion for text-to-audio generation, while Shap-
+E applies conditional diffusion to encoded 3D implicit functions Liu et al. (2023b); Jun & Nichol
+(2023). These examples broaden the representations on which iterative generation operates; they are task
+foundations, not entries automatically counted as acceleration methods. For audio, shorter sampling and
+temporal reuse must preserve continuity and condition alignment. For 3D, the representation determines
+whether cost lies in token processing, geometry decoding, or rendering. A similar NFE reduction can
+therefore produce different application-level gains across these pipelines.
+World models and joint multimodal generation.
+DIAMOND uses diffusion within a learned envi-
+ronment model, connecting visual fidelity to the usefulness of generated dynamics Alonso et al. (2024).
+This setting adds feedback: an error can affect subsequent interaction rather than only a completed
+sample. Joint multimodal generation similarly requires multiple streams to remain aligned. In both cases,
+evaluating isolated outputs is insufficient; timing and consistency must be assessed along the generated or
+7
+interactive sequence. World-model and video labels can overlap, so task coverage should be recorded
+with multiple labels rather than forced into disjoint bins.
+These contrasts motivate a common unit of comparison: the mechanism, the state or computation it
+changes, and the dependency it must preserve. They also explain why the number of papers collected for
+a task cannot by itself establish either its maturity or its remaining opportunities.
+2021
+2022
+2023
+2024
+2025
+2026
+0
+30
+60
+90
+120
+150
+Method-table entries
+1
+9
+21
+47
+89
+137
+0
+20
+40
+60
+80
+Method-table entries
+Sampling
+Attention
+Caching
+Compression
+Systems
+dLLM
+77
+54
+68
+37
+37
+31
+0
+50
+100
+150
+Method–task assignments
+Video
+Image
+Diffusion language
+Task-agnostic
+3D
+World modeling
+Audio
+Joint multimodal
+Policy / action
+139
+127
+31
+26
+6
+4
+3
+1
+1
+(a)  Method entries by year
+(b)  Method entries by chapter
+(c)  Method–task assignments
+Sampling
+Attention
+Caching
+Compression
+Systems
+dLLM
+Figure 2. Coverage of the method inventories for Sections 4–9. (a) Annual totals of method-table entries, grouped
+by chapter. (b) Method-table entries by chapter. (c) Method–task assignments across nine task labels. Entries
+associated with multiple tasks contribute to each applicable label.
+3.2 Evolution of Acceleration Mechanisms
+From fewer evaluations to cheaper evaluations.
+DDIM makes alternative sampling trajectories central
+to efficient generation, while DPM-Solver develops specialized numerical integration and progressive
+distillation transfers a more expensive sampler into a shorter learned procedure Song et al. (2021); Lu et al.
+(2022); Salimans & Ho (2022). The distinction is methodological: changing the solver and changing the
+trained generator can target the same evaluation budget with different adaptation costs. These approaches
+remain useful as components of later pipelines rather than forming a sequence in which one eliminates the
+others.
+The broader design space also addresses the work repeated within a trajectory. Q-Diffusion accounts
+for changing activation distributions when reducing precision, and DeepCache exploits redundancy in
+intermediate representations Li et al. (2023); Ma et al. (2023). Attention and token selection offer another
+control over per-step cost, particularly when outputs become long sequences Shao et al. (2026). The
+relevant trend is a broadening of the optimization target: from how often the network is evaluated to which
+parts are evaluated and how they are represented.
+8
+From isolated algorithms to coordinated execution.
+DistriFusion combines distributed work place-
+ment with previous-step context to reduce exposed communication Li et al. (2024b). Its mechanism
+spans execution and reuse, illustrating why algorithm and system design increasingly need to be consid-
+ered together. A shorter trajectory changes the opportunity for caching; sparsity changes tensor sizes
+and communication; low precision changes both arithmetic and transfer cost. This motivates tracking
+combinations and their interactions rather than multiplying independent maximum speedups.
+Figure 2 summarizes 304 method-table entries, corresponding to 303 distinct citation keys. Each table
+entry counts once in the chapter and year totals. Task coverage is multi-label: an entry associated with
+several tasks contributes one assignment to each, giving 338 method–task assignments across nine task
+labels. Video and image account for 139 and 127 assignments, respectively.
+3.3 Mechanism–Task Relationships and Emerging Questions
+A mechanism–task view asks where an optimization is useful and which constraints limit transfer.
+Step reduction is relevant wherever repeated evaluations dominate, but difficult temporal or geometric
+dependencies may require a different quality tolerance. Sparse attention becomes attractive as context
+grows, yet the right interaction pattern depends on motion, long-range audio structure, or geometric
+correspondence. Reuse requires stable states and a refresh policy matched to the task. Compression
+depends on numerical sensitivity, whereas parallel execution depends on the available hardware and
+communication path. These are relationships to test, not a measured ranking of task hotspots.
+Figure 3 maps 17 method subcategories from Sections 4–8 to four task groups. It shows 307 of the 338
+method–task assignments counted in Figure 2(c), with the 31 diffusion-language assignments omitted.
+Each ribbon has a width proportional to its assignment count. The Other group combines 3D, world
+modeling, audio, joint multimodal generation, and policy or action generation, each with fewer than
+10 assignments before grouping. The 15 combined assignments retain their links to the corresponding
+method subcategories.
+Image
+Video
+Task-agnostic
+Other
+Efficient Sampling
+Step Distillation
+Path Reconstruction
+Structured Sparsity
+Adaptive Selection
+Approximation
+Linear / Hybrid
+Cross-Step Features
+Attention / KV
+Content / Requests
+Precision Reduction
+Model Structure
+Latent Compression
+Operator Tuning
+Memory / Data I/O
+Parallel Inference
+Serving / Streaming
+Sampling
+Attention
+Caching
+Compression
+Systems
+Figure 3. Task coverage of 17 acceleration method subcategories in Sections 4–8. Colors identify the five sections,
+and ribbon widths are proportional to the number of method–task assignments (307 in total). Other combines five
+task categories with fewer than 10 assignments each.
+Three questions follow for the technical chapters. First, what is the transferable unit? A numerical solver
+may transfer across compatible vector-field formulations, whereas a U-Net feature cache depends on
+architectural state boundaries. Second, which dependency survives the approximation? Local savings
+must be evaluated against temporal, geometric, or cross-modal consistency. Third, does reduced work
+reach the user? Conditioning, decoding, synchronization, and scheduling can dominate after the denoiser
+becomes faster.
+9
+The same questions connect the continuous-generation body to dLLMs. Discrete token commitment and
+bidirectional representations introduce additional decisions that are not captured by simply assigning
+language methods to the five categories. Section 9 therefore develops a focused analysis of those decisions,
+their reusable states, and their verification mechanisms.
+4 Sampling Steps and Generation Trajectory Optimization
+Reverse generation in diffusion models repeatedly evaluates the denoising network, so the cost of a sample
+is governed by how many evaluations are performed and how expensive each one is. Denoising Diffusion
+Probabilistic Models (DDPM) formulate generation as a reverse Markov chain Ho et al. (2020); the
+score-based stochastic differential equation (SDE) framework extends the process to continuous time,
+where the probability-flow ODE (PF-ODE) turns sampling into an ODE initial-value problem Song et al.
+(2020). For comparability, this chapter uses the total number of denoising-network evaluations (NFE) per
+sample as an algorithmic cost proxy,
+NFE =
+S
+∑
+k=1
+nk,
+where S is the nominal number of sampling steps and nk is the number of denoiser evaluations associated
+with step k. The approximate denoiser cost is ∑S
+k=1 ∑nk
+j=1Ck,j, where Ck,j is the cost of evaluation j at
+step k. A multistep integrator may reuse earlier evaluations, while a multistage rule may require more
+than one new evaluation per step. Classifier-free guidance (CFG) evaluates conditional and unconditional
+branches Ho & Salimans (2022); implementations can batch them into one invocation. We record the
+counting convention, distinguish full-backbone from auxiliary evaluations, and treat measured latency as
+a separate outcome.
+Figure 4 groups them by their primary intervention. Efficient sampling changes the numerical update,
+timestep grid, or allocation of steps. Step distillation and related few-step training change the learning
+objective. Trajectory reconstruction reorganizes the path, resolution, or denoiser capacity across stages.
+These interventions can coexist within the same system. Figure 5 illustrates how these interventions
+change the sampling grid, transfer the generation process to a few-step student, or reshape the trajectory.
+4.1 Efficient Sampling
+These methods target fewer evaluations or lower discretization error at a fixed budget. Most retain the
+denoising backbone. Some fit a solver, search a schedule, or train a budget controller.
+4.1.1
+Solvers
+With the model and budget fixed, samplers differ in how they discretize the reverse process (integration
+order and step size), in the ODE parameterization (noise, data, or velocity prediction), and in whether
+randomness is injected along the trajectory.
+DDIM derives a skippable deterministic reverse process from a non-Markovian forward process; sampling
+is deterministic when η = 0, and the paper relates the continuous limit to a probability-flow ODE Song
+et al. (2021). The reported 10–50× wall-clock speedup over 1000-step DDPM spans different operating
+points: on CIFAR-10, the Fréchet Inception Distance (FID) is 4.16 at 100 steps but rises to 6.84 at
+20. Pseudo Numerical Methods for Diffusion Models (PNDM) split the update into a higher-order
+gradient estimate and a nonlinear transfer that keeps the iterate on the data manifold, while the Diffusion
+Exponential Integrator Sampler (DEIS) builds an exponential integrator from the semilinear structure of
+the reverse process. On CIFAR-10, the fast variant F-PNDM reaches FID 3.95 at 50 steps, close to the
+re-evaluated 1000-step DDIM baseline (DDIM∗, 4.00) in the same table, a 20× reduction in the number
+of steps Liu et al. (2022a); Zhang & Chen (2022). All three operate without retraining. DDIM uses a
+10
+Sampling
+and
+trajectory
+Efficient Sampling
+Solvers
+DPM-Solver, UniPC, S4S
+Timestep Schedules
+AYS, GITS, TORS
+Adaptive Steps
+AdaDiff, NDIS, DSA
+Step Distillation
+Trajectory Learning
+LCM, rCM, SMD
+Distribution Objectives
+DMD2, APT, TMD, eDMD
+Streaming Distillation
+CausVid, Self Forcing,
+Reward Forcing
+Trajectory
+Reconstruction
+Paths and Flow Maps
+MeanFlow, Align Your Flow,
+FreeFlow
+Resolution Staging
+Pyramidal Flow, RMD,
+SelfLift
+Model and State
+Switching
+T-Stitch, SRDiffusion,
+TRACK, MDT-dist
+Figure 4. Taxonomy of sampling-step and trajectory acceleration. Branches follow the primary mechanism of each
+method. The leaves show examples.
+reverse process defined on a shorter timestep subsequence. PNDM and DEIS modify the numerical update
+to improve integration at coarse step sizes.
+DPM-Solver integrates the linear term analytically and applies a high-order approximation only to the
+nonlinear term, reaching FID 4.70/2.87 at 10/20 NFE on CIFAR-10 with a reported 4–16× reduction
+in NFE relative to the best previous training-free sampler Lu et al. (2022). DPM-Solver++ uses data
+prediction and thresholding to stabilize high orders under strong guidance and requires only about 15–20
+steps in that regime Lu et al. (2025a); UniPC unifies orders and parameterizations in a predictor–corrector
+form, reporting FID 3.87 (CIFAR-10) and 7.51 (ImageNet 256×256) at 10 NFE with runtime and memory
+comparable to DPM-Solver++ Zhao et al. (2023). EDM instead organizes preconditioning, the training
+noise distribution, the solver, and stochasticity into one design space and supplies a second-order Heun
+sampler; the solver transfers across models, but preconditioning and noise distribution usually need
+recalibration or retraining Karras et al. (2022). Restart injects controlled noise at restart points to contract
+accumulated discretization and approximation error, reporting roughly 10× and 2× fewer NFE on CIFAR-
+10 and ImageNet-64 at equal FID Xu et al. (2023). DPM-Solver-v3 and SA-Solver pursue the same goal
+through empirical-statistic parameterization and variance-controlled stochastic multistep updates Zheng
+et al. (2023); Xue et al. (2023). A practical implication is that solver order alone does not determine
+few-step quality; order, guidance strength, and step count are coupled and must be selected jointly.
+Learned solvers extend this design space at very low budgets. AMED estimates a mean direction over a
+large ODE interval, while S4S fits the coefficients of a coarse solver to a stronger solver’s outputs Zhou
+et al. (2024b); Frankel et al. (2025). S4S can alternate solver fitting with timestep search, and its five-NFE
+setting reports a CIFAR-10 FID of 3.73 in the paper’s setup. Both retain the pretrained denoiser and
+incur offline fitting. LTC-Accel instead approximates a local transition from its coherence with adjacent
+steps Zhu et al. (2025). Its gain depends on the accuracy of the revised update at the chosen step size.
+11
+4.1.2
+Timestep Schedules
+Once the solver is fixed, the discrete noise levels determine where evaluation effort is spent. Align Your
+Steps (AYS) optimizes the timestep grid for a given model and solver by minimizing an upper bound
+on a path-space discrepancy Sabour et al. (2024). F-scheduler jointly selects the timestep grid and the
+steps at which FreeU is enabled Li & Bai (2025); Si et al. (2024). Comparisons that also change the
+solver, guidance scale, or resolution confound the effect of the grid. Evaluating the schedule alone calls
+for holding these settings fixed.
+GITS searches for a timestep grid by minimizing a trajectory-error objective under a fixed sampling
+budget Xue et al. (2024). TORS uses the geometry of reference trajectories to place timesteps at
+approximately equal increments of accumulated rotation, and evaluates 10-step image generation on
+FLUX.1-dev and Stable Diffusion 3.5 Zhou et al. (2026d). AYS, GITS, and TORS choose a reusable grid
+for a given setting. Their setup costs and transfer across samplers are therefore distinct from per-sample
+prediction.
+4.1.3
+Adaptive Steps
+An adaptive policy can change either the positions of the timesteps or the number of evaluations. AdaDiff
+predicts a request-level budget from prompt complexity Zhang et al. (2025c). Instance-aware discretization
+(NDIS) chooses a sample-specific grid and can improve quality at the same budget. Its CIFAR-10
+comparison reports FID 3.31 at five NFE Yuan et al. (2026). Dynamic Step Allocation (DSA) learns a
+confidence head jointly with a few-step video generator and stops denoising individual frames at different
+budgets Le et al. (2026). Confidence can understate errors in difficult frames, so the distribution of
+allocated steps and the effect on temporal consistency matter alongside the mean budget.
+The comparison across the three subtypes should hold the backbone, guidance, resolution, and nominal
+budget fixed where possible. A saved evaluation on an individual sample may still yield a smaller
+throughput improvement when a batch shares a common execution schedule.
+Efficient Sampling
+Same denoiser
+Reference timesteps
+Optimized timesteps
+High noise
+Low noise
+Solver and timestep selection
+Step Distillation
+[frozen]
+[trained]
+f
+g
+Distillation
+Teacher
+Student
+Many-step teacher to few-step student
+Trajectory
+Reconstruction
+Geometry and state transitions
+Reference path
+Reconstructed path
+Flow map / stage transition
+Figure 5. Sampling-step and trajectory acceleration. Efficient sampling changes the numerical update or timestep
+grid used with a denoiser. Step distillation trains a student to generate in fewer steps. Trajectory reconstruction
+changes the path, maps across time intervals, or switches the resolution, denoiser, or state representation across
+stages.
+4.2 Step Distillation
+Few-step training directly optimizes the transitions used at small inference budgets. Some approaches
+transfer a teacher’s trajectory or output distribution, while others learn a few-step mapping directly from
+data or a task objective. We group methods by the signal applied to the student and separate post-training
+cost from inference cost.
+12
+4.2.1
+Trajectory Learning
+Trajectory-preserving methods either enforce pointwise correspondence along the teacher path or replace
+it with a self-consistency constraint. Progressive Distillation merges two adjacent steps per round; after
+compressing a teacher from 8192 steps, CIFAR-10 FID is 4.51/3.00/2.57 at 2/4/8 steps, while one step
+degrades to 9.12—repeated halving works at intermediate budgets but has a clear limit Salimans & Ho
+(2022). Consistency Models instead learn a mapping from any noise level to the data endpoint, either
+by distillation or from scratch. On CIFAR-10, consistency distillation reaches FID 3.55/2.93 at 1/2
+steps, against 8.34/5.58 for reproduced progressive distillation in the same table, 8.70/5.83 for from-
+scratch consistency training, and 2.04 for the EDM teacher Song et al. (2023). The gap to the teacher
+shows that self-consistency does not fully replace integration. Latent Consistency Models (LCM) move
+CFG-augmented consistency distillation into latent space, reaching FID 11.10 at four steps on 512×512
+LAION-Aesthetic-6+ versus 15.12 for Guided-Distill; a 768×768 2–4-step LCM costs about 32 A100
+GPU-hours, and LCM-LoRA packages the result as an adapter that leaves the base weights unchanged
+Luo et al. (2023a); Meng et al. (2023); Luo et al. (2023b).
+Later work generalizes the constraint, relaxes its boundary conditions, or extends it to larger models.
+Consistency Trajectory Models (CTM) extend self-consistency from a noise-level-to-endpoint mapping to
+arbitrary time pairs (t,s), so one network supports both one-step generation and multi-step refinement,
+at the cost of constructing paired-time targets Kim et al. (2024b). Trajectory Consistency Distillation
+(TCD) relaxes the boundary condition with a semilinear consistency function; Phased Consistency Models
+(PCM) segment the trajectory and evaluate over 1–16 steps; Hyper-SD packs segmented consistency,
+human feedback, and score distillation into a single LoRA; Dual-Expert Consistency Model (DCM)
+assigns semantic and detail experts to alleviate conflicting gradients across time steps; and rCM scales
+continuous-time consistency to large models with a score regularizer Zheng et al. (2024); Wang et al.
+(2024b); Ren et al. (2024); Lv et al. (2025); Zheng et al. (2026b).
+The state distribution on which targets are formed is another design choice. The SMD preprint samples
+states from the student’s own rollout, regresses teacher velocity there, and uses a training-only residual
+branch to capture variation inside a coarse interval Zhang et al. (2026a). The paper evaluates four-NFE
+students across image, video, and 3D generation. This complements consistency constraints, which
+specify the relationship between predictions at different times, by changing where the regression targets
+are observed.
+4.2.2
+Distribution Objectives
+Pointwise constraints accumulate error when student capacity is limited, so distribution matching relaxes
+them to the output distribution, and adversarial training replaces an explicit distance with a discriminator.
+Distribution Matching Distillation (DMD) derives an approximate reverse-KL objective from the score
+difference between the target and student-generated distributions Yin et al. (2024b). DMD2 removes
+the regression loss, changes the training update schedule, and adds a GAN loss and multi-step training.
+On ImageNet-64, its Table 1 reports FID 1.51 at one step, or 1.28 with extended training. The EDM
+teacher scores 2.32 with ODE sampling and 1.36 with SDE sampling, both at 511 NFE Yin et al. (2024a).
+Score Identity Distillation (SiD) avoids real data by expressing the Fisher divergence between the teacher-
+approximated real distribution and the student distribution through a score identity estimable from student
+samples, so its accuracy hinges on the teacher-score approximation error Zhou et al. (2024a).
+Adversarial variants target fidelity and perceptual quality. Adversarial Diffusion Distillation (ADD) and
+SDXL-Lightning add adversarial losses in the one-to-four-step regime Sauer et al. (2024b); Lin et al.
+(2024); Adversarial Distribution Matching (ADM) aligns real and fake scores through a diffusion discrim-
+inator, and its DMDX pipeline (adversarial pretraining, then ADM fine-tuning) beats the DMD2 baseline
+for one-step SDXL, with multi-step ADM extended to SD3-Medium, SD3.5-Large, and CogVideoX Lu
+et al. (2025d). LADD places discriminators on intermediate features of a frozen teacher: it re-noises
+13
+generated latents and reads the full token sequence after each attention block, avoiding pixel decoding
+and the 518×518 input limit of DINOv2 discriminators; four-step guidance-free sampling on Stable
+Diffusion 3 (8B) yields SD3-Turbo Sauer et al. (2024a). Flash Diffusion combines an adversarial loss
+with denoising distillation and distribution matching, transfers to new backbones and tasks with a few
+GPU-hours of training, and composes with adapters and LoRAs Chadebec et al. (2025). The criterion
+shifts from trajectory consistency to distributional closeness, which improves fidelity at 1–4 steps but may
+reduce diversity.
+Recent work refines the objective, restores coverage, and lowers training or deployment cost. Data-Forcing
+adds a teacher-score-discrepancy term to DMD2—the difference between real and student samples in
+the teacher’s score field—and removes the GAN loss, improving diversity and fidelity on Wan2.1-1.3B
+and Cosmos-Predict2.5-2B with a short post-training pass and no added deployment cost Chen et al.
+(2026h). Trajectory Distribution Matching (TDM) unifies trajectory and distribution matching: a four-step
+PixArt-α student beats the teacher on Human Preference Score (HPS), Aesthetic Score (AeS), and user
+preference, and a four-step CogVideoX-2B student scores 81.65 on VBench against the teacher’s 80.91
+Luo et al. (2025); Huang et al. (2024b). SANA-Sprint couples continuous-time consistency distillation
+with adversarial training and runs one-step 1024×1024 generation in about 0.1 s on an H100, roughly
+10× faster than FLUX-schnell Chen et al. (2025b).
+Recent studies also differ in where they impose a distribution objective. Phased DMD applies score
+matching within timestep subintervals, whereas TMD matches a coarse transition with a lightweight
+head that can perform an internal rollout Fan et al. (2026b); Nie et al. (2026). For TMD the backbone
+evaluations and transition-head calls need separate accounting. The eDMD preprint trains a shared
+auxiliary score model on final student outputs and uses it in the updates for all denoising steps Zhao
+et al. (2026b). These designs put different weight on intermediate trajectory alignment and final-sample
+matching. APT provides a comparison that post-trains a pretrained video generator against real data for
+one-step generation, while DOLLAR adds a latent reward to consistency and score distillation Lin et al.
+(2025); Ding et al. (2025).
+4.2.3
+Streaming Distillation
+Teacher-forced autoregressive video training conditions on ground-truth history, while inference con-
+ditions on generated history. This mismatch can accumulate over long rollouts. CausVid converts a
+bidirectional diffusion transformer to a causal generator and applies four-step distribution matching with a
+KV cache Peebles & Xie (2023); Yin et al. (2025). For 120-frame, 640×352 clips, its Table 3 reports
+1.3 s initial latency and 9.4 FPS throughput on an H100. These two measurements describe response and
+throughput, respectively; a whole-clip speedup requires the same end-to-end timing boundary for both
+models.
+Self Forcing performs rollouts on student-generated history to close the training–inference gap: at
+832×480 it reaches 17.0 FPS in chunk mode with 0.69 s first-chunk latency, and 8.9 FPS frame-by-frame
+with 0.45 s per frame Huang et al. (2025c). Rolling Forcing adds a rolling window to suppress drift,
+reducing the long-horizon drift metric from 1.66 to 0.01 in a 30-second 832×480 evaluation at 15.79
+FPS and 0.76 s per chunk Liu et al. (2026e). Causal Forcing identifies a dependency mismatch when
+future-aware bidirectional teacher trajectories supervise a causal student; with a causal teacher plus DMD,
+Wan2.1-1.3B reaches 17.0 FPS and a VBench Quality score of 84.59 Zhu et al. (2026), and Causal-rCM
+pairs continuous-time consistency with self-forcing DMD Zheng et al. (2026a). In streaming systems
+the gain comes jointly from causal structure, the KV cache, and the few-step student, so attributing FPS
+gains to distillation alone overstates those gains; first-chunk latency, steady-state rate, and full-generation
+time should be reported separately. Section 8 discusses the execution and scheduling costs behind those
+measures.
+Reward Forcing uses motion-related rewards in distribution matching and updates a long-context attention
+sink Lu et al. (2026). The Self-Aligned Forcing preprint instead trains on differentiable history at the
+14
+current denoising stage, aligning the noise level of the history with the active block Wang et al. (2026c).
+These studies address related failures through different controls: the training objective for motion, the
+treatment of history, and the number of updates per generated chunk. A comparison needs clip length,
+resolution, denoising budget, and the timing boundaries for initial response, steady-state output, and the
+complete clip.
+4.3 Trajectory Reconstruction
+Trajectory reconstruction changes the path or how compute is allocated along it. The methods below
+reshape the transport path, learn transitions spanning time intervals, or switch resolution, denoiser, or
+representation across stages.
+4.3.1
+Paths and Flow Maps
+Trajectory geometry offers a complementary strategy: rather than fit a student to a curved multi-step path,
+change the path so that few-step integration is easier. Rectified Flow straightens trajectories through reflow
+Liu et al. (2022b), and Flow Matching provides a general framework based on conditional probability
+paths and vector-field regression Lipman et al. (2022). InstaFlow straightens and then distills to one step:
+a one-step model reaches FID-5k about 23.3 and runs in 0.09 s on an A100, against 0.88 s and FID-5k
+22.8 for a 25-step Stable Diffusion 1.4 (SD 1.4) baseline, where FID-5k denotes FID computed on 5k
+samples Liu et al. (2024b). Straightening lowers curvature but does not by itself guarantee a lossless
+one-step map.
+Interval mapping instead learns displacements spanning several steps directly. Shortcut Models condition
+on the target step size, so one training run serves arbitrary inference budgets Frans et al. (2025); BOOT
+learns a time-conditioned student that reproduces the teacher output at any time step, bootstrapping its
+targets from two consecutive sampled steps so that no real data are needed Gu et al. (2023a); MeanFlow
+regresses an interval-average velocity rather than an instantaneous one and reaches FID 3.43 at 1 NFE on
+ImageNet 256×256 Geng et al. (2025). The three differ in conditioning variable and regression target:
+step size for Shortcut, target time (negative half log-SNR) for BOOT, and interval-average velocity for
+MeanFlow.
+PTD parameterizes teacher trajectory segments with polynomials and queries teacher velocities along the
+path predicted by the student itself, keeping a curvature head only during training. On Wan2.1-14B its
+four-step model wins 55.1% of blind human preferences against parallel decoding distillation, and on a
+LoRA of the 33B audio-video model MiniMax-H3 it wins 63.4% against LightX2V Turbo, at the cost of
+teacher queries and polynomial fitting during training Feng et al. (2026a). Residual-optimization methods
+instead reshape error propagation for a given discretization, as ShortDF does by casting DDIM residual
+propagation as a shortest path on a reverse graph with edges k < t Chen et al. (2025g). These constraints
+reduce error at fixed NFE but do not guarantee that the output distribution is preserved. A supervision
+signal distorted by strong CFG can likewise propagate to the student.
+Align Your Flow learns continuous-time maps between arbitrary time pairs, while FreeFlow distills a
+flow map from a pretrained model without access to real training data Sabour et al. (2025); Tong et al.
+(2026). The AnyFlow preprint extends this to video and forms targets on student rollouts using shortcut
+flow-map transitions Gu et al. (2026b). Mean Flow Distillation uses average-velocity supervision to
+adapt pretrained flow-matching models to few-step generation Zhao et al. (2026a). Compared with an
+endpoint-only mapping, these methods give the sampler a choice of interval lengths. Their evaluations
+should specify the test-time budget and the supervision available during training.
+15
+4.3.2
+Resolution Staging
+Model-level cascading is the simplest multi-resolution scheme. Cascaded Diffusion and Imagen use a
+low-resolution model for global structure and a super-resolution model for detail; the former reports
+FID 1.48/3.52/4.88 on ImageNet 64/128/256, and the latter extends the cascade to 1024×1024 Ho et al.
+(2022a); Saharia et al. (2022). Most denoising then runs at low resolution, but each added stage brings
+another model and another source of cross-stage error.
+A single model’s trajectory can also be segmented by resolution. Pyramidal Flow treats the trajectory
+as a pyramid in which only the final stage is full-resolution, linking stages through probability-path
+interpolation and re-noising at jump points Jin et al. (2025). Bottleneck Sampling alternates high, low,
+and high resolution, cutting the runtime of 50-step FLUX.1-dev from 33.85 s to 14.46 s Tian et al. (2025).
+FlashVideo runs a low-resolution fidelity stage followed by a high-resolution detail stage, constructing a
+near-straight ODE from low- to high-resolution latents by flow matching; at 1080p it finishes in 102.3 s
+versus 2150 s for a single-stage 5B model Zhang et al. (2026f).
+RMD aligns denoising intervals across resolutions by log-SNR and matches their distributions. It reports
+speedups of up to 33.4× on SDXL and 25.6× on Wan2.1-T2V-14B under the baselines in its Tables 1
+and 2 Chen et al. (2026a). The SelfLift preprint studies the transition itself: SelfLift-zero applies a training-
+free artifact correction, while SelfLift-rich trains a lightweight latent lifter and adapts on states visited by
+the student Wen et al. (2026). These methods address both the cost of high-resolution evaluations and
+the quality of the upsampled state. The achievable savings depend on resolution, schedule, and transition
+overhead.
+4.3.3
+Model and State Switching
+T-Stitch reuses existing small and large pretrained denoisers on different stages of the same trajectory Pan
+et al. (2025). SRDiffusion assigns video sketching to the large model and late rendering to the small
+model Cheng et al. (2025). The TRACK preprint calibrates large–small disagreement and allocates the
+large model to individual steps, allowing non-contiguous schedules Munir et al. (2026). The TRACK
+evaluation uses the original sampler and step count; its reported 1.95–2.73× speedup compares with an
+all-large video baseline in the authors’ settings. The savings depend on model compatibility and the cost
+of switching. Structural reduction of an individual denoiser belongs to Section 7.
+In 3D generation, DreamFusion optimizes an asset per scene with score distillation sampling Poole
+et al. (2022). DreamGaussian uses progressive densification of 3D Gaussians, while Instant3D generates
+sparse views and reconstructs a neural radiance field Tang et al. (2024); Kerbl et al. (2023); Li et al.
+(2024a); Mildenhall et al. (2022). These systems establish task-specific comparison points. Their full
+pipelines include different reconstruction or representation operations, so their wall times require explicit
+measurement boundaries.
+TRELLIS uses two flow models for sparse structure and structured 3D latents Xiang et al. (2025). MDT-
+dist distills both stages. In its Table 1, the TRELLIS teacher uses 25+25 sampling steps and takes 6.1 s
+on an A800. The 1 +1-step student takes 0.68 s and the 2+2-step student takes 0.94 s, with different
+appearance and geometry scores Zhou et al. (2026c). The table reports stage-wise sampling steps and
+latency. Converting steps to denoiser evaluations requires an explicit counting convention.
+4.4 Summary
+The three routes act on different terms of the cost model. Efficient sampling reduces S or nk by changing
+the solver, schedule, or budget while reusing the backbone; few-step generation reduces S to a few steps
+by changing the training objective; trajectory reconstruction can reduce the number of evaluations or
+lower their individual cost Ck,j by reallocating work along the path. They therefore compose rather than
+16
+sequence: a system may cut the teacher with a better solver, distill a few-step student, and then reduce
+stage overhead through cascading or caching.
+Error sources differ accordingly. Efficient sampling is primarily affected by discretization error, vector-
+field curvature, and CFG strength; few-step generation additionally involves student capacity, supervision-
+target mismatch, teacher bias, and limited distribution coverage; staged generation must also handle path
+approximation, cross-resolution mismatch, and inter-stage error accumulation, with exposure bias and
+long-horizon drift in autoregressive video and multi-view consistency in 3D. No single FID or FPS value
+captures quality preservation; metrics and diagnostics should follow the task.
+Efficiency metrics are meaningful only within their measurement boundaries. NFE counts function
+evaluations, not nominal steps, FLOPs, or latency; FPS may include caching, parallelism, and scheduling;
+end-to-end seconds must state whether encoding, decoding, reconstruction, and post-processing are
+included. Cross-paper comparisons should record model and data configuration, resolution or duration,
+CFG, the NFE counting rule, hardware, batch size, timing scope, and quality metric.
+A practical selection order is to start with solver and schedule optimization when the backbone cannot be
+retrained; move to few-step distillation or native few-step training for single-digit budgets or interactive
+latency; and consider staged generation, specialization, caching, and system co-design when resolution,
+representation, or long-horizon structure dominates. Combined systems should locate the end-to-end
+bottleneck first and verify each module’s marginal gain by ablation, rather than multiplying per-paper
+speedups.
+5 Efficient Attention and Sparse Computation
+Increasing spatial resolution or video duration increases the number of latent tokens processed at every de-
+noising evaluation. For N query and key tokens with head dimension d, dense self-attention takes O(N2d)
+arithmetic, and materializing the score matrix takes O(N2) memory. Exact IO-aware implementations
+such as FlashAttention avoid materializing this matrix while evaluating the same dense interactions Dao
+et al. (2022). This section studies algorithms that change those interactions or their computation in
+continuous image and video diffusion, including causal video diffusion Shao et al. (2026). Section 8
+covers execution of exact and sparse operators, and Section 9 covers diffusion language models.
+Figure 6 groups the methods by their primary intervention. Structured sparsity prescribes which interac-
+tions are available. Adaptive selection uses the current input, layer, or denoising stage to choose which
+interactions or tokens to compute. Attention approximation exploits stable selection patterns or estimates
+contributions that would otherwise be dropped. Linear and hybrid attention change the token-mixing
+operator. A model can use several of these mechanisms together. Figure 7 uses attention maps and
+token-mixing operators to show where each mechanism reduces computation.
+5.1 Structured Sparsity
+5.1.1
+Local Windows
+Video attention is often concentrated near the query in space and time. Sliding Tile Attention (STA)
+organizes a spatiotemporal window into contiguous tiles, so the kernel can execute regular matrix products
+for the retained interactions Zhang et al. (2025g). Radial Attention uses the empirical decay in attention
+weight with spatiotemporal distance to allocate a progressively smaller spatial neighborhood to more
+distant frames. Its long-video extension setting also uses fine-tuning Li et al. (2025d). LVSA uses local
+blocks and rotating globally visible anchor frames, giving the model a controlled path to distant context
+when a local window alone is insufficient Glorian et al. (2026). These methods differ in how they allocate
+their long-range budget. Relevant quality measures include motion, subject identity, and consistency over
+the intended video duration.
+17
+Efficient
+Attention
+Structured
+Sparsity
+Local Windows
+STA, Radial Attention,
+LVSA
+Profiled Masks
+Sparse-vDiT, PSA,
+ScalingAttention
+Adaptive
+Selection
+Pattern Routing
+SVG, VORTA, MOD-DiT,
+DynamicRad
+Block and Vector
+Selection
+SVG2, SVOO, iCATS,
+VecAttention
+Trained Sparsity
+VSA, VSA2, Veda,
+Sparse Forcing
+Token Reduction
+ToMeSD, AT-EDM, ToMA,
+Astraea
+Attention
+Approximation
+Support Reuse
+LiteAttention, LoSA
+Score Correction
+Re-ttention, Sol-Attn,
+ESTRA
+Block Approximation
+PISA, DecoupAttn,
+EchoAttention, Spark-Attn
+Linear and
+Hybrid Attention
+Linear Backbones
+SANA, SANA-Video
+Hybrid Attention
+SLA, SLA2, Attention Surgery,
+SANA-Video 2.0
+Recurrent Context
+ReHyAt, ARL²
+Figure 6. Taxonomy of efficient attention in image and video diffusion models. Leaf nodes show examples by
+primary mechanism.
+5.1.2
+Profiled Masks
+Head-specific layouts address attention patterns that a single window cannot express. Compact Attention
+searches structured window parameters for individual heads and reuses the profiled configurations over
+denoising steps Li et al. (2025c). Sparse-vDiT profiles diagonal, multi-diagonal, and vertical-stripe
+patterns and dispatches pattern-specific kernels Chen et al. (2026f). PSA parameterizes periodic stripes
+through widths, offsets, and strides, making several layouts executable with one kernel Jia et al. (2026b).
+ScalingAttention derives a sparse block topology from the weights and uses head-specific sensitivity to
+set its retained density Zhou et al. (2026a). The amortized cost of profiling depends on how well a mask
+transfers to new prompts, resolutions, and sequence lengths.
+In image generation, DiTFastAttn combines local windows and residual sharing with reuse across
+timesteps and guidance branches Yuan et al. (2024). DiTFastAttnV2 uses head-wise arrow patterns and
+cache policies for multimodal diffusion attention Zhang et al. (2025a). These multi-component methods
+illustrate why a result for the whole configuration cannot isolate the effect of spatial sparsity. Section 6
+discusses reuse of intermediate attention outputs and residuals.
+18
+5.2 Adaptive Selection
+5.2.1
+Pattern Routing
+Pattern routers choose from a small set of executable layouts. Sparse VideoGen (SVG) samples attention
+at inference time to decide whether a head should use a spatial or temporal pattern Xi et al. (2025).
+VORTA routes among sparse variants designed to retain long-range video dependencies Sun et al. (2025b).
+MOD-DiT models the attention pattern as a mixture, estimating the evolution from early denoising steps
+to reduce later profiling Liu et al. (2026h). DynamicRad conditions a radial prior on semantic content
+and motion, with optional mask-aware adaptation Long et al. (2026). Routing overhead is lowest when a
+decision applies to many interactions or remains valid for several steps. Rapidly changing attention and
+rare dependencies reduce the useful lifetime of such decisions.
+5.2.2
+Block and Vector Selection
+Block selection constructs the sparse support for the current input. SVG2 uses semantic clustering and
+token permutation to arrange likely interactions into contiguous blocks, then applies a dynamic top-p
+budget Yang et al. (2025). SVOO separates offline layer-wise sensitivity from online query–key co-
+clustering Luo et al. (2026). iCATS scores query–key interactions and varies the budget with the denoising
+timestep, while merging undersized clusters to limit padding Han et al. (2026a). HyperVAttention restricts
+clustering locally and updates assignments between anchor steps, trading refresh accuracy against selection
+cost Lee et al. (2026b).
+The sparse unit also determines execution cost. RainFusion2.0 uses block means and spatiotemporal
+reordering to build hardware-friendly masks Chen et al. (2025a). DFSAttn uses a Hilbert ordering and
+hierarchical scoring to expose finer blocks Hu et al. (2026b). VecAttention selects informative vertical
+vectors and uses a matching sparse kernel Liu et al. (2026a). SpargeAttention screens blocks with a
+coarse estimate and a second online-softmax-aware filter Zhang et al. (2025d). PAROAttention co-designs
+pattern reordering and low-bit attention Zhao et al. (2025). Reported density is useful alongside indexing,
+permutation, padding, and gather costs, since a finer mask can save arithmetic while increasing data
+movement. Section 7 treats the precision axis of such combinations.
+5.2.3
+Trained Sparsity
+Training with sparse computation allows the model to adapt to its support. VSA routes at the tile level
+and computes token-level attention within selected blocks Zhang et al. (2025f). VSA2 introduces finer
+routing, variable budgets, and sparse rebasing during progressive training Zhang et al. (2026e). BSA
+reduces work on both sides of attention by selecting queries and key–value blocks Zhan et al. (2025).
+VMoBA selects blocks with layer-wise partitions, whereas MoGA learns token groups for semantically
+related interactions Wu et al. (2026b); Jia et al. (2026a). Veda distills tile-level scoring and head-aware
+patterns from dense attention Han et al. (2026b). For these methods, training FLOPs, realized training
+time, and deployment latency answer separate questions.
+Causal video generation introduces a growing history and an asymmetric interaction pattern. Light Forcing
+allocates sparsity by chunk and selects frames and blocks hierarchically Lv et al. (2026). Sparse Forcing
+learns to retain persistent salient blocks and routes locally within the current window Xu et al. (2026).
+DASA combines motion-driven regional computation with a policy for retaining historical KV blocks He
+et al. (2026a). Comparing these methods requires the same context horizon and decoding configuration.
+BLADE jointly trains block sparsity and step distillation Gu et al. (2026a). Its joint acceleration combines
+cheaper denoiser evaluations with a reduced evaluation count, the complementary mechanism in Section 4.
+19
+5.2.4
+Token Reduction
+Token reduction shrinks the sequence passed through attention or surrounding blocks. ToMeSD merges
+similar spatial tokens and restores the layout after computation Bolya & Hoffman (2023). AT-EDM uses
+attention-derived saliency to prune redundant tokens during inference Wang et al. (2024c). Structure-then-
+Detail distinguishes structural content from local detail when deciding which tokens can be merged Fang
+et al. (2025). ToMA selects diverse representatives and casts merging and restoration as matrix operations,
+reducing the overhead of a plug-in token reducer Lu et al. (2025c). Astraea extends input-dependent token
+selection to video DiTs with timestep-specific budgets and parallel sparse execution Liu et al. (2026d). The
+deployment gain depends on the total cost of selection, reduced computation, and restoration. Persistent
+changes to the latent representation are covered in Section 7.
+Structured Sparsity
+Attention interactions
+Dense
+Fixed mask
+Restrict the interaction pattern
+Compute only allowed pairs
+Adaptive Selection
+Input-dependent interactions
+Candidates
+Selected blocks
+Select patterns, blocks or tokens
+Adapt to the current input
+Attention
+Approximation
+Attention scores
+Exact
+Approximate
+Approximate or correct scores
+Reduce work per attention map
+Linear and Hybrid
+Attention
+Token mixing
+Pairwise
+Linear + local
+Use linear or hybrid mixing
+Avoid all-pairs computation
+Figure 7. Mechanisms for efficient attention in diffusion models. Structured sparsity fixes the allowed interactions.
+Adaptive selection chooses interactions or tokens using input or inference state. Attention approximation estimates
+scores or reuses support. Linear and hybrid attention change the token-mixing operator.
+5.3 Attention Approximation
+5.3.1
+Support Reuse
+LiteAttention identifies tiles that can be skipped early in denoising and carries the skip decisions into later
+steps Shmilovich et al. (2025). LoSA constructs a block support at a dense step using a retained-attention-
+mass criterion, then reuses the selected indices Liu et al. (2026c). Both methods still compute attention on
+the selected interactions at the current step. Their savings come from reducing both the selected work and
+the cost of discovering the mask again. The relevant failure mode is a stale support that omits interactions
+needed as an object’s appearance or motion develops. Section 6 treats reuse of the computed attention
+output or historical KV tensors.
+5.3.2
+Score Correction
+Masking changes the softmax normalization as well as the evaluated dot products. For a query q, let
+sj = q⊤kj/
+√
+d and let S be the exact support. Then the dense output is
+y(q) = ∑j∈S esjv j +U ¯
+S
+∑j∈S esj +Z ¯
+S
+,
+U ¯
+S = ∑
+j/∈S
+esjvj,
+Z ¯
+S = ∑
+j/∈S
+esj.
+An approximation can reduce the error from replacing the complement by zero by estimating its nor-
+malization or weighted value. Re-ttention uses historical softmax statistics to reshape the current sparse
+distribution Chen et al. (2025h). Sol-Attn filters blocks during online softmax and uses proxy scores to
+account for omitted blocks Li et al. (2026b). ESTRA uses query representatives to score keys and applies
+a variance-based correction to the summarized contributions Liu et al. (2026b). Attention mass is a useful
+local criterion, but its relationship to visible output changes is empirical. Causal evidence on attention
+sinks motivates validating quality at the final output as well as at the operator Wu & Summa (2026).
+20
+5.3.3
+Block Approximation
+PISA combines exact attention on selected blocks with a Taylor approximation for the other blocks, using
+a shared online normalization Li et al. (2026c). EchoAttention exploits similarity between frame-block
+attention distributions and learns routing through distillation Xia et al. (2026). DecoupAttn uses semantic
+summaries over all keys and applies exact corrections to selected spatial blocks, decoupling the partition
+for summaries from the exact support Li et al. (2026j). Spark-Attn uses attention preferences to regroup
+tokens into regular blocks and reweights the compressed summaries Tang et al. (2026). These approaches
+differ in how they amortize the cost of approximating the rest of the sequence. Compare against hard
+masking at a matched exact density, account for the compute spent on summaries, and report both fidelity
+to dense generation and task-level quality.
+5.4 Linear and Hybrid Attention
+5.4.1
+Linear Backbones
+With a feature map φ and kernel κ(q,k) = φ(q)⊤φ(k), normalized kernel attention can accumulate suffi-
+cient statistics before applying the queries. The numerator uses φ(q)⊤∑j φ(kj)v⊤
+j , and the denominator
+uses φ(q)⊤∑j φ(kj). For fixed feature and head dimensions, this calculation scales linearly in sequence
+length. The choice of feature map, normalization, and training matters because the operator changes the
+learned token interactions. SANA uses a linear DiT to scale text-to-image generation to high resolutions,
+alongside latent compression and changes to the sampling pipeline Xie et al. (2025). SANA-Video uses
+block-linear attention and maintains recurrent statistics for causal video generation Chen et al. (2026e).
+Across such architectures, matched-backbone ablations help separate attention gains from changes to the
+autoencoder, model size, and sampling steps.
+5.4.2
+Hybrid Attention
+Hybrid methods reserve exact softmax for selected interactions or layers. SLA computes important
+interactions with sparse softmax and uses a linear path for weaker interactions Zhang et al. (2026b).
+SLA2 adds a learned router, learnable mixing, and quantization-aware fine-tuning Zhang et al. (2026c).
+Attention Surgery allocates softmax and linear computation by token block and adapts a pretrained video
+DiT through lightweight distillation Ghafoorian et al. (2026). SANA-Video 2.0 trains a hybrid backbone
+with periodic softmax layers and attention residuals across depth Chen et al. (2026d). The first three
+methods allocate work within layers; the last uses placement across layers to retain expressivity. Their
+efficiency depends on whether the expensive path can stay sparse and whether the linear path preserves
+global composition and temporal structure.
+5.4.3
+Recurrent Context
+ReHyAt combines local softmax with global linear mixing in a chunked recurrent form, adapting a
+pretrained model through distillation Ghafoorian & Habibian (2026). ARL2 keeps softmax for intra-
+frame interactions, summarizes prior frames in a fixed-size gated linear state, and updates that state after
+denoising the frame Li et al. (2026e). A fixed-size state controls the memory growth of the linear branch.
+Its ability to preserve fine historical detail should be evaluated over the intended horizon, with separate
+reporting for state size, chunk latency, and video consistency.
+21
+5.5 Summary
+The four routes trade computation for different assumptions about the structure of video and image
+attention. Structured masks amortize selection; dynamic masks follow the input at a routing cost;
+complement approximations spend extra work to reduce the error of hard masking; and linear or hybrid
+operators change how the model represents interactions. Attention density alone cannot determine the
+benefit of any route. For inference comparisons, report the backbone, resolution, frame count, denoising
+steps, precision, GPU, and dense baseline, and distinguish attention-kernel, denoiser, and full-pipeline
+latency. For trained methods, also report adaptation cost and changes to the deployed model. In long-video
+settings, temporal coherence and fidelity over the intended horizon can reveal failures missed by short-clip
+averages.
+Execution can still limit gains at the same density. Distributed Sparse Attention (DSA) and FlashOmni
+address parallel execution and sparse-kernel dispatch, complementary to the interaction choices reviewed
+here Li et al. (2026g); Qiao et al. (2025). Cross-axis results should identify which components were active
+so that reductions in attention work, sampling steps, and data movement can be interpreted separately.
+6 Caching and Computation Reuse
+Each denoising step supplies a new latent to the same network. Some intermediate states evolve slowly
+enough that a previous computation can replace part of a later forward pass Ma et al. (2023); Wimbauer
+et al. (2023); Liu et al. (2025b). A stream of frames or requests creates additional opportunities for reuse.
+The relevant question is which dependencies of a cached state may change before it must be recomputed.
+A denoising feature typically changes with the latent and timestep, a causal history can remain fixed as
+new frames arrive, and an activation retrieved from another request must satisfy a compatibility test.
+Figure 8 shows the three routes. Cross-step feature reuse reduces the cost of denoiser evaluations.
+Attention and KV reuse either bypasses attention submodules or avoids rebuilding historical context.
+Content and request reuse transfers state across frames, conditions, views, or requests. Composite methods
+are listed under their primary mechanism. Figure 9 illustrates which states can be reused across denoising
+steps, across attention evaluations, and across overlapping inputs.
+6.1 Cross-Step Feature Reuse
+Let mt,l = 1 if denoiser module l is executed at step t, and let its cost under the current execution shape be
+ct,l. On a fixed sampling grid with one denoiser evaluation per step, a schematic compute model is
+Cfull = ∑
+t,l
+ct,l,
+Creuse ≈∑
+t,l
+mt,lct,l +Cmanage,
+(4)
+where Cmanage covers cache reads and writes, change estimation, prediction, and scheduling. The same
+accounting can index individual evaluations for samplers with multiple evaluations per step. A cache
+hit can bypass a block, token group, or most of a backbone invocation while the sampler still advances
+its latent on the prescribed grid. The full-evaluation count, nominal step count, and measured latency
+therefore describe different aspects of cost. Small token groups can save theoretical operations while
+gathering, scattering, and kernel launches erode the realized benefit.
+6.1.1
+Layer and Block Reuse
+DeepCache exploits the U-Net hierarchy. During reuse steps, it updates the shallow path and supplies
+the deeper semantic feature from an earlier step. In its Stable Diffusion v1.5 setting, the authors report
+a 2.3× acceleration with a small CLIP-score reduction Ma et al. (2023). Faster Diffusion uses the
+22
+Caching and
+Computation
+Reuse
+Cross-Step
+Feature Reuse
+Layer and Block Reuse
+DeepCache, FORA, L2C
+Adaptive and Granular Reuse
+TeaCache, ToCa, MG-Cache
+Prediction and Correction
+TaylorSeer, HiCache,
+MeanCache
+Refresh Planning
+LeMiCa, DPCache, OTCache
+Attention and
+KV Reuse
+Cross-Step Attention
+TGATE, PAB, FasterCache
+Historical KV Construction
+ViD-GPT, Live2Diff, Ca2-VDM
+History Compression
+Quant VideoGen, Forcing-KV
+History Selection
+WorldKV, ScoutCache
+Content and
+Request Reuse
+Frames and Segments
+Dr. Mo, Fairy, ARCache
+Conditions and Views
+FISEdit, EchoCache, GeoCache
+Serving Requests
+NIRVANA, FlexCache,
+Carnator
+Figure 8. Taxonomy of caching and computation reuse. Each route branches into subtypes with representative
+methods listed at the leaves.
+encoder–decoder split to reuse encoder features at selected steps. FRDiff studies how feature reuse can
+complement a low-NFE sampler Li et al. (2024c); So et al. (2024). The latter needs separate sampler-only
+and reuse-only baselines to quantify the contribution of each intervention.
+A Transformer admits different cut points. FORA caches attention and MLP outputs, while ∆-DiT reuses
+block increments so the residual stream can still carry the current input Selvaraju et al. (2024); Chen
+et al. (2024). Cache Me if You Can derives block-level plans from measured feature dynamics, and L2C
+learns lightweight routers for time-dependent layer selection Wimbauer et al. (2023); Ma et al. (2024).
+These designs expose two transferable choices: the reusable state can be a whole output or a residual
+contribution, and the chosen cache locations can be fixed, profiled, or learned.
+6.1.2
+Adaptive and Granular Reuse
+Online policies use a cheap signal to decide whether the next expensive computation is worth executing.
+TeaCache estimates residual change from the timestep-modulated input and accumulates the estimate
+until a threshold triggers a refresh. MagCache uses the magnitude evolution of residuals and calibration
+statistics. DiCache probes shallow blocks to decide whether to reuse deeper computation Liu et al.
+(2025a); Ma et al. (2025d); Bu et al. (2025). AdaCache adapts the refresh interval to feature change
+and video motion, while Foresight, BWCache, and LightCache exploit layer variation, block stability,
+and stage-dependent cache policies, respectively Kahatapitiya et al. (2024); Adnan et al. (2025); Cui
+et al. (2025); Xiao et al. (2025). The proxy should be cheaper than the skipped computation and remain
+calibrated as the checkpoint, schedule, or clip dynamics change.
+Fine-grained policies use the fact that different units in the same step can tolerate different reuse intervals.
+ToCa ranks tokens by sensitivity, and DuCa alternates coarse and fine reuse Zou et al. (2024a,b). RAS
+23
+updates selected regions and reuses noise predictions elsewhere, placing it at the intersection of reuse
+and the selective computation in Section 5. BlockDance uses spatiotemporal similarity, and ProfilingDiT
+exploits the different dynamics of foreground and background video features Liu et al. (2026i); Zhang
+et al. (2025b); Ma et al. (2025b). Task structure also informs which units to refresh. Fast3Dcache protects
+changing geometry boundaries, MoECa makes reuse decisions at expert granularity, and WorldCache
+accounts for heterogeneous tokens within a world-model denoising step Yang et al. (2026c); Li et al.
+(2026f); Feng et al. (2026d).
+MG-Cache combines offline timestep profiling with adaptive layer-wise selection of attention and MLP
+submodules Chen et al. (2026i). It illustrates why step-level and layer-level decisions can benefit from
+different signals. DiSC couples token and sparsity-mask reuse with a hardware dataflow so the selected
+work can be skipped by the accelerator Yoon et al. (2026). Both examples highlight the need to measure
+how the execution backend handles the chosen granularity.
+Thresholding and selective computation can be compared along two independent dimensions: how often
+the cache is refreshed and how much work remains at a refresh. A model-level threshold can leave each
+executed forward pass on a regular kernel path and therefore has low control overhead. A token-level
+policy can preserve changing regions under the same operation budget, but only if the implementation
+turns the mask into smaller executable work. In DiTs, updating a subset of queries also requires a decision
+about whether its keys and values come from current or cached states. That choice affects both the cost
+model and the fidelity of interactions between updated and reused tokens. For video, comparing policies
+over clips with different motion levels is more informative than setting a single global refresh interval and
+averaging the results.
+6.1.3
+Prediction and Correction
+Simple reuse supplies the most recent cached feature. Its local error grows when feature derivatives are
+large or refreshes are far apart. To see how this can affect the whole trajectory, consider one explicit
+sampling update xt+1 = xt +htvθ(xt,t). Let ext denote the cached trajectory and εt the cache error evaluated
+at that trajectory. If vθ is locally Lt-Lipschitz over the two states, then the state deviation δt = ∥ext −xt∥
+satisfies
+δt+1 ≤(1+|ht|Lt)δt +|ht|∥εt∥.
+(5)
+This illustrative bound applies to the stated update. It explains why the same feature error may have
+different downstream effects at different points on the trajectory. A full refresh removes the approximation
+from the current evaluation and still receives the latent produced by earlier approximate steps.
+TaylorSeer estimates temporal feature derivatives from refresh history and extrapolates via a Taylor
+expansion. AB-Cache combines historical states with an Adams–Bashforth predictor, and EOC estimates
+and compensates the error of reused features Liu et al. (2025c); Yu et al. (2025); Qiu et al. (2025). RFC
+uses module input–output relations to predict reuse error, while ERTACache couples error rectification
+with adjustments to the timestep schedule Son et al. (2026); Peng et al. (2025). These approaches spend
+additional computation or memory on approximating the current state more closely.
+Recent methods modify how forecasting is parameterized and corrected. FoCa treats the hidden-state
+sequence as a feature ODE and calibrates the forecast. HiCache uses scaled Hermite polynomials as its
+forecasting basis. SVD-Cache forecasts dominant feature subspaces and uses a separate policy for the
+residual. Z-Cache uses a subsequent full-computation anchor to assess and correct deviations from a
+provisional cache window Zheng et al. (2026c); Feng et al. (2026b); Chen et al. (2026b); Cheng et al.
+(2026). This makes forecast error, correction cost, and the timing of the next anchor distinct design
+variables.
+Flow-matching methods can also approximate the quantity used directly by the solver. MeanCache reuses
+Jacobian–vector products to estimate interval-average velocity and schedules refreshes using trajectory
+stability Gao et al. (2026a). TACache constructs an offline schedule using magnitude and direction
+24
+variation, then reconstructs skipped velocities using the sample’s recent history Liu et al. (2026g). The
+former changes the quantity being approximated, while the latter decomposes the error of a point-velocity
+update. The trajectory and sampler affect both approaches. With stochastic sampling, the noise realization
+also influences subsequent states, so transfer from a deterministic sampler requires direct evaluation.
+A matched comparison illustrates the distinction between forecasting quality and runtime. In the SVD-
+Cache paper’s FLUX.1-dev experiment, the 50-step baseline took 25.82 s. At the same reported 4.16-fold
+reduction in reported FLOP count, TaylorSeer took 7.46 s and produced an ImageReward of 0.9768,
+while SVD-Cache took 7.62 s and produced 1.0123; the baseline score was 0.9898 Chen et al. (2026b).
+This operating point shows why forecast policies should be compared with both measured latency and a
+quality metric. A similarly useful comparison for video measures motion and temporal consistency, since
+frame-wise similarity can miss changes to motion introduced by forecast drift.
+6.1.4
+Refresh Planning
+A local threshold reacts to the current request. Offline planners allocate a budget across the full trajectory.
+LeMiCa estimates terminal error for candidate reuse intervals, represents them as edges in a directed
+acyclic graph, and minimizes the largest profiled edge errors lexicographically. It reports 2.9× acceleration
+on Latte Gao et al. (2025a). DPCache also casts refresh scheduling as denoising path planning. The
+trajectory-oriented OmniCache studies global reuse patterns along the sampling path Cui et al. (2026);
+Chu et al. (2025). OTCache uses a conservative reference schedule and a searched low-budget anchor to
+interpolate schedules for intermediate budgets Gao et al. (2026b). The benefit of these policies depends
+on how well a profiled or searched schedule transfers to held-out prompts and other sampler settings.
+Minimizing a profiled edge cost controls the planning objective and offers empirical evidence about final
+output fidelity.
+Other methods broaden what the scheduler allocates. InvarDiff profiles step, layer, and module choices;
+SADA couples step and token decisions using ODE stability; ReCache learns budget-conditioned schedules;
+and EVO searches block–timestep schedules for diffusion policies Wu et al. (2026c); Jiang et al. (2025);
+Aliev et al. (2026); Wang et al. (2026b). BeCARE brings error amplification, cache age, and budget
+feedback into refresh decisions Zhang et al. (2026g). These methods differ in the calibration and search
+they require before serving, and in how much work remains on the critical path of each request.
+Refresh planning also has an amortization boundary. A grid profiled once for a fixed checkpoint and
+sampler can serve many requests, whereas a policy conditioned on the current trajectory may need probes
+at inference time. Evaluating the offline search time, the online decision time, and the range of budgets
+served by a single plan makes this trade-off visible. It also reveals when layer-level and trajectory-level
+choices interact. For example, an aggressively compressed grid makes successive states farther apart,
+which can change the ranking of otherwise cacheable blocks. A useful comparison therefore reports how
+performance changes when the schedule is retuned and when an already calibrated schedule is transferred.
+6.2 Attention and KV Reuse
+6.2.1
+Cross-Step Attention
+An attention-output cache bypasses selected attention computations by supplying a previous output or a
+forecast. Both the queries and the attention map can evolve as the latent changes. TGATE uses different
+policies for cross-attention during semantic formation and self-attention during subsequent refinement Liu
+et al. (2024a). PAB exploits distinct temporal stability in spatial, temporal, and cross-modal attention
+and sets separate broadcast intervals. Its strongest reported system results also use broadcast sequence
+parallelism Zhao et al. (2024b).
+FasterCache combines dynamic attention-feature reuse with classifier-free guidance acceleration, and
+25
+Cross-Step
+Feature Reuse
+Features across denoising steps
+j
+j + 1
+j + 2
+R
+R
+R
+R
+[refresh]
+[reuse]
+Attention and KV Reuse
+Attention state
+K
+V
+K
+V
+Cached state
+Later step / frame
+Reuse attention output or K/V
+Content and
+Request Reuse
+Overlapping generation context
+Earlier input
+New input
+A
+B
+C
+B
+C
+D
+Cache
+Reuse B/C
+Frames, conditions or requests
+Figure 9. Three routes to computation reuse. Cross-step feature reuse refreshes or reuses intermediate features.
+Attention and KV reuse carries forward attention outputs or key–value state. Content and request reuse retrieves
+compatible state across frames, conditions, or requests. R marks a reused feature.
+UniCP combines caching with pruning of attention components Lv et al. (2024); Sun et al. (2025c). These
+components can interact with attention kernels and the two CFG branches. A cache-only ablation and a
+full-system measurement answer different questions about their contribution.
+The scope of the cached state determines the usable kernels. Reusing an entire attention output can
+bypass attention and its surrounding projections. Preserving a subset of heads or tokens instead requires
+assembling reused and recomputed results. The decomposition matters most in video, where temporal and
+spatial attention can exhibit different stability and tensor sizes. Evaluations can show which operation was
+removed by reporting attention time and peak allocated memory in addition to the overall denoising time,
+with the same parallelism and attention implementation across baselines.
+6.2.2
+Historical KV
+A causal model can retain keys and values of past frames or chunks once their states, positions, condition-
+ing, and attention dependencies remain fixed under its execution schedule. For new queries at a particular
+layer, the dense attention operation remains
+Anew = Attn(Qnew,[Khist,Knew],[Vhist,Vnew]).
+(6)
+Retaining compatible historical KV avoids projecting it again. With full attention, the new queries still
+read and attend to the retained history. Cache capacity and memory traffic accordingly grow with context
+length. If past tokens are re-noised or their positional or conditioning inputs change, reuse requires
+matching the relevant state or introducing an approximation. Section 9.2 discusses the corresponding
+challenge when masked language diffusion uses bidirectional context that continues to change.
+ViD-GPT, Live2Diff, and Ca2-VDM build historical reuse into causal, unidirectional, or cache-sharing
+video architectures Gao et al. (2024a); Xing et al. (2024); Gao et al. (2024b). At longer horizons, Quant
+VideoGen uses 2-bit semantic-aware KV quantization with progressive residuals, while Forcing-KV adapts
+pruning to head behavior Xi et al. (2026); Ji et al. (2026). Compression raises a quality question about
+whether the retained state preserves motion, subjects, and long-range dependencies.
+FAST-AR uses temporal correspondence to compress KV and combines this with sparse attention Samuel
+et al. (2026). WorldKV retrieves historical memory relevant to the current viewpoint or action Yi
+et al. (2026). ScoutCache addresses all three costs in few-step autoregressive video generation: current
+denoising, historical KV reads, and construction of new cache entries. It uses a shallow readout for
+selected denoising updates, budgets reads by attention-output risk, and selects representative spatial
+tokens for storage. Its preprint reports up to 2.28× and 1.86× speedups on Self-Forcing and LongLive,
+respectively, for the combined system Tan et al. (2026). The distinction between storage, read traffic, and
+attention work determines which intervention helps at each sequence length.
+26
+For a uniform dense cache with L cached layers, N retained tokens, Hkv KV heads, head width dh, and b
+bytes per stored element, the tensor payload alone is 2LNHkvdhb bytes per sequence. Quantization mainly
+changes b, retention and retrieval change N, and head-specific compression can alter both. Auxiliary
+indices, quantization scales, padding, and transfer buffers contribute additional memory. At fixed N,
+a representation with smaller storage may still be slower if decoding it adds work on the critical path.
+Conversely, transferring a small, relevant subset can reduce read traffic and attention work together when
+the backend operates directly on the subset.
+6.3 Content and Request Reuse
+6.3.1
+Across Frames and Segments
+VidRD conditions clip extension on reused latent features from an existing clip and adapts the decoder
+for temporal continuity Gu et al. (2023b). Dr. Mo propagates early coarse denoising states from anchor
+frames using motion estimates, then resumes regular denoising on the remaining steps Wang et al. (2024a).
+Fairy caches anchor-frame K/V for video editing and uses cross-frame attention to transfer the edit to
+other frames. Its paper reports 14 seconds for editing 120 frames of 512×384 pixels in a system that also
+adapts the model and parallelizes edits Wu et al. (2024a). The hierarchical OmniCache combines frame,
+token, block, and layer-level reuse He et al. (2026b). Clip boundaries, disocclusions, and large motion test
+the correspondence that supports these methods.
+ARCache adapts a different kind of state across video segments. It uses previous-segment behavior to
+schedule reuse within the current segment and corrects the residual trajectory for later segments Nan et al.
+(2026). Previous segments become evidence for the refresh policy, in addition to serving as generation
+context. This matters because approximate denoising in one segment can affect both its own visual quality
+and the conditioning on which the next segment is generated. Evaluation over a sequence of segment
+boundaries can reveal progressive drift that a single-clip comparison misses.
+6.3.2
+Across Conditions and Views
+Edit masks, external modalities, and camera geometry provide explicit correspondence signals. FISEdit re-
+tains features outside the affected image regions during text-guided refinement Yu et al. (2024). EchoCache
+uses audio energy to guide refreshes of video latents. CAVC uses the convergence of the audio branch
+to suspend audio computation during middle steps, then restores joint denoising to recover audio–video
+alignment Chen et al. (2026c); Jiang et al. (2026a). These approaches use different information: external
+saliency guides visual refresh in the first case, and modality-specific convergence guides branch scheduling
+in the second.
+GeoCache refreshes selected anchor views and transports clean-signal updates between corresponding
+surface points. Periodic full-view evaluation limits drift when correspondences become unreliable Li et al.
+(2026d). Reported denoiser-loop gains describe one part of a pipeline that also constructs and renders
+textured assets. Quality checks should capture view consistency as well as per-view image fidelity.
+6.3.3
+Across Serving Requests
+Cross-request reuse retrieves a previous generation state and uses it to skip work for a new request.
+NIRVANA retrieves intermediate image diffusion latents from semantically similar prompts. Its produc-
+tion workloads show a 19.8% end-to-end latency reduction and 21% less GPU computation Agarwal
+et al. (2023). FlexCache extends this idea to video through cache compression and object–background
+decoupling Sun et al. (2024). Carnator computes a signature from a lightweight early denoising probe to
+judge generation-level compatibility before reusing a latent trajectory and sparse attention connections.
+The reported 2.17× maximum is a cache-hit end-to-end speedup Yin et al. (2026). Workload latency
+27
+additionally depends on hit rate, the cost of rejected probes, retrieval overhead, and the distribution of
+misses. Conditioning and output metrics should also capture whether reused content leaks into requests
+whose conditions differ.
+The definition of a hit becomes part of the method in this setting. A more permissive threshold increases
+the number of reusable requests and can also increase mismatches. A stricter threshold can produce a
+faster subset of accepted requests while leaving much of the workload on the dense path. Evaluating both
+policies at a fixed quality target, with preceding requests replayed in chronological order and storage
+capacity held constant, reveals the trade-off. Cache warm-up and maintenance costs become material
+when popular requests or generation parameters change over time.
+6.4 Evaluation and Trade-Offs
+For cross-step reuse, a useful comparison holds the checkpoint, input, sampler, guidance, resolution,
+and timing boundary constant, then sweeps the refresh budget. Report nominal steps, full and partial
+denoiser evaluations, end-to-end latency, peak memory, and quality. Pair baseline-referenced measures
+such as LPIPS with task metrics such as prompt alignment or temporal coherence. Comparing at similar
+latency exposes the quality cost of different approximations. Combining caching with fewer sampling
+steps warrants a matched ablation because shorter trajectories change the span and predictability of each
+skipped evaluation.
+For long video and world models, report initial latency, steady-state throughput, memory versus generated
+duration, and consistency after long rollouts or revisits. A short VBench clip can capture local quality
+while failing to test the recall of a previously observed scene. Measure KV read and write costs alongside
+cache occupancy, especially when compression, sparse attention, and denoising shortcuts are used together.
+For serving, distinguish hit latency, miss latency, and full-workload throughput. Report the calibration or
+profiling cost, cache capacity, and hit rate with a stated workload and quality threshold. These settings
+favor different designs because they place the main cost in repeated forwards, historical context, or
+request-level retrieval.
+Across these routes, three recurring design variables explain where results transfer: the validity of the
+state under a changed input, the cost of deciding whether to reuse it, and the backend’s ability to realize
+the saved work. A feature path tuned for one image checkpoint may need a new refresh schedule on
+another. Video contexts need a policy for which historical tokens remain relevant. Cross-request caches
+need evidence that the retrieved trajectory can satisfy a different condition. These factors connect the
+mechanism to the actual quality and latency trade-off of the deployment.
+7 Model Compression and Quantization
+A denoiser can be expensive because its weights must be moved repeatedly, because each evaluation
+executes a large network, or because that network operates on a long latent sequence. These costs respond
+to different interventions. Lower precision changes the representation of numerical operands. Pruning,
+factorization, and distillation can change the network that executes. A more compact latent representation
+changes the input to every evaluation and the signal from which the decoder must reconstruct the output.
+At fixed sampler, guidance policy, and evaluation count K, the principal latency target in Equation 3 is
+the time τ j of each evaluation. Changes to model residency or decoding can also affect Texposed or Tdecode.
+Peak device memory depends on which weights, activations, caches, and workspaces coexist.
+Figure 10 groups methods by their primary intervention. Figure 11 shows where that intervention acts in
+the deployed pipeline.
+28
+Model
+Compression
+& Quantization
+Numerical
+Precision
+Calibration and Error Correction
+Q-Diffusion, PTQD,
+TFMQ-DM
+Scaling and Precision Allocation
+PTQ4DiT, ViDiT-Q,
+6Bit-Diffusion
+Low-Bit Compensation and
+Rotation
+SVDQuant, DeltaQuant,
+CentriQ
+Quantization-Aware Adaptation
+EfficientDM, QVGen,
+Attn-QAT
+Structural
+Compression
+Structured Pruning
+Diff-Pruning, DiT-Pruning,
+PARE
+Low-Rank Factorization
+SlimDiff, SVDtrunc
+Compact Students
+BK-SDM, PPCL, Amber-Image
+Latent
+Representation
+Spatial Autoencoders
+DC-AE, DC-AE 1.5, DC-SAE
+Spatiotemporal Autoencoders
+LTX-Video, DC-VideoGen,
+VideoMAETok
+Figure 10. Compression methods grouped by the primary change to inference. The nine subtypes distinguish how
+methods reduce numerical precision, change network structure, or shorten the deployed latent sequence. The leaves
+give selected examples.
+7.1 Numerical Precision Reduction
+For P weights stored uniformly at bw bits, the packed payload is approximately Pbw/8 bytes before scales,
+padding, and exceptions. Weight-only quantization is especially useful when weight reads limit execution
+or when packing makes the model resident. A notation such as W4A4 specifies the widths of weights
+and activations in the stated operators. The format, group size, accumulator, and treatment of outliers
+determine which kernel can consume them. A compute-limited projection benefits from native low-bit
+arithmetic only when its shape and operand layout suit the kernel and the saved time exceeds conversion
+and scaling costs. The projections that produce queries, keys, and values can use different precision from
+the attention operation that consumes them.
+The same denoiser encounters different activation distributions as noise is removed. Its output at one
+evaluation also determines the input at the next. Guidance adds a second dependence. At a fixed state and
+noise level, let fu and fc denote the reference unconditional and conditional predictions, and let eu and ec
+denote their signed compression errors. For classifier-free guidance (CFG) with scale s,
+fs = fu +s(fc −fu),
+bfs −fs = eu +s(ec −eu),
+which is algebraically equivalent to (1−s)eu +sec. An error shared by the branches passes through once.
+A mismatch between them is scaled by s, even when their separate reconstruction errors have similar
+norms. This identity applies to pruning and compact students as well as quantization whenever both
+branches are evaluated. It measures a local error at a common state; after an update, the two trajectories
+may visit different states.
+Calibration and error correction.
+The choice of calibration target follows from where an error enters
+the update. Q-Diffusion samples multiple noise levels and quantizes the two sides of a U-Net shortcut
+29
+separately when their activation ranges differ. TFMQ-DM protects the features that encode the noise
+level itself. PTQD instead corrects a component correlated with the denoiser prediction, adjusts bias,
+and accounts for residual variance in stochastic sampling Li et al. (2023); Huang et al. (2024a); He et al.
+(2023). Its variance adjustment uses a sampler noise term; a deterministic ODE update requires a separate
+treatment. Sampling-Aware Quantization aligns direction estimates across solver orders and offers both
+post-training reconstruction (SA-PTQ) and low-rank adaptation (SA-QLoRA) Zeng et al. (2026). For a
+few-step solver, the informative comparison fixes the evaluation grid and NFE and measures the error in
+the resulting sample.
+Calibration across noise levels also applies to audio, but image prompts and image fidelity do not test
+the relevant failure modes. PTQ4ADM selects text conditions and intermediate activations for audio
+calibration. On Stable Audio Open, an audio DiT PTQ study compares static and dynamic scales at W8A8
+and W4A8 using objective measures and listening tests Vora et al. (2024); Khandelwal & Fuentes (2025).
+Together these studies distinguish coverage of the model’s input states from the perceptual consequences
+of an error over the duration of a sound.
+Scaling and precision allocation.
+A scale fixed across samples is inexpensive to apply but must cover
+channels whose magnitudes can change with the timestep. PTQ4DiT uses timestep statistics to balance
+salient channels. Q-DiT searches quantization granularity and adjusts activation scales by sample, with
+evaluations on both image and video DiTs. ViDiT-Q combines channel balancing with finer scales and
+allocates precision by sensitivity Wu et al. (2024b); Chen et al. (2025f); Zhao et al. (2024a). Online
+choices incur reductions or dispatch at inference. For example, 6Bit-Diffusion uses a predictor to select
+NVFP4 or INT8 execution for video DiT layers (with weight conversion overhead on the fallback path)
+and also introduces a temporal delta cache Su et al. (2026). Timing the precision policy with the cache
+disabled isolates a different saving from timing the full system. Simulated quantization can establish
+fidelity, while timing requires the corresponding executable formats, including fallback and conversion.
+Low-bit compensation and rotation.
+Several methods retain a low-bit main multiplication and protect
+a signal that would otherwise set its range. SVDQuant carries outliers in a higher-precision low-rank
+branch and fuses work across the two paths. DeltaQuant exploits local correlation in video: it retains an
+FP8 representative for a space–time neighborhood, codes the smaller token differences at four bits, and
+also applies low-rank compensation to weights Li et al. (2025b, 2026i). The first approach depends on a
+useful low-rank component. The second additionally depends on nearby tokens remaining similar. Both
+leave work outside the low-bit multiplication.
+OrbitQuant and CentriQ reduce dependence on a representative calibration set by rotating the operands.
+OrbitQuant uses normalized rotated coordinates and fixed codebooks. CentriQ first removes the token
+mean and restores its contribution through a higher-precision rank-one path Lee et al. (2026a); Jovanovi´c
+et al. (2026). Their deployment cost therefore includes different transformations and corrections. Pulse-
+Quant addresses a separate limitation of local calibration. It tests how errors introduced at particular
+blocks and steps propagate, then adjusts weight codes along influential response directions while retaining
+four-bit weight storage Wang et al. (2026d). The stored width identifies the weight representation; it
+leaves activation and attention precision to be specified separately.
+Quantization-aware adaptation.
+Recovery methods differ in what can change and what supervision is
+available. EfficientDM trains quantization-aware low-rank adapters, whereas QuEST updates selected
+sensitive parameters He et al. (2024); Wang et al. (2025a). In video, matching a frame independently
+can miss an error in its relation to neighboring frames. Q-VDiT combines token-aware error estimation
+with supervision on frame relations. QVGen uses an auxiliary low-rank module during training and
+progressively removes it through rank decay to avoid inference overhead Feng et al. (2025b); Huang et al.
+(2026b). These designs have different teacher, training-memory, and inference requirements even at the
+30
+same deployed bit width.
+S2Q-VDiT is described by its authors as PTQ, yet its calibration selects salient examples and weights
+teacher supervision by token importance, placing its recovery mechanism alongside adaptation methods.
+In the authors’ CogVideoX-5B experiment on one A800 at batch size one, the floating-point and W4A6
+models occupy 10.375 and 2.633 GB of model storage, respectively. Reported inference memory falls
+from 15.801 to 10.145 GB and latency from 259.2 to 203.2 s. On the same W4A6 setup, PTQ4DiT takes
+203.1 s with the same 2.633 GB storage, but its imaging-quality score is 43.54 compared with 60.75 for
+S2Q-VDiT and 61.80 for the floating-point baseline Feng et al. (2025a). The floating-point comparison
+measures the benefit of the deployed low-bit configuration, whereas the comparison between the two
+quantized models isolates the quality recovered at essentially the same measured latency.
+Two further cases identify different limits of adaptation. DSAQuant changes supervision across denoising
+stages and disables explicit CFG in the final steps; its reported gain therefore reflects both the recovered
+weights and the guidance policy Li et al. (2026h). Attn-QAT targets FP4 attention itself. It aligns score
+recomputation in the backward pass with the low-precision forward pass and treats sensitive gradient
+operations separately Zhang et al. (2026d). Its attention results apply to a different operator from the
+linear projections in most W4A4 denoisers.
+Numerical Precision
+Reduction
+Weights and activations
+FP16
+INT4
+Quantize
+High precision
+Low precision
+Calibration or training
+Fewer bits per value
+Structural
+Compression
+Weights and model structure
+Original model
+Compact model
+Prune, factorize or distill
+Reduce active model structure
+Latent Representation
+Compression
+Image or video representation
+Dense grid
+Compact latent
+Encode to a smaller latent
+Process fewer spatial or temporal tokens
+Figure 11. Three objects of compression. Changing the operand format affects storage, traffic, and potentially
+arithmetic. Changing the network affects the dimensions, sparsity patterns, or blocks actually executed. Changing
+the latent grid affects every denoiser input and the information available to the decoder. FP16 and INT4 are
+illustrative formats.
+7.2 Structural Compression
+For a fixed sampling trajectory, structural compression changes the capacity or work of an individual
+denoiser. Three models with the same reported fraction of retained weights can execute quite differently:
+one can use narrower dense operators, another can retain the original shapes and apply a sparse kernel,
+and a third can select a different set of blocks on each input.
+Structured pruning and executable sparsity.
+Diff-Pruning estimates importance at informative
+timesteps and removes coupled parameter groups so that adjacent layers remain compatible. DiT-Pruning
+balances weight and activation information when selecting weights, including experiments with unstruc-
+tured and N:M masks Fang et al. (2023); Hu et al. (2026a). Dense dimensions characterize the former
+saving. For a mask, the relevant quantities are the stored pattern and the work the selected kernel can skip.
+PARE combines narrower attention and feed-forward layers with a router that selects blocks according to
+content and noise level Wang et al. (2026e). Its width can be recorded once, while executed depth has a
+distribution over samples and steps.
+The importance criterion also depends on the output. Compact 3DiT assesses the effect of removing a
+layer on generated geometry, uses that information for pruning and precision allocation, and matches
+31
+both conditional and unconditional teacher predictions during recovery Lee et al. (2026c). A layer whose
+removal changes a thin structure can be important even if a rendered view still looks plausible, providing
+direct evidence for geometry-aware recovery in image-conditioned shape generation.
+Low-rank factorization.
+Replacing an m×n projection by two rank-r factors reduces its weight count
+from mn to r(m + n) when r < mn/(m + n), ignoring biases. An explicit two-kernel implementation
+writes and reads an intermediate of width r. Rank alignment, sequence length, and fusion determine
+whether the smaller arithmetic count yields a shorter forward pass. SlimDiff uses activation-informed
+subspaces to reduce coupled attention and feed-forward dimensions without gradient-based recovery.
+SVDtrunc allocates ranks under a global parameter budget and recovers the factorized student with
+modular distillation and a rectified-flow objective Roy et al. (2025); Zavadski et al. (2026). At 68% of the
+original FLUX.dev parameter count, SVDtrunc-m reports GenEval 0.645 versus 0.647 for the original
+model, providing a quality comparison at a specified model size rather than a direct latency claim.
+The location of a subspace determines its classification. SVDtrunc replaces deployed weights. SVDQuant
+retains a corrective branch beside a low-bit projection. Video-SVD instead learns bases for approximating
+video attention at inference without modifying model weights Wan et al. (2026). Only the first of these
+three uses the factors as the structural replacement for the original projections.
+Compact students.
+A smaller student can learn the teacher’s prediction at the same noise level. BK-
+SDM removes U-Net blocks and distills the remaining network. PPCL trains depth and width alternatives
+by distilling contiguous intervals of a transformer Kim et al. (2024a); Ma et al. (2026b). Amber-Image
+additionally changes how conditioning reaches the image stream: its 10B variant reduces depth, while its
+6B variant also merges the later image and text streams Yang et al. (2026a). A prompt alignment score can
+remain high for an image containing a sign with the wrong lettering; text rendering and binding therefore
+deserve separate tests when compressing a text-to-image model’s streams.
+Step distillation in Section 4.2 changes the transition that the student must learn. Reducing capacity and
+asking the student to cover a longer interval can each affect attainable quality. Comparing teacher and
+compact student at matched NFE isolates the change in capacity. Sweeping NFE for each capacity then
+estimates the smallest tested budget that meets a stated quality tolerance. That operating point depends on
+the student, supervision, sampler, and task.
+7.3 Latent Representation Compression
+A tokenizer determines how many visual tokens enter each evaluation and what the decoder can recover
+from them. For T frames of size H ×W, let (st,sh,sw) be the encoder strides and (pt, ph, pw) any additional
+denoiser patch strides in latent coordinates. Away from padding and causal boundary effects, the visual
+sequence length is
+Nvis ≈
+THW
+stshsw pt phpw
+.
+At fixed patching, doubling both spatial strides quarters the visual token count. The dense visual self-
+attention interaction term is quadratic in this count at fixed head width, whereas projection cost, latent
+channel width, conditioning tokens, and decoding follow different scaling. The layout change persists
+throughout the trajectory; runtime token selection in Section 5.2 instead changes which tokens participate
+in selected network operations.
+Spatial autoencoders.
+A compact grid must preserve image detail and also provide a distribution that
+the denoiser can learn. DC-AE uses residual autoencoding and staged training to support large spatial
+strides. DC-AE 1.5 organizes channels so that structural content and fine detail can receive different
+supervision Chen et al. (2025c,e). DC-SAE combines a semantic encoder with a pixel-detail path Huang
+32
+et al. (2026a). Its reconstruction PSNR and generative FID test different parts of the pipeline: the former
+starts with an observed image, whereas the latter includes the ability to generate suitable latents from
+noise. Two tokenizers at equal stride can consequently exhibit different generation quality or require
+different denoiser capacity.
+Spatiotemporal autoencoders.
+Temporal stride adds a dependence on motion. LTX-Video designs
+the tokenizer and denoiser together, incorporates patchification in the autoencoder, and assigns a final
+denoising operation to the decoder. Its stated pixel-to-token strides are (H,W,T) = (32,32,8). DC-
+VideoGen adapts a pretrained video denoiser to chunk-causal latents with spatial stride 32 or 64 on each
+axis and temporal stride 4 HaCohen et al. (2024); Chen et al. (2025d). The alternatives differ both in
+how much motion a token must encode and in the work required to reuse a checkpoint. VideoMAETok
+addresses the compatibility of tokenizer and denoiser through masking and latent corruption during
+tokenizer training Tong & Tuytelaars (2026); the training mask fraction and the deployed sequence length
+are separate quantities. At a matched output frame rate and duration, rapid motion, fine moving textures,
+and long-clip drift test information that a frame-averaged reconstruction score can miss. Timing the
+decoder is particularly consequential when it also performs part of the refinement.
+7.4 Transfer and Composition
+What transfers across tasks.
+Coverage of the states visited at inference is a transferable calibration
+principle, yet both the relevant states and the consequences of a miss depend on the task. An image model
+can lose small lettering while retaining global layout. A video model can preserve individual frames
+while distorting their motion. An audio denoiser must preserve continuity and perceptual detail over
+the clip, and an image-conditioned 3D model must preserve geometry across views. These observations
+motivate task-specific calibration examples and recovery targets. The studies reviewed here include direct
+evaluations in these four settings, while offering no direct evaluation of closed-loop world modeling or
+synchronized joint multimodal generation. In the former, a compression error can alter the state on which
+the next action is conditioned; in the latter, each output stream can remain plausible while their relative
+timing drifts. Matched action rollouts and cross-stream synchronization tests, respectively, are therefore
+required to establish whether an image or video compression policy transfers to those settings.
+Guidance and adaptive computation.
+Explicit CFG, distilled guidance, and branch reuse expose
+different compression errors. Guided Distillation first learns a single prediction for the guided teacher and
+then distills steps, and guidance-free students such as the SD3-Turbo model in Section 4.2 also execute
+without the original pair of branches Meng et al. (2023); Sauer et al. (2024a). For these students the
+reference is the guided target they were trained to approximate, so further compression perturbs that
+single prediction. By contrast, FasterCache estimates a guidance contribution from reused information,
+and DiTFastAttn shares selected attention computation across CFG branches Lv et al. (2024); Yuan et al.
+(2024). Branch differences measured on the original model can change after pruning or quantization. For
+these policies, compare fresh and reused branches on the same compressed checkpoint. For DSAQuant,
+compare the original and gated guidance schedules on both the reference and quantized models: changing
+s to ˆs alone shifts the full-precision target by (ˆs−s)(fc −fu) at a fixed state. Evaluations should record
+branch evaluations as well as sampler steps, including whether the two branches share a batched invocation.
+Precision can also change a discrete decision downstream. A top-p block selector can cross its cumulative-
+mass cutoff after a small change to attention scores, a token reducer can reverse two nearly tied saliency
+ranks, and a cache predictor can cross a refresh threshold even when the mean feature error is small.
+Co-designed methods such as PAROAttention and SLA2 therefore align pattern reordering or sparse–
+linear routing with low-bit execution and quantization-aware fine-tuning, rather than stacking independent
+approximations Zhao et al. (2025); Zhang et al. (2026c) (Sections 5.2 and 5.4). On identical states, mask
+overlap at matched density, changes to retained tokens, and refresh-decision disagreement locate these
+33
+effects; running the resulting policies along their own trajectories then measures the quality and latency
+consequences. Historical KV quantization, as in Quant VideoGen, changes the stored history read by later
+queries Xi et al. (2026), whose capacity and read traffic are treated in Section 6.2. In masked language
+diffusion, the analogous sensitive decision is which token to commit or when to stop, so Section 9.3
+evaluates low-bit execution on evolving mask states and token margins.
+Which savings reach the user.
+Once linear projections become faster, attention, normalization, rotations,
+or format conversion can occupy a larger fraction of a denoiser evaluation. Text encoding (Tcondition) or
+VAE decoding (Tdecode) can then limit end-to-end gains even when every denoising evaluation speeds
+up. Conversely, a smaller model can eliminate host–device transfers that were previously on the critical
+path (Texposed). Sol-Engine and TurboDiffusion combine numerical changes with other mechanisms,
+while Diffusers group offload and ChunkFlow change residency and exposed transfer time Li et al.
+(2026k); Zhang et al. (2025e); Hugging Face (2026); Meng et al. (2026) (Section 8). A resident-to-
+resident comparison isolates the arithmetic and traffic savings where both configurations fit, whereas a
+fixed-device-budget comparison captures the additional benefit when only the compressed model fits.
+For a combined method, compare the reference, each intervention alone, and the combination at the
+same workload and task-quality tolerance. Record the checkpoint and preparation cost, sampler and
+branch-counting convention, output shape, batch size, device, kernel, and offload policy. Model storage
+and peak device memory answer different capacity questions, and operator time, summed denoiser time,
+and request latency show where a saving enters Equation 3 and how much of it remains on the critical
+path.
+8 System Optimization and Parallel Execution
+Diffusion inference repeatedly moves weights, activations, and conditioning information through a
+sequence of denoising evaluations. A systems optimization changes how these computations are executed
+or scheduled. Its impact depends on which resource limits the workload: GPU arithmetic, memory
+capacity or bandwidth, interconnect traffic, or the time requests spend waiting to run. Diffusion serving
+adds variation in image size, video duration, denoising budget, and deadlines. Figure 12 organizes them by
+their primary intervention. The discussion centers on visual diffusion pipelines, with diffusion language
+model systems covered in Section 9. Figure 13 follows the execution path from kernel and memory
+optimization to device-level parallelism and request scheduling.
+8.1 Optimized Operators
+8.1.1
+Dense Kernels
+FlashAttention tiles the dense attention calculation and applies online softmax to reduce transfers between
+on-chip storage and high-bandwidth memory, retaining the full query–key interaction pattern (Dao et al.,
+2022). FlashAttention-2 improves utilization by repartitioning work across thread blocks and warps (Dao,
+2023). FlashAttention-3 targets Hopper with asynchronous pipelining and a separate low-precision
+path (Shah et al., 2024). FlashAttention-4 adapts the kernel to Blackwell, where matrix throughput and the
+throughput of operations such as softmax scale differently (Zadouri et al., 2026). These designs illustrate
+how bottlenecks shift across GPU generations. Kernel comparisons should identify the backend, mask,
+input shape, and precision, since the best strategy for an individual attention operation can change with
+each of these settings.
+34
+System
+Optimization
+Optimized
+Operators
+Dense Kernels
+FlashAttention,
+FlashAttention-3/-4
+Sparse Execution
+FlashOmni, SPADE
+Fusion and Compilation
+Sol-Engine, TurboDiffusion
+Memory and
+Data Movement
+Offload and Prefetch
+Diffusers group offload,
+ChunkFlow
+Tensor Lifetimes
+Xema
+Parallel
+Inference
+Work Partitioning
+Ulysses, USP, xDiT
+Asynchronous Pipelines
+DistriFusion, PipeFusion,
+DualParal
+Communication
+Optimization
+SwiftFusion, db-SP,
+CoCoDiff, SparSP
+Serving and
+Streaming
+Batching and Deadlines
+PatchedServe, TetriServe,
+PixelFlow
+Stage Scheduling
+TridentServe, GENSERVE,
+GF-DiT
+Streaming Generation
+StreamDiffusion, Live2Diff,
+StreamDiffusionV2
+Figure 12. Taxonomy of system optimization for diffusion inference. Leaves show examples by primary mechanism.
+8.1.2
+Sparse Execution
+Reducing the interaction count yields a speedup when the remaining work maps to sufficiently large,
+balanced GPU blocks. FlashOmni provides a unified execution path for multiple sparse layouts and also
+targets projection operations (Qiao et al., 2025). SPADE generates head-specific execution schemes and
+groups block-sparse kernels, accounting for indexing and layout overhead (Liu et al., 2026f). Its reported
+attention speedup exceeds its end-to-end speedup, reflecting the time still spent outside the optimized
+operator. Section 5 discusses how masks and sparse patterns are chosen. Here the comparison centers on
+turning a given pattern into a runnable workload.
+8.1.3
+Fusion and Compilation
+Fusing adjacent operations can avoid intermediate memory writes. Graph capture can amortize host
+launch overhead when shapes and execution paths are stable, while dynamic resolution, step counts, or
+sparse layouts may require multiple compiled paths. Full-stack engines put these mechanisms alongside
+algorithmic changes. Sol-Engine selects combinations of reuse, sparsity, token pruning, quantization, and
+fusion for a deployment configuration (Li et al., 2026k). TurboDiffusion combines low-bit and sparse
+attention, W8A8 quantization, and step distillation (Zhang et al., 2025e). These combinations call for
+separate reporting of the full recipe and component ablations. Sections 4 and 7 cover the step-count and
+precision changes.
+35
+8.2 Memory and Data Movement
+8.2.1
+Offload and Prefetch
+Offloading enables a larger model or input shape to fit a fixed GPU budget by moving inactive weights
+or components to host memory. Group offload in Diffusers exposes the granularity and, for supported
+configurations, allows asynchronous transfer on a separate stream (Hugging Face, 2026). Smaller groups
+usually reduce residency while increasing the frequency of transfers. The relevant latency is the part of
+those transfers exposed on the critical path. ChunkFlow co-schedules weight prefetch and cross-GPU
+collectives: on a PCIe node the two operations may contend for the same bandwidth, so chunked transfers
+can yield to communication (Meng et al., 2026). An evaluation should compare peak device and host
+memory, exposed transfer time, and the largest feasible shape against both no offload and a conventional
+offload baseline.
+8.2.2
+Tensor Lifetimes
+Peak memory depends on when allocations overlap, as well as on the size of each allocation. Xema
+profiles tensor lifetimes, constructs a layout for predictable tensors, and applies memory mitigations only
+during high-pressure intervals (Kang et al., 2026). This is especially relevant for pipelines in which the
+denoiser and VAE have different temporary footprints. Peak allocated and reserved memory capture
+different effects of lifetime and fragmentation. Buffer placement and reuse manage storage, whereas the
+semantic validity of reusing a computed state is discussed in Section 6.
+Optimized Operators
+GPU operators
+A
+B
+C
+A+B+C
+Separate ops
+Fused kernel
+Tile, skip or fuse operations
+Reduce overhead and memory traffic
+Memory and
+Data Movement
+Host / device memory
+CPU
+GPU
+Host
+Device
+Offload or prefetch tensors
+Manage buffers and tensor lifetimes
+Parallel Inference
+Distributed denoising
+GPU0
+GPU1
+GPU2
+GPU3
+Exchange
+Partition / exchange / overlap
+Serving and Streaming
+Requests at different stages
+1
+2
+3
+1
+2
+3
+1
+2
+3
+Staggered batches / partial outputs
+Schedule and stream generation
+Figure 13. System optimization for diffusion inference. Optimized operators tile, skip, or fuse computation.
+Memory management coordinates tensor lifetimes and transfers. Parallel inference partitions work across devices
+and exchanges state. Serving and streaming schedule requests and release outputs incrementally. The exchange
+block denotes logical communication among GPUs.
+8.3 Parallel Inference
+8.3.1
+Work Partitioning
+Replicating a model across devices increases the number of independent requests it can process. Reducing
+the latency or per-device memory of one evaluation requires partitioning its work, for example across
+weights, tokens, patches, layers, or classifier-free guidance (CFG) branches. Ulysses exchanges sequence
+and attention-head partitions using all-to-all communication (Jacobs et al., 2023). Ring Attention circulates
+key and value blocks so each device can incrementally evaluate attention for its local queries (Liu et al.,
+2023a). USP combines the two along separate parallel dimensions (Fang & Zhao, 2024), and xDiT
+provides several partitioning mechanisms for diffusion transformers, including patch pipelines and CFG
+parallelism (Fang et al., 2024b). A useful comparison identifies which tensors move, how much work
+each device retains, and how the mapping relates to interconnect bandwidth and head count.
+36
+8.3.2
+Asynchronous Pipelines
+DistriFusion assigns spatial patches to devices and uses previous-step context while communication
+supplies updated activations (Li et al., 2024b). PipeFusion pipelines patches across groups of model
+layers, also exploiting displacement across denoising steps (Fang et al., 2024a). DualParal pipelines
+frame blocks across model layers with a block-wise denoising schedule for long sequences (Wang et al.,
+2025b). In such pipelines, asynchronous execution can overlap communication, but uneven stage times or
+synchronization boundaries limit the overlap. When a method uses stale context or modifies the trajectory,
+quality should be measured at the targeted resolution and duration against the synchronous or unmodified
+baseline.
+8.3.3
+Communication Optimization
+Topology matters because intra-node and inter-node links can offer different bandwidth and synchroniza-
+tion costs. SwiftFusion combines topology-aware sequence parallelism, Torus Attention, and one-sided
+communication (Yang et al., 2026b). AoiZora selects an inference configuration using a topology-aware
+performance model (Wang et al., 2026a). CoCoDiff overlaps value-tensor exchanges with other projections
+and also studies selective communication; these are separate sources of gain (Ma et al., 2026a). Sparse
+attention can further change which transfers are necessary and where load accumulates. DSA co-designs
+sparse attention and distributed execution, db-SP addresses imbalance across partitions, and SparSP uses
+sparsity to avoid unnecessary exchanges (Li et al., 2026g; Chen et al., 2026g; Sun et al., 2026). Report
+communication volume, exposed communication time, and the slowest-device load alongside latency.
+Single-request acceleration obtained by adding devices should also be evaluated in GPU-seconds.
+8.4 Serving and Streaming
+8.4.1
+Batching and Deadlines
+Requests arriving at different times can share a batch if the scheduler can manage differences in resolution
+and remaining work. DiffServe routes text-to-image requests through model cascades and adapts resource
+allocation to demand (Ahmad et al., 2025). PatchedServe batches patches across resolutions, while
+PixelFlow uses tokens as the unit of distributed workload packing (Sun et al., 2025a; Zhang et al., 2026h).
+TetriServe adapts sequence-parallel degree at denoising-step boundaries to meet deadlines (Lu et al.,
+2025b). FlashDiff bypasses low-impact regional updates and schedules remaining regions by affinity (Qiao
+et al., 2026). The latter changes the computation as well as its schedule, so latency and quality need to be
+compared together. For all systems, report total completed requests per unit time and deadline goodput
+under a specified arrival process and workload mix.
+8.4.2
+Stage Scheduling
+Text encoding, denoising, and decoding have different compute and memory profiles. DDiT independently
+allocates resources for the DiT and VAE phases and can change the allocation during denoising (Huang
+et al., 2025a). TridentServe jointly considers stage placement and request dispatch (Xia et al., 2025).
+GENSERVE jointly serves image and video jobs using video preemption, elastic sequence parallelism,
+and dynamic batching (Ye et al., 2026). GF-DiT makes trajectory tasks independently schedulable and
+forms device groups at runtime (Qiang et al., 2026). vLLM-Omni provides a runtime that coordinates
+heterogeneous stages and transfers intermediate payloads (vLLM-Omni Team, 2026). The benefit of
+decoupling depends on whether better resource utilization offsets transfer and queueing costs between
+stages. Benchmarks should include both stage-level utilization and the end-to-end latency distribution.
+37
+8.4.3
+Streaming Generation
+Streaming adds a requirement on when each intermediate output becomes usable. StreamDiffusion
+pipelines denoising stages through stream batches for interactive generation (Kodaira et al., 2023).
+Live2Diff deals with the video-specific dependency by using causal temporal attention (Xing et al., 2024).
+StreamDiffusionV2 combines deadline-aware batching and pipelined execution with a rolling context
+for live video diffusion (Feng et al., 2026c). First-frame latency, steady-state FPS, and jitter measure
+different aspects of responsiveness. For interactive video, deadline misses and temporal consistency should
+accompany throughput, particularly when comparing systems that expose partial outputs at different
+granularities.
+8.5 Summary
+An evaluation should separate time spent waiting, encoding inputs, executing denoising steps, and
+decoding outputs. Attribute communication and data transfers to their exposed time along this critical
+path. Report output shape, denoising evaluation count, precision, GPU type and count, interconnect,
+and workload conditions. Evaluate approximate schedules together with their quality effects. For online
+workloads, distinguish median and tail latency, total throughput, and the proportion or rate of requests
+that satisfy their deadlines. This accounting makes it possible to compare operator gains, cross-device
+speedups, and serving improvements without attributing them to the same mechanism.
+9 Efficient Inference for Diffusion Language Models
+Masked diffusion language models (dLLMs) repeatedly predict unresolved token positions. Parallel
+predictions save time when the decoder can commit multiple tokens reliably and reuse computation as the
+sequence changes. Figure 14 organizes acceleration methods for discrete masked and block-diffusion
+models. Related surveys cover architectures, training, and inference-time scaling in greater breadth (Lin
+et al., 2026a; Gwak et al., 2026). Figure 15 links the decoding decisions made in each denoising round to
+model adaptation and serving optimizations.
+9.1 Generation Characteristics and Efficiency Bottlenecks
+9.1.1
+Denoising rounds and revision
+Let x(t) be a partially visible sequence and Mt its set of unresolved positions. A denoiser evaluates
+predictions at positions in Mt, and a policy chooses which tokens to commit. Irreversible policies shrink
+the mask set monotonically. Revocable policies can reopen visible positions when later context changes
+their plausibility. Forward-pass count measures how often the denoiser is invoked. Work per pass depends
+on active positions, retained context, and the implementation of attention and sampling.
+9.1.2
+Parallel prediction and commitment
+Let c denote currently visible context. The joint conditional distribution of unresolved tokens generally
+differs from the product of their marginals,
+p(xi,x j | c)̸ ≡p(xi | c) p(xj | c).
+(7)
+For example, a confident final answer may be committed before the intermediate calculations supporting
+it are settled. Uncertainty-based selection, dependency-aware ordering, and verification make different
+use of the same parallel predictions. Their output quality can be judged by task scores, agreement with a
+38
+Efficient
+dLLM
+Inference
+Token decisions
+Parallel commitment
+EB-Sampler, RPD
+Revocable updates
+WINO, ReMaRL
+Progress and stopping
+Ada-DLM, SchED
+State reuse
+Selective refresh
+dKV-Cache, Elastic-Cache
+KV eviction
+MaskKV, Sparse-dLLM
+Cacheable prefixes
+Block Diffusion,
+Fast-dLLM v2
+Speculation
+dLLM verification
+Spiffy, Trajectory Speculation
+AR collaboration
+APD, DiffuSpec
+Model adaptation
+Training for fewer rounds
+dParallel, CD4LM
+Low-bit execution
+QDLM, Quant-dLLM
+Execution and
+serving
+Runtimes and kernels
+dInfer, fused MoE sampler
+Request scheduling
+dLLM-Serve, Sangam
+Figure 14. Taxonomy of efficient dLLM inference. The leaves show representative examples.
+specified greedy decoder, or preservation of a specified stochastic decoder’s output distribution. These
+criteria answer different questions.
+9.1.3
+Bidirectional states and cache validity
+In causal autoregressive (AR) decoding, appending tokens leaves previously computed KV states valid.
+Under bidirectional attention, revealing a masked token can change representations at other positions,
+including positions with fixed token identities (Ma et al., 2025a; Liu et al., 2025d). A cache can reuse
+states approximately by tolerating drift, or it can exploit a dependency structure that prevents such changes.
+Block diffusion permits exact prefix reuse under its inter-block attention pattern, while states inside the
+active block can still evolve (Arriola et al., 2025).
+9.2 Accelerating the Denoising Process
+9.2.1
+Commitment and Revision
+Parallel commitment.
+Fast-dLLM commits multiple confident tokens and combines this policy with
+approximate KV reuse (Wu et al., 2025). EB-Sampler selects a set of tokens subject to a joint budget
+over their marginal entropies, linking the width of a commitment to an approximation bound (Ben-Hamu
+et al., 2025). DOS uses attention to guide the update order, and RWS reweights token predictions
+using rewards (Zhou et al., 2026b; Gwak et al., 2025). Reliable Parallel Decoding (RPD) uses stability
+across late layers and final-layer confidence to screen predictions. Its entropy budget is applied to
+preceding unresolved positions to defer predictions whose upstream context is uncertain (He et al., 2026c).
+Intermediate-logit extraction, reward scoring, and dependency selection are part of the inference budget.
+39
+Revocable updates.
+WINO lets a decoder commit a wide set and subsequently remask tokens when their
+support weakens (Hong et al., 2025). A reassessment found that confidence-based remasking brought little
+additional benefit at shorter block lengths under greedy decoding, with gains appearing at longer block
+lengths in the tested settings (Frkovi´c et al., 2026). ReMaRL trains a small controller with final-answer
+rewards to unmask, retain, or remask positions while freezing the denoiser (Shibaev et al., 2026). Its
+reported improvements compare task quality at matched model-call budgets. Runtime claims additionally
+require measuring controller overhead and actual revision work.
+Progress and stopping.
+Ada-DLM tracks confidence histories and adaptively groups positions to
+identify states that need further updates. Its intervention is position-specific (Li et al., 2026a). SchED
+instead uses a progress-dependent logit-margin rule to stop a sequence early (Mohamed et al., 2025). Both
+reduce repeated work, with different consequences for the remaining masked positions and for output
+length.
+9.2.2
+State Reuse and Selective Computation
+Selective refresh.
+dKV-Cache exploits the evolution of token representations to delay KV reuse until
+states become more stable (Ma et al., 2025a). dLLM-Cache uses different refresh policies for prompt and
+response states, including similarity-based updates for the response (Liu et al., 2025d). d2Cache combines
+certainty and attention to choose refresh targets (Jiang et al., 2026b). Elastic-Cache checks drift at a highly
+attended token and selectively recomputes deeper layers while reusing shallow-layer and off-window
+states (Nguyen-Tri et al., 2026a). These policies trade recomputation for drift, which can shift the logits
+used by subsequent commitment rules.
+KV eviction.
+MaskKV uses attention from unresolved positions to estimate which prompt states will
+be useful, then allocates a KV budget across layers and heads (Huang et al., 2025b). Sparse-dLLM
+exploits the persistence of context-token salience across rounds to evict less useful states and execute
+sparse attention (Song et al., 2025). Refresh asks whether a stored representation is current enough to
+reuse. Eviction asks whether the representation should remain available at all. A smaller cache reduces
+end-to-end latency only to the extent that sparse execution and lower memory traffic offset selection and
+indexing overhead.
+Cacheable prefixes.
+Block Diffusion imposes an ordered dependency across blocks and retains bidi-
+rectional context within a block (Arriola et al., 2025). Fast-dLLM v2 uses fine-tuning to adapt an AR
+checkpoint to block diffusion, then combines a completed-prefix cache with sub-block caching during par-
+tial decoding (Wu et al., 2026a). Prefix cache validity follows from the inter-block dependency structure.
+Reuse inside the active block requires its own justification. Block size also controls the trade-off between
+available parallelism and the number of unresolved dependencies.
+9.2.3
+Speculative Verification and AR Collaboration
+Verification with a diffusion target.
+Spiffy builds calibrated draft graphs, and SSD organizes candidate
+updates for hierarchical self-verification (Agrawal et al., 2026; Gao et al., 2025b). Trajectory-level
+speculation drafts sequences of update sets and verifies them in parallel with bidirectional attention masks.
+Its exactness result is conditional on the trajectory construction and verification assumptions. In the
+authors’ experiments, the method achieved a 1.3× speedup over Fast-dLLM, the accelerated baseline
+built on the same dual-cache infrastructure (Pan et al., 2026). Flash-dLLM joins a fused KV path with
+cache-assisted self-drafting and verification, illustrating why verification cost includes memory movement
+40
+as well as denoiser calls (Nguyen-Tri et al., 2026b). For all four approaches, evaluation should name the
+reference decoder and include the cost of rejected candidates, masks, and cache maintenance.
+AR collaboration in two directions.
+APD uses a small AR model to add dependency information to
+diffusion marginals. The decoder samples from a multiplicative mixture and adapts parallel progress
+through coupled sampling (Israel et al., 2025). DiffuSpec uses a dLLM to propose tokens for an AR
+target and searches for causally consistent candidate paths (Li et al., 2025a). APD thus changes how
+diffusion-generated tokens are selected, while DiffuSpec obtains speedups for AR generation under the
+target’s verification procedure. The two configurations require different baselines and fidelity checks.
+9.3 Model Adaptation and Numerical Precision
+Training for fewer rounds.
+dParallel trains the model to make sufficiently certain predictions at more
+positions per pass. CD4LM pairs discrete consistency distillation with adaptive decoding to shorten the
+inference trajectory (Chen et al., 2025i; Liang et al., 2026). Comparisons should identify the checkpoint
+and teacher, the training or fine-tuning cost, and the step budget used at evaluation. Checkpoint changes
+can shift the quality–latency frontier and the operating point of later cache or commitment policies.
+Low-bit execution.
+QDLM studies post-training quantization (PTQ) across bitwidths, activation outliers,
+models, and tasks. Quant-dLLM calibrates with evolving mask states and uses mixed precision for highly
+compressed weights (Lin et al., 2026b; Zhang et al., 2025h). Quantization can change logit margins enough
+to reorder commitments or trigger a different exit decision. Report the realized kernel and precision,
+peak memory, and measured decoding performance together with task quality. Weight compression and
+end-to-end acceleration depend on the implementation and workload.
+Commitment
+and Revision
+Parallel token decisions
+?
+?
+?
+?
+?
+A
+?
+C
+D
+?
+A
+B
+C
+?
+?
+Commit
+Revise
+Update several positions per round
+State Reuse and
+Selective Computation
+Token state across rounds
+KV
+KV
+KV
+KV
+KV
+New
+KV
+KV
+Refresh changed positions
+Reuse stable state where valid
+Speculative Verification
+and AR Collaboration
+Propose and verify
+A
+B
+C
+D
+Draft block
+A
+B
+?
+?
+Verified prefix
+Diffusion or AR verification
+Model Adaptation and
+Numerical Precision
+Adapt the denoiser
+Base
+Adapted
+Adapt
+Fewer rounds or lower precision
+System Execution
+and Serving
+Batch active denoising rounds
+r1
+r2
+r3
+r1
+r2
+r3
+Schedule requests and execute kernels
+Figure 15. Mechanisms for efficient diffusion language model inference. From left to right, the panels show parallel
+commitment and revision, selective refresh of token state, speculative verification with diffusion or autoregressive
+models, model adaptation for fewer rounds or lower precision, and scheduling and kernel execution. A question
+mark denotes an unresolved token.
+9.4 System Execution and Serving
+Runtimes and kernels.
+dInfer decomposes the engine into the model, iteration manager, decoding
+strategy, and KV manager, supporting compilation, graph capture, and execution optimizations (Ma et al.,
+2025c). The per-round sampler can itself become a bottleneck. On a quantized diffusion MoE running
+on NVIDIA GB10, Samrat & Kompella (2026) profile logits sampling and stopping as a major share of
+decode time and fuse that work. Their study reports distinct bit-exact and benchmark-accuracy-parity
+configurations, and finds a much smaller sampler share on the tested dense model. Kernel savings therefore
+depend on how much of decode time the sampler occupies after backbone optimization.
+Request scheduling.
+dLLM-Serve addresses memory peaks and schedules cache refresh and reused
+decode work across requests (Fan et al., 2026a). Sangam treats repeated full refreshes and cache-assisted
+passes as recurring prefill and decode work. Its deficit-budget scheduler prioritizes in-flight decodes and
+41
+admits a full refresh when the accumulated budget allows (Kedia et al., 2026). On the reported LLaDA-8B
+ShareGPT workload, colocated serving reduced mean latency by 9–20% relative to hybrid execution. On
+the Dream-7B arXiv workload, hybrid execution reduced mean latency by 8–20% relative to colocated
+serving. A serving comparison should describe both the request mix and the fixed hardware budget, and
+report tail latency alongside throughput.
+9.5 Summary and Outlook
+Two runs with the same denoising pass count can achieve different user-visible latency. One may
+repeatedly refresh a long context, while another spends time evaluating candidate branches or sampling
+from a large logits tensor. Conversely, fewer model calls can come from wider commitment, a shorter
+output, or a changed stopping rule. Matched prompt and output budgets and separate reporting of model
+calls, committed tokens per pass, time to first emitted token, end-to-end latency, throughput, and peak
+memory help distinguish these mechanisms. Streaming evaluations should also state when a position
+becomes safe to emit, particularly when the decoder can revise previous tokens.
+The general principles of Sections 4–8 apply to text, with discrete commitments and mutable bidirectional
+states shaping where savings are possible. Long-context and multimodal generation add heterogeneous
+prompt states and change the balance between refresh and decode. The most informative comparisons
+hold checkpoint, precision, hardware, and generation policy fixed where possible, then measure the joint
+effect of interventions on speed, quality, and reference-decoder fidelity. Section 10 discusses the broader
+problem of evaluating such composite acceleration methods.
+10 Open Problems and Future Directions
+Table 4 answers the three questions raised in Section 3 using cases from the technical chapters. An
+acceleration mechanism transfers when its assumptions about state and dependencies hold in the new task.
+Its measured benefit also depends on which part of the pipeline it accelerates. These findings motivate the
+following open problems.
+Table 4. Cross-task findings from the acceleration mechanisms surveyed in Sections 4–9.
+Question
+Evidence
+Finding
+What transfers?
+Feature reuse and KV reuse
+Cached state must stay valid.
+What must survive?
+Few-step images, streaming video
+Video must preserve motion.
+What reaches users?
+SLA: 13.7× kernel, 2.2× end to end
+Gains depend on the critical path.
+The reuse cases are image feature caching, video history KV, and dLLM active-block KV (Sections 6 and
+9). For streaming video, measure first-output delay and steady-state frame rate (Sections 4 and 8). The
+SLA example comes from Wan2.1-1.3B (Zhang et al., 2026b).
+10.1 Joint Design of Sampling, Reuse, and Precision
+The sampling methods in Section 4 change both the number and placement of model evaluations. A
+shorter schedule can increase the interval between cache refreshes, changing the error of feature reuse
+or extrapolation (Section 6). Timestep-dependent quantization adds another interaction (Section 7): a
+new schedule changes the set of states encountered at inference, and quantization can change the scores
+that adaptive attention uses to select tokens or blocks. An open problem is how to allocate computation
+jointly across sampling steps, cache refreshes, and numerical precision. A controlled study could compare
+each intervention alone, their independently tuned combination, and a jointly tuned pipeline at the same
+42
+task-quality tolerance. Measuring latency and intermediate error across the trajectory would help locate
+where the components interact and whether those interactions shift the best operating point.
+10.2 Transfer across Tasks and Representations
+The mechanism–task relationships in Section 3 identify where the reviewed methods have been applied.
+They provide starting points for testing transfer across representations. For example, an image feature
+cache exploits redundancy across denoising steps. Its use in video has to account for temporal depen-
+dencies, including motion and the recurrence of previously observed content. In 3D generation, a staged
+pipeline such as TRELLIS allocates denoising work across structure and appearance, so savings in one
+stage must be assessed alongside geometry quality and the remaining reconstruction or decoding cost
+(Section 4). Similarly, the video latent compression methods in Section 7 reduce the number of tokens
+processed by the denoiser, while their temporal stride affects the motion detail available to the decoder.
+Transfer studies should compare the original policy and its target-adapted version against a matched
+baseline on the target task. Reporting calibration, retraining, and kernel changes would make it possible
+to judge how much of the original benefit survives and what adaptation is required to recover it.
+10.3 Realized Efficiency under Long and Variable Workloads
+The attention and systems chapters show why workload and implementation matter together. Sparse
+operators with the same attention density can incur different routing, memory-access, and communication
+costs (Sections 5 and 8). Cross-request caching introduces a different source of variability: the overall
+benefit depends on the hit rate, the cost of probing and retrieving compatible state, and the cost of fallback
+after a miss (Section 6.3). These mechanisms motivate evaluating complete pipelines across workload
+mixes and arrival rates. Under a fixed device budget, measurements should track end-to-end latency,
+exposed communication time, and goodput, measured as the rate of requests completed within their
+deadlines.
+Long-running generation adds the question of which states to retain and when to refresh them. A rolling
+video context must preserve information across scene changes and revisits. In world models, errors can
+propagate through later interactions, and joint multimodal generation also requires synchronization across
+streams. A useful test would replay sequences with steady intervals, abrupt changes, and delayed revisits
+under matched memory budgets. First-output delay, tail latency, and long-range consistency should be
+measured on the same sequences, so that a faster refresh policy can be evaluated against the dependencies
+it must preserve.
+10.4 Reliable Parallel Progress in Continuous and Discrete Diffusion
+Both continuous and discrete diffusion can save computation by concentrating evaluations on states that
+still require refinement. Section 9 shows that the unit of useful progress in masked language generation
+includes the tokens committed per pass. Those commitments condition subsequent predictions, and the
+representations of already committed tokens can still change under bidirectional attention. Block diffusion
+exposes a structural boundary: completed prefixes can be cached under the inter-block attention pattern,
+while reuse within the active block requires its own validity criterion. Verification introduces a further
+trade-off between useful accepted work and the cost of checking candidates.
+A concrete question is whether stability signals can predict the benefit of additional computation across
+these settings. In continuous diffusion, this can be tested by measuring how skipped updates or reused
+states affect the trajectory and final task quality. In dLLMs, the corresponding test should include
+committed tokens per pass, refresh and verification costs, and the point at which an output token can
+be emitted. Task-quality parity, agreement with a specified deterministic decoder, and preservation of a
+43
+specified stochastic sampling distribution are distinct claims, each requiring evidence appropriate to its
+reference process.
+11 Conclusion
+This survey provides a comprehensive review of inference acceleration for diffusion and flow-based
+generative models, organized around five complementary mechanisms: sampling and trajectory optimiza-
+tion, efficient attention and sparse computation, caching and computation reuse, model compression and
+quantization, and system optimization and parallel execution. These mechanisms reduce the number of
+model evaluations, decrease the computational and memory costs of individual evaluations, or improve
+hardware utilization and execution efficiency. Their growing integration reflects a broader shift from
+optimizing individual components toward accelerating complete generation pipelines. Across different
+generation tasks, the output representation determines which computations can be skipped or reused,
+task dependencies determine how much approximation is tolerable, and the execution path determines
+the realized speedup. Image generation emphasizes spatial fidelity and semantic alignment, while video
+generation introduces temporal consistency, long-range dependencies, and real-time constraints. Audio,
+3D, world modeling, and multimodal generation introduce further requirements related to temporal
+continuity, geometric consistency, interactive dynamics, and cross-modal synchronization. In diffusion
+language models, useful progress also depends on how many tokens can be committed per pass, which
+intermediate states remain valid, and how much computation is required for refresh and verification. These
+differences shape the applicability and effectiveness of acceleration mechanisms across tasks.
+Looking forward, efficient diffusion inference will increasingly benefit from the joint design of sampling
+strategies, attention mechanisms, caching policies, numerical precision, and system execution. Evaluations
+should connect computational savings with generation quality, end-to-end latency, memory consumption,
+and hardware utilization under clearly specified workloads. Understanding the interactions among
+acceleration mechanisms and their applicability across generation tasks remains central to developing fast,
+reliable, and scalable diffusion-based generative systems.

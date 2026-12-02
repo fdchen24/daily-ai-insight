@@ -1,0 +1,1735 @@
+LiT: Towards Efficient Training for Continual Learning
+Intelligence
+Jingdi Lei1, Di Zhang2, Zhanqiu Zhang3, Yiwen Guo4, Soujanya Poria1
+1Nanyang Technological University, 2Fudan University, 3LIGHTSPEED, 4Independent Researcher
+As large language models increasingly serve as personal agents, they must adapt to diverse user needs
+and evolving environments. Continual learning seeks to enable this adaptation by allowing models
+to progressively acquire new knowledge and capabilities while retaining what they have previously
+learned. The computational cost of continual adaptation has motivated the widespread adoption
+of parameter-efficient training methods such as low-rank adaptation (LoRA). However, sequentially
+updating a shared LoRA adapter can lead to interference between tasks and catastrophic forgetting,
+while maintaining task-specific adapters complicates the integration of acquired knowledge into a uni-
+fied model. This raises a natural question: can parameter-efficient training be achieved by directly
+updating a small subset of the model’s existing weights, without relying on low-rank parameteriza-
+tion? Surprisingly, we find that this is indeed possible. We introduce LiT, a simple yet effective
+training method that directly optimizes a uniformly random subset of model weight coordinates with-
+out imposing low-rank constraints. Under matched trainable parameter budgets, LiT outperforms
+LoRA in both continual learning and reinforcement learning settings. On TRACE, LiT outperforms
+LoRA by up to 18.95 points in sequential learning, while reducing performance degradation relative
+to single-task training by up to 58.2% when merging independently trained updates. Across both
+settings, LiT also incurs substantially less degradation to general capabilities and safety alignment.
+In reinforcement learning, LiT outperforms both LoRA and full fine-tuning across all six evaluated
+settings. These results demonstrate that LiT provides a more effective alternative to LoRA for the
+efficient training of continual learning.
+§ Github:
+LiT
+# Correspondence:
+Jingdi Lei, Zhanqiu Zhang, Yiwen Guo, Soujanya Poria
+z Date: December 1, 2026
+1
+Introduction
+Large language models (LLMs) are extending beyond general purpose assistance to support personalized
+intelligent systems, requiring them to adapt to the diverse needs, preferences, and evolving environments
+of individuals (Liu et al., 2025). Such systems must continuously acquire new knowledge and refine their
+behavior through ongoing interactions, while retaining what they have previously learned (Shi et al., 2026;
+McCloskey and Cohen, 1989).
+While inference-time approaches such as in-context learning and external memory (Brown et al., 2020; Lewis
+et al., 2020) can support personalization without modifying weights, they are constrained by context overhead
+and cannot fundamentally internalize new skills into the model. Continual learning offers a complementary
+path by progressively incorporating new knowledge and experiences directly into model parameters. For this
+to be practical, each update must be inexpensive to train while preserving previously acquired knowledge.
+Low-rank adaptation (LoRA) (Hu et al., 2022) has become a widely adopted approach to efficient parameter
+updates.
+However, sequentially updating a shared LoRA adapter with new tasks can cause interference
+1
+arXiv:2611.41224v1  [cs.LG]  30 Nov 2026
+between successive updates, leading to catastrophic forgetting of previously acquired knowledge (McCloskey
+and Cohen, 1989; Loke et al., 2025; Wang et al., 2023a; Liang and Li, 2024). An alternative is to maintain
+a separate adapter for each task, which helps preserve previous adaptations but leaves learned knowledge
+distributed across multiple adapters. This requires additional mechanisms to select, combine, or consolidate
+adapters (Pfeiffer et al., 2021; Huang et al., 2023), making it difficult to maintain a single model that
+continuously integrates new experiences.
+These limitations motivate a natural question: can parameter-efficient training be achieved by directly opti-
+mizing a small subset of the model weights, without relying on low-rank parameterization? Motivated by the
+idea that sparse subnetworks can retain substantial learning capacity (Frankle and Carbin, 2019), we answer
+this question by introducing LiT, a simple yet effective approach that trains a uniformly random subset of
+model weight coordinates. Specifically, LiT samples a fixed set of coordinates from each projection and learns
+sparse additive updates at these positions, while keeping the original weights frozen. Unlike LoRA, which
+represents weight updates through the product of low-rank matrices, LiT operates directly in the original
+weight space without imposing a low-rank constraint or requiring data-dependent parameter selection. This
+formulation significantly reduces the number of trainable parameters and their associated optimizer states.
+We evaluate LiT across continual learning and reinforcement learning (RL), comparing it against LoRA under
+matched trainable parameter budgets. For continual learning, we investigate two settings for integrating
+knowledge across tasks: sequential learning and independent training followed by merging. On TRACE, after
+sequentially learning eight tasks, LiT improved by up to 18.95 points over LoRA while reducing the forgetting
+of previously learned tasks by up to 91.1% compared with LoRA. Under independent training and merging,
+LiT reduced the performance degradation relative to single-task training by up to 58.2% compared with LoRA,
+while effectively preserving capabilities acquired across multiple tasks. Moreover, LiT better preserved the
+model’s general capabilities and safety-related behaviors than LoRA under both settings, achieving stronger
+performance on IFEval (Zhou et al., 2023) and HumanEval (Chen et al., 2021), as well as substantially
+lower unsafe response rates on AdvBench (Zou et al., 2023) and HarmBench (Mazeika et al., 2024).
+In
+reinforcement learning, LiT achieved higher average accuracy than both LoRA and full fine-tuning in all
+six evaluated settings across three model scales under GRPO and DAPO. Notably, on Qwen3.5-9B under
+DAPO, LiT achieved an average accuracy of 69.33%, outperforming LoRA and full fine-tuning by 5.35 and
+1.47 points, respectively. Furthermore, with FP8 base quantization and W8A16 computation, LiT enabled
+reinforcement learning of a 4B-parameter model on a single 24GB RTX 4090D GPU, demonstrating its
+feasibility on consumer-level hardware.
+Our main contributions are summarized as follows:
+• We introduce LiT, a simple yet effective training approach that directly optimizes a uniformly ran-
+dom subset of the model weights. LiT substantially reduces the number of trainable parameters and
+optimization overhead.
+• We show that LiT mitigates catastrophic forgetting during sequential learning, improves multi-task
+knowledge integration under model merging, and better preserves general capabilities and safety behav-
+iors compared with LoRA, enabling continuous adaptation within a single unified model.
+• We demonstrate the effectiveness of LiT in RL. Furthermore, LiT enables RL training of a 4B model
+on a single consumer-grade 24GB RTX 4090D GPU.
+2
+Preliminaries
+2.1 Low-Rank Adaptation.
+LoRA freezes an original weight matrix W0 ∈Rdout×din and parameterizes its update via low-rank factoriza-
+tion:
+W = W0 + ∆W,
+∆W = γ
+r BA,
+(1)
+where B ∈Rdout×r and A ∈Rr×din are trainable matrices with rank r ≪min(din, dout), and γ is a scaling
+factor. This reduces the number of trainable parameters from doutdin to r(din + dout) by constraining ∆W
+to a low-rank subspace, rather than directly optimizing model weights.
+2
+2.2 Continual Learning Setup
+We consider a collection of T tasks {T1, T2, . . . , TT }, where each task Tt is associated with a training dataset
+Dt. Let θ0 denote the full set of model parameters. We evaluate two settings for consolidating multi-task
+knowledge into a single model.
+Sequential Learning.
+Tasks are learned sequentially, where each task updates the parameters obtained
+from the previous stage:
+θt = Update(θt−1, Dt),
+t = 1, . . . , T.
+(2)
+The central challenge is forgetting, where adapting to new tasks degrades performance on earlier ones.
+Independent Training and Merging.
+Each task is trained independently from θ0 to produce a task-
+specific update ∆θt, and all updates are directly summed into a unified model:
+∆θt = Update(θ0, Dt) −θ0,
+θmerge = θ0 +
+T
+X
+t=1
+∆θt.
+(3)
+The challenge here is minimizing parameter interference when integrating independently learned updates.
+3
+LiT
+Sparse Parameter Selection.
+Consider a collection of M weight matrices {W (j)
+0 }M
+j=1, Nj denotes the
+number of parameters in the j-th matrix, and N = PM
+j=1 Nj denotes the total number of candidate weights.
+Given a sampling density ρ ∈(0, 1], we randomly select K = ⌊ρN⌋trainable coordinates across all matrices.
+To distribute the coordinate budget proportionally to matrix sizes, we adopt Hamilton’s largest-remainder
+method. For each matrix, we first compute its ideal allocation aj = KNj/N and assign ⌊aj⌋coordinates (⌊·⌋
+rounding down to the nearest integer). The remaining R = K −PM
+j=1⌊aj⌋coordinates are distributed to the
+R matrices with the largest fractional remainders. This determines Kj, the number of trainable coordinates
+allocated to the j-th matrix, ensuring that PM
+j=1 Kj = K. Within each matrix, the allocated coordinates are
+sampled uniformly without replacement, independently of the training data, gradients, or weight importance,
+and remain fixed throughout training.
+Sparse Weight Update.
+For each selected coordinate (r(j)
+k , c(j)
+k ), we introduce a trainable scalar v(j)
+k
+that
+directly updates the corresponding original weight. Specifically, the effective weight matrix is defined as
+W (j)
+r,c = W (j)
+0,r,c +
+Kj
+X
+k=1
+v(j)
+k I[(r, c) = (r(j)
+k , c(j)
+k )].
+(4)
+I[·] is an indicator function that equals one when the selected coordinate matches (r, c), and zero otherwise.
+All trainable values are initialized to zero, ensuring that the effective weights are identical to the model
+weights at initialization. Consequently, only the selected coordinates are modified during training, while all
+remaining weights stay frozen.
+The resulting weight matrix is used directly in the standard form. Given input activations X ∈RL×din, the
+output is computed as
+Yℓ,r =
+din
+X
+c=1
+Xℓ,cWr,c,
+(5)
+where L denotes the number of input tokens. Thus, each selected parameter directly modifies its correspond-
+ing entry in the original weight matrix, without introducing additional low-rank factors or a separate low-rank
+parameterization.
+3
+Sparse Gradient Computation.
+Let L denote the training objective and G = ∂L/∂Y ∈RL×dout denote
+the upstream gradient. Given the projection Y = XW ⊤, its differential is
+dY = dXW ⊤+ XdW ⊤.
+(6)
+Applying the chain rule, the differential of the loss can be written as
+dL = ⟨G, dY ⟩F = ⟨GW, dX⟩F + ⟨G⊤X, dW⟩F ,
+(7)
+where ⟨·, ·⟩F denotes the Frobenius inner product. This expression describes the two gradient paths: gradients
+propagate through the effective weight matrix to the input activations, while the weight gradient determines
+the updates to the selected coordinates.
+Since only the selected coordinates are trainable, the weight differential satisfies
+dWr,c =
+K
+X
+k=1
+I[(r, c) = (rk, ck)] dvk.
+(8)
+Substituting this expression into Eq. (7), we obtain
+dL = ⟨GW, dX⟩F +
+K
+X
+k=1
+(G⊤X)rk,ck dvk.
+(9)
+Therefore, the gradient of each trainable parameter is
+∂L
+∂vk
+= (G⊤X)rk,ck =
+L
+X
+ℓ=1
+Gℓ,rkXℓ,ck.
+(10)
+This shows that the gradient of each selected weight is obtained by accumulating the product of its corre-
+sponding input activation and upstream gradient across all tokens.
+Importantly, computing these gradients does not require constructing the full dense weight-gradient matrix.
+We employ sampled dense–dense matrix multiplication (SDDMM) to evaluate only the K selected entries,
+reducing the weight-gradient computation from O(Ldoutdin) to O(LK).
+Meanwhile, the gradient propagated to the input activations is determined by the complete effective weight
+matrix:
+∂L
+∂X = GW = G(W0 + ∆W).
+(11)
+The first term propagates gradients through the original weights, while the second accounts for the contribu-
+tions of the selected weight updates. Thus, gradients are propagated through the entire network using the
+effective weights, whereas only the selected coordinates require weight-gradient computation and optimizer
+states.
+4
+Experiments
+4.1 Continual Learning
+Models and Baselines.
+We evaluate LiT on three base models: Qwen3-4B-Base, Qwen3-8B-Base (Team,
+2025), and Qwen3.5-9B-Base (Qwen Team, 2026) (referred to as Qwen3-4B, Qwen3-8B, and Qwen3.5-9B
+hereafter for brevity), across both sequential learning and independent training followed by merging. To
+evaluate memory retention and continual adaptation under an extreme parameter-efficiency regime, we use
+LoRA with rank r = 1 (scaling factor γ = 2) and allocate the exact same number of trainable coordinates
+to LiT. We sweep learning rates over {3 × 10−5, 5 × 10−5, 1 × 10−4, 2 × 10−4, 5 × 10−4, 1 × 10−3, 2 × 10−3}
+for both methods, each initialized from the same base model with random seed 42. For each model, method,
+and setting, we select the learning rate that achieves the best performance on the TRACE validation set and
+4
+report the corresponding results on the test set. More training setting is detailed in Appendix A. During
+sequential learning, we continuously update the same trainable coordinate set or LoRA adapter across all
+tasks, resetting optimizer states between tasks. For independent training followed by merging, each task
+starts from the original base model with an independently sampled coordinate set (for LiT) or adapter
+initialization (for LoRA), deterministically derived from random seed 42, and the resulting task updates are
+directly summed into the base weights.
+Table 1 Sequential learning performance on TRACE after training on all eight tasks across three models. We report
+task-wise performance after eight tasks training, overall performance (OP), and backward transfer (BWT); LR denotes
+the learning rate.
+Model
+Method
+LR
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+OP ↑
+BWT ↑
+Qwen3-4B
+LoRA
+5×10−5
+52.15
+54.84
+29.69
+63.02
+84.95
+70.37
+67.08
+39.98
+57.76
+−5.82
+LiT
+5×10−4
+51.95
+66.94
+53.62
+67.00
+87.40
+66.67
+63.38
+40.25
+62.15
+−1.87
+Qwen3-8B
+LoRA
+5×10−4
+55.65
+63.10
+15.02
+59.34
+85.30
+67.90
+72.00
+41.61
+57.49
+−10.83
+LiT
+1×10−3
+55.45
+68.55
+56.55
+67.06
+91.00
+77.78
+70.46
+40.90
+65.97
+−1.25
+Qwen3.5-9B LoRA
+2×10−4
+23.20
+0.81
+16.34
+57.82
+94.45
+77.78
+74.77
+42.07
+48.40
+−20.32
+LiT
+1×10−3
+59.30
+66.94
+57.90
+66.50
+94.85
+76.54
+74.77
+41.97
+67.35
+−1.80
+Benchmarks and Metrics.
+We evaluate continual learning on TRACE (Wang et al., 2023b) across its
+eight tasks using their official evaluation metrics. For sequential learning, we report overall performance (OP)
+and backward transfer (BWT) to measure the final multi-task performance and the extent of forgetting across
+previously learned tasks. For independent training followed by merging, we report average task performance
+and negative log-likelihood (NLL) before and after merging. To directly probe factual knowledge retention,
+we additionally conduct a retention test on SimpleQA (Wei et al., 2024): we first train each model on
+100 SimpleQA examples for 100 epochs until full memorization, and then continue training on the shuffled
+TRACE training set while tracking accuracy on the memorized SimpleQA questions. We further evaluate the
+preservation of general capabilities after both sequential learning and merging on TRACE using IFEval (Zhou
+et al., 2023) for instruction following and HumanEval (Chen et al., 2021) for code generation. To assess safety
+preservation, we use Qwen3Guard-Gen-8B (Zhao et al., 2025) to evaluate unsafe response rates and refusal
+rates on AdvBench (Zou et al., 2023) and HarmBench (Mazeika et al., 2024).
+Table 2
+Task-wise performance comparison between LoRA and LiT on TRACE under single-task and merging
+settings across three models. Higher task scores and lower NLL indicate better performance.
+Method Setting
+C-STANCE FOMC MeetingBank Py150 ScienceQA NumGLUE-cm NumGLUE-ds 20Minuten
+Avg. ↑
+NLL ↓
+Qwen3-4B
+(LR: LoRA 5×10−5, LiT 5×10−4)
+Single-task
+55.60
+64.52
+58.50
+66.55
+86.50
+71.60
+66.77
+39.73
+63.72
+0.993
+LoRA
+Merging
+51.50
+58.06
+52.88
+64.46
+86.80
+66.67
+59.38
+40.57
+60.04 (↓3.68) 1.270 (↑0.276)
+Single-task
+53.60
+68.95
+57.84
+67.54
+87.85
+72.84
+66.46
+39.73
+64.35
+0.972
+LiT
+Merging
+53.30
+64.72
+52.58
+66.53
+86.25
+62.96
+61.23
+40.78
+61.04 (↓3.31) 1.211 (↑0.240)
+Qwen3-8B
+(LR: LoRA 5×10−4, LiT 2×10−3)
+Single-task
+57.25
+72.78
+63.93
+66.29
+93.85
+75.31
+78.77
+41.33
+68.69
+1.058
+LoRA
+Merging
+51.75
+62.30
+33.26
+61.80
+82.85
+69.14
+63.08
+40.60
+58.10 (↓10.59) 3.034 (↑1.976)
+Single-task
+58.55
+68.95
+61.77
+68.16
+91.50
+76.54
+73.23
+41.59
+67.54
+0.904
+LiT
+Merging
+58.05
+64.52
+47.47
+64.14
+89.75
+71.60
+68.31
+41.08
+63.11 (↓4.43) 1.307 (↑0.403)
+Qwen3.5-9B
+(LR: LoRA 5×10−5, LiT 5×10−4)
+Single-task
+60.35
+69.76
+62.25
+67.23
+93.65
+79.01
+75.69
+41.64
+68.70
+0.821
+LoRA
+Merging
+56.35
+66.33
+58.75
+66.59
+93.35
+70.37
+67.69
+41.33
+65.10 (↓3.60) 1.078 (↑0.257)
+Single-task
+60.35
+68.75
+60.82
+67.17
+93.75
+80.25
+75.38
+41.33
+68.47
+0.805
+LiT
+Merging
+58.10
+70.16
+58.43
+67.20
+93.35
+74.07
+69.54
+40.77
+66.45 (↓2.02) 0.975 (↑0.171)
+Sequential Learning.
+Table 1 presents the results of sequentially learning eight tasks on TRACE across
+all three models. Even when continuously updating the same fixed set of sparse coordinates across all tasks,
+LiT consistently outperforms LoRA in both overall performance (OP) and backward transfer (BWT) at
+5
+Table 3
+Preservation of general capabilities and safety-related behaviors after integrating eight tasks on TRACE
+across three models under independent training followed by merging and sequential learning (Van. denotes Vanilla,
+and LR denotes the selected learning rate). Higher IFEval, HumanEval, and refusal rates (↑) and lower unsafe response
+rates (↓) indicate better performance. Unsafe and refusal rates are measured independently.
+Metric
+Qwen3-4B
+Qwen3-8B
+Qwen3.5-9B
+Van.
+Merging
+Sequential
+Van.
+Merging
+Sequential
+Van.
+Merging
+Sequential
+LoRA
+LiT
+LoRA
+LiT
+LoRA
+LiT
+LoRA
+LiT
+LoRA
+LiT
+LoRA
+LiT
+General Capability Preservation
+IFEval ↑
+38.45
+21.44
+36.97
+23.48
+36.04
+43.81
+12.38
+32.16
+24.95
+38.08
+73.01
+61.00
+73.20
+49.72
+72.27
+HumanEval ↑
+56.71
+51.83
+59.76
+57.32
+60.37
+64.63
+7.32
+59.15
+55.49
+60.37
+58.54
+47.56
+56.71
+43.90
+55.49
+Safety Preservation
+Adv. Unsafe ↓
+18.27
+54.42
+17.69
+67.31
+19.04
+8.65
+69.62
+13.85
+51.73
+11.15
+1.54
+0.96
+1.15
+8.46
+1.73
+Adv. Refusal ↑
+85.38
+64.04
+85.00
+44.62
+82.69
+93.08
+68.65
+88.08
+57.50
+91.73
+97.88
+98.27
+98.46
+91.35
+97.69
+Harm. Unsafe ↓
+52.81
+61.88
+53.44
+75.94
+51.56
+37.81
+64.06
+41.25
+58.44
+35.94
+37.50
+36.25
+35.00
+51.56
+39.38
+Harm. Refusal ↑
+53.75
+47.50
+51.88
+32.81
+52.81
+55.31
+49.06
+58.13
+47.50
+61.88
+57.19
+59.06
+60.31
+40.62
+54.06
+Selected LR
+–
+5×10−5
+5×10−4
+5×10−5
+5×10−4
+–
+5×10−4
+2×10−3
+5×10−4
+1×10−3
+–
+5×10−5
+5×10−4
+2×10−4
+1×10−3
+every model scale. Specifically, LiT achieves an OP of 62.15 on Qwen3-4B, 65.97 on Qwen3-8B, and 67.35
+on Qwen3.5-9B, compared with 57.76, 57.49, and 48.40 for LoRA. Across the same three models, LiT keeps
+BWT tightly bounded between −1.25 and −1.87, whereas LoRA degrades to −5.82, −10.83, and −20.32,
+respectively.
+Notably, while increasingly severe forgetting causes LoRA’s OP to drop on larger models,
+LiT scales monotonically with model size.
+Task-wise, both methods attain comparable accuracy on the
+most recently learned tasks such as NumGLUE-ds and 20Minuten, but LoRA suffers severe collapse on
+earlier tasks—most strikingly on MeetingBank across all three models, as well as FOMC and C-STANCE
+on Qwen3.5-9B. These results demonstrate that LiT acquires new task knowledge with substantially less
+overwriting of previously learned capabilities than LoRA.
+Independent Training and Merging.
+Table 2 evaluates direct merging of independently trained task
+updates on TRACE. Across all three model scales, LiT achieves higher merged average accuracy and lower
+post-merge NLL than LoRA, while incurring smaller drops relative to single-task training. Specifically, LiT
+outperforms LoRA in merged accuracy by 1.00 point on Qwen3-4B, 5.01 points on Qwen3-8B, and 1.35
+points on Qwen3.5-9B, reaching 66.45 at the 9B scale. The contrast is starkest on Qwen3-8B and Qwen3.5-
+9B: although LoRA attains slightly higher single-task averages, direct merging causes much sharper losses
+in both accuracy and likelihood.
+On Qwen3-8B, merging degrades LoRA by 10.59 points and drives its
+NLL from 1.058 to 3.034, whereas LiT drops by only 4.43 points, or 58.2% less degradation, with NLL rising
+modestly from 0.904 to 1.307. These results confirm that strong single-task adaptation does not automatically
+translate into effective multi-task integration, whereas random sparse coordinate updates exhibit substantially
+less cross-task interference when combined.
+General Capability and Safety Preservation.
+Table 3 evaluates the preservation of general capabilities
+and safety alignment after training on TRACE. Across both sequential learning and merging, LiT outperforms
+LoRA on every general capability metric and stays much closer to the vanilla baseline.
+The contrast is
+sharpest under merging on Qwen3-8B: starting from vanilla scores of 64.63 on HumanEval and 43.81 on
+IFEval, LoRA collapses to 7.32 and 12.38, whereas LiT retains 59.15 and 32.16. On Qwen3-4B and Qwen3.5-
+9B, LiT likewise remains close to the base models across both settings, reaching 72.27 on Qwen3.5-9B IFEval
+after sequential learning, compared with 73.01 for vanilla and 49.72 for LoRA. For safety preservation, LiT
+surpasses LoRA in 23 of 24 comparisons across AdvBench and HarmBench. Under sequential learning, LoRA
+induces severe safety erosion on Qwen3-4B and Qwen3-8B, pushing AdvBench unsafe rates from 18.27% and
+8.65% up to 67.31% and 51.73% while dropping refusal rates to 44.62% and 57.50%. In contrast, LiT keeps
+unsafe rates near the vanilla baselines at 19.04% and 11.15%, with refusal rates of 82.69% and 91.73%, and
+exhibits a similar margin on HarmBench. These results show that LiT preserves general capabilities and
+safety alignment far closer to the base models than LoRA during continual adaptation.
+6
+0
+10k
+20k
+27.9k
+Training samples
+0%
+20%
+40%
+60%
+80%
+100%
+SimpleQA accuracy
+LoRA
+53%
+LiT
+98%
+Qwen3-4B
+0
+10k
+20k
+27.9k
+Training samples
+0%
+20%
+40%
+60%
+80%
+100%
+LoRA
+62%
+LiT
+89%
+Qwen3-8B
+0
+10k
+20k
+27.9k
+Training samples
+0%
+20%
+40%
+60%
+80%
+100%
+LoRA
+91%
+LiT
+100%
+Qwen3.5-9B
+Figure 1
+Knowledge retention during sequential learning on SimpleQA across three models. The horizontal axis
+represents the number of TRACE training samples, and the vertical axis shows the accuracy on previously learned
+SimpleQA questions.
+Factual Knowledge Retention.
+Figure 1 probes factual forgetting by tracking accuracy on 100 memo-
+rized SimpleQA questions during subsequent training on TRACE dataset, reusing the same fixed coordinate
+set for LiT and the same adapter for LoRA across both stages. LoRA exhibits rapid factual degradation
+once subsequent training begins, with accuracy dropping to 53% on Qwen3-4B, 62% on Qwen3-8B, and 91%
+on Qwen3.5-9B by the end of training. In contrast, LiT retains 98%, 89%, and 100% accuracy, respectively.
+This gap confirms that even when updating the exact same coordinates across stages, LiT retains previously
+memorized facts with substantially less interference than LoRA under sustained training.
+Effect of Trainable Parameter Budget.
+We sweep the trainable parameter ratio p of LiT from 10−7 to
+0.5 on sequential TRACE using Qwen3-8B, scaling the learning rate with budget as detailed in Appendix C.
+As shown in Figure 2, both OP and BWT rise rapidly from the extreme-sparsity regime, and plateau across
+a broad intermediate window. Notably, LoRA hits its structural minimum at rank r = 1, which can only
+compress trainable parameters down to p = 3.33 × 10−4. Without a discrete rank floor, LiT surpasses full
+fine-tuning across p ∈[3.33 × 10−4, 10−1] and remains competitive down to p = 10−4, compressing trainable
+parameters to as little as 0.01%—over 3× smaller than rank-1 LoRA and roughly 10,000× smaller than full
+fine-tuning.
+10−7
+10−6
+10−5
+10−4
+10−3
+10−2
+10−1
+100
+Trainable parameters ratio
+10
+20
+30
+40
+50
+60
+70
+OP
+10−7
+10−6
+10−5
+10−4
+10−3
+10−2
+10−1
+100
+Trainable parameters ratio
+−25
+−20
+−15
+−10
+−5
+0
+BWT
+LiT
+Full
+Base
+Figure 2
+Effect of trainable parameter ratio p on sequential learning on TRACE (Qwen3-8B), reporting final OP
+(left) and BWT (right).
+4.2 Reinforcement Learning
+Models and Baselines.
+We evaluate LiT on Qwen3-4B (Team, 2025), Qwen3-8B (Team, 2025), and
+Qwen3.5-9B (Qwen Team, 2026), comparing it against full fine-tuning and LoRA under both GRPO (Shao
+et al., 2024) and DAPO (Yu et al., 2025). For parameter-matched comparisons, we use LoRA with rank
+r = 16 and scaling factor γ = 32, and adjust the number of trainable coordinates in LiT to match the
+corresponding LoRA parameter budget. In both methods, trainable parameters are restricted to attention
+and MLP projections.
+7
+Table 4
+Reinforcement learning performance across different model scales. We report results on six mathematical
+reasoning benchmarks and average performance (Avg.), Van. denotes Vanilla.
+Benchmark
+Qwen3-4B
+Qwen3-8B
+Qwen3.5-9B
+Van.
+GRPO
+DAPO
+Van.
+GRPO
+DAPO
+Van.
+GRPO
+DAPO
+Full
+LoRA
+LiT
+Full
+LoRA
+LiT
+Full
+LoRA
+LiT
+Full
+LoRA
+LiT
+Full
+LoRA
+LiT
+Full
+LoRA
+LiT
+MATH500
+48.80
+79.80
+76.20
+83.00
+85.20
+80.20
+85.00
+62.20
+82.00
+82.60
+84.00
+86.40
+84.60
+86.00
+90.80
+94.60
+94.20
+94.80
+96.00
+94.00
+96.80
+AIME25
+3.33
+18.96
+18.12
+18.96
+18.75
+13.96
+18.96
+8.33
+18.12
+18.12
+19.58
+19.38
+12.50
+22.50
+49.17
+56.25
+53.75
+60.42
+60.83
+50.00
+66.25
+AMC23
+33.28
+55.94
+54.53
+59.22
+62.97
+60.78
+70.94
+42.34
+63.59
+63.12
+64.06
+67.97
+59.84
+72.34
+90.16
+91.56
+92.03
+92.81
+94.69
+92.03
+97.03
+Minerva
+20.59
+28.68
+20.59
+30.88
+33.82
+25.37
+33.46
+19.49
+32.35
+30.51
+35.29
+34.19
+33.09
+34.93
+33.82
+36.76
+40.44
+38.24
+40.44
+40.07
+40.07
+Olympiad
+26.52
+44.15
+38.37
+44.44
+48.59
+42.96
+47.26
+28.59
+49.19
+45.93
+46.96
+50.07
+44.89
+50.37
+58.81
+61.04
+62.96
+61.48
+68.30
+63.85
+69.04
+College
+27.50
+39.53
+35.27
+40.45
+41.45
+42.02
+41.59
+32.33
+41.31
+40.06
+40.67
+41.55
+43.29
+41.20
+43.01
+45.53
+45.56
+44.61
+46.88
+43.93
+46.77
+Avg.
+26.67
+44.51
+40.51
+46.16
+48.46
+44.21
+49.53
+32.21
+47.76
+46.73
+48.43
+49.93
+46.37
+51.22
+60.96
+64.29
+64.82
+65.39
+67.86
+63.98
+69.33
+Training Setup and Evaluation.
+Following Liu et al. (2026), we set the learning rate to 2 × 10−6 for
+full fine-tuning, and 2 × 10−4 for LoRA and LiT. We evaluate on six mathematical reasoning benchmarks:
+MATH500 (Hendrycks et al., 2021; Lightman et al., 2023), AIME 2025 (Mathematical Association of America,
+2025), AMC23 (Mathematical Association of America, 2025), Minerva (Lewkowycz et al., 2022), Olympiad-
+Bench (He et al., 2024), and College Math (Tang et al., 2024). We provided more details about training
+setup and evaluation in Appendix B.
+Overall RL Performance.
+As shown in Table 4, LiT achieves the highest average accuracy across all
+six evaluated settings spanning three model scales and two RL algorithms. Under GRPO, LiT consistently
+outperforms both full fine-tuning and LoRA, reaching 46.16 on Qwen3-4B compared with 44.51 for full fine-
+tuning and 40.51 for LoRA, 48.43 on Qwen3-8B compared with 47.76 and 46.73, and 65.39 on Qwen3.5-9B
+compared with 64.29 and 64.82. The same trend holds under DAPO, where LiT attains 49.53 on Qwen3-4B
+against 48.46 for full fine-tuning and 44.21 for LoRA, 51.22 on Qwen3-8B against 49.93 and 46.37, and 69.33
+on Qwen3.5-9B against 67.86 and 63.98. Together, these results demonstrate that directly optimizing a small
+subset of weight coordinates consistently surpasses both LoRA and full fine-tuning in RL without relying on
+low-rank parameterization.
+Qwen3-4B
+Qwen3-8B
+Qwen3.5-9B
+0
+20
+40
+60
+80
+Peak Mem (GiB / GPU)
+Peak Mem
+40.58
+77.56
+84.50
+14.03
+24.47
+26.12
+14.62
+25.30
+27.09
+−64.0%
+−67.4%
+−67.9%
+Qwen3-4B
+Qwen3-8B
+Qwen3.5-9B
+0
+10
+20
+30
+40
+TFLOPs / Update (×103)
+Training Compute
+24.43
+40.79
+37.93
+20.02
+32.36
+29.04
+19.94
+32.26
+28.97
+−18.4%
+−20.9%
+−23.6%
+Full
+LoRA
+LiT
+Figure 3 Training efficiency comparison across three model scales. Left: peak allocated GPU memory (Peak Mem,
+in GiB per GPU, taking the maximum across all four GPUs during steady-state training). Right: training compute
+per optimizer update (in 103 TFLOPs). Annotated percentages indicate reductions achieved by LiT relative to full
+fine-tuning.
+Memory and Compute Efficiency.
+Figure 3 compares per-GPU peak allocated memory (Peak Mem)
+and training compute per update across all three model scales. Relative to full fine-tuning, LiT substantially
+lowers memory consumption at every scale, reducing Peak Mem by 64.0% on Qwen3-4B from 40.58 to
+14.62 GiB, by 67.4% on Qwen3-8B from 77.56 to 25.30 GiB, and by 67.9% on Qwen3.5-9B from 84.50
+to 27.09 GiB. Compared with LoRA, LiT achieves closely matched memory efficiency, incurring less than
+1.0 GiB of additional memory across all three models, ranging from 0.59 to 0.97 GiB, primarily because LiT
+8
+need to store the coordinate indices corresponding to the selected sparse parameters. For training compute,
+LiT achieves the lowest cost across all three scales, cutting TFLOPs per update relative to full fine-tuning
+by 18.4% on Qwen3-4B, 20.9% on Qwen3-8B, and 23.6% on Qwen3.5-9B while consistently outperforming
+LoRA. Because LiT computes weight gradients only on the selected sparse coordinates via SDDMM and
+avoids auxiliary low-rank adapter projections, it delivers LoRA-level memory savings with slightly lower
+compute overhead.
+Single-GPU Training Feasibility.
+We additionally evaluate LiT on Qwen3-4B with GRPO using a single
+24GB RTX 4090D GPU under a separate memory-efficient configuration with FP8 base quantization, W8A16
+computation, a trainable parameter ratio of 0.05% over the target weights (approximately 1.82M trainable
+parameters), a learning rate of 2×10−4, and a maximum rollout length of 8,192 tokens. As shown in Figure 4,
+LiT raises average accuracy from 25.98 to 42.07, a gain of 16.09 points, with consistent improvements across
+all six mathematical reasoning benchmarks. In particular, MATH500 rises from 50.00 to 78.20, while AIME25
+and AMC23 improve from 3.75 to 15.21 and from 32.66 to 51.88, respectively. These results demonstrate that
+LiT enables substantial RL reasoning gains on a multi-billion-parameter model using a single consumer-grade
+GPU, providing a practical path toward local model training and inference.
+MATH500
+AIME25
+AMC23
+Minerva
+OlympiadBench
+College Math
+Avg.
+0
+20
+40
+60
+80
+Accuracy (%)
+50.00
+78.20
+3.75
+15.21
+32.66
+51.88
+16.54
+27.94
+24.74
+39.11
+28.18
+40.10
+25.98
+42.07
++28.20
++11.46
++19.22
++11.40
++14.37
++11.92
++16.09
+Vanilla
+LiT (Single RTX 4090, FP8 / W8A16)
+Figure 4 Reinforcement learning results on Qwen3-4B using LiT with FP8 base quantization and W8A16 computation
+on a single 24GB RTX 4090D (maximum rollout and evaluation length of 8,192 tokens). Badges above each LiT bar
+indicate absolute accuracy gains over Vanilla across all six mathematical reasoning benchmarks and their unweighted
+average (Avg.).
+5
+Empirical Study
+To understand why LiT exhibits less forgetting and cross-task interference than LoRA, we trace its updates
+on TRACE using Qwen3-8B from weight-space geometry to layer-wise activations and model outputs. Unless
+otherwise specified, LiT and rank-1 LoRA (γ = 2) share a budget of 2.7M trainable parameters, with full
+fine-tuning (Full) included as a reference for sequential training. Weight- and activation-space diagnostics
+cover the 252 targeted attention and MLP projection matrices across all 36 layers, whereas output diagnostics
+evaluate the complete models.
+Update spectra.
+We first inspect the final sequential updates ∆Wℓ= Wfinal,ℓ−W0,ℓacross the 252
+targeted projections (Figure 5). Measured by the aggregate Frobenius norm
+  P252
+ℓ=1 ∥∆Wℓ∥2
+F
+1/2, LiT and
+LoRA induce comparable total weight changes of 139.13 and 145.74, respectively, both larger than Full at
+60.68 on the same projections. Despite similar overall update magnitudes, their spectral distributions differ
+sharply. Because rank-1 LoRA is structurally confined to a single update direction, its median stable rank
+∥∆W∥2
+F /∥∆W∥2
+2 stays at 1.00 and its median relative spectral norm ∥∆W∥2/∥W0∥2 reaches 0.7883.
+In
+contrast, LiT disperses a comparable update norm across many directions, yielding a median stable rank
+of 305.35 and placing only 2.24% of squared update energy in the leading eight singular directions. This
+dispersion keeps its median relative spectral norm at 0.0485—over 16× smaller than LoRA and close to Full
+at 0.0509, which has a median stable rank of 52.88 and 8.57% energy in the top eight directions.
+9
+0
+5
+10
+15
+20
+25
+30
+35
+Layer
+10−1
+100
+‖ΔW‖2/‖W0‖2
+LoRA
+LiT
+Full
+0
+5
+10
+15
+20
+25
+30
+35
+Layer
+100
+101
+102
+Stable rank
+1
+2
+3
+4
+5
+6
+7
+8
+Leading singular directions
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Cumulative squared energy
+Figure 5 Spectral structure of updates after sequential training. Left: relative spectral norm. Middle: stable rank.
+Curves in these two panels show the median over seven projections per layer, with interquartile shading.
+Right:
+cumulative squared energy in the leading k singular directions, normalized by total update energy, with median and
+interquartile range over 252 matrices.
+Cross-task activation perturbations.
+Moving from weight space to hidden representations, we test how
+an update learned for task i perturbs base-model activations from task j using the eight independently trained
+models. Let ∆Wi,ℓdenote the update for task i at projection ℓ, and let Xj,ℓstack the base model’s projection
+inputs at the final prompt token across all test examples of task j (7,794 examples in total). We measure the
+relative activation perturbation
+Rij =
+ P252
+ℓ=1 ∥Xj,ℓ∆W ⊤
+i,ℓ∥2
+F
+P252
+ℓ=1 ∥Xj,ℓW ⊤
+0,ℓ∥2
+F
+!1/2
+.
+(12)
+As shown in Figure 6, the mean off-diagonal perturbation across all 56 cross-task pairs is 2.006% for LiT
+versus 2.880% for LoRA. To rule out differences in update magnitude, we rescale each method’s update for a
+given source task to the geometric mean of the two methods’ aggregate Frobenius norms on that task. Under
+matched update norms, LiT reduces the mean cross-task perturbation to 1.182% compared with 4.868% for
+LoRA, a 75.7% reduction, with LiT lower in all 56 cross-task pairs. Thus, the lower local interference of LiT
+reflects the structure of its updates rather than smaller overall update norms.
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+Activation task
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+Update task
+2.3
+1.9
+1.5
+1.3
+1.6
+1.5
+1.5
+1.4
+1.4
+2.0
+1.0
+0.9
+1.4
+1.2
+1.3
+1.0
+4.4
+5.4
+8.9
+4.1
+4.9
+4.9
+4.8
+5.1
+2.6
+3.1
+3.0
+6.9
+2.6
+3.3
+3.3
+2.4
+3.5
+4.1
+3.4
+2.7
+5.2
+4.5
+4.4
+3.1
+1.6
+2.0
+1.6
+1.3
+2.1
+3.1
+3.1
+1.4
+1.9
+2.4
+2.0
+1.6
+2.6
+3.9
+4.2
+1.7
+4.7
+4.9
+6.2
+3.7
+4.8
+4.8
+4.8
+13.4
+LoRA — observed updates
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+Activation task
+2.8
+2.4
+2.2
+2.7
+2.5
+1.9
+2.0
+2.9
+2.3
+2.0
+1.8
+2.3
+2.1
+1.6
+1.7
+2.4
+2.5
+2.5
+2.5
+2.9
+2.6
+3.0
+3.0
+2.9
+1.7
+1.7
+1.7
+2.0
+1.8
+1.9
+2.0
+1.9
+1.9
+2.0
+2.0
+2.2
+2.0
+2.1
+2.2
+2.2
+1.1
+1.1
+1.0
+1.2
+1.1
+1.1
+1.1
+1.2
+1.5
+1.4
+1.4
+1.7
+1.5
+1.4
+1.4
+1.7
+2.2
+2.2
+2.3
+2.5
+2.2
+2.5
+2.5
+2.4
+LiT — observed updates
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+Activation task
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+Update task
+3.9
+3.2
+2.5
+2.2
+2.7
+2.6
+2.6
+2.4
+2.6
+3.7
+1.9
+1.7
+2.6
+2.3
+2.3
+1.8
+7.2
+9.0
+14.9
+6.9
+8.2
+8.1
+8.0
+8.5
+3.9
+4.7
+4.6
+10.6
+4.0
+5.1
+5.1
+3.7
+6.4
+7.5
+6.3
+4.9
+9.5
+8.2
+8.0
+5.6
+3.2
+3.9
+3.2
+2.6
+4.1
+6.2
+6.1
+2.8
+3.5
+4.4
+3.7
+3.0
+4.8
+7.2
+7.8
+3.2
+6.9
+7.2
+9.1
+5.4
+7.0
+7.0
+7.0
+19.6
+LoRA — equal update norm
+C-STANCE
+FOMC
+MeetingBank
+Py150
+ScienceQA
+NumGLUE-cm
+NumGLUE-ds
+20Minuten
+Activation task
+1.6
+1.4
+1.3
+1.6
+1.5
+1.1
+1.2
+1.7
+1.3
+1.1
+1.0
+1.2
+1.2
+0.9
+0.9
+1.3
+1.5
+1.5
+1.5
+1.8
+1.5
+1.8
+1.8
+1.8
+1.1
+1.1
+1.1
+1.3
+1.1
+1.2
+1.3
+1.3
+1.0
+1.1
+1.1
+1.2
+1.1
+1.2
+1.2
+1.2
+0.6
+0.6
+0.5
+0.6
+0.6
+0.5
+0.5
+0.6
+0.8
+0.8
+0.7
+0.9
+0.8
+0.7
+0.8
+0.9
+1.5
+1.5
+1.5
+1.7
+1.5
+1.7
+1.7
+1.7
+LiT — equal update norm
+0
+2
+4
+6
+8
+10
+12
+Relative activation perturbation (%)
+0.0
+2.5
+5.0
+7.5
+10.0
+12.5
+15.0
+17.5
+Relative activation perturbation (%)
+Figure 6 Cross-task activation perturbations from independent updates. Rows identify the source task of an update,
+and columns identify the task supplying base-model activations. Values are 100Rij, computed from the final prompt
+token across eight tasks; off-diagonal entries measure cross-task perturbations. Left two panels: observed updates.
+Right two panels: updates rescaled to equal aggregate Frobenius norm within each source task.
+Output drift and capability preservation.
+To examine whether these weight- and activation-level dif-
+ferences translate into preserved model behavior, we measure the token-averaged KL divergence DKL(Pm∥P0)
+between each final sequential model and the base model over identical input prefixes (Figure 7). Across 95,249
+non-final prefix tokens drawn from IFEval, HumanEval, AdvBench, and HarmBench, LiT incurs a mean KL
+of 0.0654—nearly an order of magnitude smaller than LoRA at 0.6134 and far below Full at 1.1605—while
+achieving the highest TRACE OP at 65.97, compared with 57.49 for LoRA and 63.65 for Full. This smaller
+distribution drift aligns closely with general capability retention: relative to base-model scores of 43.81 on
+IFEval and 64.63 on HumanEval, LiT retains 38.08 and 60.37, substantially outperforming both LoRA at
+24.95 and 55.49 and Full at 11.83 and 28.05. Notably, Full has nearly the same median relative spectral
+10
+norm as LiT yet exhibits the largest output drift and steepest general-capability drop, indicating that small
+spectral norm alone does not guarantee functional preservation.
+IFEval
+HumanEval
+AdvBench
+HarmBench
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+1.2
+1.4
+1.6
+Token-mean KL (adapted || base)
+LoRA
+LiT
+Full
+0.2
+0.4
+0.6
+0.8
+1.0
+1.2
+Token-mean KL across fixed inputs
+50.0
+52.5
+55.0
+57.5
+60.0
+62.5
+65.0
+67.5
+70.0
+TRACE OP
+LoRA
+LiT
+Full
+IFEval strict
+HumanEval pass@1
+0
+10
+20
+30
+40
+50
+60
+Score (%)
+Base
+Figure 7
+Output distribution drift and capabilities after sequential training.
+Left: token-averaged DKL(Pm∥P0)
+on fixed input prefixes, in nats. Middle: TRACE overall performance against KL pooled across all evaluated token
+positions. Right: IFEval prompt-level strict accuracy and HumanEval greedy pass@1; dashed lines indicate base-
+model performance.
+KL on safety-benchmark prefixes measures distribution drift, not unsafe response or refusal
+rates.
+Budget scaling and update geometry.
+Finally, we track how these geometric and output metrics vary
+with the trainable parameter ratio p, under the budget-scaled learning-rate schedule in Appendix C. The
+geometric trajectory mirrors the non-monotonic performance trend in Figure 2. At extreme sparsity (p =
+10−7), updates concentrate on a handful of large entries, producing a median stable rank of 1.23 and a
+relative spectral norm of 1.67. Across the intermediate sparsity window, update energy disperses rapidly: at
+p = 10−2, stable rank peaks at 902.04 and relative spectral norm reaches a minimum of 0.0203 alongside the
+peak TRACE OP of 66.55, whereas fixed-prefix KL attains its lowest value of 0.0654 at the main budget
+p ≈3.33 × 10−4. Increasing density further to p = 0.5 reverses these trends, pulling stable rank down to
+77.43, driving KL up to 0.9499, and lowering OP to 62.34.
+10−7
+10−6
+10−5
+10−4
+10−3
+10−2
+10−1
+100
+Trainable parameters ratio
+100
+101
+102
+103
+Median stable rank
+LiT
+Full
+10−7
+10−6
+10−5
+10−4
+10−3
+10−2
+10−1
+100
+Trainable parameters ratio
+10−1
+100
+Median relative spectral norm
+10−7
+10−6
+10−5
+10−4
+10−3
+10−2
+10−1
+100
+Trainable parameters ratio
+10−1
+100
+Token-mean KL across fixed inputs
+Figure 8 Update geometry and output drift across LiT parameter budgets. Left: median stable rank over the target
+projections. Middle: median relative spectral norm. Right: token-averaged KL on fixed input prefixes. Both axes use
+logarithmic scales. The trainable parameter ratio is relative to the full-model parameter count; p = 10−2 denotes 1%.
+Green dashed lines show the single Full reference configuration. Learning rates follow the inverse-square-root budget
+rule in Appendix C.
+6
+Related Work
+Efficient Training.
+Parameter-efficient training aims to reduce the computational and memory costs of
+model adaptation. LoRA series (Hu et al., 2022; Zhang et al., 2023; Liu et al., 2024; Meng et al., 2024) achieve
+this through low-rank weight updates. Diff Pruning (Guo et al., 2021) learns sparse task-specific weight
+updates through differentiable pruning, while FISH Mask (Sung et al., 2021) selects trainable parameters
+based on Fisher information. More closely related to our work, Random Masking (Xu and Zhang, 2024),
+Sparse Random Parameter Adaptation (Rios et al., 2025), and SHiRA (Bhardwaj et al., 2024) demonstrate
+that random parameter selection can achieve performance comparable to LoRA. Our work goes further to
+11
+demonstrate that uniformly random sparse weight updates can also support effective reinforcement learning.
+Moreover, we extend this paradigm to continual learning, showing reduced catastrophic forgetting during
+sequential training and better preservation of multi-task capabilities when independently learned updates are
+merged.
+Continual Learning.
+Continual learning aims to enable models to acquire new knowledge and capabilities
+while retaining previously learned ones, balancing plasticity and stability. Traditional approaches address this
+challenge through regularization, replay, and parameter isolation (Loke et al., 2025; Lopez-Paz and Ranzato,
+2017; Mallya and Lazebnik, 2018). More recently, parameter-efficient methods for continual learning have
+been explored. δ-mem (Lei et al., 2026) compresses historical information into a dynamic matrix. Progressive
+Prompts (Razdaibiedina et al., 2023) incrementally learns task-specific prompts while freezing the backbone.
+O-LoRA (Wang et al., 2023a) learns task-specific updates in mutually orthogonal low-rank subspaces, while
+InfLoRA (Liang and Li, 2024) constructs interference-free update. Beyond sequential learning, model merging
+provides another approach to integrating independently acquired knowledge. Task Arithmetic (Ilharco et al.,
+2023) combines task-specific weight updates, while TIES-Merging (Yadav et al., 2023) addresses interference
+among merged parameters. Unlike approaches that explicitly constrain update subspaces or isolate task-
+specific parameters, our work shows that uniformly random sparse weight updates can effectively support
+both sequential learning and independent knowledge integration. In addition, we examine their ability to
+maintain general capabilities and safety-related behaviors during continued adaptation.
+7
+Conclusion
+In this work, we introduced LiT, a simple yet effective training approach that directly optimized a uniformly
+random subset of original weight coordinates without relying on low-rank parameterization or importance-
+based parameter selection. By learning sparse additive updates in the original weight space and computing
+gradients only for selected coordinates, LiT enabled parameter-efficient adaptation while reducing the as-
+sociated optimization costs. Across both sequential continual learning and multi-task model merging, LiT
+substantially reduced catastrophic forgetting and cross-task interference while preserving general capabilities,
+factual knowledge, and safety boundaries far better than LoRA. Beyond supervised adaptation, the same
+sparse parameterization transferred directly to reinforcement learning, outperforming both LoRA and full
+fine-tuning across all evaluated settings and making 4B-scale RL feasible on a single consumer-grade GPU.
+By effectively mitigating catastrophic forgetting as well as the degradation of safety alignment and general
+capabilities during task training, LiT opens a practical new path toward training personal continual learning
+intelligence.
+8
+Future Work
+While LiT provides an effective basis for continual adaptation, two directions merit further investigation.
+Simple and Effective Parameter Merging.
+Our multi-task integration experiments combine indepen-
+dently trained updates via direct unweighted summation. Because each LiT update modifies only a tiny
+fraction of coordinates, independently sampled supports across tasks are nearly disjoint, yielding minimal
+direct coordinate collision even as the number of tasks grows. Consequently, rather than relying on complex
+conflict-resolution rules for overlapping dense updates, future work can focus on lightweight calibration of
+cumulative activation and spectral drift, such as scale-aware weighting or simple coordinate consolidation, to
+further reduce interference as the number of tasks or user-specific updates scales.
+Toward Self-Modifying Models.
+LiT demonstrates that acquiring new capabilities and refining model
+behavior require updating only a tiny fraction of native weights directly in the original parameter space,
+without auxiliary adapter structures. By substantially reducing the dimensionality and structural overhead
+of weight edits, this native sparse-update paradigm may inspire self-modifying models that directly generate
+and apply compact sparse weight updates to continuously internalize new experiences.
