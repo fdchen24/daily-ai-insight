@@ -1,0 +1,1010 @@
+Vision-OPD: Learning to See Fine Details for
+Multimodal LLMs via On-Policy Self-Distillation
+Qianhao Yuan1,2, Jie Lou3,†, Xing Yu3, Hongyu Lin1, Le Sun1, Xianpei Han1, Yaojie Lu1,†
+1Chinese Information Processing Laboratory, Institute of Software, Chinese Academy of Sciences
+2University of Chinese Academy of Sciences 3Xiaohongshu Inc.
+yuanqianhao2024@iscas.ac.cn loujie0822@gmail.com luyaojie@iscas.ac.cn
+Abstract
+Multimodal Large Language Models (MLLMs) still struggle with fine-grained
+visual understanding, where answers often depend on small but decisive evidence
+in the full image. We observe a regional-to-global perception gap: the same MLLM
+answers fine-grained questions more accurately when conditioned on evidence-
+centered crops than on the corresponding full images, suggesting that many failures
+stem from difficulty to focus on relevant evidence rather than insufficient local
+recognition ability. Motivated by this observation, we propose Vision-OPD (Vi-
+sion On-Policy Distillation), a regional-to-global self-distillation framework that
+transfers the model’s own privileged regional perception to its full-image policy.
+Vision-OPD instantiates two conditional policies from the same MLLM: a crop-
+conditioned teacher and a full-image-conditioned student. The student generates
+on-policy rollouts, and Vision-OPD minimizes token-level divergence between
+the teacher and student next-token distributions along these rollouts. This enables
+the model to internalize the benefit of visual zooming. The Vision-OPD training
+objective uses no external teacher, ground-truth labels, or reward verifier, and
+the trained model requires no visual tool use at inference. Experiments on multi-
+ple fine-grained visual understanding benchmarks show that Vision-OPD models
+achieve competitive or superior performance against much larger open-source,
+closed-source, and “Thinking-with-Images” agentic models. The code is available
+at https://github.com/VisionOPD/Vision-OPD.
+1
+Introduction
+Multimodal Large Language Models (MLLMs) have demonstrated impressive capabilities in general
+visual understanding and reasoning [9, 12, 38, 48]. However, they still struggle with fine-grained
+visual understanding, where the answer often depends on small but decisive details that occupy only
+a fraction of the image [29, 55, 79]. In full-image inference, these details are often easy to overlook
+amid many visual tokens. As a result, MLLMs may produce plausible answers based on the global
+scene while missing the local evidence that is truly needed for the question.
+Recent “Thinking-with-Images” methods [84, 89] address this issue by equipping MLLMs with
+agentic visual tool use, enabling them to crop, zoom, and inspect the region of interest during inference.
+By making local evidence more salient, these methods improve fine-grained visual understanding.
+However, they introduce substantial inference overhead due to repeated image encoding and model
+calls. A natural question arises: can the benefit of visual zooming be internalized through training, so
+that the model can use fine-grained evidence from the full image without additional tool use?
+†Corresponding authors.
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+arXiv:2605.18740v5  [cs.CV]  30 Nov 2026
+Our motivation comes from a simple observation: the same MLLM often answers a fine-grained
+question more accurately when conditioned on the evidence-centered crop than on the corresponding
+full image. This performance gap reveals a broader bottleneck: MLLMs can often interpret the
+relevant evidence once it is made salient, but struggle to exploit it when it is embedded in the global
+visual context. This observation suggests a natural training signal: the model’s own crop-conditioned
+behavior can serve as privileged supervision for improving its full-image behavior.
+A straightforward way to exploit such privileged supervision is supervised fine-tuning (SFT) on
+crop-conditioned responses. However, this trains the model on trajectories generated under privileged
+crop inputs, leading to distribution mismatch and exposure bias [1]. Reinforcement learning with
+verifiable rewards methods, such as GRPO [46] and DAPO [72], can optimize on-policy rollouts, but
+usually provide only sparse sequence-level feedback, and require ground-truth labels and verifiers.
+On-Policy Distillation (OPD) [1, 32] combines on-policy sampling with dense token-level supervision,
+but existing OPD methods typically rely on external stronger teachers or ground-truth label [88].
+We propose Vision-OPD, a regional-to-global self-distillation framework for fine-grained visual
+understanding. It instantiates two policies from the same MLLM with different visual conditions:
+a crop-conditioned teacher that observes the evidence-centered crop as a privileged input, and a
+full-image-conditioned student that observes the full image as in standard inference. The student first
+generates on-policy rollouts from the full image. For each student-generated prefix, Vision-OPD
+computes the logit distributions of both the crop-conditioned teacher and the full-image-conditioned
+student, and minimizes their divergence. In this way, the model transfers its own privileged crop-
+conditioned behavior to its full-image-conditioned policy along the student’s generation trajectory.
+The Vision-OPD training objective uses no external teacher, ground-truth labels, or reward verifier,
+and the trained model requires no visual tool use at inference.
+We conduct extensive experiments to validate the effectiveness of Vision-OPD. With only 6.2K
+synthetic training data, Vision-OPD enables a 9B model to outperform much larger open-source
+models (e.g., Qwen3.5-397B), closed-source models (e.g., GPT-5.4, Gemini-3.1-Pro, Gemini-3.5-
+Flash), and agentic “Thinking-with-Images” methods on fine-grained visual understanding tasks that
+require dense local evidence. On hold-out tasks beyond the training distribution, Vision-OPD largely
+maintains general visual understanding and reasoning ability. Further analyses verify the necessity
+of on-policy sampling and dense token-level supervision, and show that Vision-OPD substantially
+narrows the regional-to-global perception gap in MLLMs.
+Our contributions are summarized as follows:
+• We introduce a regional-to-global self-distillation formulation for fine-grained visual under-
+standing, with privileged crop-conditioned behavior as supervision for full-image inference.
+• We propose Vision-OPD, an on-policy self-distillation framework where a crop-conditioned
+policy supervises a full-image policy on the student’s rollouts via token-level supervision.
+• Comprehensive experiments validate the effectiveness of Vision-OPD. We demonstrate that
+Vision-OPD can significantly narrow the regional-to-global gap, and the on-policy sampling
+and dense supervision are important to its success.
+2
+Preliminary: distillation and on-policy distillation (OPD)
+Knowledge distillation transfers the behavior of a strong teacher into a weaker student by matching the
+teacher’s distributions. For an input x and output sequence y = (y1, . . . , y|y|), traditional supervised
+distillation is off-policy: the student is trained on teacher-induced prefixes y<t and minimizes
+LSupervised Distillation(θ) = E(x,y)∼S
+
+1
+|y|
+|y|
+X
+t=1
+D (pT (· | y<t, x) ∥pS(· | y<t, x))
+
+.
+(1)
+This supervised distillation objective provides dense token-level supervision, but at inference time the
+model conditions on its own prefixes rather than those observed in S, which creates a state-distribution
+mismatch and can cause errors to compound over long horizons [44].
+2
+What color are the ear protectors worn by the person?
+A. red
+B. black
+C. green
+D. blue
+Global (Left)
+A
+B
+C
+D
+Regional (Right)
+A
+B
+C
+D
+Figure 1: A case of the regional-to-global gap,
+based on Qwen3.5-9B. The global image input
+leads to the wrong answer, while the cropped
+region input yields the correct answer.
+45
+50
+55
+60
+65
+70
+75
+80
+Accuracy (%)
+Qwen3.5-4B
+Qwen3.5-9B
+GLM-4.6V
+GPT-5.4
+Gemini-3.1-Pro
++21.7
++19.5
++22.1
++19.3
++18.1
+Gap
+Global
+Regional
+Figure 2: The accuracy of regional inputs is con-
+sistently higher than the accuracy of global in-
+puts, revealing a persistent regional-to-global gap
+across multiple MLLMs.
+On-policy distillation (OPD) mitigates this mismatch by sampling y ∼pS(· | x) from the current
+student and querying the teacher on the prefixes generated by the student [1, 32, 70]. The objective is
+LOPD(θ) = Ex∼S, ˆy∼pS(·|x)
+
+1
+|ˆy|
+|ˆy|
+X
+t=1
+D (pT (· | ˆy<t, x) ∥pS(· | ˆy<t, x))
+
+.
+(2)
+OPD combines the on-policy relevance of reinforcement learning with the dense token-level guidance
+of distillation, making it a natural fit for autoregressive generation and reasoning.
+3
+Vision-OPD
+3.1
+Motivation: less is more for fine-grained visual understanding
+MLLMs struggle with fine-grained visual understanding where small but decisive evidence is over-
+whelmed by global context. Recent “Thinking-with-Images” methods [7, 84, 89] demonstrate that
+zooming into the region of interest improves fine-grained understanding, indicating that the bottleneck
+lies not in the model’s recognition ability, but in its capacity to focus on relevant evidence within
+the full image. This can be verified by comparing the model’s performance under two conditions:
+when it receives the full image (global input) versus when it receives only an evidence-centered crop
+(regional input). If the model answers correctly with the crop but fails with the full image, it indicates
+that the model can recognize the evidence but struggles to focus on it within the global context.
+Figure 1 illustrates a qualitative case on Qwen3.5-9B. The question asks about the ear-protector color.
+Given the full image, the model predicts black; given only the cropped region, it correctly predicts
+green. The decisive evidence is recognizable in isolation, but is overwhelmed by the global context.
+Evaluation on ZoomBench [63] confirms that this pattern is systematic. As shown in Figure 2,
+regional-input accuracy consistently exceeds global-input accuracy by 18–22 points. Even much
+larger models and closed-source models, such as GLM-4.6V, GPT-5.4, and Gemini-3.1-Pro, exhibit
+substantial gaps, confirming that parameter scaling alone does not close this regional-to-global gap.
+This observation motivates Vision-OPD: since a model’s own regional perception consistently outper-
+forms its global perception, we can use the former as privileged supervision for the latter, internalizing
+the benefits of zooming into a single forward pass, without inference-time tool use.
+3.2
+Method: regional-to-global on-policy self-distillation
+To exploit the regional-to-global gap for training, we construct a dataset of triplets D
+=
+{(xi, x′
+i, qi)}N
+i=1, where each triplet pairs a full image x with its evidence-centered crop x′ and
+a fine-grained question q. As illustrated in Figure 3 (left), inspired by recent work on multimodal
+data synthesis [58, 63], we first apply object identification and segmentation to propose bounding
+box based on a raw image I, retaining only small regions (area ratio < τ) that are likely to contain
+fine-grained evidence hidden in the image. For each retained region R, we use Qwen3.5-397B [43]
+as a question generator to produce a question q that are answerable from R alone. To ground the
+3
+What color is the vehicle?
+Only focus on the objects inside the 
+red bounding box in the image to answer 
+this question.
+Question 
+Teacher Input Image
+Student Input Image 
+Crop      Resize
+Student Prompt
+ and 
+Teacher Prompt
+ and 
+Student Policy
+  
+On-Policy      
+Sample
+Teacher Policy
+  
+Learning Objective
+Gradient only flow through the student’s logits
+Identify
+Object
+Segment
+Figure 3: Overview of Vision-OPD. Left: Fine-grained visual questions are generated on evidence-
+centered crops and grounded back to the full image via bounding-box overlay. Right: A teacher
+policy pT (· | xcrop) and a student policy pS(· | xglobal) are instantiated from the same MLLM. The
+student generates on-policy rollouts y ∼pS, and the per-token divergence D(pT ∥pS) along these
+rollouts provides dense supervision. Gradients flow only through the student’s logits, enabling
+self-distillation without ground-truth labels in the training objective.
+question back to the full image and avoid referential ambiguity, the bounding box of R is overlaid
+onto I to produce x, and a spatial constraint is appended to q (e.g., “Only focus on the objects inside
+the red bounding box”). Then we crop I to the bounding box of R and resize it by 2× to produce x′.
+Each resulting triplet (x, x′, q) thus presents the same question under two visual conditions: the
+student sees the full image with spatial guidance, while the teacher sees only the isolated crop. The
+gap between the two conditions directly serves as the learning signal for self-distillation. To make
+comparison with alternative training strategies, such as off-policy distillation (SFT), RLVR and
+OPSD [88], we also utilize Qwen3.5-397B as an answer generator to generate ground-truth labels
+for these methods. We sample multiple responses by giving the region R as image input, and keep a
+question only when the majority answer reaches a strict consensus (> 0.75). In total, we synthesize
+6.2K samples for training.
+Given the synthesized dataset, we now describe how Vision-OPD leverages these paired views for
+training (Figure 3, right), with a complete summary in Algorithm 1. We instantiate two conditional
+distributions from the same MLLM pθ by varying the visual conditioning context. The teacher policy
+conditions on the evidence-centered crop x′ as privileged visual information, pT (· | x′, q) = pθ(· |
+x′, q). The student policy observes the full image x and the question q, pS(· | x, q) = pθ(· | x, q).
+The student sees the global scene, while the teacher sees only the zoomed-in crop where the evidence
+is unambiguous, which grants the teacher a privileged view in which fine-grained details are isolated.
+Given a training sample (x, x′, q), the student generates an on-policy response y = (y1, . . . , y|y|) ∼
+pS(· | x, q). Both policies then evaluate this student-generated trajectory. At each position n,
+they induce next-token distributions over yn ∈V conditioned on the same student prefix y<n =
+(y1, . . . , yn−1): pS(yn | x, q, y<n) and pT (yn | x′, q, y<n). By re-evaluating the same trajectory
+under a cleaner local view, the teacher’s token-level distribution naturally encodes sharper attention
+to fine-grained visual evidence without any additional decoding.
+The training objective minimizes the expected per-token divergence between teacher and student over
+the student’s own rollouts. Given a student-generated sequence y, the averaged divergence is
+D(pT ∥pS)(y | x, x′, q) =
+1
+|y|
+|y|
+X
+n=1
+D
+
+pT (· | x′, q, y<n)
+ pS(· | x, q, y<n)
+
+,
+(3)
+where D can be any distribution divergence such as the generalized Jensen–Shannon divergence JSDβ
+for a weight β ∈[0, 1]. It is defined as JSDβ(pT ∥pS) = β DKL(pT ∥m) + (1 −β) DKL(pS∥m),
+where m = β pT + (1 −β) pS is the interpolated mixture. The overall loss minimizes the expected
+divergence over on-policy student samples:
+LVision-OPD(θ) = E(x,x′,q)∼D
+
+Ey∼pS(·|x,q)[D(pT ∥pS)(y | x, x′, q)]
+
+.
+(4)
+4
+Algorithm 1 Vision-OPD
+Require: Training dataset D = {(xi, x′
+i, qi)}N
+i=1; MLLM pθ; divergence D (e.g., JSDβ)
+1: Let pS(· | x, q) := pθ(· | x, q) and pT (· | x′, q) := pθ(· | x′, q) be the same model pθ under
+different visual conditioning.
+2: for step = 1, . . . , M do
+3:
+Sample a batch B ⊂D
+4:
+for all (x, x′, q) ∈B do
+5:
+Sample on-policy response y ∼pS(· | x, q)
+6:
+Compute the token-wise divergence along the student rollout:
+ℓ(x, x′, q) ←1
+|y|
+|y|
+X
+n=1
+D
+
+pS(· | x, q, y<n)
+ stopgrad
+ pT (· | x′, q, y<n)
+
+7:
+Calculate loss LVision-OPD(θ) ←
+1
+|B|
+P
+(x,x′,q)∈B ℓ(x, x′, q) and update θ
+Gradients are backpropagated only through the student policy pS, while the teacher pT acts as a
+fixed target conditioned on the privileged crop (x′, q). Using the student’s own generated sequence
+y as the training prefix aligns the state distribution between training and inference. This avoids
+the compounding errors that arise from prefix mismatch in off-policy distillation [44]. The dense
+per-token divergence signal contrasts with the sparse binary rewards of RLVR methods, such as
+GRPO and DAPO. In Vision-OPD, every token receives a meaningful gradient, so training does not
+stall when all samples in a batch happen to be correct or incorrect.
+Taken together, Vision-OPD combines on-policy sampling with dense token-level supervision. Its
+training objective uses no external teacher, ground-truth labels, or verifier. Because the crop x′
+is extracted from unlabeled images by a fully automated data synthesis pipeline, the method is
+compatible with arbitrary image corpora and internalizes fine-grained visual understanding into a
+single forward pass.
+4
+Experiments
+4.1
+Experimental settings
+Model training. We apply Vision-OPD to Qwen3.5-4B/9B [43], with our 6.2K synthetic data. We
+use JSD (β = 0.5) as the divergence objective, and approximate the divergence via top-K distillation,
+which computes only the top-K logits of the student and the corresponding teacher logits, alongside
+a tail-probability term. With K = 100, this avoids the high memory overhead of full-vocabulary
+logit distillation [88] while capturing most of the distributional information, since the tokens beyond
+the top-100 typically cover less than 1 × 10−13 of the probability mass in our scenario. The teacher
+is regularized via exponential moving average (EMA). We set the maximum on-policy generation
+length to 1024, and training epoch to 1.
+Benchmarks. We evaluate on two groups of benchmarks. The first group targets fine-grained visual
+understanding: V* Bench [67] measures the accuracy of locating and recognizing tiny visual targets
+within complex scenes; ZoomBench [63] requires models to answer questions that depend on details at
+varying zoom levels; HR Bench [59] evaluates high-resolution perception at two resolutions (4K and
+8K); and MME-RealWorld [83] covers real-world scenarios with high-resolution photographs. The
+second group serves as holdout tasks for evaluating generalization beyond the training distribution,
+including MMVP [53], CV-Bench [52], MMStar [5], and POPE [28]. These holdout benchmarks
+measure whether models retain general multimodal capabilities after fine-grained specialization.
+Baselines. We compare against two groups of baselines. The first group compares Vision-OPD with
+existing SOTA models: (a) “Thinking-with-Images” agentic models that crop and zoom into the
+image region through multi-step reasoning, including DeepEyes [89], Thyme [84], DeepEyesV2 [18],
+and SenseNova-MARS [7]; (b) closed-source models, including GPT-5.2 [39], GPT-5.4 [40], Gemini-
+3.5-Flash [14], and Gemini-3.1-Pro [13]; and (c) open-source models of varying scales, including
+MiMo-VL-7B-RL [69], Qwen3-VL-Instruct [2], ZwZ [63], MiniCPM-V-4.5 [73], GLM-4.6V [19],
+5
+Table 1: Comparison with SOTA MLLMs. We report accuracy (%) for each model. Among open-
+source models (single forward pass), the best results are highlighted in bold, and the second-best are
+underlined. Vision-OPD achieving the best overall performance.
+Model
+Param
+Size
+V* Bench
+ZoomBench
+HR-Bench
+HR-Bench
+MME-RW
+MME-RW
+Average
+4K
+8K
+EN
+CN
+“Thinking-with-Images” Agentic Models
+DeepEyes
+7B
+85.86
+46.51
+75.13
+72.63
+64.10
+64.09
+68.05
+Thyme
+7B
+82.20
+45.09
+77.00
+72.00
+64.80
+64.59
+67.61
+DeepEyesV2
+7B
+81.68
+44.97
+77.88
+73.75
+64.90
+65.07
+68.04
+SenseNova-MARS
+8B
+92.15
+47.81
+83.13
+78.38
+67.90
+68.90
+73.05
+Closed-Source Models (Single Forward Pass)
+GPT-5.2
+-
+79.06
+50.89
+80.88
+78.25
+72.37
+68.51
+71.66
+GPT-5.4
+-
+76.96
+52.66
+83.75
+77.25
+74.17
+70.64
+72.57
+Gemini-3.1-Pro
+-
+86.91
+61.18
+89.63
+86.50
+74.22
+72.05
+78.41
+Gemini-3.5-Flash
+-
+89.01
+61.42
+88.63
+86.62
+74.88
+73.06
+78.94
+Open-Source Models (Single Forward Pass)
+Qwen3.5
+4B
+84.29
+47.69
+82.13
+78.38
+62.75
+62.67
+69.65
+Qwen3.5
+9B
+82.72
+52.07
+84.38
+79.13
+70.31
+67.30
+72.65
+MiMo-VL-RL
+7B
+82.20
+45.68
+72.25
+67.13
+60.54
+53.86
+63.61
+Qwen3-VL-Instruct
+8B
+84.82
+42.96
+77.50
+73.00
+63.19
+64.61
+67.68
+ZwZ
+8B
+87.96
+56.69
+82.88
+80.88
+66.57
+68.09
+73.84
+MiniCPM-V-4.5
+9B
+70.68
+42.60
+69.63
+61.50
+59.66
+57.92
+60.33
+GLM-4.6V
+106B
+86.91
+50.06
+79.63
+76.13
+65.57
+63.36
+70.28
+Qwen3-VL-Instruct
+235B
+91.10
+56.09
+84.25
+78.38
+71.74
+69.02
+75.10
+Qwen3.5
+397B
+87.96
+57.16
+88.25
+84.50
+74.58
+69.26
+76.95
+Kimi-K2.6
+1T
+88.48
+53.14
+81.63
+78.00
+68.84
+66.11
+72.70
+Vision-OPD (Ours)
+4B
+91.10
+59.76
+82.25
+78.63
+71.13
+68.78
+75.28
+Vision-OPD (Ours)
+9B
+94.76
+65.80
+86.88
+84.63
+72.06
+70.41
+79.09
+Qwen3.5 [43], and Kimi-K2.6 [51]. For GPT models, input images exceeding the API’s resolution
+limit were downscaled only as much as necessary to satisfy the limit, while all other evaluation
+settings were kept identical across models. The second group evaluates alternative training strategies
+under the same data and backbones: (a) SFT on self-teacher, which performs supervised fine-tuning
+(SFT) on successful generations from the self-teacher, acting as an off-policy distillation baseline;
+(b) Reinforcement Learning (RL) methods, including GRPO [46] and DAPO [72], which optimize
+via group relative policy gradient with binary outcome rewards verified against ground-truth answers;
+and (c) OPSD [88], which uses on-policy self-distillation with ground-truth labels to provide reward
+signals. All training-strategy baselines use the same data as Vision-OPD. For SFT, RL and OPSD,
+the ground-truth labels used are generated as described in Section 3.2. Besides, we all use the non-
+thinking mode of Qwen3.5 models with different sizes (4B, 9B, 397B) for training and evaluation.
+4.2
+Experimental results
+4.2.1
+Comparison with SOTA MLLMs
+Performance gains over initial baselines. As shown in Table 1, Vision-OPD models consistently
+improve over the corresponding Qwen3.5 baselines across all benchmarks, demonstrating that Vision-
+OPD can effectively internalize fine-grained visual understanding capabilities into existing MLLMs.
+See Appendix C for qualitative case study.
+Surpassing much larger open-source and closed-source models. Vision-OPD-9B surpasses open-
+source baselines regardless of scale, e.g., GLM-4.6V and Kimi-K2.6. Compared with closed-source
+models, Vision-OPD-9B outperforms GPT-5.4 and even Gemini-3.1-Pro.
+Comparison with “Thinking-with-Images” agentic models. We further compare Vision-OPD
+with representative agentic models that explicitly zoom into image region during inference. Despite
+requiring only a single forward pass, Vision-OPD models outperform these agentic models.
+6
+Table 2: Comparison with SFT, RLVR methods and OPSD. Vision-OPD consistently outperforms all
+baselines on fine-grained visual tasks while maintaining strong performance on holdout tasks.
+Method
+Fine-Grained Visual Tasks
+Holdout Tasks
+V* Bench
+ZoomBench
+HR-Bench
+HR-Bench
+MMVP
+CV-Bench
+MMStar
+POPE
+4K
+8K
+Qwen3.5-4B
+Vanilla
+84.29
+47.69
+82.13
+78.38
+76.67
+86.51
+72.07
+88.28
+SFT on Self-Teacher
+78.01
+54.67
+78.38
+75.25
+78.33
+85.35
+66.07
+87.48
+GRPO
+83.77
+55.38
+81.50
+77.38
+79.33
+87.20
+70.07
+86.37
+DAPO
+84.82
+55.74
+81.63
+76.38
+79.33
+84.79
+68.07
+86.62
+OPSD
+81.68
+53.85
+80.38
+76.63
+78.68
+87.27
+67.53
+88.83
+Vision-OPD (Ours)
+91.10
+59.76
+82.25
+78.63
+79.67
+87.27
+71.93
+89.14
+Qwen3.5-9B
+Vanilla
+82.72
+52.07
+84.38
+79.13
+83.33
+88.04
+77.13
+88.88
+SFT on Self-Teacher
+82.20
+58.46
+81.88
+78.88
+80.67
+87.45
+69.07
+87.47
+GRPO
+85.34
+57.51
+86.50
+83.13
+81.67
+87.77
+72.73
+87.78
+DAPO
+88.48
+55.62
+86.25
+83.88
+79.33
+87.30
+75.67
+87.54
+OPSD
+87.43
+57.51
+82.25
+79.75
+80.67
+87.15
+72.60
+87.48
+Vision-OPD (Ours)
+94.76
+65.80
+86.88
+84.63
+83.67
+88.07
+76.53
+89.13
+Table 3: Comparison of various teacher regularization strategies, based on Qwen3.5-9B. Both trust-
+region regularization and exponential moving average (EMA) regularization use update coefficient
+α = 0.05. †Training with the current policy as teacher leads to collapse.
+Teacher
+V* Bench
+ZoomBench
+HR-Bench
+HR-Bench
+MME-RW
+MME-RW
+Average
+4K
+8K
+EN
+CN
+Current Policy†
+0.00
+0.00
+0.00
+0.00
+3.51
+0.05
+0.59
+Initial Policy
+93.72
+63.91
+86.63
+85.38
+72.59
+70.51
+78.79
+Trust-Region Regularization
+93.19
+63.79
+87.38
+85.13
+72.31
+70.75
+78.76
+EMA Regularization
+94.76
+65.80
+86.88
+84.63
+72.06
+70.41
+79.09
+4.2.2
+Comparison with SFT, RLVR methods and OPSD
+As shown in Table 2, Vision-OPD consistently outperforms all alternative training strategies on fine-
+grained visual understanding benchmarks. Another advantage of Vision-OPD is its ability to improve
+fine-grained capabilities while largely preserving previously acquired ones. We evaluate this by testing
+on holdout benchmarks (MMVP, CV-Bench, MMStar, POPE), the distribution of which is unseen
+during training. SFT on Self-Teacher exhibits severe forgetting, and RLVR methods (GRPO and
+DAPO) also degrade holdout performance. In contrast, Vision-OPD largely maintains the capabilities
+on holdout performance. These results suggest that Vision-OPD mitigates the performance–forgetting
+tradeoff observed in some alternative training approaches.
+We further compare with OPSD [88], which also employs on-policy self-distillation but relies on
+ground-truth labels to provide reward signals. Vision-OPD instead leverages a self-generated teacher
+that provides dense token-level supervision without using ground-truth labels in the distillation
+objective. On fine-grained tasks, Vision-OPD outperforms OPSD on both scales. Moreover, Vision-
+OPD achieves stronger holdout performance, confirming that our method leads to both better task
+performance and more robust generalization.
+4.3
+Ablation study & analysis
+4.3.1
+Effect of teacher regularization
+Vision-OPD uses a self-teacher that is initialized from the same checkpoint with the student and is
+updated throughout training. Proper regularization of the teacher is critical to prevent the teacher and
+student from co-adapting, which would cause training to collapse. We compare four teacher strategies
+in Table 3: (1) the current policy without any regularization, (2) the initial policy (frozen at initializa-
+tion), (3) trust-region regularization, and (4) exponential moving average (EMA) regularization.
+The experimental results are shown in Table 3. Without regularization, training with the current
+policy as teacher diverges entirely, collapsing to near-zero accuracy across all benchmarks. This
+7
+Table 4: Comparison of divergence objectives, based on Qwen3.5-9B. We compare forward KL,
+reverse KL, and JSD (β = 0.5) as the token-wise divergence measure D.
+Method
+V* Bench
+ZoomBench
+HR-Bench
+HR-Bench
+MME-RW
+MME-RW
+Average
+4K
+8K
+EN
+CN
+Forward KL (KL(pT ∥pS))
+90.05
+64.02
+86.50
+83.50
+71.75
+70.14
+77.66
+Reverse KL (KL(pS∥pT ))
+89.53
+62.72
+86.38
+84.63
+72.24
+69.87
+77.56
+JSD (β = 0.5)
+94.76
+65.80
+86.88
+84.63
+72.06
+70.41
+79.09
+Table 5: Effect of generation length on Vision-OPD, based on Qwen3.5-9B. We compare on-policy
+sampled student generation lengths of 512 and 1024 tokens.
+Generation Length
+V* Bench
+ZoomBench
+HR-Bench
+HR-Bench
+MME-RW
+MME-RW
+Average
+4K
+8K
+EN
+CN
+512 Tokens
+91.62
+64.38
+87.25
+85.00
+71.62
+69.44
+78.22
+1024 Tokens
+94.76
+65.80
+86.88
+84.63
+72.06
+70.41
+79.09
+Table 6: Ablation on divergence computation strategies for Vision-OPD, based on Qwen3.5-9B.
+Top-K logits distillation outperforms sampled-token objectives.
+Method
+V* Bench
+ZoomBench
+HR-Bench
+HR-Bench
+MME-RW
+MME-RW
+Average
+4K
+8K
+EN
+CN
+Sampled-token distillation
+93.72
+61.54
+85.50
+84.25
+72.09
+68.31
+77.57
+Top-K logits distillation
+94.76
+65.80
+86.88
+84.63
+72.06
+70.41
+79.09
+confirms that naive self-distillation without teacher regularization is fundamentally unstable. The
+initial policy, frozen at its pre-trained weights, already provides a strong teaching signal. EMA
+regularization achieves the highest average. Therefore, we adopt EMA regularization with update
+coefficient α = 0.05 for all remaining experiments.
+4.3.2
+Effect of divergence objective
+A design choice in Vision-OPD is the divergence used for per-token distribution matching between the
+teacher and the student. We compare forward KL, reverse KL, and JSD (β = 0.5) with Qwen3.5-9B
+in Table 4. JSD (β = 0.5) yields the strongest gains, outperforming forward KL and reverse KL.
+Therefore, we adopt JSD (β = 0.5) in all remaining experiments.
+4.3.3
+Effect of generation length
+Since our objective operates at the token level, the number of generated tokens per sample directly
+affects the amount of supervision signal available to the student. We compare different generation
+lengths on Qwen3.5-9B in Table 5. Increasing the generation length from 512 to 1024 tokens yields
+performance improvements, suggesting that longer rollouts provide richer supervision for fine-grained
+visual understanding tasks. We adopt 1024 tokens for all remaining experiments.
+4.3.4
+Learning objective comparison: top-K logits distillation vs. sampled-token distillation
+The learning objective of Vision-OPD is defined as a per-token discrepancy between the teacher and
+student distributions. We compare this objective in two ways: (1) Top-K logits distillation [24]: for
+each token position, we compute the divergence over the top-K logits via a partial softmax, yielding
+a proper token-level divergence between the two policies. Specifically, we retain only the top-K
+logits of the student logits and the corresponding teacher logits, complemented by a tail-probability
+term that accounts for the remaining probability mass. With K = 100, this could capture most of the
+distributional information, since the tokens beyond the top-100 typically cover less than 1 × 10−13 of
+the probability mass in our scenario. (2) Sampled-token policy-gradient objective [32]: we evaluate
+teacher and student log-probabilities only at the token actually sampled by the student, and use the
+log-probability ratio between teacher and student as a scalar advantage inside a policy-gradient-style
+8
+loss. This is analogous to how RLVR methods (e.g., GRPO) apply a constant scalar advantage to
+sampled tokens, but shaped by the teacher’s log-probabilities rather than a binary reward signal.
+We compare these variants on Qwen3.5-9B in Table 6. Top-K logits distillation provides an overall
+performance gain over the sampled-token objective, confirming that dense logit-level credit assign-
+ment leads to more effective learning than scalar per-token shaping. Therefore, we adopt top-K logits
+distillation with K = 100 for all remaining experiments.
+4.3.5
+Vision-OPD significantly narrows the regional-to-global gap
+As mentioned in Section 3.1, fine-grained failures often arise not because the decisive evidence
+0
+1000
+2000
+3000
+4000
+5000
+6000
+Training Data
+10
+12
+14
+16
+18
+20
+22
+Regional-to-Global Gap
+GPT-5.4
+Qwen3.5-397B
+Vision-OPD-9B
+Vision-OPD-4B
+Figure 4: Regional-to-global gap during Vision-
+OPD training. A lower gap indicates that the
+model can better recover crop-visible evidence
+from the full image.
+is unrecognizable, but because it is hard for cur-
+rent MLLMs to focus on that evidence within the
+full image. To test whether Vision-OPD addresses
+this bottleneck during training, we use the same
+comparison as in Section 3.1: each checkpoint
+answers the same question with the full image
+as input and with the evidence-centered crop as
+input. We track the resulting regional-to-global
+gap over training, where a smaller gap indicates
+that evidence visible in the crop is being recov-
+ered more reliably from the full image. Figure 4
+shows that Vision-OPD steadily closes this gap
+during training. This reduction is substantial: both
+Vision-OPD models end with a smaller gap than
+much larger or closed-source models. These re-
+sults demonstrate that through Vision-OPD, the
+models learn to focus on fine-grained evidence di-
+rectly from the full image, internalizing the benefit
+of zooming without inference-time tool use.
+5
+Related work
+On-policy distillation. On-policy distillation [1, 15, 32, 49, 71, 81] trains a student on its self-
+generated trajectories, with token-level teacher supervision via KL divergence or related objec-
+tives [16, 27, 45, 50, 61, 65]. This alignment reduces the train-test mismatch of off-policy distilla-
+tion [8], where inference-time prefixes can deviate from the training distribution and cause errors
+to accumulate. For reasoning, ReST [17] and STaR [78] self-train on sampled rationales verified
+by rewards or ground-truth answers. In-context editing [42] shows that context-induced knowledge
+can be internalized through on-policy soft distillation. Recent work includes SDPO [24], which uses
+environment feedback as privileged information for learning, and OPSD [88], which uses ground-
+truth labels to provide reward signals for reasoning. Uni-OPD [20] further unifies OPD through a
+dual-perspective optimization recipe that jointly improves student exploration and teacher supervision
+reliability. Nevertheless, most approaches still rely on a stronger teacher or verifiable ground-truth
+rewards. Our work instead studies whether a single MLLM can supervise itself using privileged
+visual evidence, without an external teacher, ground-truth labels, or a verifier in the training objective.
+Fine-grained visual understanding for MLLMs. Large Language Models (LLMs) have demon-
+strated strong and robust capabilities in solving complex tasks [4, 6, 10, 37, 71, 76]. Built upon LLMs,
+Multimodal Large Language Models (MLLMs) [23, 36, 38, 68, 77, 91] have demonstrated impressive
+capabilities in general visual understanding and reasoning. Recent work on fine-grained multimodal
+understanding increasingly adopt a “Thinking-with-Images” strategy, where MLLMs gather visual
+evidence at inference time beyond a single forward pass [21, 26, 34, 56, 60, 62, 64, 66, 74, 80, 82, 85–
+87, 90]. DeepEyes series [18, 89] encourage visual tool calls such as “Zoom in (Crop)” and “Search”
+via reinforcement learning, while Thyme [84] trains models to write code or manipulate visual inputs
+in pixel-space. Training-free methods [11, 22, 30, 31, 33, 41, 47] take an alternative route by using
+tree search or attention-based localization to zoom into important regions during inference. Although
+effective, these methods incur substantial inference cost and are less practical for real-time use. Other
+approaches use specialized textual reasoning templates [54, 57] or latent visual reasoning [75], but
+require format-specific supervision and careful training. ZwZ [63] uses RLVR (e.g., DAPO [72]) to
+9
+improve single-pass fine-grained visual understanding without test-time tool use [35]. Vision-OPD
+instead internalizes regional zooming into model parameters via self-distillation.
+6
+Conclusion
+We introduce Vision-OPD, a simple and effective self-distillation framework for fine-grained visual
+understanding in MLLMs. The core idea is to let a model teach itself from privileged regional inputs.
+The teacher policy conditions on an evidence-centered crop, while the student policy observes the
+full image. By minimizing per-token divergence on the student’s rollouts, Vision-OPD provides
+dense supervision using a training objective that does not require an external teacher, ground-truth
+labels, or a verifier. Experiments demonstrate that Vision-OPD substantially improves fine-grained
+understanding of existing MLLMs, surpassing much larger open-source models, closed-source
+models, and “Thinking-with-Images” agentic models.
+7
+Limitations
+This work has several limitations. First, the training data are constructed using automated object
+identification and segmentation, model-generated questions, and filtering. This process may introduce
+question-generation and data-selection biases, potentially limiting the diversity of the resulting
+training samples.
+Second, object identification and segmentation may produce inaccurate region proposals or incomplete
+crops that omit relevant visual evidence. Moreover, the crop-conditioned teacher may still produce
+incorrect predictions even when the relevant evidence is visible, leading to unreliable supervision.
+Finally, the experiments reported in this paper focus on Qwen3.5 models, and the generalization of
+Vision-OPD to non-Qwen model families remains to be established.
+Acknowledgment
+We sincerely thank the reviewers for their insightful comments and valuable suggestions. This work
+was supported by the National Key R&D Program of China (2024YFC3308000), the Natural Science
+Foundation of China (No. 62476265, 62306303), Beijing Nova Program No. 202604841270.

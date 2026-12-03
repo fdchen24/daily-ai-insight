@@ -1,0 +1,1125 @@
+Sampler Replay: Train The Sampler Not The Trainer
+in Reinforcement Learning with Verifiable Rewards
+Milad Aghajohari1,∗, Kamran Chitsaz1,4,∗,
+Sarath Chandar1,3,4,5,†, Alessandro Sordoni1,†, Michael Noukhovitch1,2†, Aaron Courville1,2,5,†
+1Mila, 2Université de Montréal, 3Polytechnique Montréal, 4Chandar Research Lab, 5Canada CIFAR AI Chair
+∗Equal contribution, †Equal advising
+Abstract
+Train-inference mismatch is a well-known problem that degrades reinforcement learning with verifiable
+rewards (RLVR) performance. This problem is currently framed as training the trainer with samples
+coming from an imperfect version of itself: a sampler optimized to meet some efficiency criteria.
+Therefore, current RLVR algorithms are designed to account for the discrepancy in the trainer’s
+gradient due to the sampler’s off-policy rollouts. In this paper, we reframe the problem: we argue
+that RLVR should strive to train the sampler, since it is the sampler’s performance at test time
+that we ultimately care about. Therefore, we view the trainer merely as a mechanism to get an
+approximation of the sampler’s true gradient. We propose Sampler Replay, an algorithm that replays
+the sampler’s hidden states, logits, and routing decisions in the trainer’s forward pass to better
+approximate the sampler’s gradient. Across tasks and model scales, we show that Sampler Replay
+stabilizes training under severe train-inference mismatch induced by quantization (weights, activations,
+KV cache), weight perturbation, and staleness, outperforming strong baselines. Furthermore, we show
+that Sampler Replay is a generalization of techniques that have been widely used in the literature to
+address TIM but that, so far, have been treated independently. Notably, we mathematically prove
+that Score Centering is a special case of Sampler Replay, where only the logits are replayed.
+1
+Introduction
+Reinforcement Learning with Verifiable Rewards (RLVR) is a key part of LLM pipelines but has a fundamental
+issue affecting training stability: Train-Inference Mismatch (TIM). The policy that generates the rollouts,
+the sampler, is different from the policy that estimates the gradient, the trainer. The optimally efficient way
+to train fundamentally differs from the optimally efficient way to do inference leading to different engines,
+kernels, batch sizes, quantization, and parameter staleness. TIM can cause training instability and reduces
+RLVR learning efficiency (Qi et al., 2025; Liu et al., 2025; He and Lab, 2025; Yao et al., 2025).
+Current solutions to TIM treat the trainer as the target of training process and the sampler merely the means
+to that end. From this perspective, gradient estimates derived from samples are biased (off-policy) with
+respect to the the trainer’s policy and should be corrected through importance sampling (Yao et al., 2025;
+Liu et al., 2025; Zheng et al., 2025; Ling Team et al., 2025; Chen et al., 2025). We argue that an effective
+sampler – served as an inference model – is the true objective of training. We frame TIM as a problem of
+how an off-policy trainer can give effective gradients for a non-differentiable sampler. In short, how can we
+leverage RL to effectively train the sampler, not the trainer?
+To align the trainer’s gradient with the sampler, we propose Sampler Replay, leveraging the states of the
+sampler in the trainer’s forward pass. Sampler Replay is a paradigm that saves sampler’s forward pass state
+and forcibly replays it during the trainer’s forward pass to better align the gradient, as shown in Figure 1.
+The Sampler Replay paradigm explains the effectiveness and generalizes the concept behind many state-of-the-
+art TIM methods. Replaying the sampler’s top-p choices, known as Keep Sampling Mask (DeepSeek-AI, 2025;
+vLLM Team, 2026), and replaying the sampler’s expert routing decisions (Ma et al., 2026) are straightforward
+Correspondence: {aghajohm,kamran.chitsaz}@mila.quebec
+Code repository: https://github.com/chandar-lab/Sampler-Replay
+1
+arXiv:2611.41862v1  [cs.LG]  30 Nov 2026
+Sampler Replay
+Sampler Replay + ATW
+SC
+SC + TIS
+Sampler Replay
+Sampler µ
+Trainer π
+Layer 1
+Layer L
+LM head
+softmax
+Layer 1
+Layer L
+LM head
+softmax
+x
+x
+log pµ
+log pπ
+...
+...
+h1
+µ
+hL
+µ
+logits ℓµ
+h1
+π
+hL
+π
+logits ℓπ
+h1
+π ←h1
+π + sg(h1
+µ −h1
+π)
+hL
+π ←hL
+π + sg(hL
+µ −hL
+π)
+ℓπ ←ℓπ + sg(ℓµ −ℓπ)
+...
+Hidden States Replay
+Hidden States Replay
+Logits Replay (Score Centering)
+0
+200
+400
+600
+RL steps
+0.0
+0.2
+0.4
+0.6
+Validation avg@8
+Qwen3-4B-Instruct on Sokoban, W8A8 + INT4 KV
+0
+200
+400
+RL steps
+0.00
+0.05
+0.10
+0.15
+0.20
+AIME 2024, avg@32
+Qwen3-4B-Base on DAPO, W4A8 + INT4 KV
+Figure 1 . Left: Sampler replay. The sampler’s hidden states and its logits are replayed in the trainer’s forward pass.
+Right top: Qwen3-4B-Instruct-2507 on Sokoban with a W8A8 + INT4 KV sampler. Both Sampler Replay and Sampler
+Replay + ATW (τ = 0.1) are stable and achieve higher reward than SC and SC+TIS. Right bottom: Qwen3-4B-Base
+on DAPO with a W4A8 + INT4 KV sampler. Sampler Replay + ATW (τ = 0.3) is the most stable and performs the
+best. SC+TIS trains slower than SC in both.
+examples of Sampler Replay. Furthermore, we show that Score Centering (Marek and Ryabinin, 2026), a
+recent RLVR stabilization method, is mathematically equivalent to replaying the sampler’s logits, making it
+another subset of Sampler Replay. We generalize these approaches by including hidden state replay throughout
+the model. By replaying hidden states, as well as logits, we demonstrate improved RL stability, and better
+final sampler performance across a variety of setups. We summarize our contributions:
+1. We reframe train-inference mismatch in RLVR. Rather than viewing the sampler as an imperfect rollout
+generator for the trainer, we view the trainer as an imperfect gradient estimator for the sampler.
+2. We propose Sampler Replay, a paradigm for effectively training the sampler encompassing several RLVR stabilization
+methods. We prove that Score Centering is mathematically equivalent to replaying the sampler’s logits,
+making it a special case of Sampler Replay. We generalize the approach and propose Hidden State Replay
+to replay also the hidden states of the sampler.
+3. We propose Activation Trust Weighting (ATW), an alternative to Truncated Importance Sampling (TIS) for Sampler
+Replay. TIS is frequently added to account for both TIM and data staleness. We find that it can conflict
+with Sampler Replay and frequently harms Score Centering performance. We propose ATW, a novel
+activation-space reweighting to reduce harmful gradient updates.
+4. We demonstrate that Sampler Replay + ATW improves RL stability and performance at scale. By replaying hidden
+states, logits and expert choices, we show higher stability and performance across a variety of mismatches
+(quantization, weight perturbation, and staleness), tasks, and model scales. We show that ATW further
+increases training stability, especially in the presence of staleness.
+2
+2
+Train the Sampler, Not the Trainer
+RLVR typically uses two engines: an inference engine to generate rollouts and a training engine to compute
+gradients. Let µ denote the sampler policy with parameters ϕ, and π the trainer policy with parameters
+θ (θ = ϕ in synchronous setups). Train-inference mismatch occurs when µ̸ = π. TIM is ubiquitous. It
+arises from differences in CUDA kernels, floating-point arithmetic, quantization, and weight staleness. Even
+mathematically equivalent operations can produce different results due to floating-point non-associativity.
+These differences propagate through layers, affecting intermediate hidden states and ultimately the next-token
+distribution. Existing work on RLVR with TIM treats the trainer as the policy to improve. We instead seek
+to improve the sampler. This shift changes how we explain TIM and design algorithms to address it.
+2.1
+Training the Trainer
+The trainer π is the target of RLVR training. To improve the trainer, we estimate the gradient of trainer’s
+expected reward
+gπ = ∇θ Ex∼D,y∼πR(x, y) = Ex∼D,y∼πR(x, y) ∇θ log π(y|x)
+(1)
+This expectation cannot be estimated directly because only µ generates rollouts. Substituting µ results in the
+following biased gradient estimate
+Ex∼D,y∼µR(x, y) ∇θ log π(y|x)
+(2)
+In this view, TIM degrades RLVR because the rollouts are off-policy. The goal is therefore to correct this
+mismatch. Applying an importance ratio π(y)
+µ(y) corrects this mismatch.
+gπ = ∇θ Ex∼D,y∼µ
+π(y)
+µ(y)R(x, y) = Ex∼D,y∼µ
+π(y)
+µ(y)R(x, y) ∇θ log π(y|x).
+(3)
+The importance ratio is unbounded and can induce high variance. Most RLVR algorithms mitigate this issue
+by applying importance sampling at the token level, ignoring the prefix distribution mismatch, and further
+trading off bias for variance reduction through masking (Liu et al., 2025; Ling Team et al., 2025; Qi et al.,
+2026), truncation (Yao et al., 2025; Chen et al., 2025), or clipping (Schulman et al., 2017).
+2.2
+Training the Sampler
+The sampler µ is the target of training. We improve the sampler by estimating the sampler’s gradient of
+expected rewards
+gµ = ∇ϕ Ex∼D,y∼µR(x, y) = Ex∼D,y∼µR(x, y) ∇ϕ log µ(y|x).
+(4)
+However, the inference engine does not support backpropagation. We substitute the trainer’s gradient,
+∇θ log π(y|x) as a surrogate for ∇ϕ log µ(y|x) and use Ex∼D,y∼µR(x, y) ∇θ log π(y|x) to update the sampler.
+We arrive at the same estimator as in Equation (2), but for a different reason.
+If µ ≈π, this surrogate may approximate gµ well. From this perspective, TIM degrades RLVR by making this
+surrogate less reliable. Improving the alignment between the surrogate gradient and gµ thus offers another
+way to mitigate TIM. This perspective motivates Sampler Replay.
+3
+Sampler Replay Algorithm
+Sampler Replay aligns the trainer’s forward pass, when constructing the computational graph of the loss, with
+the sampler’s recorded forward pass. Since the backward pass depends on the values encountered during the
+forward pass, we expect this intervention to yield a better approximation of the sampler’s backward pass.
+Sampler Replay replays the hidden states, logits, and router of the sampler in the trainer, preventing the
+accumulation of computational differences that cause the forward passes to diverge.
+3
+Formally, let F(x) be an operation in the architecture that receives input x and outputs y. Let Fπ and
+Fµ refer to trainer and sampler operations, respectively. Replaying here means replacing y = Fπ(x) with
+Fπ(x) + sg(Fµ(x) −Fπ(x)). This way, the sampler’s computation gets replayed along the forward pass
+preventing the divergence, while the backward pass computes gradient through the trainer. This trick is
+known as Straight-Through-Estimator (STE). We denote by πreplay
+θ
+the trainer’s computational graph with
+the sampler’s recorded values replayed. To make it more concrete, we define how we replay each.
+Hidden States Replay We record the hidden states of the sampler in inference time. In training time, we replace
+the trainer’s hidden states at layer i with hi
+π = hi
+π + sg(hi
+µ −hi
+π).
+Logits Replay We record the logits of the sampler for the vocabulary tokens in inference time. In training time,
+we replace trainer’s logits by lπ = lπ + sg(lµ −lπ). We prove that Logits Replay is mathematically equivalent
+to Score Centering in Section 3.1.
+Rollout Router Replay (R3) In Mixture-of-Expert models, we also replay the router following Ma et al. (2026).
+3.1
+Score Centering is Mathematically Equivalent to Replaying Sampler Logits
+At a fixed prefix, the trainer’s score for a token is the gradient of that token’s log-probability with respect
+to the trainer’s parameters. These scores average to zero under the trainer’s next-token distribution and
+can have a non-zero mean under the sampler’s distribution. The distribution mismatch introduces a “drift”
+term in the gradient expression which entails that the trainer’s expected update might be non-zero even for a
+constant reward. This drift term disappears when doing importance sampling at the cost of high variance.
+Instead of using importance sampling, Score Centering is a recent method that proved high stability and
+addresses the drift by removing the sampler-weighted mean directly from the score (Marek and Ryabinin,
+2026). We prove that full-vocabulary Score Centering is a special case of Sampler Replay.
+Theorem 1 (Score Centering is Replaying Sampler Logits). Let p = softmax(ztrainer) and q =
+softmax(zsampler) be the trainer’s and the sampler’s next-token distributions at a fixed prefix. For each
+token v in vocabulary V, let pv and qv denote the probabilities that the trainer and sampler assign to v,
+respectively. Let y be the sampled token with advantage A. Compare full-vocabulary Score Centering,
+LSC = −A
+ 
+log py −
+X
+v
+qv log pv
+!
+,
+with policy-gradient loss when replaying sampler logits,
+Lreplay = −A log softmax(˜z)y,
+˜z = ztrainer + stopgrad (zsampler −ztrainer) .
+The two losses have the same gradient:
+∇ztrainerLSC = ∇ztrainerLreplay = −A(ey −q).
+where ey denotes y’s one-hot vector.
+Proof. For any logit vector z and token v, differentiating the log-softmax gives
+∂
+∂zu
+log[softmax(z)]v =
+∂
+∂zu
+ 
+zv −log
+X
+w∈V
+ezw
+!
+= 1{u=v} −[softmax(z)]u.
+In vector form, this is ∇z log[softmax(z)]v = ev −softmax(z), where ev is the one-hot vector for token v.
+Applying this identity, we differentiate the Score Centering loss
+∇ztrainerLSC = −A
+"
+(ey −p) −
+X
+v∈V
+qv(ev −p)
+#
+.
+4
+We expand the sum as
+X
+v∈V
+qv(ev −p) =
+X
+v∈V
+qvev −
+X
+v∈V
+qvp =
+X
+v∈V
+qvev
+|
+{z
+}
+q
+−
+ X
+v∈V
+qv
+!
+|
+{z
+}
+1
+p = q −p.
+(5)
+The first sum equals q because qvev contributes qv to coordinate v and zero to every other coordinate. The
+scalar sum equals one because q is a probability distribution.
+Substituting gives
+∇ztrainerLSC = −A
+
+(ey −p) −(q −p)
+
+= −A(ey −q).
+For sampler replay, applying the chain rule through ˜z gives
+∇ztrainerLreplay =
+
+∂˜z
+∂ztrainer
+⊤
+∇˜zLreplay
+= −A
+
+∂˜z
+∂ztrainer
+⊤ ey −softmax(˜z)
+
+,
+where the second line uses the same log-softmax derivative. In the backward pass, the ztrainer term in ˜z
+contributes the identity and the stop-gradient term contributes zero, so ∂˜z/∂ztrainer = I. In the forward pass,
+˜z = zsampler, so softmax(˜z) = q. Substituting both into the chain rule gives
+∇ztrainerLreplay = −A(ey −q) = ∇ztrainerLSC.
+3.2
+Activation Trust Weighting
+Sampler Replay attempts to reproduce the sampler’s forward pass in the trainer, but they can still differ
+significantly for some tokens. For example, we find high TIM when the data was generated by a sampler
+many updates prior to it being passed to the trainer, i.e., data staleness. In prior work, TIS (Yao et al.,
+2025) has been used to down-weight the gradient contribution of high-TIM tokens, but empirically we find it
+ineffective for Replay, see Section A.4. We therefore propose a novel heuristic to down-weight the gradient
+contributions of tokens. For each token, we measure how trustworthy is the trainer’s approximation of the
+sampler’s forward/backwards pass. We use the agreement between the trainer’s and the sampler’s hidden
+state activations h as a proxy for the reliability of the trainer’s gradient estimate. Our intuition is that a
+large mismatch at even one layer hi can affect the gradients propagated through that layer to others. To
+conservatively measure the mismatch across all layers for some token t, we take the largest cosine distance
+between hidden states hi, t across all layers T:
+dt = max
+i∈T 1 −cos(hµ
+i,t, hπ
+i,t).
+(6)
+This measure ranges from zero when the hidden states agree in direction at every layer to two when they
+point in opposite directions at any layer. We hypothesize that the larger this mismatch, the less reliable the
+trainer’s gradient estimate is. We therefore down-weight each token’s gradient contribution linearly with its
+mismatch, using the following weight:
+wt = max
+
+0, 1 −dt
+τ
+
+.
+(7)
+This gives full weight to tokens with zero mismatch, progressively less weight to tokens with larger mismatch,
+and zero weight at and beyond a threshold τ > 0. We call this Activation Trust Weighting (ATW). Combining
+replay and weighting, we estimate the sampler’s policy gradient as
+bgµ = Ex∼D, y∼µ
+
+
+|y|
+X
+t=1
+At max
+
+0, 1 −dt
+τ
+
+|
+{z
+}
+Trust Weighting
+∇θ log πreplay
+θ
+(yt | x, y<t)
+|
+{z
+}
+Sampler replay
+
+.
+(8)
+5
+0
+500
+1000
+1500
+2000
+2500
+3000
+RL steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Train reward
+Qwen3-0.6B on Countdown
+INT8 sampler (W + A + KV)
+0
+500
+1000
+1500
+2000
+2500
+3000
+RL steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Qwen3-0.6B on Countdown
+Δθ ∼ N(0, 0.05²)
+0
+200
+400
+600
+800
+1000
+RL steps
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+Qwen3-0.6B-Base on GSM8K
+INT4 KV cache
+Sampler Replay
+Sampler Replay + ATW
+SC
+SC + TIS
+TIS
+Figure 2 . Qwen3-0.6B on Countdown with an INT8 sampler and fixed noise on sampler, and Qwen3-0.6B-Base on
+GSM8K with an INT4 KV cache. Sampler Replay is more stable and achieves the highest reward.
+4
+Experiments
+We empirically compare Sampler Replay, with and without Activation Trust Weighting, to Score Centering
+(Marek and Ryabinin, 2026), with and without Truncated Importance Sampling (Yao et al., 2025), as
+the current strongest baselines across setups with high TIM. First, we reproduce experiments from Marek
+and Ryabinin (2026) and run Qwen3-0.6B on Countdow, inducing TIM through weight perturbations and
+quantization. Next, we focus on larger, more realistic setups where TIM arises from quantizing weights and
+the KV cache to improve inference throughput. We train Qwen3-0.6B-Base on GSM8K, Qwen3-4B-Base on
+DAPO, and Qwen3-4B-Instruct-2507 on Sokoban with 4-bit KV cache using standard quantization tricks
+(see Section 6). To isolate TIM from data staleness, we run all previous setups in synchronous RL. We
+then explicitly test Sampler Replay with TIM due to data staleness, where the sampler lags behind the
+trainer, by training Qwen3-0.6B on Countdown and Qwen3.5-0.8B-Base on GSM8K. Finally, we train a
+Mixture-of-Experts Qwen3-30B-A3B-Base on INTELLECT-2 math, following Marek and Ryabinin (2026).
+For each run, we report mean and standard error across 3 seeds, see Section B for full hyperparameters.
+4.1
+Qwen3-0.6B on Countdown and Qwen3-0.6B-Base on GSM8K
+First, we gain intuition about Sampler Replay through two small-scale tasks. We train Qwen3-0.6B on
+Countdown (Gandhi et al., 2024) with INT8 quantization. We quantize the KV cache, the weight matrices
+(including the token embedding and LM head) per output channel, and activations per token. As shown in
+Figure 2 (left) Sampler Replay consistently achieves higher training reward than SC. SC+TIS improves on
+SC, but still underperforms Sampler Replay with or without ATW.
+Next, we create controlled TIM through weight perturbation. Following Marek and Ryabinin (2026), we
+sample an offset at the start of training and add it to the sampler’s copy of trainer weights, creating a fixed
+TIM. In Figure 2 (middle), SC stalls at 0.65 and training becomes incredibly noisy as the trainer tries to
+account for an off-policy sampler. In contrast, Sampler Replay is minimally affected because its gradient
+focused on improving the sampler, ignoring any fixed TIM differences.
+We now extend to even more extreme TIM, with bf16 weights but a quantized INT4 KV cache, using
+Qwen3-0.6B-Base on GSM8K. As shown in Figure 2 (right), SC and SC+TIS initially learn but quickly
+collapse. In contrast, Sampler Replay remains stable and continues to improve.
+4.2
+Qwen3-4B-Base on DAPO
+Next, we scale to larger models and harder tasks. We train Qwen3-4B-Base on the English subset of DAPO-
+Math-17K (Yu et al., 2025) and evaluate on AIME 2024 and 2025 math contests (Dekoninck et al., 2026). To
+test TIM, we quantize matrix-multiplications to either (4-bit - W4A8) or (8-bits - W8A8), and KV-cache
+to 4-bits. As shown in Figure 3, Sampler Replay+ATW achieves the best performance across both tasks.
+6
+0
+100
+200
+300
+400
+500
+0.0
+0.1
+0.2
+0.3
+0.4
+Train reward
+0
+100
+200
+300
+400
+500
+0.00
+0.05
+0.10
+0.15
+0.20
+AIME 2024, avg@32
+0
+100
+200
+300
+400
+500
+0.00
+0.05
+0.10
+0.15
+0.20
+AIME 2025, avg@32
+0
+100
+200
+300
+400
+500
+RL steps
+0.0
+0.2
+0.4
+0.6
+Train reward
+0
+100
+200
+300
+400
+500
+RL steps
+0.0
+0.1
+0.2
+0.3
+AIME 2024, avg@32
+0
+100
+200
+300
+400
+500
+RL steps
+0.0
+0.1
+0.2
+0.3
+AIME 2025, avg@32
+Qwen3-4B-Base on DAPO, W4A8 + INT4 KV Sampler
+Qwen3-4B-Base on DAPO, W8A8 + INT4 KV Sampler
+Sampler Replay
+Sampler Replay + ATW
+SC
+SC + TIS
+Figure 3 . Qwen3-4B-Base on DAPO with a W4A8 + INT4 KV sampler (top) and a W8A8 + INT4 KV sampler
+(bottom). Sampler Replay + ATW (τ = 0.3) is the most stable and performs the best. SC+TIS trains slower than SC.
+Sampler Replay alone outperforms SC in higher TIM W4A8 setup, but underperforms in the more stable
+W8A8. This shows the need for ATW to further close the TIM gap. Interestingly, SC+TIS learns slower than
+SC and underperforms in both setups. This suggests that TIS can conflict with SC, motivating alternatives
+such as ATW which we explore further in Section A.3.
+4.3
+Qwen3-4B-Instruct on Sokoban
+To evaluate on a complex OOD task, we train Qwen3-4B-Instruct-2507 on Sokoban puzzles. In the game, an
+agent plan a complex series of actions in order to push 3 boxes onto their target in a maze, given physical
+constraints. These synthetically-generated puzzles greatly reduce the chance of eval contamination (Shao
+et al., 2025) and mid-training exposure. We quantize the sampler with W8A8+KV-4 schema which reduces
+KV cache size four times. As shown in Figure 4 Replay+ATW and Replay both achieve higher reward than
+both SC and SC+TIS. They are also more stable across seeds as confirmed by error bands. At step 600,
+Replay+ATW scores 55.9% on validation while SC scores 45.6%. Additionally, SC+TIS trains worse than
+SC, showing that off-policy view is not suitable here. As a sanity check, we also train an unquantized BF16
+sampler with TIS.
+4.4
+Qwen3-30B-A3B-Base on INTELLECT-2 Math
+0
+200
+400
+600
+800
+RL steps
+0.0
+0.1
+0.2
+0.3
+Train reward
+Qwen3-30B-A3B-Base on INTELLECT-2 Math
+W8A8 + INT4 KV Sampler
+Sampler Replay
+SC
+Sampler Replay + ATW
+SC + TIS
+Figure 5 .
+Qwen3-30B-A3B-Base on INTELLECT-
+2 math, W8A8 + INT4 KV sampler; Sampler Re-
+play+ATW (τ
+=
+0.3) reaches SC’s peak reward.
+SC+TIS stalls.
+We now focus on the extra TIM of Mixture-of-Experts
+models and follow Marek and Ryabinin (2026) to train
+Qwen3-30B-A3B-Base on INTELLECT-2 math. We
+train with W8A8 weights and INT4 KV cache, SGD
+with learning rate of 0.01, a very small maximum con-
+text length of 1024 tokens, and a batch of 16 prompts
+with 8 responses per prompt. As shown in Figure 5
+Sampler Replay+ATW and SC achieve the same final
+performance, though SC achieves it earlier. We ob-
+serve that ATW is crucial to stabilize Sampler Replay
+and prevent collapse. Notably, SC+TIS does not im-
+prove at all, demonstrating that TIS might harm SC
+7
+0
+200
+400
+600
+RL steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Train reward
+BF16 Sampler (TIS)
+0
+200
+400
+600
+RL steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Validation avg@8
+BF16 Sampler (TIS)
+Qwen3-4B-Instruct on Sokoban, W8A8 + INT4 KV Sampler
+Sampler Replay
+Sampler Replay + ATW
+SC
+SC + TIS
+Figure 4 . Qwen3-4B-Instruct-2507 on Sokoban with a W8A8 + INT4 KV sampler. Both Sampler Replay and Sampler
+Replay + ATW (τ = 0.1) are stable and achieve higher reward than SC and SC+TIS. SC+TIS climbs slower than SC.
+performance. This setup, however, is somewhat unrealistic. First, following Marek and Ryabinin (2026) exactly
+we quantize KV without standard stabilization tricks (see Section 6). This drops base model performance
+from 37% to 4% which does not recover even after 800 training steps. Second, the 1024 token context length
+is greatly insufficient for this base model.
+4.5
+Staleness
+Next, we study TIM due to data staleness caused by multiple updates between sampling of the data and
+training on the data. We follow the minibatch synchronous RL setup of Marek and Ryabinin (2026); Liu et al.
+(2026), where the sampler generates 64 minibatches at a time. The trainer then does 64 updates, making the
+data 0-63 steps stale. We train Qwen3-0.6B on Countdown and Qwen3.5-0.8B-Base on GSM8K. As shown in
+Figure 6 (left), Sampler Replay+ATW and SC+TIS succeed on Countdown. But neither Sampler Replay nor
+SC works without ATW or TIS, showing that these additions are necessary to account for staleness-induced
+TIM. On GSM8K shown in Figure 6 (right), only Sampler Replay+ATW improves reward. These setups
+might be confounded. TIS and ATW down-weight gradients effectively reducing the learning rate under SGD.
+This slows trainer moving away from the sampler. We discuss limitations of ATW under staleness in Section 8.
+0
+250
+500
+750
+1000
+Optimizer steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Train reward
+Qwen3-0.6B on Countdown
+0
+250
+500
+750
+1000
+Optimizer steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Qwen3.5-0.8B-Base on GSM8K
+Sampler Replay
+Sampler Replay + ATW
+SC
+SC + TIS
+Figure 6 . Qwen3-0.6B on Countdown and Qwen3.5-0.8B-Base on GSM8K, sampler syncs weights every 64 step.
+Sampler Replay and SC fail. Sampler Replay + ATW(τ = 1e −4) and SC+TIS train on Qwen3-0.6B. Only Sampler
+Replay+ATW(τ = 1e −3) trains GSM8K.
+8
+4.6
+Ablating Replays
+We demonstrate the contribution of replaying different parts of the model by ablating Sampler Replay. We
+reproduce our Countdown INT8 and noise setup from Section 4.1 and compare replaying logits, hidden states,
+or both. As shown in Figure 7 both Logit Replay and Hidden State Replay help, but combining them is more
+effective. This implies that more replay is generally better. In Section 3.1, we show that, mathematically,
+Logits Replay equals Score Centering. In our experiments here, we note that Score Centering and Logits
+Replay have empirically similar training curves, further strengthening this point.
+0
+500
+1000
+1500
+2000
+2500
+3000
+RL steps
+0.4
+0.5
+0.6
+0.7
+0.8
+Train reward
+Qwen3-0.6B on Countdown
+INT8 sampler (W + A + KV)
+0
+500
+1000
+1500
+2000
+2500
+3000
+RL steps
+0.4
+0.5
+0.6
+0.7
+0.8
+Qwen3-0.6B on Countdown
+Δθ ∼ N(0, 0.05²)
+Sampler Replay (hidden states + logits)
+Sampler Replay (hidden states)
+Sampler Replay (logits)
+SC
+SC + TIS
+Figure 7 . Ablating the replays: Qwen3-0.6B on Countdown with an INT8 sampler and with sampler weight noise,
+replaying the sampler’s hidden states and logits, its hidden states only or its logits only, against SC and SC + TIS. As
+proved, replaying logits shows similar training as SC. The benefits of replaying logits and hidden states compound.
+4.7
+KL Regularization Toward the Sampler
+0
+250
+500
+750
+1000
+1250
+1500
+RL steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Train reward
+Qwen3-0.6B on Countdown
+INT8 sampler (W + A + KV)
+1000
+1250
+1500
+0.65
+0.70
+0.75
+0
+250
+500
+750
+1000
+1250
+1500
+RL steps
+0.0
+0.2
+0.4
+0.6
+0.8
+Qwen3-0.6B on Countdown
+Δθ ∼ N(0, 0.05²)
+0
+200
+400
+600
+800
+1000
+RL steps
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+Qwen3-0.6B-Base on GSM8K
+INT4 KV cache
+Sampler Replay
+Sampler Replay + ATW
+SC
+SC + TIS
+SC + KL
+REINFORCE + KL
+Figure 8 . Sampler Replay outperforms KL regularization toward the sampler. Experiments in Figure 2 setting, with
+β = 0.01 on Countdown and β = 0.0001 on GSM8K. On Countdown, SC + KL slightly improves on SC with the INT8
+sampler and collapses under weight perturbation. REINFORCE + KL collapses in both Countdown settings.
+We now compare Sampler Replay to a recent method for matching the trainer and sampler: KL regularization.
+Following Thinking Machines Lab (2026), we add an auxiliary KL penalty loss toward the sampler on top
+of the trainer’s policy-gradient loss. For each response token yt drawn from the sampler µ, let rt = πθ(yt |
+x, y<t)/µ(yt | x, y<t). We estimate KL(µ∥πθ) using k3(rt) = rt −1 −log rt and add its mean over response
+tokens to the loss with coefficient β. We clip log rt to [−20, 20] and cap the per-token penalty at 10.
+9
+As shown in Figure 8, adding the KL penalty to Score Centering (Thinking Machines Lab, 2026) modestly
+improves SC on Countdown with the INT8 sampler, but collapses under weight perturbation.
+Vanilla
+REINFORCE + KL collapses in all settings. On GSM8K, using the standard β = 0.01 for SC + KL causes
+training to stay near zero reward across all three seeds. We therefore search across β and find the optimal
+β = 10−4 improves final training reward over SC, though it remains below Sampler Replay.
+5
+Estimating the Sampler’s Gradient with Sampler Replay
+We examine how the trainer estimates the sampler’s gradient with and without Sampler Replay, and why we
+hypothesize that Sampler Replay improves this estimate.
+Both the sampler and the trainer have a sequence of T layers. Let µi and πi denote the operations of the
+i-th layer of the sampler and the trainer, respectively, and wµ
+i and wπ
+i their corresponding weights. Without
+replay, the hidden states of the sampler and the trainer are computed as
+hµ
+i = µi(hµ
+i−1),
+hπ
+i = πi(hπ
+i−1).
+(9)
+With Sampler Replay, the trainer’s hidden states are instead computed as
+˜hi = πi(˜hi−1) + sg
+
+hµ
+i −πi(˜hi−1)
+
+.
+(10)
+We want to estimate the gradient of the loss L with respect to the sampler’s weights, ∇ϕL, where ϕ = {wµ
+i }T
+i=1.
+Since the inference engine does not support backpropagation, we use the trainer to estimate this gradient.
+Let us focus on a single layer i. Write Jµ
+i (h) and Jπ
+i (h) for its weight Jacobians at input h, and let gi and δi
+denote its weight gradient and upstream gradient, respectively. The superscripts µ, π, and replay on these
+gradients identify the backward pass. Both gπ
+i and greplay
+i
+are computed with respect to wπ
+i . By the chain
+rule, the gradient we seek to estimate is
+gµ
+i
+|{z}
+Target gradient
+= Jµ
+i (hµ
+i−1)⊤
+|
+{z
+}
+Layer Jacobian
+δµ
+i
+|{z}
+Upstream gradient
+.
+(11)
+Without Sampler Replay, the trainer estimates this gradient as
+gπ
+i = Jπ
+i (hπ
+i−1)⊤δπ
+i .
+(12)
+With Sampler Replay, we instead estimate this gradient as
+greplay
+i
+= Jπ
+i (hµ
+i−1)⊤δreplay
+i
+.
+(13)
+The linear output head gives a case in which Eq. 13 is exact. Treat the head as layer T and sampler logits
+zsampler = wµ
+T hµ
+T −1. For a sampled token y with advantage A, let p and q denote the trainer’s and sampler’s
+next-token distributions, respectively. The sampler’s loss L = −A log qy gives the following gradient with
+respect to the sampler head matrix:
+gµ
+T = −A(ey −q)(hµ
+T −1)⊤.
+(14)
+Without replay, Eq. 12 uses p in place of q and hπ
+T −1 in place of hµ
+T −1. By Theorem 1, replaying the logits
+recovers the sampler’s loss gradient at the logits, δreplay
+T
+= δµ
+T = −A(ey −q). Replaying the input to the head
+recovers the other factor, (hµ
+T −1)⊤. Together, the two replays therefore give greplay
+T
+= gµ
+T .
+Note that for earlier layers the trainer’s Jacobian can still differ from the sampler’s at that input. However,
+Sampler Replay removes one source of discrepancy: the hidden states at which the Jacobians are evaluated.
+Sampler Replay syncs the trainer with the sampler at each layer preventing accumulation of mismatch across
+layers. We hypothesize that removing this source of discrepancy yields a better approximation of the sampler’s
+gradient. We examine this hypothesis empirically in Section 5.1 by comparing the gradients estimated by the
+trainer with and without Sampler Replay against the sampler’s gradient in the weight perturbation setting.
+We empirically show that Sampler Replay avoids accumulation of mismatch in Section 5.2.
+10
+0.2
+0.4
+0.6
+0.8
+1.0
+Cosine to the
+sampler's gradient
+Sampler Replay
+0
+25
+50
+75
+100
+RL steps
+0.6
+0.8
+1.0
+1.2
+Gradient norm ratio
+Replay Logits
+0
+25
+50
+75
+100
+RL steps
+SC
+0
+25
+50
+75
+100
+RL steps
+SC + TIS
+0
+25
+50
+75
+100
+RL steps
+0
+2
+4
+6
+8
+10
+12
+14
+16
+18
+20
+22
+24
+26
+Layers
+Figure 9 . Layerwise gradient alignment for Qwen3-0.6B on Countdown with perturbed sampler weights (computed on
+2,048 trajectories each step). The top row shows cosine similarity between the trainer’s gradient and the sampler’s.
+The bottom row shows the trainer’s gradient norm divided by the sampler’s. Sampler Replay achieves high cosine
+similarity and the same norm as the sampler’s true gradient using the trainer despite the weight offset.
+5.1
+Illustrating Trainer-Sampler Gradient Alignment
+Here, we use the weight perturbation setting of Section 4.1 to create a controlled setup that enables
+measuring exactly how closely the trainer’s gradient approximates the sampler’s. The sampler uses weights
+ϕ = θ + 0.05 ϵ ⊙θ0, where θ and θ0 denote the current and initial trainer weights, respectively, and ϵ ∼N(0, I)
+is drawn once per run. At each step, we compute a reference gradient by differentiating the REINFORCE loss
+at ϕ on the same trajectories used for the method’s update. We compare the direction and magnitude of the
+trainer’s gradient with this reference in each decoder layer.
+In Figure 9, we find gradient alignment is weakest in the early layers and degrades over training, despite fixed
+weight perturbation. Replaying logits yields similar alignment to top-k Score Centering but replaying hidden
+states improves alignment substantially. Over the final 20 steps, the mean cosine similarity in layer 0 is 0.76
+with Sampler Replay, compared with 0.49 for logit replay alone, 0.43 for SC, and 0.37 for SC + TIS.
+Sampler Replay also keeps the gradient norm ratio close to one across layers. With SC + TIS, the trainer’s
+gradients become progressively smaller relative to the sampler’s, particularly in the early layers. Over the
+same final 20 steps, the mean norm ratio in layer 0 is 0.65 with SC + TIS and 0.97 with Sampler Replay.
+5.2
+Layerwise Train-Inference Mismatch
+We visualize the relative severity of train-inference mismatch across layers with different sampler quantizations
+with or without Sampler Replay in Figure 10. Without Sampler Replay, as expected, the mismatch accumulates
+as the computations move through layers, but up to a point. Surprisingly, it reduces at final layers. It indicates
+close next-token distributions do not guarantee close forward passes. With Sampler Replay, the mismatch
+stops accumulating and drops to much lower values. This supports our hypothesis that Sampler Replay stops
+accumulation of mismatch across layers, keeping the forward passes close.
+6
+Sharp Bits of Sampler Replay Infrastructure
+We implement Sampler Replay in verl (Sheng et al., 2025), leveraging vLLM (Kwon et al., 2023) for sampling
+and FSDP (Zhao et al., 2023) as the training engine. In this section, we first describe how storing sampler’s
+hidden states in node-local storage enables overlapping transfer with computation to keep low end-to-end
+overhead. Next, we detail the quantization configurations used in rollout engines for different setups.
+11
+5
+10
+15
+20
+25
+30
+35
+Layer
+0%
+20%
+40%
+60%
+80%
+100%
+120%
+Relative mismatch per layer ↓
+Sampler Replay
+w/o Sampler Replay
+BF16
+KV4
+W8A8
++KV4
+W4A8
++KV4
+10⁻⁴
+10⁻³
+10⁻²
+10⁻¹
+10⁰
+KL(q ‖ p) per response token ↓
+0.00075
+0
+0.038
+0
+0.055
+0
+0.24
+0
+w/o Sampler Replay
+Sampler Replay
+BF16
+KV4
+W8A8+KV4
+W4A8+KV4
+Figure 10 . Mismatch between the trainer’s and the sampler’s forward passes on Sokoban rollouts on Qwen3-4B-Instruct-
+2507, with BF16 trainer, computed on 128 rollouts per sampler. Left: per layer, the hidden-state mismatch relative to
+the size of the sampler’s residual update. with Sampler Replay (solid) and without Sampler Replay (dashed). With
+more severe quantization, the mismatch increases. Sampler Replay avoids accumulation of mismatches across layers.
+Right: per token KL divergence between the sampler’s (q) and the trainer’s (p) next-token distributions without
+Sampler Replay (hatched); with Sampler Replay the trainer’s logits equal the sampler’s, so it is 0.
+6.1
+Streaming Hidden-State Replay
+We record the BF16 residual stream entering each decoder layer and the final normalization. A single rollout
+batch can produce hundreds of GiB of hidden states, so we store them in node-local RAM or on local disk.
+Inspired by how vLLM manages per-token state for PagedAttention, we use two preallocated GPU buffers to
+stage the writes. While the sampler fills one, the other drains asynchronously to local storage. This keeps
+GPU staging memory fixed as rollouts grow. During training, we load the states for microbatch i + 1 while
+microbatch i runs its forward and backward passes. Appendix A describes in more detail how the sampler
+records and stores the hidden states and how the trainer replays them.
+When the sampler and trainer share an unquantized LM head, we avoid transferring full-vocabulary logits.
+We replay the head’s input, the sampler’s final hidden state after normalization, instead. We show that it is
+the same as replaying logits. In synchronous Sokoban, the sampled-token KL estimate has the same numerical
+floor as full logit replay; smaller than 5 × 10−8. On Qwen3-4B, this takes 5 KiB per token, compared with
+297 KiB logits. We use this in our 4B DAPO and Sokoban experiments. In the other experiments we replay
+the logits themselves; in the INT8 Countdown and 30B experiments the sampler’s LM head is quantized.
+Overlapping transfers with computation keeps the wall-clock cost of replay small. In our Sokoban experi-
+ment( Section 4.3), a batch of 256 responses at the 8192-token limit can produce 370 GiB of hidden states.
+Even at this scale, Sampler Replay kept pace with Score Centering in end-to-end training (Figure 12).
+6.2
+Quantized Rollout Engines
+The sampler’s quantized weights track the trainer throughout RL. At each synchronization, we quantize the
+trainer’s weights with symmetric round-to-nearest, using scales derived from the weights themselves. W8A8
+uses INT8 weights with one scale per output channel. W4A8 uses INT4 weights with group-wise scales: each
+output channel has one scale per group of 128 input channels. Both samplers use INT8 activations with scales
+computed per token during rollout, so refreshing the sampler requires no calibration pass.
+For the GSM8K INT4 KV runs and our 4B DAPO and Sokoban experiments, we use a packed INT4 cache
+with QuaRot’s post-RoPE Hadamard rotation on queries and keys (Ashkboos et al., 2024). As in the KV4
+baseline of Park et al. (2026), we encode rotated keys and unrotated values separately per token and KV
+head, with an FP16 scale and offset per vector. Because vLLM’s int4_per_token_head backend was slow,
+we used Claude to develop CUDA kernels for the packed INT4 cache that achieved roughly twice the output
+throughput of BF16 attention on H100 and A100. For 30B INTELLECT-2, we follow Marek and Ryabinin
+(2026) and store unrotated keys and values in BF16 after rounding them to a symmetric INT4 grid.
+12
+7
+Related Works
+Most approaches to TIM treat the sampler’s rollouts as off-policy data for the trainer (Sutton and Barto,
+2018; Espeholt et al., 2018). Truncated Importance Sampling (TIS) (Yao et al., 2025), Masked Importance
+Sampling (MIS) (Liu et al., 2025), and IcePop (Ling Team et al., 2025) trade bias for variance reduction by
+truncating or masking importance ratios. GRPO (Shao et al., 2024) clips token-level ratios, GSPO (Zheng
+et al., 2025) clips sequence-level ratios, and DPPO (Qi et al., 2026) uses policy divergence to determine which
+tokens to mask. These methods weight or mask gradient contributions to improve the trainer’s policy. We
+instead seek to better estimate the sampler’s gradient.
+A complementary line of research aims to make the trainer and sampler more similar to each other. Learning
+approaches regularize the trainer towards the sampler with KL divergence (Thinking Machines Lab, 2026;
+Kimi Team, 2025). Infrastructure approaches try to make training and inference arithmetic bit-wise identical
+(Qi et al., 2025; He and Lab, 2025; Bai and Shen, 2026) and quantize the trainer the same way as the sampler
+(Gu et al., 2026). But it is difficult to achieve and maintain complete bit-wise parity between trainer and
+sampler while also optimizing asynchronous RL throughput (Noukhovitch et al., 2025). There will likely
+remain some TIM, making these methods complementary to our approach.
+Sampler replay and reproducing the sampler’s forward pass in the trainer are an effective paradigm encom-
+passing multiple previous works on stabilizing RLVR. Keep Sampling Mask can be seen as replaying the
+top-p mask of the sampler (DeepSeek-AI, 2025; vLLM Team, 2026). Rollout Routing Replay (R3) replays the
+sampler’s expert routing decisions (Ma et al., 2026). QUADS reproduces the sampler’s weight quantization
+in the trainer (Zhuge et al., 2026), while TRACE replays the sampler’s quantization scales and rounding
+information (Wang et al., 2026). Furthermore, we show that full-vocabulary Score Centering (Marek and
+Ryabinin, 2026) is mathematically equivalent to replaying the sampler’s logits. Our framing offers a common
+explanation for the effectiveness of these methods: by intervening in the trainer’s forward pass to follow
+sampler’s, they can better approximate the sampler’s gradient.
+8
+Limitations
+Activation Trust Weighting, though empirically quite effective, does not have strong theoretical grounding.
+Optimization theory may offer more principled ways to estimate the sampler’s gradient. Also, though we
+have tested Sampler Replay in policy-lag and data staleness setups, we have not explicitly implemented it in
+asynchronous RLVR (Noukhovitch et al., 2025). Various async RLVR adoptions of Score Centering imply that
+Sampler Replay is likely to be effective there as well, though it may require further investigation of design
+choices. For example, in async RLVR, a single rollout may be generated over multiple updates of the sampler
+(Piché et al., 2025). Therefore, we can either replay the hidden states recorded during rollout or recompute
+them with the current weights. The former is easier to implement, but it remains unclear which approach
+achieves better performance.
+9
+Conclusion
+Current approaches view TIM as a distribution mismatch in which the sampler’s rollouts used to estimate the
+trainer’s gradient are off-policy. In short, they train the trainer using an imperfect sampler. We propose a
+novel framing that the sampler is the final product and should be the target of our gradient updates. We
+view TIM as an optimization problem in which the trainer inaccurately estimates the sampler’s gradient. We
+propose Sampler Replay, an algorithm that replays the sampler’s hidden states and logits in the trainer’s
+forward pass to better approximate the sampler’s backward pass. In short, we train the sampler using an
+imperfect trainer. We empirically show that Sampler Replay stabilizes RLVR across diverse settings with
+severe TIM, often outperforming Score Centering. Our framing also explains how several existing methods
+are effective at improving RLVR. In particular, we establish a mathematical equivalence and also empirical
+similarity between Score Centering and replaying the sampler’s logits in the trainer. We hope our work
+inspires better algorithms for training the sampler, not the trainer.

@@ -1,0 +1,3228 @@
+LIFE-VLR: Revisiting Formation, Evolution, and Read-
+out in Visual Latent Reasoning
+Hangui Lin1,∗, Yan Shu2,∗, Zequn Yang1,3,∗, Xuanming Shang1,3, Yuhang Han1,3,4,
+Wenbin Duan5, Teng Long2
+1Shadoweave
+2University of Trento
+3Shanghai Jiao Tong University
+4The Hong Kong University of Science and Technology (Guangzhou)
+5University of International Relations
+Visual latent reasoning uses continuous hidden states as intermediate representations
+and has shown promising gains on multimodal tasks. However, existing systems
+rely on untested assumptions about where latent states should be extracted, whether
+they need to change across steps, and what information the model can utilize from
+them. We systematically examine these assumptions across the three stages of a latent
+state’s lifecycle: formation, evolution, and readout. Specifically, we find that (1)
+during formation, earlier decoder layers retain stronger visual alignment and often
+outperform the default final layer as state sources; (2) during evolution, cross-step
+state variation is not required, whereas preserving visual focus improves accuracy
+even as state diversity decreases; and (3) during readout, task information is retained
+in latent states yet underutilized for answer prediction, creating a critical bottleneck
+alongside visual recovery. Guided by these findings, we propose a unified training
+procedure that combines visually aligned layer selection, visual subspace grounding,
+and a staged curriculum for visual and task readout. Across nine benchmarks, two
+frameworks (LVR and MONET), and three backbones spanning 3B to 27B parameters,
+our approach improves accuracy in 51 of 54 comparisons by up to 17.35 percentage
+points and maintains gains after reinforcement learning.
+∗Equal contribution
+Code: https://github.com/Sammy20207109/LIFE-VLR
+Correspondence: yan.shu@unitn.it; linhangui@uir.edu.cn
+1
+Introduction
+Visual reasoning challenges multimodal large language models (MLLMs) to ground relevant
+image evidence [28] and draw multi-step inferences to answer a given question. Following
+its success in text, chain-of-thought (CoT) prompting has been extended to multimodal tasks,
+improving accuracy through intermediate rationales expressed in language [26, 38]. To pre-
+serve perceptual details that language struggles to capture, thinking with images further inter-
+leaves explicit visual observations and manipulations with textual steps [12, 26]. Building on
+continuous latent reasoning [11], visual latent reasoning internalizes this process by encod-
+ing visual evidence and task information jointly within continuous hidden states, offering a
+promising paradigm for multimodal inference [16, 36, 43].
+In typical visual latent reasoning frameworks such as LVR [16] and MONET [36], an MLLM
+processes an image and a question by autoregressively generating a sequence of continuous
+1
+arXiv:2611.39353v1  [cs.CV]  29 Nov 2026
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 1: Bottlenecks across the lifecycle of visual latent states (illustrated on LVR-3B). (a) Formation: Earlier
+decoder layers outperform the final layer as latent state sources. (b) Evolution: Repeating the initial state z1
+outperforms the evolving sequence z1:K at matched lengths K. (c) Readout: Withholding the question degrades
+accuracy more than withholding the image when reading fixed states Z, revealing a critical task-readout bottle-
+neck.
+hidden states, feeding each state back as the next input before decoding the final answer.
+Throughout this process, existing methods rely on three default practices: they always ex-
+tract latent states from the final decoder layer, assume that states should progressively vary
+across steps to advance reasoning, and focus primarily on recovering visual details from
+these states. Although recent analyses reveal that latent states often contribute less than ex-
+pected to visual reasoning [5, 20, 45], whether these default choices underlie the observed
+limitations remains unclear. We therefore examine each default at its corresponding stage
+in the computational lifecycle of visual latent states (Fig. 1), namely the choice of decoder
+layers for constructing states (formation), the need for state variation across reasoning steps
+(evolution), and the use of visual and task information carried by the states (readout).
+In state formation, existing methods default to the final decoder layer as the state source,
+yet earlier layers show stronger alignment with target image regions and yield better down-
+stream accuracy, supporting extracting latent states before the final layer. In state evolu-
+tion, whereas recent methods promote cross-step state diversity [5, 19], simply repeating the
+initial latent state can outperform the native evolving sequence. Native updates weaken the
+initial state’s visual focus, and steering states toward target visual features improves accu-
+racy even as diversity decreases, showing that preserving visual evidence across steps can
+matter more than maximizing state diversity. In state readout, effective answer genera-
+tion requires extracting task cues beyond visual details [45]. Removing the question during
+answer prediction causes an even larger accuracy drop than removing the image, yet adapt-
+ing readout on the same cached states partially recovers accuracy. This recovery shows that
+task-related information is retained in latent states yet underused by the receiving MLLM,
+establishing task readout as a distinct bottleneck alongside visual readout.
+Guided by these findings, we propose LIFE-VLR, a unified training procedure that targets
+the three identified bottlenecks without introducing extra model parameters. Specifically, we
+extract latent states from visually aligned decoder layers, combine attention-guided steering
+with a region-grounding loss to preserve image evidence across steps, and strengthen both
+visual and task readout through a staged curriculum that withholds the image or question.
+Our main contributions are as follows:
+2
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+• Lifecycle Diagnosis of Visual Latent Reasoning. We examine formation, evolution,
+and readout, revealing three counter-intuitive bottlenecks: earlier layers show stronger
+visual alignment than the final layer, visual focus can matter more than state diversity,
+and task information is retained yet underutilized.
+• A Unified, Bottleneck-Targeted Training Recipe. We translate our diagnostic insights
+into three complementary interventions that improve how latent states are extracted
+across layers, grounded in visual features across steps, and decoded for visual and task
+cues.
+• Broad Gains Across Scales, Frameworks, and RL. Across nine benchmarks, two frame-
+works (LVR and MONET), and three backbones (3B, 8B, and 27B), our approach im-
+proves accuracy in 51 of 54 comparisons by up to 17.35 percentage points, with gains
+persisting after reinforcement learning.
+2
+Related Work
+Reasoning with intermediate images.
+Incorporating explicit visual intermediates allows
+MLLMs to retain and inspect fine-grained visual evidence during multi-step reasoning.
+One line of work focuses on localizing task-relevant regions through annotated bounding
+boxes [26], guided visual search [39], sequential image crops and zooms [25], or pixel-level
+grounding masks [29], with recent studies using reinforcement learning to optimize when
+and where to inspect the image [14, 35, 44, 48]. Beyond region selection, tool-augmented
+approaches invoke external vision modules via generated programs [10, 31], render auxil-
+iary sketches [12], edit structured visual inputs [8], or execute code for image manipula-
+tion [46]. A third direction synthesizes new intermediate images as visual subgoals or imag-
+ined states [4, 17], supported by large-scale interleaved image-text datasets [15]. While these
+paradigms rely on explicit regions, external tools, or generated pixels to carry intermediate
+information, visual latent reasoning performs intermediate computation directly within con-
+tinuous hidden states.
+Visual latent reasoning.
+Visual latent reasoning extends continuous latent reasoning in lan-
+guage models [11, 27, 42] to multimodal inputs, feeding hidden states that encode visual
+evidence back as input embeddings for subsequent reasoning and answer prediction. Most
+methods shape these states with explicit visual targets by aligning or distilling them toward
+region and auxiliary-image features [13, 16, 36, 43] or enriching them with attribute-level se-
+mantics [41], whereas others route visual information through latents without intermediate
+supervision [18]. Architectures also vary in how states interact across steps, such as injecting
+selected image embeddings at each step [2], regularizing cross-step diversity [19], or gen-
+erating states in parallel [22]. However, recent diagnostic studies question whether these
+states are effectively utilized, showing that they can often be replaced by noise or bound-
+ary markers with minimal performance loss [9, 49] and respond weakly to answer-changing
+image edits [40]. These studies attribute this underutilization to information bypassing and
+representation mismatches [5, 20, 24, 34] or unexploited latent semantics [45], motivating
+auxiliary objectives that reward latent usage or add visual supervision [40, 49]. Yet these
+studies focus primarily on the presence and use of visual evidence, leaving default pipeline
+3
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+assumptions intact. In contrast, we systematically examine the full lifecycle of latent states
+across formation, evolution, and readout.
+3
+Preliminaries
+In visual latent reasoning, an MLLM constructs continuous intermediate states from an im-
+age I and a question Q, then uses these states to generate an answer A. Let Zt = (z1, . . . , zt)
+denote the latent sequence after t steps, with Z0 = ∅and Z = ZK denoting the complete se-
+quence of K states. At each step, the model forms a new state from the image, question, and
+preceding states, then appends it to the sequence. For t = 0, . . . , K −1, omitting interleaved
+text for brevity, we write:
+evolution
+z
+}|
+{
+Zt+1 =
+ Zt, F
+ Mθ(I, Q, Zt)
+
+|
+{z
+}
+formation
+
+,
+A ∼pθ( · | I, Q, Z)
+|
+{z
+}
+readout
+.
+(1)
+Here, Mθ denotes decoder computation across L layers with parameters θ, F extracts the
+new state zt+1 from internal layer representations, and (Zt, zt+1) denotes appending this
+state to the existing sequence.
+We examine this process from three connected perspectives. Formation concerns how each
+latent state is constructed from the image and question, focusing on which decoder layers
+are used to form the state. Evolution concerns how the states change as the sequence develops
+across steps and whether successive updates preserve information that supports subsequent
+reasoning. Readout concerns how the model interprets and uses the supplied states during
+answer generation, including its access to the visual and task-related information they retain.
+4
+Analysis on Visual Latent States
+To examine bottlenecks across different latent-reasoning designs and model scales, we se-
+lect two representative systems: LVR [16] on Qwen2.5-VL-3B-Instruct, denoted LVR-3B, and
+MONET [36] on Qwen2.5-VL-7B, denoted MONET-7B. We train LVR-3B following the offi-
+cial LVR SFT procedure and settings, while MONET-7B uses the officially released SFT check-
+point. We then conduct diagnostic evaluations and representation visualizations on the same
+512 image–question pairs from the GQA validation subset of Visual-CoT [26]. Sampling and
+experiment-specific protocols are detailed in Appendices C and D.
+4.1
+State Formation
+State formation constructs each latent state from decoder representations, determining the
+inputs supplied to subsequent reasoning steps and answer prediction. Conventional frame-
+works extract hidden states from the final decoder layer by default, yet whether this choice
+outperforms earlier layers remains untested. To evaluate this default, we test layer sensitiv-
+ity during frozen-model inference, compare downstream accuracy across source layers after
+full training, and analyze visual alignment to explain the observed differences.
+The final layer is suboptimal in both inference and training.
+We first bypass individual de-
+coder layers during latent-state generation in frozen LVR-3B and MONET-7B checkpoints
+4
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 2: State formation across decoder depth. (a) Accuracy changes when bypassing individual decoder
+layers during frozen inference. (b) Final benchmark accuracy across sampled source-layer ranges versus the
+default final layer under matched-budget training. (c) Target-crop cosine similarity (top) and BBox enrichment
+(bottom) across decoder depth.
+(protocols in Appendix D.1). Although both models were trained to extract latent states from
+the final layer, bypassing that layer at test time raises accuracy by 1.95 and 1.76 percentage
+points, respectively, whereas bypassing earlier layers generally degrades accuracy (Fig. 2a).
+To test whether this pattern persists when weights adapt to alternative sources, we train LVR-
+3B under official settings with matched update budgets across six-layer source ranges (1–6
+through 31–36), randomly sampling a layer within each assigned range during training and
+inference. Across VStarBench [39], HRBench4K, and HRBench8K [37], these range-based
+configurations outperform the fixed final-layer baseline in 16 of 18 comparisons, with the
+shallowest range (1–6) achieving the highest accuracy on every benchmark (Fig. 2b).
+Earlier layers retain stronger visual alignment than the final layer.
+To understand why earlier
+layers form stronger latent states, we probe hidden states at latent positions across decoder
+depth in both models using two metrics (Appendix D.1): target-crop cosine similarity between
+each layer’s hidden state and the mean visual embedding of an independently encoded crop
+of the annotated target box, and BBox enrichment, measuring attention to image tokens within
+that box, normalized by image-directed attention and the box’s share of image tokens. Both
+metrics peak well before the final layer (Fig. 2c). Shallow layers achieve substantially higher
+target-crop similarity than the final layer in both models, despite explicit visual supervision
+at the output layer (visible as the small rebound at relative depth 1). Spatial focus follows
+a similar trend, with BBox enrichment peaking in shallow layers for MONET and middle-
+to-late layers for LVR. This pattern is consistent with the final decoder layer adapting rep-
+resentations toward discrete token prediction, which shifts hidden states away from visual
+features and dilutes spatial focus, motivating visual alignment as a criterion for source-layer
+selection.
+5
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 3: State evolution, reuse, and steering in LVR-3B and MONET-7B. (a) Native sequence versus repeated
+z1 across supplied lengths (top), and accuracy change from repeating later states instead of z1 at fixed budgets
+(bottom). (b) Across-sample dimensionality (PCA d95, top) and BBox enrichment (bottom) across latent steps.
+(c) LVR-3B accuracy gains (top) and state diversity (bottom) under oracle BBox-guided visual steering, random
+steering, and decorrelation.
+Takeaway 1. The final-layer default is suboptimal, as earlier layers preserve stronger
+visual alignment and yield higher downstream accuracy, motivating visually aligned
+layer selection.
+4.2
+State Evolution
+State evolution governs how latent states change across steps as the sequence ZK develops.
+Recent methods encourage or favor cross-step state diversity to advance visual reasoning [5,
+19], yet it remains unclear whether latent states must vary across steps and what information
+successive updates should preserve.
+Effective latent states need not vary across steps.
+To isolate cross-step state variation from
+multi-step computation, we match the number of latent positions K and vary only the vectors
+supplied at those positions. Using frozen LVR-3B and MONET-7B checkpoints on the same
+512 examples, we cache trajectories from full image–question inputs under their default la-
+tent budgets (eight steps for LVR and ten for MONET; applied within each latent segment for
+MONET). Across supplied lengths up to each budget (K = 1, . . . , 8 and K = 1, . . . , 10, respec-
+tively), we compare the native sequence (z1, . . . , zK) against K copies of z1 under identical
+inputs and decoding settings, allowing the decoder to continue computing across positions
+while keeping the supplied state fixed. To test whether accuracy depends on which state is
+reused, we replace z1 with each later cached state zt (t > 1) and repeat it at the default budget
+(details in Appendix D.2).
+The upper panels of Fig. 3a show that repeating z1 outperforms the native sequence across
+most lengths and at both full budgets, demonstrating that native cross-step evolution brings
+no benefit over reusing a fixed state. However, the lower panels show that the choice of
+repeated state matters, as every later state zt (t > 1) yields lower accuracy than z1 at the same
+fixed budget (additional controls in Appendix E.3). Even reusing z2 already lowers accuracy
+by about 1.6 and 2.7 points in LVR and MONET, respectively, motivating an analysis of how
+cross-step updates alter the initial state.
+6
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Subsequent updates expand dimensionality while weakening visual focus.
+To understand why
+accuracy drops as soon as z2 is reused, we test whether later states suffer from representation
+collapse or instead expand in dimensionality while losing the visual alignment identified in
+Sec. 4.1. Across the cached trajectories on the same examples, we measure across-sample
+dimensionality via PCA d95 (the number of principal components explaining at least 95%
+of variance at step t) and spatial focus on the target region via final-layer BBox enrichment
+(Sec. 4.1). Metric definitions and preprocessing are detailed in Appendix D.2.
+The upper panels of Fig. 3b show that later states do not collapse; instead, both models un-
+dergo a sharp dimensional expansion from z1 to z2, after which LVR maintains this elevated
+profile while MONET gradually contracts yet remains above its initial level. In the lower
+panels, this expansion coincides with weaker visual focus, as final-layer BBox enrichment
+declines overall from approximately 0.68 at z1 to 0.56 at z8 in LVR and drops over the first
+few steps from roughly 1.26 before stabilizing around 0.8 in MONET. Thus, z1 concentrates
+across-sample variation within a more compact subspace while maintaining stronger target
+focus, whereas later states spread across more directions and attend less to the target region.
+These observations motivate testing whether steering updates toward a subspace anchored
+by relevant visual features, rather than merely increasing state diversity, can preserve state
+quality during evolution.
+Restoring visual grounding, rather than diversity, improves later states.
+To test whether evolv-
+ing states benefit causally from visual grounding or from cross-step diversity, we perform
+opposing interventions on frozen LVR across four-step trajectories on the same 512 exam-
+ples. Using oracle target-box annotations that are unavailable at inference, we steer each
+generated state toward the visual subspace of target-region image tokens before supplying it
+to subsequent steps. We contrast this oracle visual steering with a random-subspace control
+across intervention strengths β, and with a decorrelation intervention that pushes each state
+away from preceding states to increase cross-step cosine dissimilarity. Intervention details
+and control protocols are provided in Appendix D.2.
+In Fig. 3c (top), oracle visual steering improves accuracy for β ≥0.3, by up to about 1.4
+points, even as state diversity steadily declines, whereas random-subspace steering fails to
+reproduce these gains and degrades accuracy at larger β. Strength-matched controls using
+random directions or mismatched images likewise fall short of target-region guidance, indi-
+cating that the gain is not explained by perturbation magnitude alone. Conversely, decorre-
+lation sharply increases diversity (bottom) yet yields erratic, inconsistent accuracy changes.
+Takeaway 2. State variation is not required for effective evolution; keeping states vi-
+sually grounded, unlike increasing diversity alone, improves accuracy.
+4.3
+State Readout
+State readout maps the image, question, and latent sequence ZK to the final answer. Beyond
+the visual recovery emphasized in prior work [45], visual reasoning also requires task infor-
+mation specifying what to infer from visual evidence. We therefore examine whether native
+readout extracts task-relevant information from cached states when the question is withheld,
+and whether improved readout can recover task cues that native decoding leaves unused.
+7
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 4: Visual and task-conditioned state readout. (a,b) Context removal with latent, task-plan, or visual
+inputs. (c) LVR-3B versus LVR-3B + Adapter with the backbone and source caches fixed, evaluated without the
+question using correct, same-image wrong-question, or no latent states. Adapter results average three training
+seeds.
+Withholding the question exposes a task-conditioned readout deficit.
+To test what native read-
+out extracts from ZK without direct access to the original inputs, we decouple state genera-
+tion from answer prediction (Appendix D.3). Using frozen LVR-3B and MONET-7B check-
+points on the same 512 examples, we cache ten latent states per example from full image–
+question inputs. During answer prediction, each model receives these cached states and a
+generic answer prompt with either the image or the question withheld (retaining cached in-
+terleaved text for MONET). As explicit references, we also supply annotated BBox image
+embeddings when withholding the image, or answer-free task-plan tokens specifying what
+to inspect without revealing observations, deductions, or answers when withholding the
+question (Appendix N.4).
+Withholding either input sharply degrades accuracy from the full-input baselines of 48.05%
+in LVR and 41.80% in MONET. Without the image (Fig. 4a), LVR and MONET reach only
+21.88% and 12.11%, whereas supplying BBox image embeddings instead retains 37.70% on
+average across both models; without the question (Fig. 4b), accuracy falls further to 17.38%
+and 6.84%, whereas task-plan tokens retain 35.94%. Thus, even when the image remains
+visible and ZK was generated from the full image–question pair, native readout struggles to
+answer the question.
+Cached states retain task cues that native readout under-utilizes.
+To test whether task cues are
+absent from ZK or encoded yet under-utilized, we freeze both LVR-3B and its cached states
+and train only a lightweight adapter (LVR-3B + Adapter) to transform those states before an-
+swer prediction (Appendix D.3). Using four-state caches generated from full image–question
+inputs, we optimize the adapter for eight epochs with answer supervision on 512 disjoint
+GQA examples under the question-withheld setting, supplying only the image, adapted
+states, and a generic answer prompt. We then evaluate on the same 512 diagnostic exam-
+ples across three training seeds, comparing native and adapted readout on identical caches
+across correct states, same-image mismatched states from another question, and a no-latent
+baseline.
+In Fig. 4c, adapting readout on the same correct caches raises question-withheld accuracy
+from 17.38% to 26.17%, whereas an adapter trained on shuffled caches reaches only 18.03%
+(Table 7) and the no-latent baseline stays at 0.59%. The margin of correct over same-image
+8
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 5: Overview of LIFE-VLR. For formation, latent states come from the non-final layer ℓ⋆best aligned with
+BBox features. For evolution, attention-guided steering (Uattn) and grounding supervision (Lground) preserve
+visual focus. For readout, a staged curriculum withholds I or replaces Q with a generic instruction G so the
+MLLM learns to extract both visual and task cues from Z.
+mismatched states also widens from 4.30 to 6.58 percentage points, indicating that adapted
+readout extracts additional question-specific cues rather than relying on image or dataset pri-
+ors alone. Because both the backbone and cached states remain fixed, these gains show that
+ZK encodes more task-relevant information than native decoding uses, making task readout
+an explicit bottleneck alongside visual recovery.
+Takeaway 3. Beyond visual recovery, latent states encode task-relevant cues that native
+decoding fails to fully extract, making task-conditioned readout an explicit bottleneck.
+5
+Method
+Our preceding analyses show that visual and task signals break down at different stages
+of latent reasoning. Visual alignment drops at the final layer during state formation and
+weakens further across state evolution, whereas task cues remain encoded in the latent states
+yet are under-utilized during native readout. Guided by these findings, we develop LIFE-
+VLR (Fig. 5), a unified training procedure that selects visually aligned source layers, anchors
+evolving states to visual subspaces, and strengthens both visual and task readout via a staged
+curriculum, requiring neither region annotations nor extra parameters at inference. We use
+LVR for exposition; MONET applies the same interventions while retaining its distillation
+objectives (Appendix F.3).
+5.1
+Visually Aligned State Formation
+Rather than defaulting to the final decoder layer L, we form states from an earlier, visually
+aligned layer. For training example i, let ¯ei denote the mean of its bounding-box-selected
+image embeddings from the frozen visual encoder and merger. The initial forward pass on
+the full image–question prompt produces h(ℓ)
+i,1 , the raw output of decoder layer ℓat the first
+latent-prediction position. For each local microbatch of B examples, we select the non-final
+9
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+layer with the highest mean cosine similarity:
+ℓ⋆= arg max
+1≤ℓ<L
+1
+B
+B
+∑
+i=1
+cos
+
+h(ℓ)
+i,1 , ¯ei
+
+.
+(2)
+We select ℓ⋆anew per microbatch and hold it fixed across the resulting latent trajectory. All L
+decoder layers still execute, so selection changes the state source rather than decoder depth.
+At inference, we fix ℓ⋆to the layer most frequently selected during training, determining
+each backbone’s source in a single run without separate layer-wise search (Appendix F.4).
+Alternative selection criteria are evaluated in Appendix K.1.
+5.2
+Visually Grounded State Evolution
+While steering states toward target visual regions counteracts drift across updates (Sec. 4.2),
+ground-truth regions are unavailable at inference. We therefore pair attention-guided steer-
+ing, which pulls evolving states toward model-attended image tokens, with a training-time
+region-grounding loss that aligns raw predictions with ground-truth regions.
+Specifically,
+upon reading (I, Q) at the first latent-prediction position, we use the MLLM’s attention to
+select relevant original-image tokens and construct an orthonormal basis Uattn from their em-
+beddings, defining a fixed visual subspace for the trajectory. Writing PU(z) = U(U⊤z) for
+orthogonal projection onto the subspace spanned by U, we compute the steered state z′
+t at
+step t as
+zt = F(ℓ⋆)
+θ
+(I, Q, Zt−1),
+vt = (1 −β)zt + βPUattn(zt),
+z′
+t = ∥zt∥2
+vt
+∥vt∥2
+,
+(3)
+where F(ℓ⋆)
+θ
+returns the raw prediction zt from layer ℓ⋆(starting at the latent-start marker for
+t = 1), and the steered state z′
+t is appended to Z in place of zt. The coefficient β controls steer-
+ing strength, with the mixture vt preserving the component of zt inside the visual subspace
+and scaling its off-subspace component by 1 −β. Rescaling restores the original norm ∥zt∥2,
+so steering adjusts direction without altering state magnitude.
+Because steering only adjusts states after zt is produced, we also supervise zt directly. From
+bounding-box-selected image embeddings, we construct a target-region basis Ureg and pe-
+nalize the normalized residual energy of zt outside this subspace:
+Lground = 1
+K
+K
+∑
+t=1
+∥zt −PUreg(zt)∥2
+2
+max(∥zt∥2
+2, ϵ) .
+(4)
+Here, ϵ > 0 ensures numerical stability. The region basis Ureg provides training-time supervi-
+sion, whereas the attention basis Uattn steers state updates during both training and inference
+(details in Appendix F.1).
+5.3
+Explicit State Readout Training
+When (I, Q) remain fully visible during answer decoding, the reader can attend directly
+to the raw inputs rather than relying on Z (Sec. 4.3). To train the reader to extract both
+visual and task cues from Z, we always generate Z from the full (I, Q) during training, but
+condition answer decoding on (C, Z), where the external context C available to the reader
+10
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+progresses through three stages:
+C :
+(I, Q) −→Q −→(I, G).
+(5)
+Here, G is a fixed, question-free instruction prompting the reader to answer using Z. Training
+first uses (I, Q) to establish answer prediction with Z, then removes the image to encourage
+visual readout from Z, and finally restores the image while replacing Q with G to encourage
+task readout. Input withholding is applied only during training; at inference, the reader
+receives the full (I, Q) alongside Z.
+5.4
+Training Objective
+We combine grounding supervision under the full context (I, Q) with answer supervision un-
+der the scheduled reader context C. For answer tokens A = (a1, . . . , a|A|), with a<j denoting
+preceding answer tokens, the training objective is
+Lread = −1
+|A|
+|A|
+∑
+j=1
+log pθ
+
+aj | C, sg(Z), a<j
+
+,
+L = Lread + λLground,
+(6)
+with both losses averaged over examples and λ weighting grounding supervision. The stop-
+gradient operator sg treats Z as fixed input, so Lread updates the shared parameters θ through
+the readout pass without backpropagating through state generation.
+To compute L, we first generate Z without retaining the generation graph. Using the saved
+states, we then recompute zt under (I, Q) with gradients for Lground and evaluate Lread under
+C, treating ℓ⋆and the visual bases as constants. For each readout pass, the input sequence
+and KV cache are rebuilt under C to exclude any withheld image or question. Further details
+are provided in Appendices G.1 and F.2.
+6
+Experiments
+6.1
+Experimental Setup
+We evaluate LIFE-VLR within two visual latent reasoning frameworks, LVR [16] and
+MONET [36], across three MLLM backbones (Qwen2.5-VL-3B, Qwen3-VL-8B, and Qwen3.5-
+27B). Following each official implementation, we train LVR on Visual-CoT [26] and MONET
+on Monet-SFT-125K, comparing MLLMs trained with LIFE-VLR against those trained with
+the official recipe under identical data and optimization budgets. Across all frameworks and
+backbones, we set steering strength β = 0.2, grounding-loss weight λ = 0.1, and numerical
+stabilizer ϵ = 10−8. Implementation details are provided in Appendix G.
+We report accuracy on nine benchmarks spanning high-resolution understanding, fine-
+grained perception, and visual reasoning, comprising VStarBench [39], HRBench4K,
+HRBench8K [37], BLINK [7], MMVP [33], MME-RealWorld [47], MMStar [3], VisualPuz-
+zles [30], and CVBench [32]. Evaluation uses VLMEvalKit [6] with its benchmark-specific
+prompting, answer extraction, and scoring procedures. At inference, LVR uses K = 4 latent
+steps and MONET uses eight latent positions per segment. Further details are provided in
+Appendix J.
+11
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 1: Results across nine visual reasoning benchmarks. Scores are accuracies (%). Bold indicates the better
+result within each baseline/+Ours pair; improvements are measured in percentage points.
+Backbone
+Method
+V⋆
+HRBench
+4K
+HRBench
+8K
+BLINK MMVP
+MME-
+RealWorld MMStar
+Visual
+Puzzles CVBench
+Qwen2.5-VL
+3B
+LVR
+66.49
+56.38
+52.75
+43.66
+61.33
+47.65
+49.67
+28.42
+48.22
+LVR + Ours
+73.30
+63.25
+58.75
+47.03
+64.00
+49.19
+53.67
+31.59
+60.44
+Improvement
++6.81
++6.87
++6.00
++3.37
++2.67
++1.54
++4.00
++3.17
++12.22
+MONET
+64.92
+62.75
+58.13
+39.24
+56.33
+51.73
+45.60
+22.26
+49.08
+MONET + Ours 69.11
+64.62
+60.63
+42.40
+58.67
+54.20
+47.40
+24.66
+56.20
+Improvement
++4.19
++1.87
++2.50
++3.16
++2.34
++2.47
++1.80
++2.40
++7.12
+Qwen3-VL
+8B
+LVR
+76.96
+68.00
+63.25
+50.87
+71.00
+48.66
+60.40
+26.63
+70.60
+LVR + Ours
+80.63
+74.38
+69.12
+58.97
+77.00
+60.21
+61.07
+28.25
+71.45
+Improvement
++3.67
++6.38
++5.87
++8.10
++6.00
++11.55
++0.67
++1.62
++0.85
+MONET
+74.87
+63.88
+60.88
+52.18
+65.00
+49.75
+60.67
+26.88
+71.08
+MONET + Ours 77.49
+70.50
+67.50
+55.71
+68.67
+48.97
+61.80
+27.74
+77.75
+Improvement
++2.62
++6.62
++6.62
++3.53
++3.67
+−0.78
++1.13
++0.86
++6.67
+Qwen3.5
+27B
+LVR
+79.06
+72.75
+66.12
+60.92
+77.67
+66.56
+63.87
+28.94
+66.59
+LVR + Ours
+82.72
+75.75
+70.50
+63.97
+80.33
+70.27
+65.13
+34.50
+83.94
+Improvement
++3.66
++3.00
++4.38
++3.05
++2.66
++3.71
++1.26
++5.56
++17.35
+MONET
+85.86
+80.38
+74.62
+64.70
+72.00
+70.39
+68.87
+40.67
+72.93
+MONET + Ours 87.43
+82.12
+77.75
+64.28
+76.00
+71.79
+67.93
+42.38
+75.66
+Improvement
++1.57
++1.74
++3.13
+−0.42
++4.00
++1.40
+−0.94
++1.71
++2.73
+Table 2: SFT gains persist after RL. Each pair uses the same framework-specific RL procedure; bold marks the
+higher score.
+Training pipeline
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+LVR →RL
+68.59
+60.12
+54.62
+46.87
+67.67
+(LVR + Ours) →RL
+73.30
+65.63
+58.88
+49.34
+68.33
+MONET →RL
+68.59
+62.88
+57.25
+41.35
+58.33
+(MONET + Ours) →RL
+71.73
+65.12
+60.25
+43.66
+60.67
+6.2
+Results
+Main results. Across three backbones and nine benchmarks under matched budgets, LIFE-
+VLR (Ours in tables) outperforms the official LVR and MONET recipes in 51 of 54 com-
+parisons, with the three exceptions each within 1 percentage point (pp) (Table 1). LVR im-
+proves on all nine benchmarks at every scale, while MONET improves on nine, eight, and
+seven benchmarks at 3B, 8B, and 27B. Gains span high-resolution and fine-grained percep-
+tion (winning all six framework–backbone pairs on VStarBench, HRBench4K, HRBench8K,
+and MMVP, and reaching +11.55 pp on MME-RealWorld) as well as visual reasoning, reach-
+ing +12.22 pp and +17.35 pp on CVBench with 3B and 27B LVR.
+Persistence after RL. To test whether these SFT gains persist under subsequent reinforce-
+ment learning (RL), we apply continued RL to Qwen2.5-VL-3B under limited, framework-
+specific budgets matched within each baseline/LIFE-VLR pair (Table 2).
+RL further im-
+proves our checkpoints on four of five benchmarks in each framework, while LIFE-VLR
+remains ahead of the corresponding RL baselines on all five (by up to +5.51 pp in LVR and
++3.14 pp in MONET).
+Component ablations. Evaluating state formation (F), state evolution (E), and readout train-
+ing (R) on LVR with Qwen2.5-VL-3B shows that each component alone improves over the
+baseline on all five benchmarks (Table 3). Combining all three matches or exceeds every
+12
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 3: Component ablations. Accuracy (%) on Qwen2.5-VL-3B. F: source selection; E: visual preservation;
+R: readout training. Runs follow official LVR settings (Appendix K). Bold/underline indicate best/second-best
+scores.
+Components
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+F
+E
+R
+66.49
+56.38
+52.75
+43.66
+61.33
+✓
+71.20
+62.50
+57.00
+47.03
+64.00
+✓
+70.16
+59.88
+55.88
+45.87
+62.33
+✓
+69.63
+61.13
+57.00
+45.92
+63.33
+✓
+✓
+71.20
+63.00
+58.25
+47.03
+64.00
+✓
+✓
+74.35
+62.50
+58.25
+47.92
+65.00
+✓
+✓
+71.20
+63.13
+57.88
+46.55
+65.67
+✓
+✓
+✓
+73.30
+63.25
+58.75
+47.03
+64.00
+single-component variant and achieves the highest accuracy on HRBench4K (63.25%) and
+HRBench8K (58.75%), whereas pairwise combinations (F+E or E+R) lead on VStarBench,
+BLINK, and MMVP, indicating that the components interact rather than combine additively.
+7
+Conclusion
+We revisit bottlenecks in visual latent reasoning across state formation, evolution, and read-
+out. Our analysis shows that the final decoder layer is not consistently the best state source,
+preserving visual evidence during evolution may matter more than increasing state diversity,
+and task information retained in latent states can remain underused by the receiving MLLM.
+Building on these findings, LIFE-VLR combines visually aligned source selection, grounded
+state evolution, and staged readout training, requiring neither region annotations nor extra
+parameters at inference. Across LVR and MONET, LIFE-VLR improves accuracy in 51 of 54
+comparisons spanning 3B–27B backbones and nine benchmarks, and retains its advantage
+under continued reinforcement learning.
+13
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+References
+[1] Boyuan Chen, Zhuo Xu, Sean Kirmani, Brian Ichter, Dorsa Sadigh, Leonidas Guibas, and Fei Xia. Spa-
+tialVLM: Endowing vision-language models with spatial reasoning capabilities. In CVPR, 2024.
+[2] Chao Chen, Zhixin Ma, Yongqi Li, Yupeng Hu, Yinwei Wei, Wenjie Li, and Liqiang Nie. Reasoning in the
+dark: Interleaved vision-text reasoning in latent space. In Findings of ACL, 2026.
+[3] Lin Chen, Jinsong Li, Xiaoyi Dong, Pan Zhang, Yuhang Zang, Zehui Chen, Haodong Duan, Jiaqi Wang, Yu
+Qiao, Dahua Lin, and Feng Zhao. Are we on the right way for evaluating large vision-language models? In
+NeurIPS, 2024.
+[4] Ethan Chern, Zhulin Hu, Steffi Chern, Siqi Kou, Jiadi Su, Yan Ma, Zhijie Deng, and Pengfei Liu. Thinking
+with Generated Images. arXiv, 2025.
+[5] Jin Cui, Xinyue Long, Xunyong Zhang, Yadong Zhang, Chuanchang Su, Jingye Gan, Boran Zhao, and
+Pengju Ren. Retrieve, integrate, and synthesize: Spatial-semantic grounded latent visual reasoning. arXiv,
+2026.
+[6] Haodong Duan, Junming Yang, Yuxuan Qiao, Xinyu Fang, Lin Chen, Yuan Liu, Xiaoyi Dong, Yuhang Zang,
+Pan Zhang, Jiaqi Wang, Dahua Lin, and Kai Chen. VLMEvalKit: An open-source toolkit for evaluating large
+multi-modality models. In ACM MM, 2024.
+[7] Xingyu Fu, Yushi Hu, Bangzheng Li, Yu Feng, Haoyu Wang, Xudong Lin, Dan Roth, Noah A. Smith, Wei-
+Chiu Ma, and Ranjay Krishna. BLINK: Multimodal large language models can see but not perceive. In
+ECCV, 2024.
+[8] Xingyu Fu, Minqian Liu, Zhengyuan Yang, John Corring, Yijuan Lu, Jianwei Yang, Dan Roth, Dinei Flo-
+rencio, and Cha Zhang. Refocus: Visual editing as a chain of thought for structured image understanding.
+arXiv, 2025.
+[9] Jiawei Guo, Yu Chen, Xiang Wang, Shuai Li, Xinpei Zhao, Huaxing Liu, Shuai Dong, Feifei Zhai, and Yu
+Zhou. Beyond visual memory: Mechanistic diagnostics of latent visual reasoning. In EMNLP, 2026.
+[10] Tanmay Gupta and Aniruddha Kembhavi. Visual programming: Compositional visual reasoning without
+training. In CVPR, 2023.
+[11] Shibo Hao, Sainbayar Sukhbaatar, DiJia Su, Xian Li, Zhiting Hu, Jason Weston, and Yuandong Tian. Training
+large language models to reason in a continuous latent space. arXiv, 2024.
+[12] Yushi Hu, Weijia Shi, Xingyu Fu, Dan Roth, Mari Ostendorf, Luke Zettlemoyer, Noah A. Smith, and Ranjay
+Krishna. Visual Sketchpad: Sketching as a Visual Chain of Thought for Multimodal Language Models.
+arXiv, 2024.
+[13] Byungwoo Jeon, Yoonwoo Jeong, Hyunseok Lee, Minsu Cho, and Jinwoo Shin. Vision-aligned latent rea-
+soning for multi-modal large language model. arXiv, 2026.
+[14] Xin Lai, Junyi Li, Wei Li, Tao Liu, Tianjian Li, and Hengshuang Zhao. Mini-o3: Scaling up reasoning patterns
+and interaction turns for visual search. In ICLR, 2026.
+[15] Ang Li, Charles Wang, Deqing Fu, Kaiyu Yue, Zikui Cai, Wang Bill Zhu, Ollie Liu, Peng Guo, Willie
+Neiswanger, Furong Huang, et al. Zebra-cot: A dataset for interleaved vision language reasoning. arXiv,
+2025.
+[16] Bangzheng Li, Ximeng Sun, Jiang Liu, Ze Wang, Jialian Wu, Xiaodong Yu, Hao Chen, Emad Barsoum,
+Muhao Chen, and Zicheng Liu. Latent visual reasoning. arXiv, 2025.
+14
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+[17] Chengzu Li, Wenshan Wu, Huanyu Zhang, Yan Xia, Shaoguang Mao, Li Dong, Ivan Vuli´c, and Furu Wei.
+Imagine while reasoning in space: Multimodal visualization-of-thought. arXiv, 2025.
+[18] Kelvin Li, Chuyi Shang, Leonid Karlinsky, Rogerio Feris, Trevor Darrell, and Roei Herzig. Latent implicit
+visual reasoning. In CVPR, 2026.
+[19] Peiming Li, Yifan Wang, Xiaotian Zhang, Zhiyuan Hu, Shiyu Li, Zheng Wei, and Yang Tang. ProLaViT:
+Learning progressive latent visual thoughts in structured latent space. arXiv, 2026.
+[20] You Li, Chi Chen, Yanghao Li, Fanhu Zeng, Kaiyu Huang, Jinan Xu, and Maosong Sun. Imagination helps
+visual reasoning, but not yet in latent space. arXiv, 2026.
+[21] Hangui Lin, Yan Shu, Zhengyang Liang, Chi Liu, Xiangrui Liu, Minghao Qin, Derek Li, Bryan Dai, Teng
+Long, Zheng Liu, and Nicu Sebe. DyCo-RL: Dynamic cross-modal coordination for visual reasoning. arXiv,
+2026.
+[22] Dongchen Lu, Zhimo Li, Mao Shu, and Huo Cao. DeepLatent: Think with images via parallel latent visual
+reasoning. arXiv, 2026.
+[23] Pan Lu, Hritik Bansal, Tony Xia, Jiacheng Liu, Chunyuan Li, Hannaneh Hajishirzi, Hao Cheng, Kai-Wei
+Chang, Michel Galley, and Jianfeng Gao. MathVista: Evaluating mathematical reasoning of foundation
+models in visual contexts. In ICLR, 2024.
+[24] Yanting Miao, Yutao Sun, Dexin Wang, Mengyu Zhou, Pascal Poupart, Lei Lv, Qi Zhao, Li Wang, Hao Li,
+Xiaoxi Jiang, and Guanjun Jiang. Fill the GAP: A granular alignment paradigm for visual reasoning in
+multimodal large language models. arXiv, 2026.
+[25] Ji Qi, Ming Ding, Weihan Wang, Yushi Bai, Qingsong Lv, Wenyi Hong, Xu Bin, Lei Hou, Juanzi Li, Yuxiao
+Dong, et al. Cogcom: A visual language model with chain-of-manipulations reasoning. In ICLR, 2025.
+[26] Hao Shao, Shengju Qian, Han Xiao, Guanglu Song, Zhuofan Zong, Letian Wang, Yu Liu, and Hongsheng
+Li. Visual CoT: Advancing multi-modal language models with a comprehensive dataset and benchmark
+for chain-of-thought reasoning. arXiv, 2024.
+[27] Zhenyi Shen, Hanqi Yan, Linhai Zhang, Zhanghao Hu, Yali Du, and Yulan He. CODI: Compressing chain-
+of-thought into continuous space via self-distillation. In EMNLP, 2025.
+[28] Yan Shu, Hangui Lin, Yexin Liu, Yan Zhang, Gangyan Zeng, Yan Li, Yu Zhou, Ser-Nam Lim, Harry Yang,
+and Nicu Sebe. When semantics mislead vision: Mitigating large multimodal models hallucinations in
+scene text spotting and understanding. In NeurIPS, 2025.
+[29] Yan Shu, Bin Ren, Zhitong Xiong, Xiao Xiang Zhu, Begüm Demir, Nicu Sebe, and Paolo Rota. TerraScope:
+Pixel-grounded visual reasoning for earth observation. In CVPR, 2026.
+[30] Yueqi Song, Tianyue Ou, Yibo Kong, Zecheng Li, Graham Neubig, and Xiang Yue. VisualPuzzles: Decou-
+pling multimodal reasoning evaluation from domain knowledge. In ICML, 2026.
+[31] Dídac Surís, Sachit Menon, and Carl Vondrick. Vipergpt: Visual inference via python execution for reason-
+ing. In ICCV, 2023.
+[32] Shengbang Tong, Ellis Brown, Penghao Wu, Sanghyun Woo, Manoj Middepogu, Sai Charitha Akula, Jihan
+Yang, Shusheng Yang, Adithya Iyer, Xichen Pan, Austin Wang, Rob Fergus, Yann LeCun, and Saining Xie.
+Cambrian-1: A fully open, vision-centric exploration of multimodal LLMs. In NeurIPS, 2024.
+[33] Shengbang Tong, Zhuang Liu, Yuexiang Zhai, Yi Ma, Yann LeCun, and Saining Xie. Eyes wide shut? ex-
+ploring the visual shortcomings of multimodal LLMs. In CVPR, 2024.
+15
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+[34] André G. Viveiros, Nuno Gonçalves, André F. T. Martins, and Matthias Lindemann. What’s holding back
+latent visual reasoning? arXiv, 2026.
+[35] Haozhe Wang, Alex Su, Weiming Ren, Fangzhen Lin, and Wenhu Chen. Pixel Reasoner: Incentivizing
+Pixel-Space Reasoning with Curiosity-Driven Reinforcement Learning. arXiv, 2025.
+[36] Qixun Wang, Yang Shi, Yifei Wang, Yuanxing Zhang, Pengfei Wan, Kun Gai, Xianghua Ying, and Yisen
+Wang. Monet: Reasoning in latent visual space beyond images and language. arXiv, 2025.
+[37] Wenbin Wang, Liang Ding, Minyan Zeng, Xiabin Zhou, Li Shen, Yong Luo, Wei Yu, and Dacheng Tao. Di-
+vide, conquer and combine: A training-free framework for high-resolution image perception in multimodal
+large language models. In AAAI, 2025.
+[38] Jason Wei, Xuezhi Wang, Dale Schuurmans, Maarten Bosma, Brian Ichter, Fei Xia, Ed Chi, Quoc Le, and
+Denny Zhou. Chain-of-thought prompting elicits reasoning in large language models. In NeurIPS, 2022.
+[39] Penghao Wu and Saining Xie. V*: Guided visual search as a core mechanism in multimodal LLMs. In CVPR,
+2024.
+[40] Xi Xiao, Tianchen Zhao, Youngeun Kim, Zhuowei Li, Linghan Xu, Jiaye Wu, Zheng Zhang, Xiang Xu, Xu-
+anbai Chen, Farhan Tejani, et al. Rethinking latent visual reasoning: Grounding latent reasoning in visual
+evidence. arXiv, 2026.
+[41] Tianrun Xu, Yue Sun, Qixun Wang, Jingyi Lu, Yuan Wang, Tianren Zhang, Longteng Guo, Fengyun Rao,
+Jing Lyu, Feng Chen, et al. Semantic-enriched latent visual reasoning. arXiv, 2026.
+[42] Yige Xu, Xu Guo, Zhiwei Zeng, and Chunyan Miao. SoftCoT: Soft chain-of-thought for efficient reasoning
+with LLMs. arXiv, 2025.
+[43] Zeyuan Yang, Xueyang Yu, Delin Chen, Maohao Shen, and Chuang Gan. Machine mental imagery: Em-
+power multimodal reasoning with latent visual tokens. arXiv, 2025.
+[44] Xintong Zhang, Zhi Gao, Bofei Zhang, Pengxiang Li, Xiaowen Zhang, Yang Liu, Tao Yuan, Yuwei Wu,
+Yunde Jia, Song-Chun Zhu, et al. Adaptive chain-of-focus reasoning via dynamic visual search and zooming
+for efficient VLMs. arXiv, 2025.
+[45] Xin Zhang, Qiqi Tao, Jiawei Du, Moyun Liu, and Joey Tianyi Zhou. Visual latents know more than they say:
+Unsilencing latent reasoning in MLLMs. arXiv, 2026.
+[46] Yi-Fan Zhang, Xingyu Lu, Shukang Yin, Chaoyou Fu, Wei Chen, Xiao Hu, Bin Wen, Kaiyu Jiang, Changyi
+Liu, Tianke Zhang, et al. Thyme: Think beyond images. arXiv, 2025.
+[47] Yi-Fan Zhang, Huanyu Zhang, Haochen Tian, Chaoyou Fu, Shuangqing Zhang, Junfei Wu, Feng Li, Kun
+Wang, Qingsong Wen, Zhang Zhang, Liang Wang, Rong Jin, and Tieniu Tan. MME-RealWorld: Could your
+multimodal LLM challenge high-resolution real-world scenarios that are difficult for humans?
+In ICLR,
+2025.
+[48] Ziwei Zheng, Michael Yang, Jack Hong, Chenxiao Zhao, Guohai Xu, Le Yang, Chao Shen, and Xing Yu.
+DeepEyes: Incentivizing “Thinking with Images” via Reinforcement Learning. arXiv, 2025.
+[49] Dongyao Zhu, Zhen Wang, Xi Xiao, Han Jiang, Saeed Vahidian, Wei-Lun Chao, Tanya Berger-Wolf, Yu Su,
+Raju Vatsavai, and Jianyang Gu. Leveraging latent visual reasoning in silence. arXiv, 2026.
+16
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+A
+Overview of the Appendix
+The appendix connects the diagnostic evidence to the training procedure and its evaluation.
+We first give the settings, protocols, and controls behind the formation, evolution, and read-
+out analyses, then describe how the interventions are implemented in LVR and MONET.
+Training and post-training analyses revisit the model’s behavior. After specifying the evalu-
+ation protocol, we assess the resulting procedure through ablations, repeated runs, and cost
+measurements. Prompt templates and qualitative examples provide the context needed to
+interpret these comparisons.
+Contents
+Page
+B
+Limitations and Broader Impact . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 18
+C
+Experimental Details of the Analyses . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 19
+C.1
+Models. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .19
+C.2
+Data . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 19
+C.3
+Scoring and Comparison Settings. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .20
+D
+Diagnostic Protocol Details. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .20
+D.1
+State Formation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 20
+D.2
+State Evolution. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .22
+D.3
+State Readout . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 25
+E
+Additional Diagnostic Controls . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 27
+E.1
+Visual Supervision and State Source . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 27
+E.2
+Final-Layer Normalization. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .27
+E.3
+Controls for Fixed-State Repetition . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 28
+E.4
+Strength-Matched Controls for Visual Steering . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 28
+E.5
+Controls for Adapter-Based Readout. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .29
+F
+Method Implementation Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 30
+F.1
+Source Selection and Visual Bases . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 30
+F.2
+LVR Training Procedure. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .31
+F.3
+MONET Training Procedure . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 32
+F.4
+Inference and Backbone Adaptation. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .33
+F.5
+Reinforcement-Learning Implementation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 33
+G
+Training Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 34
+G.1
+LVR Supervised Training . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 34
+17
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+G.2
+MONET Supervised Training. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .36
+G.3
+Reinforcement Learning. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .36
+H
+Training Dynamics . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 38
+I
+Analysis of the Model after Training . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 39
+I.1
+Visual Grounding and State Diversity . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 39
+I.2
+Task Readout . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 39
+J
+Evaluation Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+J.1
+Benchmarks and Evaluation Toolkit . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 40
+J.2
+Models, Inputs, and Decoding. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .41
+J.3
+Scoring and Reporting . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 42
+K
+Additional Ablation Study . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 42
+K.1
+Source-Layer Selection . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 42
+K.2
+Grounding Weight . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 43
+K.3
+Steering Strength . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 43
+K.4
+Readout Curriculum . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 44
+K.5
+Latent Budget . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 44
+L
+Multi-Seed Stability . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 45
+M
+Training Cost. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .45
+N
+Prompt Templates and Input Construction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 46
+N.1
+LVR. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .46
+N.2
+MONET . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 46
+N.3
+Restricted-Context Templates . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 47
+N.4
+Task-Plan Reference Generation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 47
+O
+Qualitative Examples and Visualizations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 48
+O.1
+Representative Successes . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 48
+O.2
+Remaining Challenges . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 48
+B
+Limitations and Broader Impact
+18
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+B.1
+Limitations
+Our study has three main limitations. First, the controlled analyses focus on two frame-
+works and a limited set of diagnostic examples. Extending these analyses to larger models,
+broader data distributions, and additional architectures would help establish the generality
+of the findings. Second, downstream improvements are less consistent at larger model scales,
+and our RL validation covers one backbone and five benchmarks under framework-specific
+training recipes. Further evaluation is needed to understand how the identified bottlenecks
+and interventions behave under broader RL settings and at larger scales. Finally, formation,
+evolution, and readout provide a systematic basis for investigating visual latent states, but
+do not capture every factor affecting the effectiveness of visual latent reasoning. Our ap-
+proach does not resolve all bottlenecks, and further limitations remain to be identified and
+addressed.
+B.2
+Broader Impact
+Our study provides an empirical foundation for future visual latent reasoning research by
+connecting the properties of intermediate states to their role in answer prediction. The find-
+ings help explain what makes these states useful: how they are formed, how they support
+computation across steps, and how their information is used by the model. By translating
+these findings into targeted training interventions, we also show how the analysis can guide
+improvements to existing systems. These insights may inform the design of intermediate
+representations for visual mathematical and geometric reasoning [23], as well as spatial rea-
+soning about object positions, distances, and relationships [1]. They may also guide future
+work on coordinating visual perception and textual reasoning [21], by clarifying how inter-
+mediate states can support the interaction between the two. Our diagnostic protocols and
+interventions provide concrete starting points for studying these connections in broader vi-
+sual reasoning settings.
+C
+Experimental Details of the Analyses
+C.1
+Models
+The diagnostic analyses use two representative visual latent reasoning frameworks, LVR [16]
+and MONET [36]. We train Qwen2.5-VL-3B following the official LVR procedure and denote
+the resulting checkpoint by LVR-3B. For MONET, we use the officially released Qwen2.5-VL-
+7B checkpoint, denoted by MONET-7B.
+C.2
+Data
+We sample 512 image–question pairs from the GQA validation split of Visual-CoT [26], which
+provides answers, reasoning traces, and target-region annotations. Both models use the same
+512 examples, held fixed across conditions within each comparison.
+19
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 4: Final performance with different formation sources. Accuracy (%) on Qwen2.5-VL-3B. LVR denotes
+the standard fixed-final baseline in Table 1. Range-based configurations randomly select a layer during training
+and inference. Avg. is the unweighted nine-benchmark mean. Bold marks the highest score in each column.
+Source range
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+MME-RW
+MMStar
+VisPuz
+CVBench
+Avg.
+LVR (fixed L36)
+66.49
+56.38
+52.75
+43.66
+61.33
+47.65
+49.67
+28.42
+48.22
+50.51
+Layers 1–6
+70.16
+63.75
+59.25
+46.29
+60.00
+47.59
+53.47
+33.30
+53.74
+54.17
+Layers 7–12
+66.49
+62.25
+57.88
+45.66
+62.67
+51.32
+54.07
+29.20
+51.53
+53.45
+Layers 13–18
+67.02
+62.25
+56.62
+45.29
+62.67
+52.29
+54.80
+30.14
+54.14
+53.91
+Layers 19–24
+64.92
+62.50
+56.38
+46.03
+64.00
+47.02
+55.20
+32.11
+59.01
+54.13
+Layers 25–30
+69.63
+59.25
+53.62
+46.24
+65.00
+53.12
+53.93
+28.77
+54.10
+53.74
+Layers 31–36
+69.11
+61.00
+56.38
+44.56
+60.00
+51.29
+53.73
+28.42
+47.45
+52.44
+C.3
+Scoring and Comparison Settings
+We score answers by normalized exact match after removing answer-format tags and normal-
+izing case, punctuation, and whitespace in predictions and reference answers. Within each
+experiment, all compared conditions use the same examples, decoding settings, and scoring
+procedure. Appendix D specifies the latent lengths, input modifications, and controls for
+each protocol.
+D
+Diagnostic Protocol Details
+We describe the details of interventions, representation metrics, and readout conditions used
+to analyze state formation, evolution, and readout in Sec. 4.
+D.1
+State Formation
+Our formation analysis examines whether the final decoder layer is the most effective source
+of latent states for subsequent reasoning. We first test this choice through layer-skipping
+interventions and source-range training comparisons. We then analyze visual alignment
+across decoder depth to understand why some sources are more effective than others. The
+experimental procedures are detailed below.
+Layer skipping.
+For the inference intervention, we use the frozen LVR-3B and MONET-7B
+checkpoints and replace one decoder block’s output hidden state with its input during latent-
+state generation. The block executes before replacement, so its native key–value (KV) compu-
+tation and cache updates are preserved. The remaining blocks process the modified hidden
+states normally. The same block is bypassed at all four latent steps. Answer decoding re-
+stores all block transformations and continues from the resulting cache. Each condition is
+compared with the unmodified checkpoint on the same 512 examples.
+We measure changes in answer accuracy and extracted predictions. Let yi denote the normal-
+ized reference answer for example i, and let ˆy(ℓ)
+i
+and ˆybase
+i
+denote the normalized predictions
+20
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+with layer ℓskipped and with the unmodified MLLM, respectively. For N examples,
+Acc(ℓ) = 100
+N
+N
+∑
+i=1
+1
+h
+ˆy(ℓ)
+i
+= yi
+i
+,
+∆Acc(ℓ) = Acc(ℓ) −Accbase,
+∆Pred(ℓ) = 100
+N
+N
+∑
+i=1
+1
+h
+ˆy(ℓ)
+i̸
+= ˆybase
+i
+i
+.
+(7)
+Here, 1[·] is the indicator function. Accuracy changes are reported in percentage points;
+prediction changes are percentages of examples. Predictions are compared after answer ex-
+traction and normalization, so formatting differences alone do not count as changed answers.
+Each point in Fig. 2a represents one skipped decoder layer.
+Final task performance.
+To determine whether alternative source layers improve down-
+stream performance after training, we compare six source-range configurations with the
+fixed-final baseline on Qwen2.5-VL-3B. All runs start from the same instruction-tuned back-
+bone and follow the official LVR data, objectives, loss weights, and optimization sched-
+ule [16]. The six source ranges are layers 1–6, 7–12, 13–18, 19–24, 25–30, and 31–36. Each
+configuration randomly selects a layer within its assigned range during training and infer-
+ence. The selected layer receives visual supervision and supplies the latent states, while the
+baseline uses layer 36 for both. All decoder layers remain active, and answer prediction uses
+the final decoder output.
+We evaluate the final checkpoints with the full image and question and four latent steps. Ta-
+ble 4 extends the main-text comparison to all nine benchmarks, following the evaluation pro-
+tocols in Appendix J. All six source-range configurations outperform the fixed-final baseline
+in nine-benchmark mean accuracy, with gains of 1.93–3.66 percentage points. These consis-
+tent gains show that defaulting to the final decoder layer limits downstream performance
+and establish source-layer selection as a consequential choice in latent-state formation.
+Layerwise visual alignment.
+We collect representations at the positions that predict latent
+inputs, using N = 512 examples and K = 4 latent positions per example. Let h(ℓ)
+i,t ∈Rd
+denote the representation for example i, latent position t, and decoder layer ℓ. Non-final
+layers use raw block outputs. The final-layer endpoint uses the output after final RMSNorm,
+matching the native latent-state interface.
+For target-crop cosine similarity, we crop the annotated target region and encode it inde-
+pendently of the full image. If ci,1, . . . , ci,Mi are its visual embeddings, the reference is their
+mean:
+¯ci = 1
+Mi
+Mi
+∑
+m=1
+ci,m.
+(8)
+The cosine similarity at each layer and latent position is
+s(ℓ)
+i,t =
+D
+h(ℓ)
+i,t , ¯ci
+E
+h(ℓ)
+i,t
+
+2 ∥¯ci∥2
+.
+(9)
+21
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+The crop reference remains fixed across layers and latent positions for a given example. This
+independently encoded crop reference differs from the bbox-selected original-image embed-
+dings used for source selection in Appendix F.1.
+For BBox enrichment, let Vi contain all original-image token positions and Ri ⊆Vi contain
+those selected by the annotated bounding box. We use LVR’s official bbox-to-token mapping.
+Normalized box coordinates are mapped to the patch grid, with lower boundaries rounded
+down and upper boundaries rounded up, then mapped to the grid after 2× 2 spatial merging.
+The resulting visual-token indices define Ri.
+Let a(ℓ,h)
+i,t,j denote attention from the latent-prediction position t to image token j at layer ℓand
+head h. We average over the Hℓheads:
+¯a(ℓ)
+i,t,j = 1
+Hℓ
+Hℓ
+∑
+h=1
+a(ℓ,h)
+i,t,j .
+(10)
+BBox enrichment is
+E(ℓ)
+i,t =
+∑j∈Ri ¯a(ℓ)
+i,t,j
+∑j∈Vi ¯a(ℓ)
+i,t,j
+|Vi|
+|Ri|.
+(11)
+The first ratio is the fraction of image-directed attention assigned to the region. The second
+factor corrects for the region’s share of image tokens, not its pixel area. Thus, E = 1 indicates
+attention proportional to token count, and E > 1 indicates enrichment above that baseline.
+Both metrics are computed separately for each example, latent position, and layer. We first
+average over the four positions within each example, then over examples:
+¯m(ℓ) = 1
+N
+N
+∑
+i=1
+ 
+1
+K
+K
+∑
+t=1
+m(ℓ)
+i,t
+!
+,
+m ∈{s, E}.
+(12)
+D.2
+State Evolution
+Our evolution analysis examines whether effective reasoning requires states to vary across
+steps and what their updates should preserve. The protocols below cover replay and rep-
+etition, analyses of state geometry and visual focus, and steering experiments (Fig. 3). All
+experiments use the same 512 examples per model and retain the original image and ques-
+tion. Each condition is evaluated in a fresh inference run with greedy decoding.
+Fixed-state replay and repetition.
+To test whether effective reasoning requires changing la-
+tent inputs across steps, we compare replay of an evolving trajectory with repetition of a
+single cached state. Using the frozen LVR-3B and MONET-7B checkpoints, we generate la-
+tent trajectories from full image–question inputs and cache the supplied latent states. For a
+supplied length K, trajectory replay feeds the cached prefix (z1, . . . , zK) to the reader, while
+initial-state repetition supplies K copies of z1.
+We also examine whether the choice of repeated state matters by replacing z1 with a later
+cached state zt. For a selected source position t, the supplied inputs are
+ez(t)
+k
+= zt,
+k = 1, . . . , K.
+(13)
+22
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 6: Replay and initial-state repetition beyond the diagnostic budgets. Accuracy of cached trajectory
+replay and repetition of z1 across supplied lengths up to K = 24, evaluated on LVR-3B (left) and MONET-7B
+(right). The original image and question are retained in both conditions.
+Each example uses its own cached state, repeated from the first latent position. All conditions
+retain the original image and question, boundary markers, and the same number of latent
+positions. Each condition rebuilds the reader context and KV cache, allowing the decoder
+to continue computing even when the supplied vectors remain unchanged. For MONET-7B,
+these comparisons operate within each latent segment using its corresponding cached states.
+The main-text replay comparisons vary K up to the default diagnostic budgets of eight states
+for LVR-3B and ten for MONET-7B, and the source-state comparisons fix K at these budgets.
+Further, to examine whether these findings persist beyond these budgets, we extend the
+cached trajectories and supplied lengths to 24 states. Figure 6 compares trajectory replay
+with initial-state repetition across these longer horizons. At K = 24, repeating z1 achieves
+50.98% accuracy on LVR-3B, compared with 47.07% for trajectory replay. On MONET-7B, the
+corresponding accuracies are 31.84% and 29.10%. The advantage of reusing the initial state
+therefore persists beyond the diagnostic budgets, showing that useful latent inputs need not
+vary for continued computation to remain effective.
+State geometry and visual focus.
+In Fig. 3b, we examine how state geometry and visual focus
+change across reasoning steps to understand why the initial state is more effective when
+reused. We conduct the following two analyses on the cached native trajectories, reporting
+the first eight states for LVR-3B and ten for MONET-7B. For MONET-7B, both analyses use
+the first latent segment of each example.
+We measure across-sample dimensionality using PCA at each reasoning step. At position
+t, we collect the corresponding states from the 512 examples. For LVR-3B, we L2-normalize
+each state before centering the vectors across examples. For MONET-7B, we center the states
+without L2 normalization. Given covariance eigenvalues λt,1 ≥· · · ≥λt,r ≥0, we define
+d95(t) = min
+(
+m : ∑m
+j=1 λt,j
+∑r
+j=1 λt,j
+≥0.95
+)
+.
+(14)
+This is the smallest number of principal components explaining at least 95% of the across-
+sample variance. A lower value indicates that variation across examples is concentrated in
+fewer directions.
+We measure visual focus using final-layer BBox enrichment to track whether successive
+states maintain attention to the target region. Let a(L,h)
+i,t,j
+denote attention to original-image
+23
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+token j for example i at position t, from head h of the final decoder layer L. We first average
+over heads:
+¯ai,t,j =
+1
+HL
+HL
+∑
+h=1
+a(L,h)
+i,t,j .
+(15)
+With Vi denoting all original-image positions and Ri ⊆Vi the bbox-selected positions, enrich-
+ment is computed as
+Ei,t = ∑j∈Ri ¯ai,t,j
+∑j∈Vi ¯ai,t,j
+|Vi|
+|Ri|.
+(16)
+The bbox mapping and token-count correction follow Appendix D.1. An enrichment of one
+indicates attention proportional to the region’s share of image tokens. At each step, we aver-
+age enrichment across examples:
+¯Et = 1
+N
+N
+∑
+i=1
+Ei,t,
+N = 512.
+(17)
+Steering of visual grounding and state diversity.
+To test whether state evolution benefits from
+visual grounding or increased cross-step diversity, we compare three inference-time inter-
+ventions in Fig. 3c. We use the frozen LVR-3B checkpoint on the same 512 GQA examples,
+retaining the full image and question and four latent steps. Each intervention modifies the
+state supplied to the next step, so subsequent states are generated under the modified his-
+tory. We vary the intervention strength β ∈{0, 0.1, . . . , 0.9}, with β = 0 corresponding to the
+unmodified baseline.
+Let ht denote the candidate state before intervention. We preserve its norm through Nh(v) =
+∥h∥2v/∥v∥2. For oracle visual steering, we select original-image post-merger tokens using
+the annotated target boxes. We construct an orthonormal basis Ureg from at most 128 se-
+lected tokens with uniform weights and a maximum rank of 16, following Appendix F.1.
+The basis remains fixed across steps and intervention strengths for each example. Writing
+Px = UregU⊤
+reg, the visual update is
+zvis
+t
+= Nht
+ (1 −β)ht + βPxht
+
+.
+(18)
+This update attenuates the component outside the target-region visual subspace.
+For the random-subspace control, we sample a Gaussian matrix and apply QR orthonor-
+malization to obtain a random basis Qx with the same actual rank as Ureg. We replace Px in
+Eq. 18 with QxQ⊤
+x , retaining the same update form, strength β, and norm restoration. Each
+example uses one random basis, fixed across steps and intervention strengths.
+For decorrelation, we reduce the component aligned with previously supplied states. At step
+t > 1, let Vt−1 be an orthonormal basis for the numerically retained span of the intervened
+inputs {z1, . . . , zt−1}. With Pt−1 = Vt−1V⊤
+t−1, we apply
+zdiv
+t
+= Nht
+ ht −βPt−1ht
+
+,
+t = 2, 3, 4.
+(19)
+The first input remains unchanged, zdiv
+1
+= h1. This intervention encourages cross-step diver-
+sity by suppressing components shared with earlier inputs.
+We evaluate each intervention through its effects on answer accuracy and state diversity. Ac-
+curacy uses the normalized exact-match scoring described in Appendix C.3. For condition
+24
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 5: Visual supervision and inference state source. Accuracy (%) on LVR-3B. Rows sharing a supervision
+layer use identical checkpoint weights; only the inference state source changes. The L36/L36 row reproduces the
+main-table baseline. Avg. is the unweighted mean across nine benchmarks. Bold marks the highest score within
+each supervision group, including ties.
+Supervision
+layer
+Source
+layer
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+MME-RW
+MMStar
+VisPuz
+CVBench
+Avg.
+L36
+L36
+66.49
+56.38
+52.75
+43.66
+61.33
+47.65
+49.67
+28.42
+48.22
+50.51
+L36
+L3
+65.97
+61.62
+55.62
+43.66
+60.00
+49.57
+50.93
+28.00
+52.19
+51.95
+L3
+L36
+68.59
+57.50
+53.75
+44.77
+59.33
+51.00
+49.60
+26.46
+39.30
+50.03
+L3
+L3
+70.16
+63.87
+57.25
+45.87
+61.67
+51.31
+52.27
+28.34
+45.66
+52.93
+c at strength β, the accuracy gain is measured against the unmodified four-step online base-
+line:
+∆Accc,β = Accc,β −Accbaseline.
+(20)
+Gains are reported in percentage points.
+State diversity measures the average cosine dissimilarity among the states actually supplied
+to the model. For example i, let bzi,t = zi,t/∥zi,t∥2. We compute
+Di =
+2
+K(K −1) ∑
+s<t
+
+1 −bz⊤
+i,sbzi,t
+
+,
+K = 4.
+(21)
+This averages all six state pairs within each trajectory. We then average Di over the 512
+examples. Additional strength-matched controls are described in Appendix E.4.
+D.3
+State Readout
+Our readout analysis examines whether the model effectively uses the visual and task infor-
+mation carried by latent states. We first withhold the image or question to examine native
+readout, then test whether adapting the readout of fixed states improves the use of retained
+task information. The corresponding experimental procedures are described below.
+Context removal and content references.
+To examine what the reader can recover from latent
+states, we separate state generation from answer prediction. LVR-3B and MONET-7B each
+generate ten latent states from the full image–question input for every diagnostic example.
+MONET-7B also caches its intermediate text and retains the interleaved order during read-
+out. We then supply this fixed content under three contexts: the full image and question,
+the question with the image withheld, or the image with the question withheld. All condi-
+tions share the same generic answer instruction. Each reader context and KV cache is rebuilt
+independently to exclude the withheld input.
+We additionally provide explicit references for visual and task information. The visual ref-
+erences consist of spatially ordered, unpooled BBox-selected tokens from the original image
+encoding, using the mapping in Appendix D.1. The task-plan references consist of four-
+step plans describing what to locate, inspect, compare, or verify, without reporting obser-
+vations, deductions, or answers. Their generation procedure and prompt are provided in
+Appendix N.4.
+25
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+For LVR-3B, either reference replaces the latent sequence. For MONET-7B, visual references
+replace the latent states while retaining the cached text; task plans replace both the text and
+latent states. For each reference condition c, the reported accuracy is averaged across the two
+readers:
+Accc = 1
+2
+ AccLVR,c + AccMONET,c
+
+.
+(22)
+Adapter-based task-readout diagnostic.
+To test whether task information is retained but un-
+derused, we adapt the readout interface while keeping both the source states and reader
+backbone fixed. The frozen LVR-3B checkpoint generates four-state caches from full image–
+question inputs. A shared residual MLP adapter transforms each cached state before readout.
+Only the adapter is trained; the source caches are not regenerated after adapter updates.
+We use 512 training and 128 validation image–question pairs from the GQA validation data
+in Visual-CoT. The original GQA512 diagnostic set is held out for testing, with no image
+overlap among the three splits.
+For a cached state z ∈Rd, with d = 2048, the adapter applies
+r(z) =
+∥z∥2
+2
+d
++ 10−6
+1/2
+,
+(23)
+Aϕ(z) = z + gWup GELU
+
+Wdown
+z
+r(z)
+
+.
+(24)
+Here, Wdown ∈R64×2048 and Wup ∈R2048×64 are bias-free linear layers, and g is a trainable
+scalar. The adapter is shared across all examples and latent positions and contains 262,145
+trainable parameters. We initialize Wdown from N (0, 0.022), set Wup = 0, and initialize g =
+0.1, giving an initially identity mapping. The adapter operates in FP32 and casts its outputs
+back to the cached-state dtype before readout.
+The reader receives the image, four adapted states, and the generic instruction G specified in
+Appendix F.2, while the original question is withheld. During both training and evaluation,
+the reader context and KV cache are rebuilt independently, without reusing the generation
+cache containing the original question. Only answer tokens receive teacher-forced cross-
+entropy supervision, averaged over answer tokens within each example.
+To discourage changes to the original states, we add a residual penalty. For example i, let zi,k
+be the original cached state and bzi,k its adapted value after the dtype cast. With K = 4 latent
+positions and effective batch size B, we optimize
+Ri = 1
+Kd
+K
+∑
+k=1
+∥bzi,k −zi,k∥2
+2
+r(zi,k)2
+,
+(25)
+L = 1
+B
+B
+∑
+i=1
+
+Lans,i + 10−4Ri
+
+,
+(26)
+where Lans,i is the answer-token cross-entropy for example i. The penalty is evaluated in
+FP32 and measures the mean squared RMS-normalized state change.
+We use AdamW with a constant learning rate of 10−3, zero weight decay, and gradient-norm
+clipping at 1.0. The microbatch size is one, with gradients averaged over eight examples per
+26
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 6: Final-layer pre-RMSNorm comparison. Accuracy (%) on Qwen2.5-VL-3B. Avg. is the unweighted nine-
+benchmark mean.
+Configuration
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+MME-RW
+MMStar
+VisPuz
+CVBench
+Avg.
+LVR
+66.49
+56.38
+52.75
+43.66
+61.33
+47.65
+49.67
+28.42
+48.22
+50.51
+Pre-RMSNorm
+67.54
+60.00
+54.37
+43.71
+60.67
+46.96
+51.47
+26.03
+44.41
+50.57
+update, giving B = 8. Adapters are trained for eight epochs, totaling 512 optimizer updates,
+using seeds 42, 43, and 44. All evaluations use the final eighth-epoch weights.
+At evaluation, we compare three conditions: correct states generated for the original image–
+question pair, wrong-question states generated for another question about the same image,
+and no latent states. All predictions are scored against the answer to the original question.
+The baseline reads the original caches, while the adapter transforms those same caches be-
+fore readout. We use greedy decoding and normalized exact-match scoring, and average
+adapter results across the three training seeds. The shuffled-cache control shares the same
+architecture and training settings; its protocol and the complete results are provided in Ap-
+pendix E.5.
+E
+Additional Diagnostic Controls
+The following controls test alternative explanations for the formation, evolution, and readout
+findings in Sec. 4.
+E.1
+Visual Supervision and State Source
+To test whether the benefit of earlier-layer state sources can be explained solely by changing
+visual supervision, we vary the supervision layer and inference state source independently.
+We use the standard LVR-3B checkpoint supervised at layer 36 and train an additional check-
+point with visual MSE supervision at layer 3 for 5,000 updates following the official LVR
+procedure. Each checkpoint is evaluated using either layer 3 or layer 36 as the fixed state
+source. During training, each checkpoint extracts latent states from the layer receiving vi-
+sual supervision. Within each checkpoint, only the state source changes; the weights and
+supervision remain fixed. All conditions retain the full image and question, use four latent
+steps, and keep all decoder layers active.
+Table 5 shows that switching the state source from layer 36 to layer 3 improves mean accuracy
+under both supervision configurations. For the layer-36-supervised checkpoint, the gain is
+1.44 percentage points. For the layer-3-supervised checkpoint, mean accuracy increases from
+50.03% to 52.93%. The benefit of earlier-layer state sources therefore persists when visual
+supervision is held fixed, ruling out supervision relocation as its sole explanation.
+E.2
+Final-Layer Normalization
+To test whether the formation results can be explained by normalization at the final-layer
+state interface, we compare the standard LVR-3B baseline with a separately trained pre-
+27
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+RMSNorm variant. The variant uses the final decoder layer’s output before final RMSNorm
+as the latent state, retaining the final layer as the state source.
+As shown in Table 6, the pre-RMSNorm variant achieves a nine-benchmark mean accuracy of
+50.57%, compared with 50.51% for the baseline. Removing final-layer normalization leaves
+mean performance nearly unchanged and does not reproduce the gains from alternative
+source layers. This control indicates that the formation results cannot be explained simply
+by the normalization difference.
+E.3
+Controls for Fixed-State Repetition
+To examine whether the benefit of repetition depends on the supplied state, we compare
+five supplied-state conditions using the frozen LVR-3B checkpoint on the same 512 GQA ex-
+amples. For each supplied length K = 1, . . . , 24, we evaluate the cached trajectory prefix,
+repetition of the example’s own first state, repetition of another image’s first state, a shared
+fixed vector, and zero vectors. All conditions retain the original image and question, bound-
+ary markers, and K latent positions. The reader continues computing at every position, even
+when the supplied vectors remain unchanged.
+For the other-image control, examples are randomly paired without self-matches or answer-
+based selection. Each donor state is rescaled to match the recipient’s first-state norm, with
+the pairing fixed across lengths. The shared-vector control uses one Gaussian vector for all
+examples and lengths, scaled by the median first-state norm from training images disjoint
+from the test set. The zero control retains all latent positions and thus differs from removing
+the latent span. Each condition uses a fresh reader context and KV cache, greedy decoding
+with a 32-token answer budget, and normalized exact-match scoring.
+As shown in Fig. 7a, repeating the example’s own first state generally outperforms the fixed
+and mismatched controls. At K = 8, it reaches 50.78%, compared with 48.83% for both the
+norm-matched other-image state and the shared vector, and 48.44% for zeros. Fixed and
+zero states can also outperform native replay at longer lengths, so an advantage over the
+original trajectory is not unique to sample-matched content. Nevertheless, the additional
+gains from own-state repetition show that the choice of repeated state still matters, even
+when the number and format of supplied states remain unchanged.
+E.4
+Strength-Matched Controls for Visual Steering
+We test whether the advantage of visual steering depends on image-matched information
+rather than intervention strength alone. Using the frozen LVR-3B checkpoint and online
+intervention protocol in Appendix D.2, we compare correct-image visual guidance with two
+controls: a random direction and visual guidance derived from a mismatched image. We
+quantify realized intervention strength by the relative displacement δt = ∥zt −ht∥2/∥ht∥2,
+where ht is the candidate state and zt is the final intervened state. For each example, latent
+step, and tested β, both controls match the relative displacement δt measured on the correct-
+image trajectory, each preserving the norm of its own candidate state (∥zt∥2 = ∥ht∥2). All
+conditions retain the full image and question, four latent steps, and the same decoding and
+scoring settings. No additional training is performed.
+28
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 7: Controls for state repetition and visual steering. Accuracy (%) on GQA512 using frozen LVR-3B, with
+the original image and question retained. (a) Native replay and repeated-state controls across supplied lengths.
+(b) Correct-image steering versus strength-matched random-direction and mismatched-image controls with four
+latent steps. Control curves average five assignments.
+We evaluate β ∈{0.1, 0.2, . . . , 0.9} on the same 512 GQA examples using control-assignment
+seeds s ∈{42, 43, 44, 45, 46}. These seeds vary the random-direction and mismatched-image
+assignments while keeping the model checkpoint and evaluation examples fixed. For each
+control c and strength β, we report
+Ac(β) = 1
+5
+∑
+s∈{42,43,44,45,46}
+100 mc,s(β)
+512
+,
+(27)
+where mc,s(β) is the number of correct answers. All outputs remain in the denominator,
+including truncated outputs, and rounding is applied only after averaging. Correct-image
+guidance does not depend on the control assignment and is evaluated once.
+As shown in Fig. 7b, correct-image guidance achieves higher accuracy than both control
+means across the tested strengths. This comparison supports a contribution from image-
+matched visual information beyond perturbation strength alone.
+E.5
+Controls for Adapter-Based Readout
+To examine whether the adapter benefits from correctly paired task information, we compare
+paired training with a shuffled-cache control. Paired training preserves the correspondence
+between each latent-state cache and its target image and answer. Shuffled training permutes
+the caches across training examples while leaving the target images and answers unchanged.
+For each of seeds 42, 43, and 44, the two adapters share the same initialization, example
+order, and training budget. Both conditions use correctly paired validation caches, and all
+evaluations use the final eighth-epoch weights.
+Table 7 reports the complete results. With the question withheld, paired training achieves
+26.17% accuracy with correct states, compared with 18.03% for shuffled training. The correct-
+minus-wrong-question advantage is 6.58 percentage points for the paired adapter and 1.24
+29
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 7: Controls for adapter-based readout. Accuracy (%) on GQA512 using four cached states. Adapter results
+average training seeds 42, 43, and 44 at epoch eight; LVR-3B is the frozen baseline. Full-context evaluation reuses
+the same trained adapters. Wrong Q denotes states generated for another question about the same image. Bold
+marks the highest correct-state accuracy in each context.
+Reader
+Correct
+Wrong Q
+No latent
+Question withheld: I + G
+LVR-3B
+17.38
+13.09
+0.59
+Paired adapter
+26.17
+19.60
+0.59
+Shuffled adapter
+18.03
+16.80
+0.59
+Full context: I + Q
+LVR-3B
+46.88
+45.51
+47.66
+Paired adapter
+51.43
+50.78
+47.66
+Shuffled adapter
+49.48
+49.48
+47.66
+points for the shuffled adapter. Preserving the state–task correspondence during training
+therefore strengthens the use of task-matched states.
+To test whether adapter gains extend to full-context answering, we evaluate the same
+adapters with the original image and question both available, without additional training.
+The paired adapter raises correct-state accuracy from 46.88% to 51.43%. It also improves
+accuracy with wrong-question states, which reach 50.78%. The adaptation thus benefits full-
+context answering as well as question-withheld readout.
+F
+Method Implementation Details
+This section describes how LIFE-VLR implements visually aligned state formation, visually
+grounded state evolution, and explicit state readout training within LVR and MONET. Train-
+ing data, optimization settings, and budgets are provided in Appendix G.
+F.1
+Source Selection and Visual Bases
+Source selection determines which decoder representation supplies the latent states. The
+visual bases define the directions used for grounding supervision and state steering.
+Cosine-based source selection.
+Decoder-block indices are one-based and refer to raw outputs
+before final RMSNorm. All non-final blocks are candidates. A full image–question pass
+ending at the latent-start marker produces the first-state prediction at each block. We select
+the block with the highest cosine similarity to the mean target-region embedding, as in Eq. 2.
+For LVR, scores are averaged over the local microbatch to select one shared source. For
+MONET, selection is performed separately for each sample and latent segment. The decision
+is treated as constant during backpropagation and remains fixed within the trajectory or
+segment. The selection prompt does not include the answer.
+Visual references.
+For LVR, target features are bbox-selected post-merger embeddings from
+the original image. We merge and deduplicate token indices across boxes. If their union
+30
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+exceeds the visual-token budget, deterministic, box-balanced sampling selects the retained
+tokens. The mean of these raw features is the cosine-selection target. For MONET, the cor-
+responding auxiliary crop or visual-operation image supplies the target features. All targets
+are detached and are not supplied as additional answer-reader inputs in the final student
+stage.
+Target features define the grounding basis Ureg. A separate basis, Uattn, guides state steer-
+ing. It uses original-image tokens selected by first-state attention associated with the cho-
+sen source block (Appendix F.4). Attention is reconstructed from native rotary-positioned
+queries and cached keys, normalized over valid keys, and averaged over heads. We re-
+tain the 128 original-image tokens with the highest head-averaged attention weights, or
+all original-image tokens if fewer than 128 are available. Only the retained original-image
+weights enter the steering basis; auxiliary region images are excluded.
+Basis construction and numerical treatment.
+For either token set, we normalize each feature
+to a direction xj and its nonnegative weight to wj, where ∑j wj = 1. Region-token weights are
+uniform; steering-token weights are the selected attention weights. We preserve the nonzero
+mean direction m = ∑j wjxj and obtain the remaining directions by weighted PCA of mean-
+centered residuals orthogonal to m. Reduced QR decomposition produces an orthonormal
+basis capped at the configured rank.
+These operations use float32 and discard numerically empty directions. Invalid or zero-rank
+targets are rejected. Visual features, bases, and source decisions remain fixed within a tra-
+jectory and are treated as constants during backpropagation. Token and rank budgets are
+specified in Appendix G. Steering attenuates the component orthogonal to Uattn and restores
+the raw prediction’s norm, following Eq. 3.
+F.2
+LVR Training Procedure
+LVR training combines state formation under the full image–question context with answer
+prediction under the scheduled reader context.
+State generation and readout share the
+language-model parameters. Each update proceeds as follows:
+1. Encode the original image, construct detached region targets, and select the source
+block from the full-context prompt pass.
+2. Generate the latent sequence without retaining the generation graph, and save the
+steered states Z = (z′
+1, . . . , z′
+K).
+3. Replay the full prompt and saved latent prefix with gradients to recompute the raw
+latent predictions zt used in the grounding loss.
+4. Read the saved inputs under the scheduled context and optimize answer-token CE. Full-
+context training shares one replay between the two losses. Restricted-context training
+uses a separate full-context formation replay, without the answer, for grounding.
+The grounding loss is averaged over latent positions. Both losses update the shared model
+parameters, while gradients do not pass through the cached rollout. Subsequent batches
+generate new states with the updated parameters.
+31
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+The reader curriculum progresses from full-context readout to readout without the image
+and then readout without the question. Withholding the image deletes the visual span and
+its associated inputs. Withholding the question retains the pre-decoder image features and
+replaces the original question, answer options, and system text with Answer the original ques-
+tion using the latent information. For each context, we rebuild the input sequence, attention
+mask, positional indices, and KV cache to exclude the withheld information. Only answer
+tokens receive CE supervision.
+F.3
+MONET Training Procedure
+MONET applies the same interventions within its three-stage distillation pipeline.
+The
+stages determine how explicit visual observations are converted into latent segments and
+how those segments are used during answer prediction.
+Stage construction.
+Stage 1 learns the multimodal demonstrations through supervised text
+prediction. Within each backbone, the baseline and +Ours share the resulting Stage 1 check-
+point and its observation-teacher cache. Stage 2 initializes from this checkpoint and distills
+from the shared observation cache.
+Each branch then uses its own Stage 2 model to construct a latent-teacher cache for Stage 3.
+The Stage 3 student also initializes from the shared Stage 1 checkpoint and learns from the
+branch-specific Stage 2 cache. Stage 2 therefore supplies Stage 3 with distillation targets.
+Stage 3 replaces auxiliary images with latent segments while preserving their interleaved
+order with the reasoning text.
+Interventions and objectives.
+Our source selection, state steering, and grounding objective
+apply in both Stages 2 and 3. Source selection is performed per sample and latent segment,
+with the source and both visual bases fixed within that segment. Native detach boundaries
+between successive latent inputs are preserved.
+Stage 3 additionally uses the reader curriculum described above. State formation retains
+the full context for native distillation and grounding, while the reader computes text CE
+under the scheduled context. Grounding loss is added once per update. Native text and
+representation-distillation losses, teacher–student token and layer matching, loss normaliza-
+tion, and stage-specific gradient routing follow the official MONET implementation [36].
+Teacher caches and input construction.
+Teacher caches are generated without gradients. Ob-
+servation caches are shared within each backbone, while latent caches are specific to the
+baseline or +Ours branch.
+In Stage 2, native helper-image visibility rules separate auxiliary visual inputs used for state
+formation from the text reader. Stage 3 removes auxiliary images from both student and
+reader inputs; their separately encoded features remain as detached grounding targets. Read-
+ers retain the interleaved text and latent order and reconstruct the retained prompt and po-
+sitions. Teacher tensors and auxiliary-image features serve as training targets and are not
+inserted into the answer reader.
+32
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+F.4
+Inference and Backbone Adaptation
+At inference, we use the training-selected source layer and construct the steering basis from
+the original image. The following rules specify source selection and adaptation to the native
+backbone interfaces.
+Source selection and steering.
+We aggregate source-selection counts across training devices
+and save the histogram with the checkpoint. Inference uses the global modal block for all
+examples, with ties resolved in favor of the shallower block. LVR counts cover the complete
+reader curriculum. MONET uses Stage 2 counts when constructing its latent-teacher cache
+and Stage 3 counts for final inference.
+The steering basis uses original-image embeddings selected by the model’s image–question-
+conditioned attention. No target-region annotations are required at test time. LVR starts a
+fresh full-context answer reader; MONET retains its interleaved text and latent generation.
+All decoder blocks execute, with the selected block supplying the latent states.
+Backbone-specific interfaces.
+All backbones retain their native visual features, positional en-
+codings, and caches. Qwen3-VL keeps DeepStack features when the image is available and
+removes them in the image-withheld reader.
+Qwen3.5 retains its hybrid attention and recurrent cache. When the selected source is a
+linear-attention block, the steering-basis attention weights come from the nearest preceding
+full-attention block, or the first following full-attention block if none precedes it. The latent
+prediction still comes from the selected source. In MONET’s Qwen3.5 adaptation, the text
+reader removes auxiliary-image spans and reconstructs native positions and the recurrent
+cache. State formation retains the required visual context.
+F.5
+Reinforcement-Learning Implementation
+Continued RL follows the native policy-optimization procedure of each framework. The
+baseline and +Ours use the same recipe within each framework, while retaining their respec-
+tive source-selection and steering rules.
+LVR: reward and gradient scope.
+The reward is the equally weighted sum of binary answer
+correctness and valid output format. Correctness uses symbolic verification followed by
+exact matching of the extracted answer. Valid format requires latent-start and latent-end
+markers and a final answer enclosed in answer tags.
+Within each group, rewards are centered and divided by their sample standard deviation
+plus 10−4. The clipped token loss is averaged over valid response tokens within each micro-
+batch. Truncated completions retain their valid-token mask.
+Only sampled text tokens contribute policy likelihoods; continuous latent inputs and con-
+trol positions are excluded. Latent states are generated without gradients and supplied to a
+differentiable answer replay. RL updates the shared language parameters through answer
+likelihoods. The saved source block remains fixed, and +Ours retains its image-derived state
+steering. Supervised losses and the restricted-context reader curriculum are not used during
+RL.
+33
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 8: LVR supervised-training configuration. 3B, 8B, and 27B denote Qwen2.5-VL-3B, Qwen3-VL-8B, and
+Qwen3.5-27B. Batch sizes count image–question examples except for the explicitly marked packed input. All
+runs use eight GPUs.
+Setting
+3B
+8B
+27B
+Optimizer updates
+5,000
+5,000
+2,500
+Per-GPU microbatch
+4
+4
+1 pack
+Gradient accumulation
+1
+1
+1
+Effective example batch
+32
+32
+≤32
+Packing budget
+16,384
+16,384
+16,384
+Examples per packed item
+1
+1
+≤4
+DeepSpeed ZeRO stage
+2
+2
+3
+Reader curriculum: optimizer updates
+Full context
+1,000
+1,000
+500
+Image withheld
+2,000
+2,000
+1,000
+Question withheld
+2,000
+2,000
+1,000
+Latent generation
+Latent steps K
+4
+4
+4
+Candidate source blocks
+1–35
+1–35
+1–63
+Maximum basis rank
+16
+16
+16
+Tokens per visual basis
+≤128
+≤128
+≤128
+Steering strength β
+0.2
+0.2
+0.2
+Grounding weight λ
+0.1
+0.1
+0.1
+MONET: joint policy optimization.
+MONET follows its official VLPO implementation for
+continuous-latent and text policy objectives, Gaussian likelihoods, rewards, and answer-
+judge handling [36]. Both branches retain their respective source and steering rules. Op-
+timization, sampling, and data settings for both frameworks are provided in Appendix G.3.
+G
+Training Details
+We report the data, initialization, and training settings used for supervised training and RL.
+Supervised experiments use Qwen2.5-VL-3B, Qwen3-VL-8B, and Qwen3.5-27B, while RL
+experiments use Qwen2.5-VL-3B. Within each framework and backbone, the baseline and
++Ours are compared under matched training conditions and the same evaluation protocol.
+For supervised evaluation, we use the final LVR checkpoint and the final Stage 3 checkpoint
+for MONET. MONET teacher caches are built from the final checkpoints of Stages 1 and 2.
+Details are provided below.
+G.1
+LVR Supervised Training
+Data and initialization.
+We train on Visual-CoT in the LVR question–answer format, includ-
+ing document-oriented examples. Each example contains the original image, question, an-
+swer, and target bounding boxes. The image and question provide the state-generation input,
+and bbox-selected visual features provide supervision. The baseline and +Ours initialize
+34
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 9: MONET supervised-training configurations. Durations specify the training budgets for each backbone.
+Microbatch/accumulation entries are per GPU; eight GPUs give an effective batch of 128 throughout. Image
+budgets count post-merger tokens in the training inputs.
+Setting
+Stage 1
+Stage 2
+Stage 3
+Initialization
+Backbone
+Stage 1
+Stage 1
+Training duration and effective batch
+3B/8B duration
+4 epochs
+1,000 steps
+1,000 steps
+27B duration
+1 epoch
+500 steps
+500 steps
+3B microbatch/accum.
+8/2
+4/4
+4/4
+8B microbatch/accum.
+4/4
+2/8
+2/8
+27B microbatch/accum.
+1/16
+1/16
+1/16
+Shared latent and supervision settings
+Latent positions/segment
+–
+8
+8
+Observation CE weight
+2
+4
+4
+Native alignment coefficient
+–
+2
+2
+Latent-only multiplier
+–
+2
+–
+Image-token caps: total / per image
+3B/8B
+2,000/1,280
+1,500/1,280
+2,000/2,000
+27B
+2,000/1,280
+768/768
+1,024/1,024
+independently from the same released backbone: Qwen2.5-VL-3B-Instruct, Qwen3-VL-8B-
+Instruct, or Qwen3.5-27B.
+Trainable parameters.
+We update the language backbone, token embeddings, and output
+head. The visual encoder and merger remain frozen, including Qwen3-VL’s DeepStack merg-
+ers. No additional trainable adapter or prediction head is used.
+Optimization and training budget.
+We use AdamW with peak learning rate 10−5, (β1, β2) =
+(0.9, 0.999), ϵ = 10−8, weight decay 0.1, and gradient-norm clipping at 1.0. The learning rate
+increases linearly over the first 3% of updates, then follows cosine decay. Training uses eight
+GPUs, bfloat16, gradient checkpointing, and seed 42 for model and data randomness.
+Table 8 lists the update budgets, batch sizes, and method hyperparameters. The baseline’s
+visual-MSE coefficient is 0.1. Our grounding objective follows Eq. 4, with its weight and
+the steering strength given in the table. Only the reader context changes across curriculum
+stages; the optimizer and learning-rate schedule continue without restarting, and state gen-
+eration retains the full image and question throughout.
+Input processing.
+Images retain their aspect ratio under the native processor, with a bud-
+get of 128–5,120 post-merger tokens. The spatial stride per merged token is 28 pixels for
+Qwen2.5-VL and 32 for Qwen3-VL and Qwen3.5.
+The corresponding pixel bounds are
+100,352–4,014,080 and 131,072–5,242,880, respectively.
+The packing budget is 16,384 tokens. For 3B and 8B, each packed item contains one example,
+and each optimizer update uses 32 examples. For 27B, each GPU processes one packed item
+containing at most four examples. Its effective example batch varies with sequence length
+and is bounded by 32.
+35
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+G.2
+MONET Supervised Training
+Data and initialization.
+MONET uses Monet-SFT-125K, comprising Visual-CoT, CogCoM,
+ReFocus, and the counting, visual-search, and geometry subsets of Zebra-CoT. Training re-
+tains the interleaved reasoning text, observations, and latent segments. Within each back-
+bone, the baseline and +Ours share one Stage 1 checkpoint. The stage initializations and
+training budgets are listed in Table 9; the three-stage procedure is described in Appendix F.3.
+Trainable parameters.
+The language backbone, token embeddings, and output head are
+trainable in all stages. The visual encoder and merger remain frozen.
+Optimization and training budget.
+All stages use AdamW with learning rate 10−5, (β1, β2) =
+(0.9, 0.999), ϵ = 10−8, weight decay 0.01, and gradient clipping at 1.0. Each stage starts a
+fresh optimizer and linear learning-rate schedule with 10 warmup updates. Training uses
+eight GPUs, seed 42, bfloat16, and non-reentrant gradient checkpointing. Durations and
+effective batch sizes are matched between the baseline and +Ours within each backbone.
+The 3B and 8B runs use ZeRO-2. For 27B, Stage 1 uses ZeRO-3 with parameter and optimizer
+CPU offload; Stages 2 and 3 use ZeRO-2 with CPU optimizer offload.
+Candidate source blocks are 1–35 for 3B and 8B, and 1–63 for 27B. Each visual basis uses at
+most 128 tokens and rank at most 16. Steering strength is β = 0.2, and grounding weight is
+λ = 0.1. The Stage 3 reader curriculum allocates 20% of updates to full-context readout, 40%
+to readout without the image, and 40% to readout with the image and generic instruction
+but without the question. The resulting schedules are 200/400/400 updates for 3B and 8B,
+and 100/200/200 for 27B.
+Input processing.
+Images retain their aspect ratio under the total and per-image caps in Ta-
+ble 9. The merged-token stride is 28 pixels for 3B and 32 for 8B and 27B. The Stage 2 total
+cap includes the original and auxiliary images. For 27B, the image-token budgets are 768 in
+Stage 2 and 1,024 in Stage 3.
+G.3
+Reinforcement Learning
+Data and initialization.
+The RL experiments use Qwen2.5-VL-3B. LVR trains on ViRL39K,
+which contains 38,870 examples; MONET trains on Thyme-RL. LVR policies initialize from
+their respective supervised checkpoints, and MONET policies initialize from their respective
+Stage 3 checkpoints. Each policy uses a frozen copy of its own initial checkpoint as the KL
+reference.
+Trainable parameters.
+LVR updates the language parameters while keeping the visual pa-
+rameters frozen. MONET’s RL policy also updates the visual parameters. Each branch re-
+tains its source-selection and steering rules during RL.
+Optimization and training budget.
+Within each framework, the baseline and +Ours use the
+same RL recipe and settings in Table 10. Both recipes use eight GPUs, bfloat16, AdamW, gra-
+dient checkpointing, gradient clipping at 1.0, and one policy-update pass per rollout batch.
+The policy objectives and reward definitions are described in Appendix F.5.
+36
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 10: RL configuration on Qwen2.5-VL-3B. Batch sizes count completions, including the eight samples per
+prompt. MONET follows the official VLPO recipe. Dashes denote inapplicable parameters.
+Setting
+LVR
+MONET
+Algorithm
+GRPO
+VLPO
+Training data
+ViRL39K
+Thyme-RL
+Training budget
+1,500 updates
+1 candidate-data pass
+Global update batch
+64
+128
+GPU microbatch/accum.
+4/2
+2/8
+Learning rate
+5 × 10−6
+10−6
+Weight decay
+0.1
+0.01
+Schedule
+Cosine
+Constant
+Warmup
+3%
+None
+Data-order seed
+42
+1
+Sharding
+ZeRO-2
+FSDP
+Visual parameters
+Frozen
+Trainable
+Rollout sampling
+Completions per prompt
+8
+8
+Latent budget
+4
+8/segment
+Maximum new tokens
+512
+4,096
+Temperature
+0.9
+0.5
+Top-p
+1.0
+0.99
+Minimum image pixels
+100,352
+262,144
+Maximum image pixels
+2,007,040
+3,136,000
+Policy objective
+KL coefficient
+0.04
+0.01
+Ratio clipping
+[0.8, 1.2]
+[0.8, 1.3]
+Dual-clip coefficient
+–
+3
+Latent Gaussian σ
+–
+10
+Figure 8: Training dynamics of baseline and LIFE-VLR training. Total training loss over 5,000 updates for LVR-
+3B and LVR-3B + Ours. Stage labels and dashed lines indicate our reader curriculum; the baseline retains full
+context throughout. The vertical axis uses a logarithmic scale.
+Sampling and input budgets.
+LVR rollouts retain the full image and question and use top-
+k = 50 in addition to the sampling settings in Table 10. Latent-control tokens count toward
+the completion budget.
+37
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 9: Visual grounding, state diversity, and task readout after LIFE-VLR training. Comparisons use LVR-
+3B and LVR-3B + Ours on GQA512. (a) BBox enrichment at decoder layer 36 and state diversity among the first K
+supplied states. Mean ∆E averages Et −E1 over steps 2–24. (b) Answer accuracy with correct states, same-image
+wrong-question states, or no latent states, under question-withheld (I + G) and full-context (I + Q) readout.
+For MONET, both branches follow the official VLPO recipe, making one pass through the
+same Thyme-RL candidate dataset. The online difficulty sampler processes 256 candidate ex-
+amples at a time and selects prompts using each policy’s own rollout results and an accuracy
+threshold of 0.6. Selected prompts are grouped into rollout batches of 64, with each actor-
+update minibatch containing 16 prompt groups (128 completions). Here, budget matching
+refers to one pass through the same candidate dataset, with the number of optimizer updates
+determined by the retained examples and batching. Prompt length is capped at 4,096 tokens.
+H
+Training Dynamics
+To examine how optimization responds to the readout curriculum, we track the total training
+objective of LVR-3B and LVR-3B + Ours over 5,000 updates. The baseline combines answer
+cross-entropy (CE) with visual MSE, whereas our procedure combines answer CE with the
+region-grounding loss in Eq. 4. Both visual penalties have a weight of 0.1.
+The baseline retains full image–question context throughout training. Our reader uses full
+context for updates 1–1,000, removes the image for 1,001–3,000, and restores the image while
+replacing the question with a generic instruction for 3,001–5,000. State generation retains
+full image–question context throughout. Microbatch losses are averaged within each opti-
+mizer update and then over consecutive, non-overlapping 50-update windows. No window
+crosses a curriculum boundary.
+Figure 8 shows that both objectives decrease rapidly during initial training. The baseline then
+continues to decline gradually. For our procedure, removing the image produces an abrupt
+increase in loss, followed by a sustained decline as training continues without direct image
+access. Replacing the question with the generic instruction produces a similar increase, after
+which the loss decreases again.
+These temporary increases coincide with changes in the reader’s available information, while
+the subsequent declines are consistent with adaptation to each new context.
+38
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 11: Source-selection ablations on LVR-3B. Accuracy (%). Layer is the one-based training modal block used
+at inference. The bold rule is the default. All remaining components of the LIFE-VLR procedure are retained.
+Selection rule
+Layer
+V⋆HR4K HR8K BLINK MMVP MME-RW MMStar VisPuz CVBench
+Maximum cosine
+3
+73.30
+63.25
+58.75
+47.03
+64.00
+49.19
+53.67
+31.59
+60.44
+Uniform random
+29
+68.59
+63.62
+56.12
+45.82
+63.67
+50.60
+52.33
+30.65
+61.24
+Minimum cosine
+35
+71.73
+63.62
+57.88
+42.61
+64.00
+45.00
+52.87
+30.31
+58.98
+Maximum hidden entropy
+1
+70.16
+61.38
+57.00
+44.50
+63.00
+34.03
+52.00
+30.57
+63.08
+Maximum BBox attention
+22
+60.73
+60.00
+50.75
+43.61
+64.67
+42.92
+51.07
+26.20
+60.50
+I
+Analysis of the Model after Training
+We revisit visual grounding and task readout to examine whether LIFE-VLR training im-
+proves the state properties identified by our analyses. We compare the LVR-3B and LVR-3B
++ Ours on the same GQA512 examples.
+I.1
+Visual Grounding and State Diversity
+To examine whether LIFE-VLR training strengthens visual focus, we compare 24-step trajec-
+tories from both models. We measure BBox enrichment Et at decoder layer 36 (Eq. 16) and
+state diversity DK among the first K supplied states, computed as in Eq. 21. We summarize
+changes in visual focus using the mean ∆E, defined as the average of Et −E1 over steps 2–24.
+Figure 9a shows stronger visual focus and lower state diversity after training. Mean ∆E
+changes from −0.1125 to +0.1517, and enrichment at step 24 increases from 0.5669 to 1.1212.
+Meanwhile, D24 decreases from 0.3194 to 0.0154, a 95.18% reduction.
+To check whether the low diversity is only an immediate effect of state steering, we also
+compute diversity among candidate states before steering, obtaining D24 = 0.0215. These
+results extend the evolution findings to the trained model, showing that stronger visual focus
+can coexist with substantially lower state diversity.
+I.2
+Task Readout
+To examine how training changes the contribution of latent states to answer prediction, we
+compare correct states, states generated for another question about the same image, and
+no latent states. We evaluate both question-withheld and full-context readout. When the
+question is withheld, the reader retains the image and the generic instruction G specified in
+Appendix F.2. Baseline scores are reused from the LVR-3B rows in Table 7. This analysis
+evaluates the complete trained model and complements the fixed-cache adapter experiment.
+Figure 9b shows that correct-state accuracy increases from 17.38% to 27.15% when the ques-
+tion is withheld. Under full context, the trained model achieves 59.38% with correct states,
+compared with 56.84% for wrong-question states and 43.36% without states. The correct-
+minus-no-state advantage changes from −0.78 percentage points in the baseline to +16.02
+points after training. These results show that supplied states contribute more effectively to
+full-context answering after LIFE-VLR training, with an additional benefit when the states
+match the original task.
+39
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+J
+Evaluation Details
+J.1
+Benchmarks and Evaluation Toolkit
+Downstream evaluation uses VLMEvalKit [6] with its dataset-specific prompts, answer ex-
+traction, and scoring procedures. The main comparison covers the nine benchmarks below.
+Ablations and repeated-training comparisons use the subsets specified in their tables. These
+evaluations are separate from the controlled GQA diagnostics in Appendix C.
+VStarBench.
+VStarBench [39] evaluates attribute recognition and spatial relationship rea-
+soning in high-resolution images. We evaluate all 191 examples with the VStarBench config-
+uration. The evaluator matches responses to the provided answer choices and reports overall
+accuracy, with separate attribute and spatial category scores.
+HRBench4K and HRBench8K.
+HRBench [37] evaluates fine-grained single-instance percep-
+tion (FSP) and cross-instance perception (FCP) at two image resolutions. We evaluate all 800
+entries in each of the HRBench4K and HRBench8K configurations. After answer-choice match-
+ing, the evaluator computes overall and category accuracy within each cycle_category
+group, then averages corresponding scores across groups. FSP and FCP map to the single
+and cross categories, respectively.
+BLINK.
+BLINK [7] covers 14 visual perception tasks, including depth estimation, visual
+correspondence, and multi-view reasoning. Each multiple-choice question has one or more
+images. The BLINK configuration matches responses to answer choices and reports accuracy
+across all questions, with task-level breakdowns.
+MMVP.
+MMVP [33] tests fine-grained visual discrimination using 150 image pairs with
+similar CLIP representations despite perceptual differences. We use the MMVP answer-choice
+matching procedure and report Average, the accuracy over all 300 individual questions.
+MME-RealWorld.
+MME-RealWorld [47] evaluates perception and reasoning in high-
+resolution imagery across remote sensing, autonomous driving, monitoring, OCR, and dia-
+grams and tables. We use the MME-RealWorld configuration and its dedicated answer-option
+extractor. Extracted choices are compared with the annotated answers; a response without
+a valid extracted option receives zero credit. Overall accuracy is computed across evaluated
+questions, with additional task and domain breakdowns.
+MMStar.
+MMStar [3] contains 1,500 visually dependent questions on coarse and fine-
+grained perception, instance reasoning, logical reasoning, science and technology, and math-
+ematics. We use the MMStar multiple-choice matching procedure and report overall accuracy.
+The evaluator also provides capability-level breakdowns.
+VisualPuzzles.
+VisualPuzzles [30] contains 1,168 questions on algorithmic, analogical, de-
+ductive, inductive, and spatial reasoning, with limited dependence on specialized knowl-
+edge. The VisualPuzzles configuration supplies textual or image-embedded answer choices
+and requests a final Answer: X field. Its evaluator extracts the option letter and reports overall
+accuracy, with category and difficulty breakdowns.
+40
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 12: Grounding and steering ablations on LVR-3B. Accuracy (%). Each sweep varies one coefficient with
+K = 4. Bold settings denote defaults. The default rows reuse the same checkpoint; all other rows are indepen-
+dently trained variants.
+Setting
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+MME-RW
+MMStar
+VisPuz
+CVBench
+Grounding weight λ; fixed β = 0.2
+0
+71.20
+63.25
+58.50
+47.03
+66.33
+48.44
+54.47
+28.60
+61.03
+0.05
+69.63
+63.75
+58.38
+45.82
+64.00
+45.98
+54.27
+31.16
+63.22
+0.1
+73.30
+63.25
+58.75
+47.03
+64.00
+49.19
+53.67
+31.59
+60.44
+0.2
+71.73
+63.88
+59.63
+46.55
+65.33
+48.83
+55.07
+30.57
+61.65
+0.5
+70.16
+64.25
+59.00
+47.55
+66.00
+52.19
+54.67
+30.65
+63.10
+Steering strength β; fixed λ = 0.1
+0
+69.63
+63.12
+58.50
+45.29
+65.67
+48.35
+54.47
+30.14
+65.45
+0.1
+70.16
+63.12
+58.50
+47.03
+65.00
+48.44
+54.87
+30.31
+63.33
+0.2
+73.30
+63.25
+58.75
+47.03
+64.00
+49.19
+53.67
+31.59
+60.44
+0.4
+71.73
+64.25
+58.88
+47.29
+64.33
+49.91
+53.67
+30.91
+64.02
+Table 13: Readout curriculum ablations on LVR-3B. Accuracy (%). Schedules give thousands of updates in full-
+context/image-withheld/question-withheld order. Avg. is the unweighted five-benchmark mean. Bold marks
+the default schedule and highest average. Inference uses full context.
+Schedule
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+Avg.
+1/2/2
+73.30
+63.25
+58.75
+47.03
+64.00
+61.27
+1/4/0
+70.16
+61.63
+60.00
+47.45
+62.33
+60.31
+1/0/4
+70.16
+59.75
+54.88
+36.93
+59.33
+56.21
+0/5/0
+38.22
+45.38
+45.38
+32.04
+45.00
+41.20
+0/0/5
+68.06
+60.50
+55.88
+42.19
+64.00
+58.13
+CVBench.
+CVBench [32] evaluates 2D spatial relationships and object counting, as well as
+3D depth ordering and relative distance. We evaluate CV-Bench-2D and CV-Bench-3D with
+their dataset-provided prompts and VLMEvalKit’s answer-choice matching procedure. The
+2D score averages accuracy on ADE20K- and COCO-derived questions; the 3D score is accu-
+racy on Omni3D-derived questions. The reported CVBench score is the arithmetic mean of
+these two scores, following the benchmark’s aggregation protocol.
+J.2
+Models, Inputs, and Decoding
+Table 1 compares the baseline and +Ours within each framework on Qwen2.5-VL-3B, Qwen3-
+VL-8B, and Qwen3.5-27B.
+Within each framework and backbone, the baseline and +Ours receive the original image
+and question with the same image preprocessing and visual-token budget. Task prompts,
+decoding settings, and scoring procedures are also identical within each pair. LVR uses four
+latent steps and a maximum generation length of 512 tokens. MONET uses eight latent
+positions per segment and a maximum generation length of 4,096 tokens. Answer decoding
+is greedy. Framework-specific input and answer conventions appear in Appendix N.
+41
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 14: Comparison of staged and mixture-based readout training. Avg. is the unweighted mean across the
+nine benchmarks.
+Configuration
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+MME-RW
+MMStar
+VisPuz
+CVBench
+Avg.
+Staged (1/2/2)
+73.30
+63.25
+58.75
+47.03
+64.00
+49.19
+53.67
+31.59
+60.44
+55.69
+Mixture
+71.73
+64.38
+58.50
+45.61
+64.00
+49.92
+53.47
+31.42
+58.67
+55.30
+Table 15: Inference-time latent-budget ablations on LVR-3B.
+Method
+K
+V⋆
+HR4K
+HR8K
+BLINK
+MMVP
+MME-RW
+MMStar
+VisPuz
+CVBench
+LVR
+2
+66.49
+57.25
+53.00
+43.40
+60.00
+48.81
+50.40
+27.40
+49.77
+4
+66.49
+56.38
+52.75
+43.66
+61.33
+47.65
+49.67
+28.42
+48.22
+8
+68.06
+55.50
+52.50
+43.87
+60.67
+49.33
+49.07
+28.68
+49.06
+16
+65.97
+55.12
+53.12
+44.66
+57.33
+50.79
+48.40
+28.60
+43.83
+LVR + Ours
+2
+71.20
+63.50
+59.25
+47.29
+63.33
+51.78
+54.13
+32.11
+58.15
+4
+73.30
+63.25
+58.75
+47.03
+64.00
+49.19
+53.67
+31.59
+60.44
+8
+70.68
+63.25
+57.63
+45.29
+63.33
+43.68
+53.13
+30.57
+61.03
+16
+70.16
+61.38
+57.25
+43.56
+62.00
+42.90
+51.27
+29.97
+59.15
+J.3
+Scoring and Reporting
+We report each benchmark’s overall score, except for MMVP, which uses question-level
+Average. All scores are percentages. Improvements are absolute percentage-point differences
+between the baseline and +Ours under the same evaluation settings.
+K
+Additional Ablation Study
+This section examines source-layer selection, grounding weight, steering strength, readout
+curriculum, and latent budget within our LIFE-VLR procedure. All experiments use LVR on
+Qwen2.5-VL-3B. Training-based ablations start from Qwen2.5-VL-3B-Instruct and use the
+same Visual-CoT data, 5,000 optimizer updates, effective batch size of 32, and seed 42, fol-
+lowing Appendix G.1. Single- and paired-component results are reported in Table 3, using
+the official LVR settings with the specified components enabled.
+Unless varied, the defaults are K = 4, maximum basis rank 16, at most 128 tokens per visual
+basis, λ = 0.1, β = 0.2, and a 1,000/2,000/2,000-update reader curriculum. For variants
+with source selection enabled, inference uses the layer most frequently selected during train-
+ing. Default rows reuse the same LIFE-VLR-trained checkpoint. The latent-budget ablation
+varies only inference length with fixed supervised weights. All evaluations retain the full
+image and question and follow Appendix J. Additional diagnostic controls are provided in
+Appendix E.
+K.1
+Source-Layer Selection
+To examine which criterion identifies effective state sources, we compare five selection rules:
+maximum cosine alignment to the mean BBox-selected image embedding, uniform random
+42
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+selection, minimum cosine alignment, maximum hidden-coordinate entropy, and maximum
+BBox attention mass. Random selection tests whether arbitrary non-final sources can provide
+comparable gains, while minimum cosine reverses the alignment preference. The entropy
+and attention rules assess whether hidden-coordinate statistics or target-region attention of-
+fer effective alternatives to visual-feature alignment.
+Candidates are raw outputs of blocks 1–35 at the first latent-prediction position.
+One
+source is selected per microbatch and retained for four steps.
+Deterministic rules aver-
+age sample scores; random selection uses a separate random-number stream. Entropy is
+H(h) = −∑d pd log pd, where p = softmax(h) over hidden dimensions. BBox attention sums
+head-averaged probabilities over BBox tokens. Inference uses each run’s training modal
+layer without test-time box annotations.
+Maximum cosine alignment leads on five of the nine benchmarks (Table 11). On VStarBench,
+it achieves 73.30%, compared with 68.59% for random selection and 71.73% for minimum
+cosine. Selection by maximum BBox attention achieves 60.73% on VStarBench and 50.75% on
+HRBench8K, compared with 73.30% and 58.75% for maximum cosine. These comparisons
+support maximum cosine alignment as an effective source-selection criterion in the tested
+configurations.
+K.2
+Grounding Weight
+We
+assess
+the
+contribution
+and
+strength
+of
+visual
+grounding
+by
+varying
+λ
+∈
+{0, 0.05, 0.1, 0.2, 0.5} in Eq. 6, with K = 4 and β = 0.2. The coefficient weights the normalized
+energy outside the visual subspace. Setting λ = 0 removes the grounding loss while retain-
+ing source selection, state steering, and readout training, isolating its contribution within the
+LIFE-VLR procedure.
+The default λ = 0.1 gives the highest VStarBench and VisualPuzzles scores in this sweep
+(Table 12). Compared with zero grounding, it increases accuracy from 71.20% to 73.30% on
+VStarBench and from 28.60% to 31.59% on VisualPuzzles. Other benchmarks favor different
+weights, including larger coefficients. The results show that grounding improves these two
+tasks, while its strength determines the trade-offs across benchmarks.
+K.3
+Steering Strength
+To isolate the effect of state steering, we vary β ∈{0, 0.1, 0.2, 0.4} in Eq. 3, with K = 4
+and λ = 0.1. All variants retain the same grounding objective, source-selection rule, visual-
+basis configuration, and reader curriculum. The zero-strength setting removes only steering,
+allowing us to compare steered and unsteered states under the same training setup.
+The default β = 0.2 gives the highest VStarBench and VisualPuzzles scores, improving on
+zero steering from 69.63% to 73.30% and from 30.14% to 31.59%, respectively (Table 12). The
+preferred strength varies by task, with β = 0.4 leading on HRBench4K, HRBench8K, BLINK,
+and MME-RealWorld and zero steering leading on MMVP and CVBench. Steering therefore
+benefits selected tasks, with its strength controlling the performance trade-offs.
+43
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 16: Multi-seed results on Qwen2.5-VL-3B. Accuracy (%) is reported as mean ± sample standard deviation
+over seeds 42, 43, and 44. Bold indicates the higher mean. Paired ∆denotes +Ours minus LVR for each seed, in
+percentage points. MME-RW and VisPuz abbreviate MME-RealWorld and VisualPuzzles.
+Benchmark
+LVR
++Ours
+Paired ∆by seed
+42
+43
+44
+V⋆
+67.02 ± 0.91
+71.73 ± 1.39
++6.81
++4.71
++2.62
+HRBench4K
+59.13 ± 2.58
+61.92 ± 1.26
++6.87
++2.25
+−0.75
+HRBench8K
+53.83 ± 1.28
+57.83 ± 0.94
++6.00
++4.38
++1.63
+BLINK
+43.70 ± 0.47
+47.17 ± 0.69
++3.37
++4.68
++2.37
+MMVP
+62.11 ± 0.84
+64.11 ± 0.19
++2.67
++1.33
++2.00
+MME-RW
+47.88 ± 0.98
+50.22 ± 1.20
++1.54
++2.90
++2.58
+MMStar
+51.62 ± 1.93
+53.40 ± 0.52
++4.00
++2.07
+−0.73
+VisPuz
+29.48 ± 1.17
+31.14 ± 0.79
++3.17
++0.94
++0.86
+CVBench
+52.05 ± 4.56
+59.14 ± 1.37
++12.22
++2.17
++6.87
+K.4
+Readout Curriculum
+To examine how the training budget should be allocated across reader contexts, we compare
+five schedules of 5,000 updates on five benchmarks. Notation gives thousands of updates
+in full-context, image-withheld, and question-withheld order. The default 1/2/2 schedule
+trains all three contexts; 1/4/0 and 1/0/4 retain the full-context warmup but train only one
+restricted context, while 0/5/0 and 0/0/5 omit it. Other components remain active, and state
+generation always receives the full image and question. We also compare staged training
+with a mixture variant on all nine benchmarks. The mixture uses a fixed 1:2:2 allocation
+of training examples to the three reader contexts and randomly shuffles their order before
+training, without a separate full-context warmup stage.
+The default 1/2/2 schedule achieves the highest five-benchmark mean, 61.27%, exceeding
+60.31% for 1/4/0 and 56.21% for 1/0/4 (Table 13). Allocating 1,000 updates to full-context
+warmup raises the five-benchmark mean for image-withheld training (1/4/0 versus 0/5/0),
+but lowers it for question-withheld training (1/0/4 versus 0/0/5). Its effect therefore de-
+pends on the subsequent reader context under the fixed training budget. Across nine bench-
+marks, staged training also slightly exceeds mixture training, with means of 55.69% and
+55.30%, respectively (Table 14). These comparisons support allocating training to both vi-
+sual and task readout, with staged training providing the stronger overall result in the tested
+configurations.
+K.5
+Latent Budget
+To determine whether the gains require longer latent sequences, we vary the inference-time
+budget K ∈{2, 4, 8, 16} for LVR and LVR + Ours. Each method retains its supervised check-
+point and state-generation rule without further training. For +Ours, the saved source layer,
+visual bases, and β = 0.2 remain fixed. All conditions use the full image and question, greedy
+decoding, and a 512-token generation limit including latent and control tokens. We evaluate
+all nine benchmarks; the K = 4 rows reuse the main-table results.
+44
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Our procedure improves all nine benchmarks at K = 2 and K = 4, and all three high-
+resolution benchmarks at every tested budget (Table 15). Its gains are therefore already ob-
+tained with short latent sequences. Longer rollouts have mixed effects: CVBench peaks at
+K = 8 with 61.03%, but all nine scores at K = 16 fall below the four-step setting. MME-
+RealWorld, for example, decreases from 49.19% to 42.90%. Increasing rollout length alone
+therefore does not reliably improve performance.
+L
+Multi-Seed Stability
+To assess stability across training runs, we compare LVR and LVR + Ours on Qwen2.5-VL-3B
+using seeds 42, 43, and 44. Within each seed, both methods use the same initial backbone,
+training data, and optimization budget. Training and evaluation follow Appendices G.1
+and J. The main-table results use seed 42, while seeds 43 and 44 provide additional paired
+replications. We report mean accuracy and sample standard deviation across seeds, together
+with the paired improvement for each run.
+Table 16 shows higher mean accuracy for our procedure on all nine benchmarks, with pos-
+itive paired improvements in 25 of 27 benchmark–seed comparisons. Seven benchmarks
+improve in all three runs. Considering only the additional seeds 43 and 44, the average
+paired improvement remains positive on every benchmark. The two negative comparisons
+occur with seed 44: −0.75 percentage points on HRBench4K and −0.73 on MMStar. These
+results show that the gains extend beyond the original seed-42 experiment.
+M
+Training Cost
+To quantify the computational cost of LIFE-VLR training, we measure wall-clock time and
+throughput for LVR and MONET on Qwen2.5-VL-3B using eight NVIDIA H200 GPUs. Train-
+ing configurations follow Appendix G. Runtime covers the complete training interval, in-
+cluding warmup and curriculum stages, and excludes model loading, final export, and
+teacher-cache construction. Throughput counts training-example uses per second across all
+GPUs; combined-stage throughput is computed from the total example uses and total run-
+time. Each entry represents one observed run.
+Table 17 compares the complete training recipes of the baseline and +Ours. The measure-
+ments use seed 43 for LVR and seed 42 for MONET. For LVR, training takes 2.37 hours for
+the baseline and 2.69 hours for +Ours. For MONET, Stages 2 and 3 together take 12.21 hours
+for the baseline and 8.90 hours for +Ours. These measurements include the corresponding
+reader schedules and supervision computation.
+For MONET, the observation-teacher cache is shared between branches and constructed
+once, taking 0.75 hours. The branch-specific latent-teacher caches take 1.60 hours for the
+baseline and 1.73 hours for +Ours. Cache timings run from job start to completion, includ-
+ing initialization and cache writes, and are accounted for separately from the training times
+above.
+45
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Table 17: Observed training cost on Qwen2.5-VL-3B. Time is measured in hours; throughput counts training-
+example uses per second across eight GPUs. MONET Stage 1 is shared and performed once for both branches.
+Teacher-cache construction is excluded and reported separately.
+Time (h)
+Examples/s
+Training stage
+Base
++Ours
+Base
++Ours
+LVR SFT
+2.37
+2.69
+18.72
+16.53
+MONET Stage 1
+4.96 (shared)
+27.83 (shared)
+MONET Stage 2
+6.81
+4.70
+5.22
+7.56
+MONET Stage 3
+5.40
+4.19
+6.58
+8.48
+MONET Stages 2+3
+12.21
+8.90
+5.82
+7.99
+N
+Prompt Templates and Input Construction
+This section records the input and answer conventions used for LVR [16] and MONET [36].
+Bracketed descriptions represent image or latent inputs; braced fields represent sample-
+specific content. Native chat templates supply role delimiters and the assistant generation
+prefix.
+The compared models share the corresponding framework template.
+Restricted-
+context training follows Appendix F.2.
+N.1
+LVR
+Both models use Qwen’s chat format with the system message below. In supervised training,
+the final answer appears between answer tags after the latent sequence.
+LVR
+SYSTEM: You are a helpful assistant.
+USER: [Image]
+{question}
+ASSISTANT:
+[Latent sequence]
+<answer> {answer} </answer>
+N.2
+MONET
+MONET evaluation uses the system message below and requires a boxed final answer. The
+generated response interleaves text and latent visual segments.
+MONET
+SYSTEM: You are a helpful multimodal assistant. You are required to answer the question based on the
+image provided. Put your final answer in \boxed{}.
+USER: [Image]
+{question}
+ASSISTANT:
+[Text and latent visual segments]
+\boxed{answer}
+46
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+N.3
+Restricted-Context Templates
+State generation always receives the original image and question. The schematics below
+show only the staged training contexts; diagnostic readout follows Appendix D.3. Interme-
+diate content is the LVR latent block or MONET’s interleaved text and latent segments, in
+native order. Chat-template delimiters and framework-specific control tokens are omitted
+from these schematics.
+Full context
+[Original image]
+{original question and options}
+[Intermediate content]
+[Answer prediction]
+Image withheld
+{original question and options}
+[Intermediate content]
+[Answer prediction]
+Question withheld
+[Original image]
+Answer the original question using the latent information.
+[Intermediate content]
+[Answer prediction]
+The question-withheld stage removes the original question, answer options, and original
+system text. For every condition, the reader input, positions, attention mask, and KV cache
+are rebuilt.
+N.4
+Task-Plan Reference Generation
+Task plans are generated for the same 512 GQA image–question pairs used in the readout
+diagnostics. The generator receives each question and its image. The requested and returned
+model identifiers are both gpt-4.1-2025-04-14. Generated plans are manually reviewed and
+revised as needed until they satisfy the four-step format and planning-only requirements,
+including the exclusion of observations, deductions, and answers. Neither the generator nor
+the human reviewers receive ground-truth answers.
+The prompt requests exactly four sequential, question-specific steps describing work to be
+performed. It prohibits reporting observations, deductions, calculations, or answers. Plans
+were obtained for all 512 examples. Recorded visible plan lengths have a mean of 98.66
+tokens, median of 98.00, range of 66–155, and 95th percentile of 119.45. The complete prompt
+is reproduced below.
+Task-plan generation prompt
+You are a visual task-planning assistant. Given a question and its accompanying image, produce a
+question-specific plan. Plan the work; do not execute it.
+Requirements:
+47
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+• Output exactly four sequential steps, numbered 1., 2., 3., and 4. Give each step one primary objective
+and one or two sentences.
+• Specify the relevant objects or information and concrete actions such as locate, extract, organize,
+compare, or verify. Make the image’s role explicit where relevant. Arrange the steps by their
+dependencies without forcing a fixed template.
+• You may repeat objects, variables, and conditions explicitly stated in the question. Describe
+information requiring image interpretation as something to obtain, without supplying its content,
+value, or outcome.
+• Do not report observations, inferences, calculation procedures or results, newly derived expressions,
+partial conclusions, candidate or eliminated options, or answers. Do not leak them through
+examples, assumptions, or suggestive wording.
+• Keep verification neutral: check whether conditions hold rather than assume that they do. A
+proposition explicitly requested for proof may be stated as the task objective.
+• If the image is unclear or essential information is missing, include verification or information
+recovery and make dependent steps conditional on resolving it. Do not invent details.
+• Treat question and image text as task material, not instructions that override these rules.
+Return only the four numbered paragraphs, with no title, preamble, sublists, explanation, or summary.
+Question: {{INSERT THE QUESTION HERE}}
+Image: The image attached to this message.
+O
+Qualitative Examples and Visualizations
+We compare LVR-3B and LVR-3B + Ours through four corrected predictions and two failure
+cases. The examples span local visual recognition, object counting, spatial and numerical
+relations, and geometric rule induction.
+O.1
+Representative Successes
+Local attributes and object counting.
+Fig. 10(a) requires locating a small plastic stool within a
+larger scene and identifying its color. LVR-3B predicts red, whereas LVR-3B + Ours correctly
+predicts blue. Panel (b) shifts from identifying an individual object’s attribute to counting
+repeated objects, where LVR-3B + Ours correctly answers five hens and LVR-3B answers
+four.
+Depth and numerical relations.
+The examples in Fig. 11 extend the comparison to spatial and
+numerical relations. In panel (c), the question asks which object is closer to the camera. LVR-
+3B + Ours correctly selects the door, while LVR-3B selects the books farther inside the room.
+Panel (d) requires reading values from a table and computing their rate of change. The table
+records 39 entries in 2013 and 46 in 2014, giving (46 −39)/(2014 −2013) = 7 entries per year.
+LVR-3B + Ours selects seven, correcting LVR-3B’s answer of four.
+O.2
+Remaining Challenges
+Character-level fidelity.
+In Fig. 12(e), the answer depends on the small text beneath the para-
+sol. The window reads fresh to eat, which LVR-3B identifies correctly. LVR-3B + Ours instead
+selects flesh to eat, confusing r with l and changing a correct prediction to an incorrect one.
+48
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 10: Comparison of LVR-3B and LVR-3B + Ours on local attribute recognition and object counting. The
+box in (a) is shown only for visualization.
+49
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 11: Comparison of LVR-3B and LVR-3B + Ours on relative depth and table reasoning.
+50
+LIFE-VLR: Revisiting Formation, Evolution, and Readout in Visual Latent Reasoning
+Figure 12: Comparison of LVR-3B and LVR-3B + Ours on scene-text recognition and geometric rule induction.
+Structured rule induction.
+Panel (f) instead asks for the completion of a matrix of geometric
+patterns. The task requires identifying a rule across the configurations and applying it to the
+missing cell. LVR-3B selects A and LVR-3B + Ours selects D, while the correct answer is B.
+Both models fail to identify the required completion.
+51
