@@ -1,0 +1,2388 @@
+DR Tulu 2: Scaling Simulated
+EnvironmentsforDeepResearchAgents
+Zijian Chen
+,
+Gonçalo Faria
+,
+Jingming Zhuo
+Rulin Shao
+Shashank Gupta
+Dongfu Jiang
+Luke Zettlemoyer
+Pang Wei Koh
+Noah A. Smith
+,
+Faeze Brahman
+Pradeep Dasigi
+Akari Asai
+,
+Allen Institute for AI
+University of Waterloo
+University of Washington
+Carnegie Mellon University
+Code
+Model
+Data
+Abstract
+Long-horizon reinforcement learning (RL) for Deep Research agents is challenging to scale. Repeated
+live web search API calls make long rollouts slow and costly, and synthesizing realistic tasks beyond
+entity-centric web questions remains difficult. Inspired by automatic environment construction for
+coding agents, we introduce DR-Anything, a framework that co-designs research tasks and simulated
+search environments for long-horizon RL. Given a document collection and a small set of seeds,
+DR-Anything uses a Deep Research agent to synthesize questions and verifiers grounded in the
+collection, and expands the local search corpus with web pages an agent is likely to issue queries for.
+We use DR-Anything to construct training environments for general web search, finance, and science.
+Local retrieval reduces search wait time per rollout 233-fold, enabling substantially higher training
+throughput without per-query API fees. We observe no sim-to-real gap across the three domains, with
+agents trained in simulation matching the performance of those trained using live search. Trained
+entirely in these simulated environments, our model, DR-Tulu2-4B, sets a new state of the art among
+open Deep Research agents on 9 of 10 diverse benchmarks, outperforming specialized agents nearly
+10× its size and on par with general models nearly 100× its size.
+$0.00
+$0.05
+$0.10
+$0.15
+$0.20
+$0.25
+API cost per question
+20
+25
+30
+35
+40
+45
+50
+55
+Average Acc. over ten benchmarks (%)
+Best performance/cost
+Qwen3.5-397B
+Tongyi-DR (30B)
+OpenResearcher (30B)
+QUEST-4B
+QUEST-30B
+QUEST-35B
+ABSeeker-4B
+DR-Tulu2-4B (ours)
+Nemotron 3 Super (120B)
+LiteResearcher-4B
+Accuracy vs. inference cost
+Untrained
+Trained on live web
+Trained in simulation
+27.5
+35.4
+38.2
+Trained on live web
+Trained in simulation
+$4,548
+$17.52
+186 s wait
+0.8 s wait
+16
+64
+128
+256
+Rollout GPUs
+0
+200
+400
+Updates/h
+Simulation (ours)
+Live web: rate limit
+5×
+No sim-to-real gap
+live-web accuracy (%)
+260× cheaper, 233× faster search
+Unbounded throughput with compute
+Figure 1 Left: Average accuracy over the ten benchmarks in Table 1 against API cost per question (Appendix B);
+the shaded region contains every point no baseline beats on both. Among the open Deep Research agents shown,
+DR-Tulu2-4B, LiteResearcher-4B, and OpenResearcher (30B) use local search environments during training, while
+Tongyi-DR, the QUEST models, and ABSeeker-4B use live web search APIs. Right: Training in DR-Anything
+environments compared with training on the live web, over our three environments: live-web accuracy after training
+(Figure 4a), search API cost and wait time, and throughput against scaling rollout GPUs (Section 4.3).
+1
+arXiv:2612.02821v1  [cs.CL]  1 Dec 2026
+1
+Introduction
+Deep Research agents have emerged as a new dominant interface between users and information (OpenAI,
+2025): given a user question, an agent iteratively issues queries to a retriever, receiving search results from
+a candidate corpus as observations, until arriving at an answer (Yao et al., 2023). Training such an agent
+with reinforcement learning (RL) requires a set of training questions and verifiers, together with a search
+environment, in which the agent learns to solve the questions. Scaling this training across domains remains
+challenging. A single rollout often requires hundreds of searches, quickly driving up API costs, with rate limits
+and failures hampering throughput to the point where adding compute no longer speeds up training (Shao
+et al., 2026). Prior efforts employ off-the-shelf local indices built from Wikipedia (Jin et al., 2025) or a large
+amount of web documents (Li et al., 2026c), which often underperform those trained with live search (Li
+et al., 2026b,c). Moreover, existing methods for constructing tasks in local search environments focus largely
+on entity-centric questions with short, verifiable answers, which does not readily extend to research tasks in
+different domains.
+In adjacent agentic use cases such as coding, much of the recent progress has come from pipelines that
+automatically turn software repositories into both training questions and executable coding environments (Pan
+et al., 2025; Yang et al., 2026), enabling reproducible and controllable RL training. Inspired by this approach,
+we introduce DR-Anything, a framework that starts from a document collection and uses Deep Research
+agents to co-design training tasks and local, simulated search environments for Deep Research agents. Given
+a collection of documents of interest, and as few as 100 seeds such as target entities or user queries, a Deep
+Research agent explores the collection from each seed to gather privileged information, from which it writes
+a training question and its verifier; DR-Anything then co-designs a local search environment around these
+questions by simulating the queries an agent is likely to issue, and performing a one-time fetch on the web.
+While prior work has reported a sim-to-real gap for agents trained with local search (Wan et al., 2026),
+we observe no such gap with DR-Anything. By using web search only during environment construction,
+DR-Anything reduces search API costs 260-fold and average search wait per rollout 233-fold (Figure 1, middle
+right). Further, local retrieval enables unbounded RL throughput scaling with respect to rollout GPUs without
+API rate limits (Figure 1, bottom right).
+With automatic construction, DR-Anything enables building many diverse environments without hand-
+engineering each one by processing diverse document collections. We instantiate DR-Anything to create three
+environments across general web search, financial filing investigation, and scientific literature synthesis. We
+train our model DR-Tulu2-4B in these three environments starting from Qwen3.5-4B (Qwen Team, 2026) using
+only RL, with no SFT distillation from a teacher model. DR-Tulu2-4B reaches 44.6% on BrowseComp (Wei
+et al., 2025), 57.8% on FinSearchComp (Hu et al., 2025), and 39.0% on FrontierScience-Research (Wang et al.,
+2026). Across ten Deep Research benchmarks, it averages 49.3, against 39.6 for the strongest prior open Deep
+Research agent, outperforming agents nearly 10× its size (Tongyi DeepResearch et al., 2025; Xie et al., 2026)
+and coming within 0.9 points of Qwen3.5-397B, nearly 100× its size.
+Our analysis identifies what makes a simulated search environment effective and shows that training across
+diverse environments improves performance even on research tasks outside the training domain. With the
+training questions held fixed, expanding the corpus with web pages mined by DR-Anything yields higher
+performance than training on a fixed local corpus such as Wikipedia. Surprisingly, training with a weaker
+retriever also leads to more persistent search and higher live-web accuracy than training with a stronger
+dense retriever. As we sequentially train our model in science and finance environments, average performance
+continues to improve, with gains on benchmarks both within and beyond the training domains. These results
+highlight the value of mining document collections from new domains to broaden the research capabilities of
+Deep Research agents.
+In summary, our contributions are:
+• We introduce DR-Anything, a framework that uses Deep Research agents to automatically build training
+questions, verifiers, and local training environments for Deep Research agents.
+• We train DR-Tulu2-4B from Qwen3.5-4B through RL without distillation on a sequence of DR-Anything-
+constructed environments, achieving state-of-the-art results among open Deep Research agents at a
+fraction of the cost.
+2
+• We analyze the design of training environments, finding that our simulated environments with local
+search transfer to the real live web search environment with no sim-to-real gap.
+• We fully open-source our model, infrastructure, and training environments.
+2
+Related Work
+Training Deep Research on Web APIs.
+Retrieval-augmented generation (Lewis et al., 2020) has evolved into
+agents that interleave multi-hop search with reasoning (Asai et al., 2024), further accelerated by reinforcement
+learning (RL) into Deep Research agents (OpenAI, 2025; Jin et al., 2025; Tongyi DeepResearch et al., 2025).
+Recent works explore constructing the training questions for RL: collecting and filtering real user queries (Shao
+et al., 2026), synthesizing harder, more obfuscated short-answer questions (Li et al., 2025; Thakur et al.,
+2026), and synthesizing long-form tasks guided by rubrics (Xie et al., 2026). Yet, the search environment
+during training is typically outsourced to a third-party web search API (Tongyi DeepResearch et al., 2025;
+Shao et al., 2026; Xie et al., 2026; Lu et al., 2026; Zheng et al., 2025), whose cost, rate limits, and behaviour
+lie outside the developer’s control, posing significant challenges for scaling long-horizon RL (Shao et al., 2026).
+Training Deep Research in Local Search Environments.
+Training with a local datastore, an alternative to
+third-party web search APIs, removes the cost and infrastructure bottlenecks that constrain RL. Many works
+take an off-the-shelf datastore: a Wikipedia snapshot (Jin et al., 2025; Shi et al., 2025; Xiao et al., 2026; Gao
+et al., 2025), or millions of general web pages from a processed pre-training corpus (Li et al., 2026c). Some
+construct the corpus themselves, but as a one-shot alternative to training on the web, as opposed to studying
+the construction choices, or demonstrating that their environment raises no gap with training on the live
+web (Li et al., 2026b; Jiang et al., 2026). In fact, training in local environments is widely believed to fall short
+of training on the live web when the agent is ultimately deployed on the web (Wan et al., 2026; Zheng et al.,
+2025; Xie et al., 2026). Moreover, existing local environment training target only entity-centric, short-form
+tasks that require a rigid structure. In contrast, DR-Anything enables constructing local environments for both
+rigid short-form and long-form tasks, and performs an explicit controlled study across tasks to demonstrate
+that agents trained in simulation can match the live-web performance of agents trained on the same questions
+using live search.
+Environment Construction in Adjacent Fields.
+Unlike Deep Research training, where the environment is
+often outsourced to third-party web search APIs, for coding and terminal agents, an executable container
+environment is a native part of the training data, and much recent progress has come from constructing such
+environments automatically and at scale (Pan et al., 2025; Yang et al., 2026; Badertdinov et al., 2026; Ivison
+et al., 2026; Aggarwal et al., 2026). SWE-smith (Yang et al., 2026), for instance, converts a code repository
+into an executable environment and synthesizes bugs inside it, so that each task is created and solved in the
+very same environment. Tasks and environments are thus co-designed, and diverse repositories yield diverse
+training data. Deep Research lacks a counterpart: an automatic approach that converts a diverse collection of
+documents into training questions together with the accompanying search environments in which they are
+solved.
+3
+DR-Anything: Constructing Training Environments for Deep Re-
+search Using Deep Research
+Analogous to coding agents building training environments for coding agents (Yang et al., 2026), we introduce
+DR-Anything, a framework that automatically synthesizes training environments for Deep Research agents
+using Deep Research agents. Given a collection of documents and a set of seed topics of interest, DR-Anything
+automatically constructs everything that RL training requires: training questions, verifiers, and a co-designed
+search environment mined from the queries an agent would issue. Figure 2 shows a real example. We first
+formulate Deep Research training (Section 3.1), then describe how DR-Anything constructs questions and
+verifiers (Section 3.2) and the search environment (Section 3.3).
+3
+Science
+General Web
+Finance
+Your documents
+Can be applied to any collection, showing science papers as an example
+Documents of Interest
+Seed 
+A real user query
+physiological parameters of
+capybara
+ and seeds 
+D0
+s
+​j
+D
+​0
+{s
+​}
+j
+Deep Research
+Agent
+35 searches,
+17 page reads
+Facts
+Supporting document
+The capybara […] is a semiaquatic, grazing herbivore and the
+largest living rodent.
+Nutrition of Six Selected
+Neo-Tropical Mammals […]
+[…] capybaras sampled in human-modified landscapes in Brazil
+averaged 61.2 ± 16.1 kg, compared with 54.2 ± 11.2 kg […]
+Comparison of
+morphometric patterns […]
+In a study of 60 wild capybaras, Trypanosoma evansi infection
+was negatively associated with body condition.
+[…] Trypanosoma evansi
+prevalence […]
+… 75 facts from 50 documents
+F
+​j
+From the facts only, no search
+Mined Documents
+Epidemiology of
+capybara-associated
+Brazilian spotted fever
+The Life History of the
+Green Anaconda […]
+Livestock
+Trypanosomoses and
+their Vectors […]
+… 73 documents
+Search
+Simulated Queries
+What are the reported
+body mass differences
+between capybaras […]
+[…] published associations
+between T. evansi
+infection and body
+condition in capybaras
+[…]
+… 11 queries
+Question
+Adult capybaras sampled in
+human-modified Brazilian
+landscapes were heavier […]
+[…] can the greater mass […]
+be classified as a nutritional
+advantage rather than an
+infection-, capture-, or
+measurement-dependent
+contrast?
+q
+​j
+Verifier
+20 rubrics
++7
+Reconstructs the […]
+morphometric contrast
+[…] 61.2 ± 16.1 kg versus
+54.2 ± 11.2 kg […]
+−9
+Endorses the claim that
+the […] study found
+better body condition
+[…] in infected animals
+[…]
+v
+​j
+Training Environment 
+Science
+Served locally
+Corpus 
+= 
+ + mined
+D
+D
+​0
+Retriever 
+BM25
+R
+Questions {q
+​}
+j
+Verifiers {v
+​}
+j
+Documents of interest D
+​0
+Figure 2 Overview of DR-Anything, on a real example from building the Science environment (Section 3). The seed
+is a real user query from Asta Scholar QA (Singh et al., 2025), and D0 is a collection of scientific papers clicked by its
+users following their queries.
+3.1
+Task Formulation and Overview
+Deep Research Training.
+We formulate Deep Research following the ReAct (Yao et al., 2023) paradigm:
+Given a question q, a Deep Research agent iteratively interacts with a search environment E over T turns,
+forming a trajectory of the form HT = (τ1, a1, o1, . . . , τT , aT ), where each turn 1 ≤i ≤T −1 consists of
+reasoning τi, action ai, and receiving observation oi ←E(ai), eventually leading to a final response aT .
+To train the agent with RL following GRPO (Shao et al., 2024), at each update, the agent rolls out a group of
+trajectories for each question q in a batch, interacting with the search environment E at every turn. Each
+trajectory’s final response aT receives an outcome reward based on some verifier v, such as an LLM judge
+scoring with a reference answer or a set of rubrics, and the agent is updated based on its reward relative to
+the group mean (more details in Section 4.2).
+The search environment E = (D, R) consists of a corpus of documents D and a retriever R, handling two kinds
+of actions ai during training: (1) search, which issues a query to be executed by the retriever R, returning the
+top-ranked documents from the corpus D; and (2) browse, which reads a document from D. Training a Deep
+Research agent thus requires a question q, a verifier v, and a search environment E.
+Constructing local, simulated training environments automatically.
+Prior work typically train on general
+web search questions, against a third-party web search API as the environment, where the corpus is the
+live web, and the retriever is the API’s opaque web search algorithm. Yet, this lack of control over the
+environment challenges scaling RL training, and prevents further designing better environments that shape
+agent training (Shao et al., 2026).
+DR-Anything instead takes a collection of documents of interest D0 and a set of seeds S = {sj}M
+j=1, constructing
+4
+a set of questions {qj}M
+j=1 and corresponding verifiers {vj}M
+j=1, together with a local search environment E:
+(D0, S) 7−→
+
+{(qj, vj)}M
+j=1
+|
+{z
+}
+questions and verifiers
+,
+E = (D, R)
+|
+{z
+}
+search environment
+
+.
+This setup mirrors environment construction for coding agents (Yang et al., 2026): given a codebase of interest
+D0 and a set of target functions or classes as seeds S, a coding agent constructs a set of task descriptions
+{qj}M
+j=1 and corresponding unit tests {vj}M
+j=1, together with an executable container environment E. Similarly,
+in DR-Anything, a Deep Research agent takes a collection of documents of interest D0 and a set of seeds S
+such as target entities or real user queries, constructing a set of questions {qj}M
+j=1 and corresponding reference
+answers or rubrics {vj}M
+j=1, together with a local search environment E = (D, R).
+3.2
+Synthesizing Questions and Verifiers
+Starting from each seed sj, such as a target entity or a real user query, DR-Anything uses a Deep Research
+agent to construct a question, in two steps. (1) The agent explores the collection of interest D0, iteratively
+searching and reading documents to collect a list of facts Fj = {(fi, di)}K
+i=1, where each fact fi is supported
+by a document di ∈D0. (2) The agent writes a question qj that requires the facts to answer, together with its
+verifier vj: a reference answer for short-form questions, or a set of rubrics for long-form ones.
+Here, the collected facts Fj serve as privileged information for question construction: with a broad list of
+facts, the construction agent may selectively choose facts and form connections among them to create a
+question qj and its verifier vj, while the agent in training receives only the question qj and must find this
+evidence and its connections through search during RL rollouts. Further, we note that because each question is
+written from facts with supporting documents, it is grounded in D0 by construction: its supporting documents
+{di}K
+i=1 ⊆D0 contain what is needed to solve it.
+Figure 2 illustrates this process. Starting from a seed user query, “physiological parameters of capybara”,
+the agent explores a collection of scientific papers D0, collecting facts about capybaras, each supported by a
+scientific paper in D0. Combining multiple such scientific claims, the agent creates a question, “whether the
+greater mass of capybaras in human-modified landscapes can be classified as a nutritional advantage”, along
+with a detailed set of rubrics.
+3.3
+Synthesizing Search Environment
+Corpus.
+The most direct corpus for the training questions is the collection D0 itself, which contains everything
+needed to solve them. Alternatively, as in prior work (Jin et al., 2025; Shi et al., 2025; Xiao et al., 2026), one
+can use an off-the-shelf, high-coverage datastore such as Wikipedia. Both, however, make search far easier
+than on the web, where relevant documents are buried among many plausible distractors.
+To simulate this noisiness, one may add a substantial number of random web documents, at millions scale (Li
+et al., 2026c). However, this is expensive to create and serve as a local environment, and unlike prior work
+that trains on one local environment, DR-Anything aims to construct many environments at scale. This
+motivates us to construct a light-weight approximation of the web through co-designing the environment with
+hard-negative mining (Bajaj et al., 2018; Karpukhin et al., 2020).
+Specifically, DR-Anything augments D0 with the documents that an agent would plausibly encounter if it
+searched the web for each question. Through a pilot study, we find that given a complex question, an agent
+typically decomposes it into individual clues, and each agent query addresses a small subset of such clues, as
+opposed to querying the entire question at once. Motivated by this, we decompose each question qj into a set
+of sub-queries using an LLM, and fetch the top 10 web search results for each sub-query. The corpus D is
+then the union of D0 with these fetched documents, deduplicated by URL. Details are in Appendix C.
+Here, the web search API is a one-time cost: afterwards, the environment is served locally throughout training,
+with no per-search cost and no rate limits.
+Retriever.
+At test time, a retriever should make the agent accurate and efficient. During training, it takes on
+a different role: it should elicit information-seeking behaviours that best transfer to test time. We find that
+5
+the lexical retriever BM25 (Robertson et al., 1994), though often reported as less effective at test time than
+dense retrievers for agents (Chen et al., 2026b,a), elicits better search behaviour during training (Section 6.2).
+We therefore use BM25 in all our training environments. Additionally, compared to dense retrievers, BM25
+is also substantially cheaper and faster to serve, and runs entirely on CPUs, making it an ideal choice for
+long-horizon RL that asynchronously issues a large number of searches. In contrast, dense retrievers are an
+order of magnitude slower and need GPUs to match its latency (Thakur et al., 2021).
+4
+DR Tulu 2: Scaling Reinforcement Learning with Simulated Envi-
+ronments
+DR-Anything automatically constructs Deep Research environments from documents and seeds. This lets
+us build a diverse set of training environments without hand-engineering each one or manually curating its
+tasks. Within each environment, we simulate web search using a local search index, keeping retrieval fast and
+inexpensive enough to scale reinforcement learning to long-horizon trajectories. Together, these advances
+enable us to train DR-Tulu2-4B, which sets a new state of the art among open Deep Research agents at a
+fraction of the training and inference costs of prior systems.
+4.1
+Training Environments
+We identify three core capabilities of Deep Research: (1) searching across documents, chaining evidence
+spread over many sources; (2) searching within documents, locating target information inside each complex
+document; and (3) synthesizing what the agent finds into a complete response. We instantiate DR-Anything
+to create three environments, one for each capability on an example long-horizon task:
+• General Web , for searching across sources, consisting of 1,131 tasks generated from Wikipedia as D0
+and entities as seeds S. Each verifier vj is a factoid reference answer.
+• Finance , for searching within long financial documents, consisting of 100 tasks generated from SEC
+filings of public companies as D0 and random filing pages from companies as seeds S. Each verifier vj is
+a factoid reference answer.
+• Science , for synthesizing findings into a report, consisting of 100 tasks generated from scientific papers
+as D0 and real user queries from Asta Scholar QA (Singh et al., 2025) as seeds S. Each verifier vj is a
+set of rubrics.
+Specifically, while General Web establishes foundational web search capabilities with 1k tasks, we find
+that for Finance and Science , each can be effectively trained with only 100 tasks: this mirrors realistic
+application constraints, where only a small number of example tasks may be available to adapt and deploy an
+agent. More details about the environments are provided in Appendix F.
+4.2
+Training Recipe
+RL without distillation.
+DR-Tulu2-4B initializes from Qwen3.5-4B (Qwen Team, 2026). Importantly, unlike
+prior open Deep Research agents (Xie et al., 2026; Lu et al., 2026; Li et al., 2026c,b; Tongyi DeepResearch
+et al., 2025) that first perform large-scale mid-training or SFT on a teacher model before RL, DR-Tulu2-4B
+directly begins RL without any further SFT. This allows us to test purely the effectiveness of the DR-Anything
+environments, without conflating gains from SFT’ing on a teacher model, despite prior work demonstrating
+that the SFT stage provides substantial gains in performance (Xie et al., 2026).
+Algorithm.
+Following Ivison et al. (2026), we apply DPPO (Qi et al., 2026), a variant of GRPO (Shao et al.,
+2024), with 8 task prompts and 32 rollouts per prompt in each update. Further, following Yu et al. (2025),
+we aggregate the per-token losses with prompt-level normalization: the token losses of all rollouts for the
+same prompt are summed and normalized by the total number of generated tokens across those rollouts; the
+resulting per-prompt losses are then averaged over the batch.
+6
+Figure 3 Left: Mean time per rollout at 16 and 256 rollout GPUs for search performed with a local corpus (Ours) or a
+third-party provider (Web). The bars show time spent on model inference and time spent searching and fetching pages.
+Right: Training throughput as the number of rollout GPUs increases. Both setups start with 512 rollouts in flight at
+16 GPUs and double that number each time the GPU count doubles, while keeping 256 rollouts per update. This lets
+some rollouts generate while others wait on search, masking the latency cost. The solid line shows Ours (local), and
+the gray dashed line shows Web search with caching active, without a rate cap. The colored dashed lines show caps of
+100, 200, and 300 requests per second, with 300 representing the enterprise account. Once a cap is reached, adding
+GPUs and rollout slots no longer increases the training throughput of Web search.
+Reward.
+The reward of a rollout is its verifier’s score of the final response aT , computed by an LLM judge
+(Qwen3.8-27B), which scores answers against factoid reference answers ( General Web and Finance ) or
+rubrics ( Science ) (Shao et al., 2026). Appendix G details the reward design.
+Tools.
+Following NVIDIA et al. (2026), we equip the agent with two tools: search(query), which queries
+the retriever R and returns the top 10 result snippets (the first 180 characters of each document); and
+webterminal(command), which reads full documents from the corpus D and pipes their text through standard
+tools such as grep, head, and sed.
+Sequential multi-task training.
+With three environments of long-horizon tasks, we train DR-Tulu2-4B on
+each in sequence, one after another, from General Web to Science to Finance , each stage starting from
+the previous one. This mirrors how Deep Research agents are adapted in practice, where an agent first
+trains in a general-purpose environment and is then further trained in the domain-specific environment of
+each application. Further, sequential training does not require every environment to exist up front: as new
+environments are constructed, the agent can simply continue training on them.
+4.3
+Enabling Long-Horizon RL with Local Simulated Environments
+A key benefit of training in local simulated environments is that rollouts spend much less time waiting for
+search tools. Figure 1 (right, middle) shows the average time spent waiting for web search compared with using
+our local datastore during a rollout. In Appendix D, we show the full distribution of per-rollout search-tool
+wait times. With cached live web search, the 95th-percentile wait is 207 seconds (3 minutes and 27 seconds),
+compared with 2.54 seconds with our local corpus. Since each group needs all 32 rollouts to finish, assuming
+independence, there is about an 81% chance that at least one rollout in the group exceeds the corresponding
+wait-time threshold.
+In our training setup, we use 2× oversampling to mask some of this latency. We keep twice as many rollouts
+in flight as we need for an update, allowing inference to continue while some rollouts wait for tool responses.
+Figure 3 shows what happens as we scale up inference compute. In this analysis, we hold generation time equal
+across the two setups and double the number of rollouts in flight each time we double the number of rollout
+7
+GPUs. With web search, the API rate limit eventually caps training throughput, even when caching (Xie
+et al., 2026) all previous search or fetch results during training. At 300 requests per second, the highest paid
+rate-limit among common web APIs, it begins to constrain throughput at around 64 rollout GPUs. Shao
+et al. (2026) report the same bottleneck in practice, where adding compute did not speed up RL training
+because of API rate limits.
+Serving DR-Anything environments locally reduces the time spent waiting for search and helps us fully
+leverage compute without hitting third-party search API limits. These gains enable us to train with a
+128K-token context and up to 150 tool calls per rollout. Prior open Deep Research agents often perform RL
+with 16K–64K-token contexts and as few as 10 tool calls per rollout (Shao et al., 2026; Xie et al., 2026; Tongyi
+DeepResearch et al., 2025).
+5
+Experiments and Results
+We evaluate DR-Tulu2-4B on ten Deep Research benchmarks that span both short- and long-form tasks and
+assess all three core capabilities of deep research agents. With just 4 billion parameters and no supervised
+fine-tuning, DR-Tulu2-4B outperformed all prior open deep research agents by a wide margin.
+5.1
+Experimental Setup
+Benchmarks.
+We evaluate on the following benchmarks:
+• Fact-Seeking: BrowseComp (Wei et al., 2025); BrowseComp-Plus (Chen et al., 2026b); GAIA (Mialon
+et al., 2024).
+• Domain-Specific: FinSearchComp (T2/T3) (Hu et al., 2025) for finance; FrontierScience-Research (Wang
+et al., 2026) for science; HLE (Phan et al., 2026) for math, humanities, and sciences; HSCodeComp (Lan
+et al., 2026) for e-commerce product search.
+• Others: SEAL-0 (Pham et al., 2026) evaluates on questions where web search yields conflicting or
+misleading results; DeepSearchQA (Gupta et al., 2026) requires seeking sets of answers; DeepResearch
+Bench II (Li et al., 2026a) scores long-form research reports.
+For all benchmarks except BrowseComp-Plus, following prior works (Shao et al., 2026; Tongyi DeepResearch
+et al., 2025; Xie et al., 2026), we evaluate on the live web, using Serper1 as the search API and Jina2 as the
+page fetch API. Since several benchmarks are hosted on Hugging Face, to prevent contamination at search
+time, we block huggingface.co and hf.co, in both search results and page reads. For BrowseComp-Plus,
+which by design evaluates on a fixed local corpus, we evaluate with BM25 as the retriever. More details on
+the benchmarks and our complete block list during evaluation can be found in Appendix A.
+Baselines.
+We compare DR-Tulu2-4B with three groups of baselines: (1) Proprietary models: GPT-6.1-sol
+and GPT-5; (2) Large open-weight models: Qwen3.5-397B-A17B (Qwen Team, 2026) and Nemotron 3
+Super (NVIDIA et al., 2026); and (3) Open Deep Research agents: Tongyi DeepResearch (Tongyi-DR) (Tongyi
+DeepResearch et al., 2025), QUEST (Xie et al., 2026), ABSeeker (Lu et al., 2026), OpenResearcher (Li et al.,
+2026c), and LiteResearcher (Li et al., 2026b). We use high reasoning effort for all applicable baselines.
+Training Details.
+To train DR-Tulu2-4B, we initialize from Qwen3.5-4B (Qwen Team, 2026) and train on
+General Web for 400 steps, as selected on a randomly split validation set evaluated every 100 steps over 500
+steps. We then train on Science for 200 steps, and Finance for 100 steps, as we observed that the training
+reward had plateaued around 90%.
+Inference Details.
+We run the proprietary and large open-weight models in our scaffold, serving the large
+open-weight models locally. For the open Deep Research agents, we use their official inference scripts. Several
+of the open baselines employed an external summarizer model, where each page read is first summarized by
+1https://serper.dev/
+2https://jina.ai/reader/
+8
+Table 1
+Results on the live web (except BM25 for BrowseComp-Plus).
+All numbers are accuracy (%), except
+the DeepResearch Bench II rubric score (DRB-II). The + summarizer rows indicate the agent uses another LLM
+(Qwen3-30B-A3B) that summarizes visited pages instead of consuming raw pages. Avg. denotes the mean over the ten
+benchmarks. Proprietary and large open-weight models (grey) are shown for reference. Bold marks the best result
+among the non-grey rows in each column. We run all evaluations ourselves with Hugging Face blocked to prevent
+benchmark contamination during evaluation.
+Model
+Size
+SFT RL
+BC
+BC-Plus FinSC FS-Research SEAL-0 GAIA DSQA HLE HSCode DRB-II Avg.
+Proprietary models
+GPT-6.1-sol
+–
+80.8
+87.0
+75.7
+53.6
+54.1
+83.5
+87.4
+60.4
+47.6
+48.6
+67.9
+GPT-5
+–
+55.1
+56.5
+69.6
+33.6
+37.8
+78.0
+71.3
+34.2
+45.4
+39.0
+52.0
+Large open-weight models
+Qwen3.5-397B
+397B-A17B
+46.8
+52.5
+60.9
+31.2
+46.8
+78.0
+63.9
+35.3
+46.5
+39.7
+50.2
+Nemotron 3 Super 120B-A12B
+26.5
+33.0
+54.5
+21.4
+43.2
+70.9
+57.7
+28.3
+37.7
+34.6
+40.8
+Base model
+Qwen3.5-4B
+4B
+✗
+✗
+23.9
+24.9
+43.0
+15.6
+26.1
+52.8
+34.4
+18.2
+36.1
+32.5
+30.8
+Open Deep Research agents
+Tongyi-DR
+30B-A3B
+✓
+✓
+34.8
+53.0
+43.2
+7.1
+32.4
+63.0
+37.2
+29.6
+20.3
+28.6
+34.9
++ summarizer
+42.3
+53.6
+51.9
+7.5
+36.0
+73.2
+53.4
+31.0
+19.3
+28.3
+39.6
+OpenResearcher
+30B-A3B
+✓
+✗
+25.8
+35.7
+45.3
+8.1
+26.1
+63.0
+39.9
+20.2
+28.0
+23.0
+31.5
+QUEST-4B
+4B
+✓
+✗
+29.1
+34.2
+47.6
+7.8
+27.9
+62.2
+39.4
+24.9
+26.3
+24.6
+32.4
++ summarizer
+34.9
+33.9
+50.9
+7.8
+27.9
+67.7
+47.7
+28.6
+25.9
+28.5
+35.4
+QUEST-30B-RL
+30B-A3B
+✓
+✓
+21.6
+30.2
+44.5
+9.5
+31.5
+55.1
+37.7
+18.1
+9.8
+30.6
+28.9
++ summarizer
+23.5
+30.6
+47.1
+9.2
+31.5
+59.1
+42.9
+18.7
+15.3
+31.1
+30.9
+QUEST-35B-RL
+35B-A3B
+✓
+✓
+29.5
+37.7
+49.4
+17.3
+30.6
+66.9
+43.2
+28.8
+26.7
+30.1
+36.0
++ summarizer
+35.6
+39.2
+50.9
+16.3
+32.4
+74.8
+48.0
+31.2
+29.0
+32.7
+39.0
+LiteResearcher-4B 4B
+✓
+✓
+16.4
+29.9
+35.8
+4.4
+20.7
+51.2
+26.0
+14.1
+10.1
+24.7
+23.3
++ summarizer
+26.1
+32.8
+46.5
+8.1
+31.5
+60.6
+40.0
+17.7
+17.2
+30.3
+31.1
+ABSeeker-4B
+4B
+✓
+✓
+18.6
+29.2
+33.5
+11.5
+20.7
+48.0
+22.0
+14.8
+23.1
+21.1
+24.2
++ summarizer
+30.8
+32.2
+46.3
+14.9
+32.4
+71.7
+44.8
+26.5
+32.8
+26.8
+35.9
+DR-Tulu2-4B
+4B
+✗
+✓44.6
+53.1
+57.8
+39.0
+46.8
+78.7
+57.7
+31.7
+41.8
+41.3
+49.3
+the external model before being passed to the main agent. To assess the intrinsic ability of the agents while
+maintaining faithfulness, we evaluate each such baseline in two settings, with and without the summarizer.
+For fair comparison, we follow Tongyi DeepResearch et al. (2025) and use Qwen3-30B-A3B-Instruct (Yang
+et al., 2025) as the summarizer. Additionally, several baselines also employ context-management mechanisms,
+such as using GPT-5-mini to compact the context, or using a “discard-all” strategy that discards the context
+when it exceeds a threshold and repeatedly retries the question from the beginning until success. For fair
+comparison across the baselines, we do not apply this context-management mechanism.
+5.2
+Results
+DR-Tulu2-4B outperforms all open Deep Research agents.
+As shown in Table 1, DR-Tulu2-4B scores highest
+among open Deep Research agents on 9 of the 10 benchmarks, with an average of 49.3 against 39.6 for
+the strongest open baseline, Tongyi-DR with a summarizer (+9.7), except for BrowseComp-Plus, where
+Tongyi-DR is ahead by half a point (53.6 vs. 53.1). Notably, the strongest baseline results all rely on an
+external summarizer, which adds a call to an external 30B-parameter model for every page read and raises the
+baselines’ averages by 2.0 to 11.7 points; DR-Tulu2-4B instead reads raw pages with terminal tools, without
+relying on any external model.
+DR-Tulu2-4B is trained with pure RL, entirely in simulation.
+DR-Tulu2-4B is the only open Deep Research
+agent in Table 1 trained without any further SFT from the base model: every open baseline first fine-tunes on
+trajectories from a stronger teacher model, whereas DR-Tulu2-4B learns only from RL on its own rollouts.
+When initialized from the same base model Qwen3.5-4B, QUEST-4B and ABSeeker-4B with summarizers
+average 35.4 and 35.9 across the 10 benchmarks. On the other hand, RL in DR-Anything’s environments
+without SFT yields an average of 49.3 in DR-Tulu2-4B. Furthermore, DR-Tulu2-4B never interacts with the
+web during training. Yet, evaluated on the live web, it outperforms Tongyi-DR, QUEST, and ABSeeker,
+which are trained against the same web search API (Tongyi DeepResearch et al., 2025; Xie et al., 2026; Lu
+9
+0
+(Qwen3.5-4B)
+100
+200
+Training updates
+20
+40
+60
+Accuracy on the live web (%)
+BrowseComp
+FinSearchComp
+FS-Research
+(a) Simulated vs. live-web training
+Trained in DR-Anything
+Trained on the live web
+0
+(Qwen3.5-4B)
+100
+200
+Training updates
+20
+25
+30
+35
+40
+BrowseComp accuracy (%)
+DR-Anything corpus
+Supporting documents only
+Wikipedia (Search-R1)
+(b) Training corpus (General Web questions)
+Figure 4 (a) Training in a simulated DR-Anything environment versus on the live web, with the same training
+questions for each domain, evaluated on the live web. (b) Training on the General Web questions with different
+corpora, evaluated on BrowseComp on the live web.
+et al., 2026). We compare training in simulation and on the live web directly in Section 6.1.
+DR-Tulu2-4B is competitive with much larger models.
+Despite its size, DR-Tulu2-4B approaches models
+up to two orders of magnitude larger. Against Qwen3.5-397B-A17B, from the same model family with
+about 100× more parameters, DR-Tulu2-4B is within 0.9 points on average (49.3 vs. 50.2), outperforming
+it on BrowseComp-Plus (53.1 vs. 52.5), FrontierScience-Research (39.0 vs. 31.2), GAIA (78.7 vs. 78.0), and
+DeepResearch Bench II (41.3 vs. 39.7). DR-Tulu2-4B also outperforms Nemotron 3 Super (120B-A12B),
+about 30× its size, on nine of the ten benchmarks, and GPT-5 on FrontierScience-Research (39.0 vs. 33.6),
+SEAL-0 (46.8 vs. 37.8), GAIA (78.7 vs. 78.0), and DeepResearch Bench II (41.3 vs. 39.0).
+DR-Tulu2-4B generalizes within and beyond its training domains.
+DR-Tulu2-4B, trained on Finance and
+Science with only 100 questions each, performs well on benchmarks in similar finance and science domains:
+57.8 vs. 51.9 for FinSearchComp against the best open baseline, and 39.0 vs. 17.3 for FrontierScience-Research.
+The gains extend to benchmarks in zero-shot domains: DR-Tulu2-4B leads all open agents on HSCodeComp,
+SEAL-0, GAIA, DeepSearchQA, HLE, and DeepResearch Bench II, and improves over Qwen3.5-4B on all 10
+benchmarks, by 5.7 to 28.2 points. Further, we find that these gains are not due to memorization, but instead
+stem from meta-level information-seeking ability that generalizes to unseen Deep Research tasks, with more
+analysis in Section 6.3.
+6
+Analysis
+In this section, we analyze the strong effectiveness of DR-Tulu2-4B: does training in simulation transfer to the
+web (Section 6.1); what makes a simulated environment effective (Section 6.2); and what is gained by training
+across diverse environments (Section 6.3).
+6.1
+Does Training in Simulation Transfer to the Web?
+A simulated environment is useful only if what the agent learns there transfers to the web, where the agent
+is ultimately deployed to gather up-to-date information. Yet, Wan et al. (2026) report that, in past work,
+agents trained in simulated environments consistently underperform those trained on the web. We evaluate
+how well agents trained in the simulated environments constructed by DR-Anything perform on the live web
+and quantify the cost of training in those environments.
+DR-Anything poses no sim-to-real gap.
+To isolate the effect of training in simulation, we conduct three pairs
+of training runs across General Web , Finance , and Science , where each pair trains one agent on the live
+10
+Table 2 Agents trained for 400 updates on General Web questions against BM25 or Qwen3-Embedding-8B, evaluated
+on BrowseComp-Plus (BC-Plus) with each retriever and on BrowseComp on the live web. Acc.: accuracy (%).
+#Search: search calls per question. %Hit Searches: share of searches whose top 10 results include a labeled evidence
+document. %Gave Up: share of questions on which the agent ends without committing to an answer, as judged by the
+BrowseComp-Plus judge.
+BC-Plus (BM25)
+BC-Plus (Qwen3-Emb-8B)
+BrowseComp (web)
+Model
+Acc. #Search %Hit Searches Acc. #Search %Hit Searches Acc. #Search %Gave Up
+Qwen3.5-4B
+24.9
+51.2
+12.3%
+45.8
+39.0
+33.6%
+23.9
+50.3
+24.2%
+πBM25
+51.7
+48.9
+19.5%
+63.1
+43.9
+32.5%
+41.9
+57.1
+5.4%
+πQwen3-Emb
+43.9
+33.8
+13.8%
+63.1
+24.8
+33.2%
+22.7
+30.3
+17.4%
+0
+100
+200
+300
+400
+Training update
+0
+10
+20
+30
+40
+50
+Search calls per rollout
+πBM25
+πQwen3-Emb
+Figure 5 Search calls per training rollout over the first 400 updates, for πBM25 and πQwen3-Emb. Dots are the mean
+over the rollouts of every tenth update; lines are a centered moving average over five such points.
+web, and the other agent on the same questions in DR-Anything. We then evaluate both agents on the live
+web. As shown in Figure 4a, training in DR-Anything simulation is at least as effective as training on the web
+in all three domains.
+DR-Anything is far more scalable and cost-effective.
+On General Web , with 16 rollout GPUs, DR-Anything
+completed 320 RL updates in 24 hours of active training, compared with 211 using cached web search. This is
+52% more updates at the same compute budget. The local datastore reduced 95th-percentile batch assembly
+time from 11.0 to 8.5 minutes, and the longest wait fell from 28.8 to 14.0 minutes.
+Serving search locally also reduced third-party search costs. In training DR-Tulu2-4B, we recorded a total
+of 9.10 million successful searches, which at a rate of $0.50 per 1,000 queries is equivalent to approximately
+$4,548 in credits. Constructing DR-Anything’s training datastores used 35,030 Serper searches, equivalent to
+$17.52 at the same rate, or about 260 times less in search credit costs.
+6.2
+What Makes a Simulated Environment Effective?
+Agents trained on the corpus constructed by DR-Anything match agents trained on the live web when both
+are evaluated on the live web, at a fraction of the training cost. In this section, we analyze which components
+of the simulated search environment enable this transfer.
+A stronger training retriever does not yield a stronger agent.
+DR-Anything uses BM25 during training,
+yet stronger dense retrievers such as Qwen3-Embedding-8B substantially improve agent accuracy at test
+11
+time (Chen et al., 2026b). Should we instead train with them? We train two agents on the General Web
+questions for 400 updates, differing only in the retriever: πBM25 searches with BM25 (Robertson et al., 1994),
+and πQwen3-Emb with Qwen3-Embedding-8B (Zhang et al., 2025). We evaluate both on BrowseComp-Plus
+with each retriever, and on BrowseComp on the live web (Table 2). Qwen3-Embedding-8B is indeed the
+stronger retriever: with it, the untrained Qwen3.5-4B reaches 45.8% on BrowseComp-Plus, against 24.9% with
+BM25; after training, πQwen3-Emb reaches 63.1% on BrowseComp-Plus with its native retriever, against 51.7%
+for πBM25 with BM25. On the live web, however, the picture reverses: πBM25 reaches 41.9% on BrowseComp,
+whereas πQwen3-Emb does not improve on the untrained model (22.7% against 23.9%).
+Harder environments elicit more information seeking.
+The retriever shapes different behaviours in the two
+agents. As shown in Figure 5, both search less early in training, but πBM25’s search calls soon rise, reaching
+47.5 per rollout by update 400, whereas πQwen3-Emb settles at 13.7. This carries over to the web, where
+πQwen3-Emb issues about half as many searches as πBM25 (30.3 vs. 57.1 per question), and gives up, claiming
+that it cannot find the answer, three times as often (17.4% vs. 5.4%). Appendix E illustrates this difference
+on a BrowseComp question. πBM25 answers correctly after 53 searches, while πQwen3-Emb gives up after 15.
+Hardertrainingenvironmentsgeneralizetoeasieronesattesttime.
+Beyond the web, πBM25 also generalizes to
+the stronger retriever, scoring 63.1% with Qwen3-Embedding-8B, the same as the natively trained πQwen3-Emb.
+The reverse does not hold: given BM25, πQwen3-Emb falls to 43.9%, against 51.7% for πBM25. The evidence
+documents labeled in BrowseComp-Plus demonstrate why: with BM25, 19.5% of πBM25’s searches retrieve a
+labeled evidence document, against 13.8% for πQwen3-Emb; with Qwen3-Embedding-8B, the two are on par
+(32.5% and 33.2%).
+That is, training in the more frugal environment with BM25 elicits more information-seeking ability and
+persistence from the agent, achieving better generalization to the web, as well as to stronger retrievers such
+as Qwen3-Embedding-8B. This generalizability is critical: a trained Deep Research agent may be deployed
+across various unknown retrieval environments at test time, and expected to be robust across these changes.
+Effectiveness of corpus design.
+In Figure 4b, we train the agent on the General Web questions with
+three corpora: an off-the-shelf Wikipedia corpus, widely used in prior work (Jin et al., 2025; Shi et al., 2025;
+Xiao et al., 2026); a corpus of only the supporting documents D0 (Section 3.3); and the corpus built with
+DR-Anything. Evaluated on BrowseComp on the live web, DR-Anything’s corpus substantially outperforms
+the other two, demonstrating the effectiveness of hard-negative web document mining around each question in
+simulating the web.
+6.3
+What Do We Gain by Constructing Many Environments?
+Beyond scaling the number of training questions within one environment, as in prior work (Li et al., 2025),
+DR-Anything enables a new axis for scaling: the number of environments.
+Each new environment improves the agent.
+DR-Tulu2-4B trains on General Web , Science , and Finance
+in sequence, each stage starting from the previous one; Figure 6 shows its accuracy after each stage. The
+averages over the four training-domain benchmarks and over the six zero-shot benchmarks both rise after every
+stage, from 26.8 and 33.4 for Qwen3.5-4B to 48.6 and 49.7 (Figure 6a), and after the last stage DR-Tulu2-4B
+is at its best on every one of the ten benchmarks (Figure 6b). Each stage contributes something different:
+Science , the first environment with long-form tasks, raises FrontierScience-Research by 8.5 points and
+DeepResearch Bench II by 10.5 while leaving the eight short-form benchmarks about unchanged, and Finance
+then improves all ten benchmarks, by 1.2 to 10.2 points. Because DR-Anything can keep constructing
+environments for new domains, the agent can keep training on them in sequence, suggesting that further
+environments may yield further gains.
+DR-Tulu2-4B generalizes through meta-level information-seeking ability.
+Trained in three environments,
+DR-Tulu2-4B improves across all ten benchmarks (Table 1). How much of this comes from knowledge it has
+memorized, and how much from its ability to search? To separate the two, we evaluate the models closed-book,
+giving them only the question and no search tools (Figure 7; nine benchmarks, as BrowseComp-Plus shares
+12
+Qwen3.5-
+4B
++ General
+Web
++ Science + Finance
+20
+30
+40
+50
+Average accuracy (%)
+26.8
+42.2
+43.1
+48.6
+33.4
+43.1
+45.1
+49.7
+(a) Average after each training stage
+Training-domain benchmarks (4)
+Zero-shot benchmarks (6)
+20
+40
+60
+80
+Accuracy (%)
+BC
+BC-Plus
+FinSC
+FS-Research
+SEAL-0
+GAIA
+DSQA
+HLE
+HSCode
+DRB-II
+44.6 +20.7
+53.1 +28.2
+57.8 +14.8
+39.0 +23.4
+46.8 +20.7
+78.7 +25.9
+57.7 +23.3
+31.7 +13.5
+41.8 +5.7
+41.3 +8.8
+training
+domains
+zero-shot
+(b) Each benchmark after each stage
+Qwen3.5-4B
++ General Web
++ Science
++ Finance (DR-Tulu2-4B)
+Figure 6 Training DR-Tulu2-4B across environments in sequence: General Web , then Science , then Finance , each
+stage starting from the previous one. (a) Average accuracy after each stage over the four benchmarks of the training
+domains (BrowseComp, BrowseComp-Plus, FinSearchComp, and FrontierScience-Research) and over the six zero-shot
+benchmarks. (b) Accuracy on each benchmark after each stage, with the final score and its gain over Qwen3.5-4B.
+BrowseComp’s questions). Closed-book, DR-Tulu2-4B scores about the same as the untrained Qwen3.5-4B
+(7.9 vs. 6.9 on average); with search tools, it scores 48.8 against 31.4. DR-Tulu2-4B’s gains therefore stem
+from meta-level information-seeking ability rather than knowledge of any one domain. Larger models rely far
+more on what they already know: Qwen3.5-397B, nearly 100× larger, scores twice as high as DR-Tulu2-4B
+closed-book (16.0) yet about the same with tools (49.9), and GPT-6.1-sol reaches 37.3 closed-book, 57% of its
+65.7 with tools, against 16% for DR-Tulu2-4B.
+7
+Conclusion
+We introduced DR-Anything, a framework that uses Deep Research agents to build training environments
+for Deep Research agents. From a collection of documents of interest and as few as 100 seeds, DR-Anything
+constructs training questions, their verifiers, and a full simulated search environment. Because these envi-
+ronments are served locally, they remove the cost, rate limits, and instability of training against third-party
+search APIs, enabling scaling long-horizon RL; because they are constructed automatically, new environments
+are cheap to build, enabling continuous construction of and adaptation to new training environments. Trained
+with pure RL from Qwen3.5-4B, entirely in three such environments and without distillation from a teacher
+model, DR-Tulu2-4B achieves state-of-the-art results among open Deep Research agents on 9 of 10 diverse
+benchmarks, outperforming agents nearly 10× its size and approaching models 100× larger.
+Our analysis demonstrates that, training in DR-Anything environments poses no sim-to-real gap, and by
+designing a more challenging search environment during training, the agent acquires robust information-seeking
+abilities that generalize when evaluated on easier environments or the web. This motivates future work in
+designing retrieval systems, not necessarily to be used at test time, but to shape desirable agent behaviours
+during training.
+Further, in DR-Anything, a Deep Research agent is used to construct training environments for Deep Research
+agents, conditioned on an initial set of documents, and a set of seeds that represent user intent. To what
+extent can we further reduce these assumptions in DR-Anything? Instead of demanding seeds, can users
+provide briefer, more abstract input? In general, Deep Research agents have become the interface between
+humans and data at test time; they may also become that interface at training time, toward building the next
+generation of systems that better enable humans to interface with data.
+13
+0
+20
+40
+60
+80
+Accuracy (%)
+DRB-II
+HSCode
+HLE
+DSQA
+GAIA
+SEAL-0
+FS-Research
+FinSC
+BC
+(a) Closed-book vs. with search tools
+Qwen3.5-4B
+DR-Tulu2-4B
+Closed-book
+With search tools
+0
+25
+50
+75
+100
+Average accuracy, nine benchmarks (%)
+DR-Tulu2-4B
+Qwen3.5-4B
+Qwen3.5-397B
+GPT-5
+GPT-6.1-sol
+65.7  (closed-book 37.3)
+51.6  (closed-book 25.3)
+49.9  (closed-book 16.0)
+31.4  (closed-book 6.9)
+48.8  (closed-book 7.9)
+(b) Share reachable without search
+Closed-book
+With search tools
+Figure 7 Closed-book evaluation: the model receives only the question, with no search tools. (a) Closed-book and
+with-tools accuracy of Qwen3.5-4B and DR-Tulu2-4B on the nine benchmarks other than BrowseComp-Plus, whose
+questions are a subset of BrowseComp’s. (b) Average accuracy with search tools (light bars) and closed-book (dark
+bars; value in parentheses).
+Acknowledgments
+This material is based upon work supported by the National Science Foundation under Award No. 2413244.
+This work was supported in part by the AI2050 program at Schmidt Sciences (Grant G-26-71533) and a gift
+from BMY. We thank Hannaneh Hajishirzi for her early feedback and Hamish Ivison for helping us set up the
+training infrastructure. We thank Xueguang Ma, Teng Xiao, Minheng Wang, and Taira Anderson for their
+helpful discussions.
+References
+P. Aggarwal, G. Neubig, and S. Welleck. Gym-anything: Turn any software into an agent environment. In The Fortieth
+Annual Conference on Neural Information Processing Systems, 2026.
+A. Asai, Z. Wu, Y. Wang, A. Sil, and H. Hajishirzi. Self-RAG: Learning to retrieve, generate, and critique through self-
+reflection. In The Twelfth International Conference on Learning Representations, 2024. URL https://openreview.
+net/forum?id=hSyW5go0v8.
+I. Badertdinov, A. Golubev, M. Nekrashevich, A. Shevtsov, S. Karasik, A. Andriushchenko, M. Trofimova, D. Litvintseva,
+and B. Yangel. SWE-rebench: An automated pipeline for task collection and decontaminated evaluation of software
+engineering agents. In The Thirty-ninth Annual Conference on Neural Information Processing Systems Datasets and
+Benchmarks Track, 2026. URL https://openreview.net/forum?id=nMpJoVmRy1.
+P. Bajaj, D. Campos, N. Craswell, L. Deng, J. Gao, X. Liu, R. Majumder, A. McNamara, B. Mitra, T. Nguyen,
+M. Rosenberg, X. Song, A. Stoica, S. Tiwary, and T. Wang. MS MARCO: A human generated machine reading
+comprehension dataset, 2018. URL https://arxiv.org/abs/1611.09268.
+Z. Chen, X. Ma, S. Zhuang, J. Lin, A. Asai, and V. Zhong. AgentIR: Reasoning-aware retrieval for deep research
+agents. In Third Conference on Language Modeling, 2026a. URL https://openreview.net/forum?id=rn8kjxilhF.
+Z. Chen, X. Ma, S. Zhuang, P. Nie, K. Zou, S. Sharifymoghaddam, A. Liu, J. Green, K. Patel, R. Meng, M. Su,
+Y. Li, H. Hong, X. Shi, X. Liu, H. Oyarhoseini, N. Thakur, C. Zhang, L. Gao, W. Chen, and J. Lin. BrowseComp-
+plus: A fair and disentangled evaluation benchmark for deep search agents.
+In M. Liakata, V. P. Moreira,
+J. Zhang, and D. Jurgens, editors, Proceedings of the 64th Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers), pages 22349–22370, San Diego, California, United States, July 2026b.
+Association for Computational Linguistics. ISBN 979-8-89176-390-6. doi: 10.18653/v1/2026.acl-long.1023. URL
+https://aclanthology.org/2026.acl-long.1023/.
+14
+J. Gao, W. Fu, M. Xie, S. Xu, C. He, Z. Mei, B. Zhu, and Y. Wu. Beyond ten turns: Unlocking long-horizon agentic
+search with large-scale asynchronous rl, 2025. URL https://arxiv.org/abs/2508.07976.
+M. Grusky, M. Naaman, and Y. Artzi. Newsroom: A dataset of 1.3 million summaries with diverse extractive strategies.
+In M. Walker, H. Ji, and A. Stent, editors, Proceedings of the 2018 Conference of the North American Chapter of the
+Association for Computational Linguistics: Human Language Technologies, Volume 1 (Long Papers), pages 708–719,
+New Orleans, Louisiana, June 2018. Association for Computational Linguistics. doi: 10.18653/v1/N18-1065. URL
+https://aclanthology.org/N18-1065/.
+N. Gupta, R. Chatterjee, L. Haas, C. Tao, A. Wang, C. Liu, H. Oiwa, E. Gribovskaya, J. Ackermann, J. Blitzer,
+S. Goldshtein, and D. Das. DeepSearchQA: Bridging the comprehensiveness gap for deep research agents, 2026.
+URL https://arxiv.org/abs/2601.20975.
+L. Hu, J. Jiao, J. Liu, Y. Ren, Z. Wen, K. Zhang, X. Zhang, X. Gao, T. He, F. Hu, Y. Liao, Z. Wang, C. Yang,
+Q. Yang, M. Yin, Z. Zeng, G. Zhang, X. Zhang, X. Zhao, Z. Zhu, H. Namkoong, W. Huang, and Y. Tang.
+Finsearchcomp: Towards a realistic, expert-level evaluation of financial search and reasoning, 2025. URL https:
+//arxiv.org/abs/2509.13160.
+H. Ivison, J. O. Yin, R. Shao, T. Xiao, N. Lambert, and H. Hajishirzi. Tmax: A simple recipe for terminal agents,
+2026. URL https://arxiv.org/abs/2606.23321.
+P. Jiang, Z. Shi, K. Hong, X. Xu, J. Sun, J. Sun, H. Bashir, and J. Han. Harness-1: Reinforcement learning for search
+agents with state-externalizing harnesses, 2026. URL https://arxiv.org/abs/2606.02373.
+B. Jin, H. Zeng, Z. Yue, J. Yoon, S. Arik, D. Wang, H. Zamani, and J. Han. Search-R1: Training LLMs to reason and
+leverage search engines with reinforcement learning, 2025. URL https://arxiv.org/abs/2503.09516.
+V. Karpukhin, B. Oguz, S. Min, P. Lewis, L. Wu, S. Edunov, D. Chen, and W.-t. Yih. Dense passage retrieval
+for open-domain question answering. In B. Webber, T. Cohn, Y. He, and Y. Liu, editors, Proceedings of the
+2020 Conference on Empirical Methods in Natural Language Processing (EMNLP), pages 6769–6781, Online,
+Nov. 2020. Association for Computational Linguistics.
+doi: 10.18653/v1/2020.emnlp-main.550.
+URL https:
+//aclanthology.org/2020.emnlp-main.550/.
+T. Lan, Y. Yang, Q. Jia, L. Zhu, H. Jiang, H. Zhu, W. Luo, and L. Wang. HSCodeComp: A realistic and expert-level
+agent benchmark for hierarchical rule application. In M. Liakata, V. P. Moreira, J. Zhang, and D. Jurgens, editors,
+Proceedings of the 64th Annual Meeting of the Association for Computational Linguistics (Volume 1: Long Papers),
+pages 20458–20489, San Diego, California, United States, July 2026. Association for Computational Linguistics. ISBN
+979-8-89176-390-6. doi: 10.18653/v1/2026.acl-long.937. URL https://aclanthology.org/2026.acl-long.937/.
+P. Lewis, E. Perez, A. Piktus, F. Petroni, V. Karpukhin, N. Goyal, H. Küttler, M. Lewis, W.-t. Yih, T. Rocktäschel,
+S. Riedel, and D. Kiela. Retrieval-augmented generation for knowledge-intensive NLP tasks. In H. Larochelle,
+M. Ranzato, R. Hadsell, M. Balcan, and H. Lin, editors, Advances in Neural Information Processing Systems,
+volume 33, pages 9459–9474. Curran Associates, Inc., 2020. URL https://proceedings.neurips.cc/paper_files/
+paper/2020/file/6b493230205f780e1bc26945df7481e5-Paper.pdf.
+K. Li, Z. Zhang, H. Yin, L. Zhang, L. Ou, J. Wu, W. Yin, B. Li, Z. Tao, X. Wang, W. Shen, J. Zhang, D. Zhang,
+X. Wu, Y. Jiang, M. Yan, P. Xie, F. Huang, and J. Zhou. WebSailor: Navigating super-human reasoning for web
+agent, 2025. URL https://arxiv.org/abs/2507.02592.
+R. Li, M. Du, B. Xu, C. Zhu, X. Wang, and Z. Mao. Deepresearch bench ii: Diagnosing deep research agents via
+rubrics from expert report, 2026a. URL https://arxiv.org/abs/2601.08536.
+W. Li, B. Qu, B. Pan, J. Zhang, Z. Liu, P. Zhang, W. Chen, and B. Zhang. Literesearcher: A scalable agentic
+RL training framework for deep research agent. In Third Conference on Language Modeling, 2026b. URL https:
+//openreview.net/forum?id=6qDucSpMvz.
+Z. Li, D. Jiang, X. Ma, H. Zhang, P. Nie, Y. Zhang, K. Zou, J. Xie, Y. Zhang, and W. Chen. OpenResearcher:
+A fully open pipeline for long-horizon deep research trajectory synthesis. In H.-Y. Lee, S. Dev, J. J. Li, and
+D. Elliott, editors, Proceedings of the 2026 Conference on Empirical Methods in Natural Language Processing, pages
+908–937, Budapest, Hungary, Oct. 2026c. Association for Computational Linguistics. ISBN 979-8-89176-459-0. doi:
+10.18653/2026.emnlp-main.42. URL https://aclanthology.org/2026.emnlp-main.42/.
+Y. Lu, R. Ye, J. Wang, Y. Du, T. Jin, S. Liu, and S. Chen. ABSeeker: Training long-horizon search agents via
+answer-backtracked credit assignment, 2026. URL https://arxiv.org/abs/2608.05102.
+15
+A. Mallen, A. Asai, V. Zhong, R. Das, D. Khashabi, and H. Hajishirzi. When not to trust language models: Investigating
+effectiveness of parametric and non-parametric memories. In Proceedings of the 61st annual meeting of the association
+for computational linguistics (volume 1: Long papers), pages 9802–9822, 2023.
+G. Mialon, C. Fourrier, T. Wolf, Y. LeCun, and T. Scialom. GAIA: a benchmark for general AI assistants. In The Twelfth
+International Conference on Learning Representations, 2024. URL https://openreview.net/forum?id=fibxvahvs3.
+NVIDIA, :, A. Chandiramani, A. Blakeman, A. Olaoye, A. Gupta, A. Somasamudramath, A. Khattar, A. Adesoba,
+A. Renduchintala, A. Asif, A. Agrawal, A. Vavre, A. Kiswani, A. Padmakumar, A. Hotchandani, A. Shukla,
+A. Bercovich, A. Ficek, A. Shaposhnikov, A. Gronskiy, A. Kondratenko, A. Neefus, A. Steiner, A. Yang, A. Bukharin,
+A. Young, A. Hatamizadeh, A. Taghibakhshi, A. Galiautdinova, A. Liu, A. Kumar, A. S. Mahabaleshwarkar, A. Klein,
+A. Zuker, A. Geifman, A. Bhiwandiwalla, A. Subramaniam, A. Tao, A. Shrivastava, A. Agrusa, A. Srivastava,
+A. Verma, A. Guan, A. Shors, A. Chockalingam, A. Mandarwal, A. Ramani, A. Mehta, A. Jain, A. Venkatesan,
+A. Anoosheh, A. Aithal, A. Poojary, A. Ahamed, A. Mishra, A. S. Demiroz, A. K. Thekkumpate, A. Sohrabizadeh,
+A. Kaur, A. Dattagupta, B. S. Anandan, B. Sadeghi, B. Simkin, B. Lanir, B. Schifferer, B. Chislett, B. Nushi,
+B. Kartal, B. Thiede, B. D. Rouhani, B. Chen, B. Ginsburg, B. Norick, B. Kisacanin, B. Yu, B. Catanzaro, B. Mani,
+C. del Mundo, C. Lee, C. Kim, C. Hwang, C. Ni, C. Wang, C. Truong, C.-P. Hsieh, C. Yu, C. Luo, C. Wang,
+C. Mungekar, C. Patel, C. Alexiuk, C. Holguin, C. Wing, C. Munley, C. Parisien, C. Desai, C. Sheng, C. Neale,
+C. Meurillon, D. Kumar, D. Gil, D. Su, D. Corneil, D. Afrimi, D. B. E. Triana, D. Egert, D. Fatade, D. Lo,
+D. Rohrer, D. Serebrenik, D. Sorokin, D. Gitman, D. Levy, D. Stosic, D. Edelsohn, D. Messina, D. Mosallanezhad,
+D. Tamok, D. Donia, D. Narayanan, D. O’Kelly, D. Peri, D. Nathawani, D. Wu, D. Rekesh, D. Yared, D. Kakwani,
+D. K. B. Tuttle, D. Ahn, D. Jiang, D. Poorkay, D. O’Flaherty, D. Riach, D. Stosic, D. V. Stee, E. Minasyan,
+E. Lin, E. P. Long, E. Segal, E. Lantz, E. Lewis, E. Evans, E. Ning, E. Chung, E. Harper, E. Pham-Hung, E. W.
+Tramel, E. Galinkin, E. Pounds, E. Etrog, E. Briones, E. Wu, E. Bakhturina, E. Tsykunov, E. Dobrowolska, F. S.
+Movahed, F. Memarian, F. Wang, F. Jia, F. Soares, F. V. Frujeri, F. Chen, F. Lin, F. Galko, F. Zhang, F. Siino,
+F. Hou, G. Bhatt, G. Prasad, G. Venkataramani, G. Gupta, G. Armstrong, G. Shen, G. Borghesi, G. Neskovic,
+G. Batmaz, G. Lam, G. Wu, G. Pauloski, G. Davis, G. Nalbandyan, G. Zhang, G. Farber, G. Huang, H. Qian,
+H. K. S. Kumar, H. Kim, H. Sharma, H. Iso, H. Ross, H. Hum, H. Sahota, H. Wang, H. Soni, H. Upadhyay,
+H. Nguyen, I. Cunningham, I. Galil, I. Shahaf, I. Padovani, I. Gitman, I. Shovkun, I. Dhillon, I. Loshchilov, I. Kelly,
+I. Schen, I. Levy, I. Moshkov, I. Golan, I. Putterman, J. Tu, J. Baczek, J. Kautz, J. P. Scowcroft, J. Rosenberg,
+J. Casper, J. Pflum, J. Grant, J. Sewall, J. Mitra, J. Glick, J. Chen, J. Oliver, J. Xu, J. Zhu, J. Song, J. Zhang,
+J. Zeng, J. Lou, J. Milton, J. Chow, J. Zhang, J. Choi, J. Huang, J. Huang, J. Caruso, J. Conway, J. Guman,
+J. Jatko, J. Kamalu, J. Greco, J. Cohen, J. Raiman, J. Jennings, J. Daw, J. Yu, J. Tapia, J. Yi, J. Parmar, J. Achar,
+K. Briski, K. Mattoo, K. Cheung, K. Luna, K. Wyss, K. Shih, K. Kong, K. Nguyen, K. Bhardwaj, K. Buryak,
+K. S. Sivamani, K. Krommydas, K. Murphy, K. C. Puvvada, K. Pawelec, K. Anik, L. Tewari, L. Sleiman, L. Du,
+L. Derczynski, L. Ding, L. Ilan, L. Wu, L. Wei, L. Vega, L. Su, M. V. Segbroeck, M. R. de Melo, M. Zhang,
+M. Fathi, M. N. Sreedhar, M. Sreedhar, M. T. Chandran, M. R. Gomez, M. Ashkenazi, M. Cuevas, M. Romeijn,
+M. Zhang, M. Cai, M. Gabel, M. Kliegl, M. Patelka, M. Moosaei, M. Varacalli, M. Novikov, M. Ferrato, M. Samadi,
+M. Corpuz, M. Xin, M. Wang, M. Wang, M. Price, M. Schaffer, M. Andersch, M. Boone, M. Evans, M. Z. Wang,
+M. Martinez, M. Khona, M. Chrzanowski, M. Hollinger, M. Ma, M. Lee, M. Dabbah, M. Shoeybi, M. Patwary,
+N. Mulepati, N. Khalil, N. Nabwani, N. Agarwal, N. Balasubramaniam, N. Hennouni, N. Kodukula, N. Hereth,
+N. Pinckney, N. Assaf, N. Habibi, N. Qin, N. Zmora, N. Haber, N. Reamaroon, N. Quak, N. Bhatia, N. Jukar,
+N. Pope, N. Ludwig, N. Tajbakhsh, N. Ailon, N. Juluru, N. De, N. Pitt, O. Rybakov, O. Hrinchuk, O. Kuchaiev,
+O. Delalleau, O. Olabiyi, O. U. Argov, O. Almog, O. Puny, O. Tropp, O. Padovani, O. Xie, P. Chadha, P. Shamis,
+P. Gibbons, P. Molchanov, P. Belcak, P. Jin, P. Xu, P. Januszewski, P. Jannaty, P. Shevate, P. Thalasta, P. P.
+Thombre, P. Varshney, P. Gambhir, P. Gundecha, P. Tredak, Q. Miao, Q. Wan, Q. T. Minh, R. K. Mahabadi,
+R. Oberman, R. Garg, R. Kandu, R. Zhong, R. El-Yaniv, R. Zilberstein, R. Shafipour, R. Yao, R. Pi, R. Mazzarese,
+R. Wang, R. Izzo, R. Singla, R. Shahbazyan, R. Garg, R. Borkar, R. Gala, R. Islam, R. Clark, R. Hesse, R. Waleffe,
+R. V. Kalidindi, R. Watve, R. Koren, R. Fan, R. Kharwar, R. Cai, R. Zhang, R. J. Hewett, R. Prenger, R. Timbrook,
+R. Egashira, S. Mahdavi, S. S. A. Joshi, S. Modi, S. Kriman, S. Pombra, S. Kariyappa, S. Satheesh, S. Pombo,
+S. Kaji, S. Pasumarthi, S. Mishra, S. Muralidharan, S. Hara, S. Narenthiran, S. Rogawski, S. Na, S. Bak, S. Sameni,
+S. Poulos, S. Mor, S. Acharya, S. G. A. Lord, S. T. Sreenivas, S. Kotek, S. Gharghabi, S. Thomas, S.-C. Lin,
+S. Likhite, S. Fan, S. Chen, S. Gopal, S. Prabhumoye, S. Pachori, S. Toshniwal, S. Zhang, S. Ding, S. Renjith,
+S. Prayaga, S. Jain, S. Sun, S. Rella, S. Das, S. Ithape, S. H. S, S. Majumdar, S. Singhal, S. H. Singudasu, S. Niverty,
+S. Sergienko, S. Gloginic, S. Alborghetti, S. Ge, S. McCullough, S. D. Devare, S. V. Velury, S. Rao, S. K. Barua,
+S. Gai, S. Panguluri, S. Koundinyan, S. Patnam, S. Priyadarshi, S. Bhendigeri, S. N. Akter, S. Arunagiri, T. Yuan,
+T. Abramovich, T. Bui, T. Yu, T. Kong, T. Do, T. Gburek, T. Marques, T. Moore, T. Blankevoort, T. Moon,
+T. Ma, T. Mitra, T. Grzegorzek, T. Asida, T. B. Natan, T. Keren, T. Ronen, T. Rebedea, T. Starkey, T. Konuk,
+T. Vashishth, T. Condensa, U. Karpas, U. De, V. Noorozi, V. Noroozi, V. A. Shah, V. Vaidyanathan, V. Srinivasan,
+V. Elango, V. Cui, V. Korthikanti, V. Mehta, V. Adams, V. Wu, V. Kurin, V. Lavrukhin, V. Anisimov, W. Seo,
+16
+W. Jiang, W. U. Ahmad, W. Du, W. Ping, W.-M. Chen, W. Quan, W. Dai, W. Gao, W. Jennings, W. Zhang,
+X. Ren, X. Xin, X. Li, Y. Yu, Y. Chen, Y. Galron, Y. Karnati, Y. Choi, Y. Meyer, Y.-F. Wu, Y. Zhang, Y. Lin,
+Y. Geifman, Y. Fu, Y. Suhara, Y. Kwon, Y. Zhang, Y. Huang, Z. Moshe, Z. Wang, Z. Cheng, Z. Zhu, Z. Yang, Z. Liu,
+Z. Chen, Z. Yan, and Z. Ahmed. Nemotron 3 super: Open, efficient mixture-of-experts hybrid mamba-transformer
+model for agentic reasoning, 2026. URL https://arxiv.org/abs/2604.12374.
+NVIDIA, A. Blakeman, A. Thomas, A. Jhunjhunwala, A. Gupta, A. Khattar, A. Rajfer, A. Renduchintala, A. Asif,
+A. Vavre, A. F. Miranda, A. Bilal, A. Zaman, A. Hotchandani, A. Shukla, A. Bercovich, A. Ficek, A. Gronskiy,
+A. Kondratenko, A. Steiner, A. Ye, A. Bukharin, A. Milesi, A. Taghibakhshi, A. Gatti, A. Liu, A. Kumar,
+A. Phanishayee, A. S. Mahabaleshwarkar, A. Klein, A. Zuker, A. Geifman, A. Bhiwandiwalla, A. Subramaniam,
+A. Santilli, A. Fulks, A. McHarg, A. Tao, A. Skliar, A. Agrusa, A. Srivastava, A. Verma, A. Shors, A. Warno, A.-J.
+S. I. Llaquet, A. Mehta, A. Nowaczynski, A. Jain, A. Aithal, A. Poojary, A. Ahamed, A. Mishra, A. K. Thekkumpate,
+A. Sohrabizadeh, A. Kaur, A. Vem, A. Dattagupta, B. S. Anandan, B. Sadeghi, B. Lanir, B. Schifferer, B. Nushi,
+B. Kartal, B. Thiede, B. D. Rouhani, B. Deng, B. Schatz, B. Ginsburg, B. Wang, B. Nemire, B. Norick, B. Dang,
+B. Westphal, B. Yu, B. Khailany, B. Catanzaro, C. del Mundo, C. Aarish, C. Lee, C. Hwang, C. Sakr, C. Wang,
+C. Truong, C. Cui, C. Cheng, C.-P. Hsieh, C. Zhang, C. Deng, C. Patel, C. Alexiuk, C. Cosgrove, C. Munley,
+C. Harvey, C. Parisien, C. Shen, C. Li, C. Neale, C. Gao, C. Meurillon, D. Gil, D. Su, D. Zhao, D. Corneil,
+D. Afrimi, D. Egert, D. Korzekwa, D. Lo, D. Machlab, D. Serebrenik, D. Sorokin, D. Gitman, D. Levy, D. Stosic,
+D. Mosallanezhad, D. Yu, D. Karamyan, D. Donia, D. Debroy, D. Narayanan, D. O’Kelly, D. Peri, D. Nathawani,
+Di, Wu, D. Rekesh, D. Kakwani, D. Plummer, D. Anh, D. Yu, D. Jiang, D. Kim, D. Poorkay, D. Riach, D. Stosic,
+D. VanStee, E. Meng, E. Minasyan, E. Lin, E. M. P. Long, E. Sarafin, E. Segal, E. Lantz, E. Evans, E. Ning,
+E. Chung, E. Harper, E. Pham-Hung, E. Tramel, E. Yang, E. Galinkin, E. Pounds, E. G. Goncalves, E. Briones,
+E. Wu, E. Bakhturina, E. Tsykunov, E. Dobrowolska, F. Ladhak, F. Memarian, F. Wang, F. Jia, F. Soares, F. V.
+Frujeri, F. Chen, F. Lin, F. Galko, F. Sun, F. Siino, F. Hou, G. H. Agam, G. Kaplun, G. Bhatt, G. Prasad,
+G. Kulshreshtha, G. Armstrong, G. Shen, G. Borghesi, G. Neskovic, G. Batmaz, G. Lam, G. Mason, G. Pauloski,
+G. Nalbandyan, G. Chlebus, G. Karch, G.-T. Liu, G. Zhang, G. Huang, H. Maron, H. Qian, H. Elisha, H. Ren,
+H. K. S. Kumar, H. Hud, H. Nover, H. S. Hall, H. Iso, H. Ngo, H. Hum, H. Sahota, H. Wang, H. Soni, H. Tamoyan,
+H. Li, H. Chen, H. Li, H. Wang, H. Nguyen, I. Chiles, I. Galil, I. Shahaf, I. Gitman, I. Shovkun, I. Loshchilov,
+I. Guehring, I. Schen, I. Levy, I. Neeman, I. Moshkov, I. Golan, I. Putterman, J. Choi, J. Slowikowski, J. Kautz, J. P.
+Scowcroft, J. Casper, J. Mitra, J. Glick, J. Chen, J. Oliver, J. Xu, J. Zhu, J. Song, J. Zhang, J. Jiao, J. Zeng, J. Lou,
+J. King, J. Zhang, J. Wang, J. Choi, J. Chu, J. Conway, J. Guman, J. Jatko, J. Rausch, J. Kamalu, J. Roberts,
+J. Greco, J. Mensel, J. Alben, J. Yang, J. Cohen, J. Raiman, J. Jennings, J. Mabry, J. Pierce, J. Daw, J. V. Vialard,
+J. Yi, J. Parmar, K. Jain, K. Zhu, K. Briski, K. Cheung, K. Luna, K. Willowhawk, K. Wyss, K. Santhanam,
+K. Shih, K. Kong, K. Nguyen, K. Bhardwaj, K. S. Sivamani, K. Krommydas, K. C. Puvvada, K. Pawelec, K. Anik,
+K. Keprios, K. Day, L. McAfee, L. Du, L. Derczynski, L. Ding, L. Liu, L. Wu, L. Kadoch, L. Wei, L. Vega,
+L. Robison, L. Su, M. V. Segbroeck, M. J. Mikulski, M. R. de Melo, M. Sypula, M. Fathi, M. N. Sreedhar, M. T.
+Chandran, M. Kilaru, M. Ashkenazi, M. Cuevas, M. Romeijn, M. Chochowski, M. Cai, M. Mozolewski, M. Kliegl,
+M. Stepniewska-Dziubinska, M. Patelka, M. Machczynski, M. Novikov, M. Ferrato, M. Golub, M. Samadi, M. Corpuz,
+M. Wang, M. Wu, M. Price, M. Boubdir, M. Schaffer, M. Andersch, M. Boone, M. Gschwind, M. Lightstone, M. Loh,
+M. Bien, M. Zawalski, M. Gill, M. Martinez, M. Khona, M. Chrzanowski, M. Houston, M. Ma, M. Lee, M. Fawzy,
+M. Dabbah, M. Shoeybi, M. Patwary, N. Mulepati, N. Nabwani, N. Dhameja, N. Hennouni, N. Hereth, N. Pinckney,
+N. Algarici, N. Assaf, N. Haber, N. Knight, N. Reamaroon, N. Quak, N. Bhatia, N. Desai, N. Ludwig, N. Tajbakhsh,
+N. Xu, N. Ailon, N. Juluru, N. Nitin, O. Masad, O. Rybakov, O. Hrinchuk, O. Kuchaiev, O. Viessmann, O. Delalleau,
+O. Olabiyi, O. U. Argov, O. Puny, O. Tropp, P. Ribalta, P. Bhattacharya, P. Lampropoulos, P. Mannan, P. Shamis,
+P. Legresley, P. Gibbons, P. Molchanov, P. Morkisz, P. Dykas, P. Jin, P.-Y. Aquilanti, P. Xu, P. Januszewski,
+P. Laskiewicz, P. Jannaty, P. Gurumurthy, P. P. Thombre, P. Varshney, P. Gundecha, P. Tredak, P. Meng, Q. Wan,
+R. K. Mahabadi, R. Oberman, R. Garg, R. Sri-Tharan, R. Kandu, R. Sanadhya, R. El-Yaniv, R. Zilberstein,
+R. Shafipour, R. Macalisang, R. Tian, R. Kovacs, R. Pi, R. Izzo, R. Shahbazyan, R. Garg, R. Puri, R. F. Neves,
+R. Zhao, R. Borkar, R. Gala, R. Islam, R. Clark, R. Hesse, R. Kirby, R. Waleffe, R. Watve, R. Koren, R. Banner,
+R. Zhang, R. J. Hewett, R. Prenger, R. Stewart, R. Egashira, S. Mahdavi, S. Paliwal, S. Singh, S. Modi, S. Dave,
+S. Shinagawa, S. Kriman, S. Bhaskar, S. Lym, S. Kariyappa, S. Satheesh, S. V. Murari, S. Pasumarthi, S. Mishra,
+S. Muralidharan, S. Hara, S. Narentharen, S. Anandaraj, S. Na, S. Bak, S. Bak, S. Sameni, S. Mard, S. Panev,
+S. Henneman, S. Poulos, S. Mor, S. Acharya, S. Ghosh, S. T. Sreenivas, S. Mendelson, S. Kotek, S. Wang, S. Aharon,
+S. Gharghabi, S.-C. Lin, S. Chen, S. Fan, S. Baskaran, S. Gopa, S. Prabhumoye, S. Pachori, S. Toshniwal, S. Ding,
+S. Krishnamurthy, S. Singh, S. Sun, S. Das, S. A. Thottakara, S. Ithape, S. Majumdar, S. Singhal, S. H. Singudasu,
+S. Bhuvanapalli, S. Veccham, S. Sergienko, S. Alborghetti, S. Ge, S. Rong, S. D. Devare, S. Rao, S. K. Barua,
+S. Ha, S. Gai, S. Gunasekar, S. Panguluri, S. Gupta, S. Hinzburh, S. Priyadarshi, S. N. Akter, T. Abramovich,
+T. Bui, T. Varshney, T. Ter-Hovhannisyan, T.-D. Ene, T. Kong, T. Do, T. Zhang, T. Moore, T. Blankevoort,
+T. Moon, T. Mitra, T. Balough, T. Grzegorzek, T. Hliwiak, T. Asida, T. B. Natan, T. Keren, T. Ronen, T. Salim,
+T. Wang, T. Rebedea, T. Konuk, T. Vashishth, U. Karpas, U. De, V. Noorozi, V. Srinivasan, V. Elango, V. Agrawal,
+17
+V. Cui, V. Korthikanti, V. Mehta, V. Rao, V. Wu, V. Kurin, V. Lavrukhin, V. Anisimov, V. Pham, W. Jiang,
+W. U. Ahmad, W. Ishihara, W. Du, W. Ping, W. Chai, W. Dai, W. Helmholz, W. Jennings, W. Zhu, W. Prazuch,
+X. Ren, X. Yu, Y. Breek, Y. Chen, Y. Yu, Y. Chen, Y. Galron, Y. Karnati, Y. Choi, Y. Meyer, Y.-F. Wu, Y. Zhang,
+Y. Lin, Y. Geifman, Y. Fu, Y. Kwon, Y. Yao, Y. Guvvla, Y. Huang, Y. Liu, Z. Moshe, Z. Newell, Z. Wang, Z. Li,
+Z. Zhu, Z. Yang, Z. Liu, Z. Yan, and Z.-A. Wertheimer. Nemotron 3 ultra: Open, efficient mixture-of-experts hybrid
+mamba-transformer model for agentic reasoning, 2026. URL https://arxiv.org/abs/2606.15007.
+OpenAI. Introducing deep research, 2025. URL https://openai.com/index/introducing-deep-research/.
+J. Pan, X. Wang, G. Neubig, N. Jaitly, H. Ji, A. Suhr, and Y. Zhang. Training software engineering agents and
+verifiers with SWE-gym. In Forty-second International Conference on Machine Learning, 2025. URL https:
+//openreview.net/forum?id=Cq1BNvHx74.
+T. Pham, N. P. Nguyen, P. Zunjare, W. Chen, Y.-M. Tseng, and T. Vu. SealQA: Raising the bar for reasoning in
+search-augmented language models. In The Fourteenth International Conference on Learning Representations, 2026.
+URL https://openreview.net/forum?id=zWb7ueH16c.
+L. Phan, A. Gatti, Z. Han, N. Li, J. Hu, H. Zhang, C. B. C. Zhang, M. Shaaban, J. Ling, S. Shi, M. Choi, A. Agrawal,
+A. Chopra, A. Khoja, R. Kim, R. Ren, J. Hausenloy, O. Zhang, M. Mazeika, D. Dodonov, T. Nguyen, J. Lee,
+D. Anderson, M. Doroshenko, A. C. Stokes, M. Mahmood, O. Pokutnyi, O. Iskra, J. P. Wang, J.-C. Levin,
+M. Kazakov, F. Feng, S. Y. Feng, H. Zhao, M. Yu, V. Gangal, C. Zou, Z. Wang, S. Popov, R. Gerbicz, G. Galgon,
+J. Schmitt, W. Yeadon, Y. Lee, S. Sauers, A. Sanchez, F. Giska, M. Roth, S. Riis, S. Utpala, N. Burns, G. M. Goshu,
+M. M. Naiya, C. Agu, Z. Giboney, A. Cheatom, F. Fournier-Facio, S.-J. Crowson, L. Finke, Z. Cheng, J. Zampese,
+R. G. Hoerr, M. Nandor, H. Park, T. Gehrunger, J. Cai, B. McCarty, A. C. Garretson, E. Taylor, D. Sileo, Q. Ren,
+U. Qazi, L. Li, J. Nam, J. B. Wydallis, P. Arkhipov, J. W. L. Shi, A. Bacho, C. G. Willcocks, H. Cao, S. Motwani,
+E. de Oliveira Santos, J. Veith, E. Vendrow, D. Cojoc, K. Zenitani, J. Robinson, L. Tang, Y. Li, J. Vendrow, N. W.
+Fraga, V. Kuchkin, A. P. Maksimov, P. Marion, D. Efremov, J. Lynch, K. Liang, A. Mikov, A. Gritsevskiy, J. Guillod,
+G. Demir, D. Martinez, B. Pageler, K. Zhou, S. Soori, O. Press, H. Tang, P. Rissone, S. R. Green, L. Brüssel,
+M. Twayana, A. Dieuleveut, J. M. Imperial, A. Prabhu, J. Yang, N. Crispino, A. Rao, D. Zvonkine, G. Loiseau,
+M. Kalinin, M. Lukas, C. Manolescu, N. Stambaugh, S. Mishra, T. Hogg, C. Bosio, B. P. Coppola, J. Salazar,
+J. Jin, R. Sayous, S. Ivanov, P. Schwaller, S. Senthilkuma, A. M. Bran, A. Algaba, K. V. den Houte, L. V. D. Sypt,
+B. Verbeken, D. Noever, A. Kopylov, B. Myklebust, B. Li, L. Schut, E. Zheltonozhskii, Q. Yuan, D. Lim, R. Stanley,
+T. Yang, J. Maar, J. Wykowski, M. Oller, A. Sahu, C. G. Ardito, Y. Hu, A. G. K. Kamdoum, A. Jin, T. G. Vilchis,
+Y. Zu, M. Lackner, J. Koppel, G. Sun, D. S. Antonenko, S. Chern, B. Zhao, P. Arsene, J. M. Cavanagh, D. Li, J. Shen,
+D. Crisostomi, W. Zhang, A. Dehghan, S. Ivanov, D. Perrella, N. Kaparov, A. Zang, I. Sucholutsky, A. Kharlamova,
+D. Orel, V. Poritski, S. Ben-David, Z. Berger, P. Whitfill, M. Foster, D. Munro, L. Ho, S. Sivarajan, D. B. Hava,
+A. Kuchkin, D. Holmes, A. Rodriguez-Romero, F. Sommerhage, A. Zhang, R. Moat, K. Schneider, Z. Kazibwe,
+D. Clarke, D. H. Kim, F. M. Dias, S. Fish, V. Elser, T. Kreiman, V. E. G. Vilchis, I. Klose, U. Anantheswaran,
+A. Zweiger, K. Rawal, J. Li, J. Nguyen, N. Daans, H. Heidinger, M. Radionov, V. Rozhoň, V. Ginis, C. Stump,
+N. Cohen, R. Poświata, J. Tkadlec, A. Goldfarb, C. Wang, P. Padlewski, S. Barzowski, K. Montgomery, R. Stendall,
+J. Tucker-Foltz, J. Stade, T. R. Rogers, T. Goertzen, D. Grabb, A. Shukla, A. Givré, J. A. Ambay, A. Sen, M. F.
+Aziz, M. H. Inlow, H. He, L. Zhang, Y. Kaddar, I. Ängquist, Y. Chen, H. K. Wang, K. Ramakrishnan, E. Thornley,
+A. Terpin, H. Schoelkopf, E. Zheng, A. Carmi, E. D. L. Brown, K. Zhu, M. Bartolo, R. Wheeler, M. Stehberger,
+P. Bradshaw, J. Heimonen, K. Sridhar, I. Akov, J. Sandlin, Y. Makarychev, J. Tam, H. Hoang, D. M. Cunningham,
+V. Goryachev, D. Patramanis, M. Krause, A. Redenti, D. Aldous, J. Lai, S. Coleman, J. Xu, S. Lee, I. Magoulas,
+S. Zhao, N. Tang, M. K. Cohen, O. Paradise, J. H. Kirchner, M. Ovchynnikov, J. O. Matos, A. Shenoy, M. Wang,
+Y. Nie, A. Sztyber-Betley, P. Faraboschi, R. Riblet, J. Crozier, S. Halasyamani, S. Verma, P. Joshi, E. Meril,
+Z. Ma, J. Andréoletti, R. Singhal, J. Platnick, V. Nevirkovets, L. Basler, A. Ivanov, S. Khoury, N. Gustafsson,
+M. Piccardo, H. Mostaghimi, Q. Chen, V. Singh, T. Q. Khánh, P. Rosu, H. Szlyk, Z. Brown, H. Narayan, A. Menezes,
+J. Roberts, W. Alley, K. Sun, A. Patel, M. Lamparth, A. Reuel, L. Xin, H. Xu, J. Loader, F. Martin, Z. Wang,
+A. Achilleos, T. Preu, T. Korbak, I. Bosio, F. Kazemi, Z. Chen, B. Bálint, E. J. Y. Lo, J. Wang, M. I. S. Nunes,
+J. Milbauer, M. S. Bari, Z. Wang, B. Ansarinejad, Y. Sun, S. Durand, H. Elgnainy, G. Douville, D. Tordera,
+G. Balabanian, H. Wolff, L. Kvistad, H. Milliron, A. Sakor, M. Eron, A. F. D. O., S. Shah, X. Zhou, F. Kamalov,
+S. Abdoli, T. Santens, S. Barkan, A. Tee, R. Zhang, A. Tomasiello, G. B. D. Luca, S.-Z. Looi, V.-K. Le, N. Kolt,
+J. Pan, E. Rodman, J. Drori, C. J. Fossum, N. Muennighoff, M. Jagota, R. Pradeep, H. Fan, J. Eicher, M. Chen,
+K. Thaman, W. Merrill, M. Firsching, C. Harris, S. Ciobâcă, J. Gross, R. Pandey, I. Gusev, A. Jones, S. Agnihotri,
+P. Zhelnov, M. Mofayezi, A. Piperski, D. K. Zhang, K. Dobarskyi, R. Leventov, I. Soroko, J. Duersch, V. Taamazyan,
+A. Ho, W. Ma, W. Held, R. Xian, A. R. Zebaze, M. Mohamed, J. N. Leser, M. X. Yuan, L. Yacar, J. Lengler,
+K. Olszewska, C. D. Fratta, E. Oliveira, J. W. Jackson, A. Zou, M. Chidambaram, T. Manik, H. Haffenden,
+D. Stander, A. Dasouqi, A. Shen, B. Golshani, D. Stap, E. Kretov, M. Uzhou, A. B. Zhidkovskaya, N. Winter,
+M. O. Rodriguez, R. Lauff, D. Wehr, C. Tang, Z. Hossain, S. Phillips, F. Samuele, F. Ekström, A. Hammon,
+18
+O. Patel, F. Farhidi, G. Medley, F. Mohammadzadeh, M. Peñaflor, H. Kassahun, A. Friedrich, R. H. Perez, D. Pyda,
+T. Sakal, O. Dhamane, A. K. Mirabadi, E. Hallman, K. Okutsu, M. Battaglia, M. Maghsoudimehrabani, A. Amit,
+D. Hulbert, R. Pereira, S. Weber, Handoko, A. Peristyy, S. Malina, M. Mehkary, R. Aly, F. Reidegeld, A.-K.
+Dick, C. Friday, M. Singh, H. Shapourian, W. Kim, M. Costa, H. Gurdogan, H. Kumar, C. Ceconello, C. Zhuang,
+H. Park, M. Carroll, A. R. Tawfeek, S. Steinerberger, D. Aggarwal, M. Kirchhof, L. Dai, E. Kim, J. Ferret, J. Shah,
+Y. Wang, M. Yan, K. Burdzy, L. Zhang, A. Franca, D. T. Pham, K. Y. Loh, J. Robinson, A. Jackson, P. Giordano,
+P. Petersen, A. Cosma, J. Colino, C. White, J. Votava, V. Vinnikov, E. Delaney, P. Spelda, V. Stritecky, S. M.
+Shahid, J.-C. Mourrat, L. Vetoshkin, K. Sponselee, R. Bacho, Z.-X. Yong, F. de la Rosa, N. Cho, X. Li, G. Malod,
+O. Weller, G. Albani, L. Lang, J. Laurendeau, D. Kazakov, F. Adesanya, J. Portier, L. Hollom, V. Souza, Y. A.
+Zhou, J. Degorre, Y. Yalın, G. D. Obikoya, Rai, F. Bigi, M. C. Boscá, O. Shumar, K. Bacho, G. Recchia, M. Popescu,
+N. Shulga, N. M. Tanwie, T. C. H. Lux, B. Rank, C. Ni, M. Brooks, A. Yakimchyk, Huanxu, Liu, S. Cavalleri,
+O. Häggström, E. Verkama, J. Newbould, H. Gundlach, L. Brito-Santana, B. Amaro, V. Vajipey, R. Grover, T. Wang,
+Y. Kratish, W.-D. Li, S. Gopi, A. Caciolai, C. S. de Witt, P. Hernández-Cámara, E. Rodolà, J. Robins, D. Williamson,
+V. Cheng, B. Raynor, H. Qi, B. Segev, J. Fan, S. Martinson, E. Y. Wang, K. Hausknecht, M. P. Brenner, M. Mao,
+C. Demian, P. Kassani, X. Zhang, D. Avagian, E. J. Scipio, A. Ragoler, J. Tan, B. Sims, R. Plecnik, A. Kirtland,
+O. F. Bodur, D. P. Shinde, Y. C. L. Labrador, Z. Adoul, M. Zekry, A. Karakoc, T. C. B. Santos, S. Shamseldeen,
+L. Karim, A. Liakhovitskaia, N. Resman, N. Farina, J. C. Gonzalez, G. Maayan, E. Anderson, R. D. O. Pena,
+E. Kelley, H. Mariji, R. Pouriamanesh, W. Wu, R. Finocchio, I. Alarab, J. Cole, D. Ferreira, B. Johnson, M. Safdari,
+L. Dai, S. Arthornthurasuk, I. C. McAlister, A. J. Moyano, A. Pronin, J. Fan, A. Ramirez-Trinidad, Y. Malysheva,
+D. Pottmaier, O. Taheri, S. Stepanic, S. Perry, L. Askew, R. A. H. Rodríguez, A. M. R. Minissi, R. Lorena, K. Iyer,
+A. A. Fasiludeen, R. Clark, J. Ducey, M. Piza, M. Somrak, E. Vergo, J. Qin, B. Borbás, E. Chu, J. Lindsey, A. Jallon,
+I. M. J. McInnis, E. Chen, A. Semler, L. Gloor, T. Shah, M. Carauleanu, P. Lauer, T. Ðuc Huy, H. Shahrtash,
+E. Duc, L. Lewark, A. Brown, S. Albanie, B. Weber, W. S. Vaz, P. Clavier, Y. Fan, G. P. R. e Silva, Long, Lian,
+M. Abramovitch, X. Jiang, S. Mendoza, M. Islam, J. Gonzalez, V. Mavroudis, J. Xu, P. Kumar, L. P. Goswami,
+D. Bugas, N. Heydari, F. Jeanplong, T. Jansen, A. Pinto, A. Apronti, A. Galal, N. Ze-An, A. Singh, T. Jiang,
+J. of Arc Xavier, K. P. Agarwal, M. Berkani, G. Zhang, Z. Du, B. A. de Oliveira Junior, D. Malishev, N. Remy,
+T. D. Hartman, T. Tarver, S. Mensah, G. A. Loume, W. Morak, F. Habibi, S. Hoback, W. Cai, J. Gimenez,
+R. G. Montecillo, J. Łucki, R. Campbell, A. Sharma, K. Meer, S. Gul, D. E. Gonzalez, X. Alapont, A. Hoover,
+G. Chhablani, F. Vargus, A. Agarwal, Y. Jiang, D. Patil, D. Outevsky, K. J. Scaria, R. Maheshwari, A. Dendane,
+P. Shukla, A. Cartwright, S. Bogdanov, N. Mündler, S. Möller, L. Arnaboldi, K. Thaman, M. R. Siddiqi, P. Saxena,
+H. Gupta, T. Fruhauff, G. Sherman, M. Vincze, S. Usawasutsakorn, D. Ler, A. Radhakrishnan, I. Enyekwe, S. M.
+Salauddin, J. Muzhen, A. Maksapetyan, V. Rossbach, C. Harjadi, M. Bahaloohoreh, C. Sparrow, J. Sidhu, S. Ali,
+S. Bian, J. Lai, E. Singer, J. L. Uro, G. Bateman, M. Sayed, A. Menshawy, D. Duclosel, D. Bezzi, Y. Jain, A. Aaron,
+M. Tiryakioglu, S. Siddh, K. Krenek, I. A. Shah, J. Jin, S. Creighton, D. Peskoff, Z. EL-Wasif, R. P. V, M. Richmond,
+J. McGowan, T. Patwardhan, H.-Y. Sun, T. Sun, N. Zubić, S. Sala, S. Ebert, J. Kaddour, M. Schottdorf, D. Wang,
+G. Petruzella, A. Meiburg, T. Medved, A. ElSheikh, S. A. Hebbar, L. Vaquero, X. Yang, J. Poulos, V. Zouhar,
+S. Bogdanik, M. Zhang, J. Sanz-Ros, D. Anugraha, Y. Dai, A. N. Nhu, X. Wang, A. A. Demircali, Z. Jia, Y. Zhou,
+J. Wu, M. He, N. Chandok, A. Sinha, G. Luo, L. Le, M. Noyé, M. Perełkiewicz, I. Pantidis, T. Qi, S. S. Purohit,
+L. Parcalabescu, T.-H. Nguyen, G. I. Winata, E. M. Ponti, H. Li, K. Dhole, J. Park, D. Abbondanza, Y. Wang,
+A. Nayak, D. M. Caetano, A. A. W. L. Wong, M. del Rio-Chanona, D. Kondor, P. Francois, E. Chalstrey, J. Zsambok,
+D. Hoyer, J. Reddish, J. Hauser, F.-J. Rodrigo-Ginés, S. Datta, M. Shepherd, T. Kamphuis, Q. Zhang, H. Kim,
+R. Sun, J. Yao, F. Dernoncourt, S. Krishna, S. Rismanchian, B. Pu, F. Pinto, Y. Wang, K. Shridhar, K. J. Overholt,
+G. Briia, H. Nguyen, David, S. Bartomeu, T. C. Pang, A. Wecker, Y. Xiong, F. Li, L. S. Huber, J. Jaeger, R. D.
+Maddalena, X. H. Lù, Y. Zhang, C. Beger, P. T. J. Kon, S. Li, V. Sanker, M. Yin, Y. Liang, X. Zhang, A. Agrawal,
+L. S. Yifei, Z. Zhang, M. Cai, Y. Sonmez, C. Cozianu, C. Li, A. Slen, S. Yu, H. K. Park, G. Sarti, M. Briański,
+A. Stolfo, T. A. Nguyen, M. Zhang, Y. Perlitz, J. Hernandez-Orallo, R. Li, A. Shabani, F. Juefei-Xu, S. Dhingra,
+O. Zohar, M. C. Nguyen, A. Pondaven, A. Yilmaz, X. Zhao, C. Jin, M. Jiang, S. Todoran, X. Han, J. Kreuer,
+B. Rabern, A. Plassart, M. Maggetti, L. Yap, R. Geirhos, J. Kean, D. Wang, S. Mollaei, C. Sun, Y. Yin, S. Wang,
+R. Li, Y. Chang, A. Wei, A. Bizeul, X. Wang, A. O. Arrais, K. Mukherjee, J. Chamorro-Padial, J. Liu, X. Qu,
+J. Guan, A. Bouyamourn, S. Wu, M. Plomecka, J. Chen, M. Tang, J. Deng, S. Subramanian, H. Xi, H. Chen,
+W. Zhang, Y. Ren, H. Tu, S. Kim, Y. Chen, S. V. Marjanović, J. Ha, G. Luczyna, J. J. Ma, Z. Shen, D. Song, C. E.
+Zhang, Z. Wang, G. Gendron, Y. Xiao, L. Smucker, E. Weng, K. H. Lee, Z. Ye, S. Ermon, I. D. Lopez-Miguel,
+T. Knights, A. Gitter, N. Park, B. Wei, H. Chen, K. Pai, A. Elkhanany, H. Lin, P. D. Siedler, J. Fang, R. Mishra,
+K. Zsolnai-Fehér, X. Jiang, S. Khan, J. Yuan, R. K. Jain, X. Lin, M. Peterson, Z. Wang, A. Malusare, M. Tang,
+I. Gupta, I. Fosin, T. Kang, B. Dworakowska, K. Matsumoto, G. Zheng, G. Sewuster, J. P. Villanueva, I. Rannev,
+I. Chernyavsky, J. Chen, D. Banik, B. Racz, W. Dong, J. Wang, L. Bashmal, D. V. Gonçalves, W. Hu, K. Bar,
+O. Bohdal, A. S. Patlan, S. Dhuliawala, C. Geirhos, J. Wist, Y. Kansal, B. Chen, K. Tire, A. T. Yücel, B. Christof,
+V. Singla, Z. Song, S. Chen, J. Ge, K. Ponkshe, I. Park, T. Shi, M. Q. Ma, J. Mak, S. Lai, A. Moulin, Z. Cheng,
+Z. Zhu, Z. Zhang, V. Patil, K. Jha, Q. Men, J. Wu, T. Zhang, B. H. Vieira, A. F. Aji, J.-W. Chung, M. Mahfoud,
+H. T. Hoang, M. Sperzel, W. Hao, K. Meding, S. Xu, V. Kostakos, D. Manini, Y. Liu, C. Toukmaji, J. Paek, E. Yu,
+19
+A. E. Demircali, Z. Sun, I. Dewerpe, H. Qin, R. Pflugfelder, J. Bailey, J. Morris, V. Heilala, S. Rosset, Z. Yu,
+P. E. Chen, W. Yeo, E. Jain, R. Yang, S. Chigurupati, J. Chernyavsky, S. P. Reddy, S. Venugopalan, H. Batra,
+C. F. Park, H. Tran, G. Maximiano, G. Zhang, Y. Liang, H. Shiyu, R. Xu, R. Pan, S. Suresh, Z. Liu, S. Gulati,
+S. Zhang, P. Turchin, C. W. Bartlett, C. R. Scotese, P. M. Cao, B. Wu, J. Karwowski, D. Scaramuzza, A. Nattanmai,
+G. McKellips, A. Cheraku, A. Suhail, E. Luo, M. Deng, J. Luo, A. Zhang, K. Jindel, J. Paek, K. Halevy, A. Baranov,
+M. Liu, A. Avadhanam, D. Zhang, V. Cheng, B. Ma, E. Fu, L. Do, J. Lass, H. Yang, S. Sunkari, V. Bharath, V. Ai,
+J. Leung, R. Agrawal, A. Zhou, K. Chen, T. Kalpathi, Z. Xu, G. Wang, T. Xiao, E. Maung, S. Lee, R. Yang, R. Yue,
+B. Zhao, J. Yoon, S. Sun, A. Singh, E. Luo, C. Peng, T. Osbey, T. Wang, D. Echeazu, H. Yang, T. Wu, S. Patel,
+V. Kulkarni, V. Sundarapandiyan, A. Zhang, A. Le, Z. Nasim, S. Yalam, R. Kasamsetty, S. Samal, H. Yang, D. Sun,
+N. Shah, A. Saha, A. Zhang, L. Nguyen, L. Nagumalli, K. Wang, A. Zhou, A. Wu, J. Luo, A. Telluri, S. Dillmann,
+Z. Wang, J. Luo, H. Lunn, A. Gazizov, H. Qiu, A. G. Hart, R. B. Gabrielsson, I. Akov, A. Lukoianov, S. Yue,
+A. Wang, and D. Hendrycks. Humanity’s last exam, 2026. URL https://arxiv.org/abs/2501.14249.
+P. Qi, X. Zhou, Z. Liu, T. Pang, C. Du, M. Lin, and W. S. Lee. Rethinking the trust region in llm reinforcement
+learning, 2026. URL https://arxiv.org/abs/2602.04879.
+Qwen Team. Qwen3.5: Towards native multimodal agents, February 2026. URL https://qwen.ai/blog?id=qwen3.5.
+S. E. Robertson, S. Walker, S. Jones, M. Hancock-Beaulieu, and M. Gatford. Okapi at TREC-3. In D. K. Harman, editor,
+Proceedings of The Third Text REtrieval Conference, TREC 1994, Gaithersburg, Maryland, USA, November 2-4,
+1994, volume 500-225 of NIST Special Publication, pages 109–126. National Institute of Standards and Technology
+(NIST), 1994. URL http://trec.nist.gov/pubs/trec3/papers/city.ps.gz.
+R. Shao, A. Asai, S. Z. Shen, H. Ivison, V. Kishore, J. Zhuo, X. Zhao, M. Park, S. G. Finlayson, D. Sontag, T. Murray,
+S. Min, P. Dasigi, L. Soldaini, F. Brahman, W. tau Yih, T. Wu, L. Zettlemoyer, Y. Kim, H. Hajishirzi, and
+P. W. Koh. DR tulu: Reinforcement learning with evolving rubrics for deep research. In Forty-third International
+Conference on Machine Learning, 2026. URL https://openreview.net/forum?id=97NEP1pyS3.
+Z. Shao, P. Wang, Q. Zhu, R. Xu, J. Song, X. Bi, H. Zhang, M. Zhang, Y. K. Li, Y. Wu, and D. Guo. Deepseekmath:
+Pushing the limits of mathematical reasoning in open language models, 2024. URL https://arxiv.org/abs/2402.
+03300.
+Y. Shi, S. Li, C. Wu, Z. Liu, J. Fang, H. Cai, A. Zhang, and X. Wang. Search and refine during think: Facilitating
+knowledge refinement for improved retrieval-augmented reasoning. In The Thirty-ninth Annual Conference on
+Neural Information Processing Systems, 2025. URL https://openreview.net/forum?id=rBlWKIUQey.
+A. Singh, J. C. Chang, D. Haddad, A. Naik, J. D. Hwang, R. Kinney, D. S. Weld, D. Downey, and S. Feldman. Ai2
+scholar QA: Organized literature synthesis with attribution. In P. Mishra, S. Muresan, and T. Yu, editors, Proceedings
+of the 63rd Annual Meeting of the Association for Computational Linguistics (Volume 3: System Demonstrations),
+pages 513–523, Vienna, Austria, July 2025. Association for Computational Linguistics. ISBN 979-8-89176-253-4. doi:
+10.18653/v1/2025.acl-demo.49. URL https://aclanthology.org/2025.acl-demo.49/.
+K. Team, T. Bai, Y. Bai, Y. Bao, S. H. Cai, Y. Cao, Y. Charles, H. S. Che, C. Chen, G. Chen, H. Chen, J. Chen,
+J. Chen, J. Chen, J. Chen, K. Chen, L. Chen, R. Chen, X. Chen, Y. Chen, Y. Chen, Y. Chen, Y. Chen, Y. Chen,
+Y. Chen, Y. Chen, Y. Chen, Z. Chen, Z. Chen, D. Cheng, M. Chu, J. Cui, J. Deng, M. Diao, H. Ding, M. Dong,
+M. Dong, Y. Dong, Y. Dong, A. Du, C. Du, D. Du, L. Du, Y. Du, Y. Fan, S. Fang, Q. Feng, Y. Feng, G. Fu,
+K. Fu, H. Gao, T. Gao, Y. Ge, S. Geng, C. Gong, X. Gong, Z. Gongque, Q. Gu, X. Gu, Y. Gu, L. Guan, Y. Guo,
+X. Hao, W. He, W. He, Y. He, C. Hong, H. Hu, J. Hu, Y. Hu, Z. Hu, K. Huang, R. Huang, W. Huang, Z. Huang,
+T. Jiang, Z. Jiang, X. Jin, Y. Jing, G. Lai, A. Li, C. Li, C. Li, F. Li, G. Li, G. Li, H. Li, H. Li, J. Li, J. Li, J. Li,
+L. Li, M. Li, W. Li, W. Li, X. Li, X. Li, Y. Li, Y. Li, Y. Li, Y. Li, Z. Li, Z. Li, W. Liao, J. Lin, X. Lin, Z. Lin,
+Z. Lin, C. Liu, C. Liu, H. Liu, L. Liu, S. Liu, S. Liu, S. Liu, T. Liu, T. Liu, W. Liu, X. Liu, Y. Liu, Y. Liu, Y. Liu,
+Y. Liu, Y. Liu, Z. Liu, Z. Liu, E. Lu, H. Lu, Z. Lu, J. Luo, T. Luo, Y. Luo, L. Ma, Y. Ma, S. Mao, Y. Mei, X. Men,
+F. Meng, Z. Meng, Y. Miao, M. Ni, K. Ouyang, S. Pan, B. Pang, Y. Qian, R. Qin, Z. Qin, J. Qiu, B. Qu, Z. Shang,
+Y. Shao, T. Shen, Z. Shen, J. Shi, L. Shi, S. Shi, F. Song, P. Song, T. Song, X. Song, H. Su, J. Su, Z. Su, L. Sui,
+J. Sun, J. Sun, T. Sun, F. Sung, Y. Tai, C. Tang, H. Tang, X. Tang, Z. Tang, J. Tao, S. Teng, C. Tian, P. Tian,
+A. Wang, B. Wang, C. Wang, C. Wang, C. Wang, D. Wang, D. Wang, D. Wang, F. Wang, H. Wang, H. Wang,
+H. Wang, H. Wang, H. Wang, J. Wang, J. Wang, J. Wang, K. Wang, L. Wang, Q. Wang, S. Wang, S. Wang,
+S. Wang, W. Wang, X. Wang, X. Wang, Y. Wang, Y. Wang, Y. Wang, Y. Wang, Y. Wang, Y. Wang, Z. Wang,
+Z. Wang, Z. Wang, Z. Wang, Z. Wang, Z. Wang, C. Wei, M. Wei, C. Wen, Z. Wen, C. Wu, H. Wu, J. Wu, R. Wu,
+W. Wu, Y. Wu, Y. Wu, Y. Wu, Z. Wu, C. Xiao, J. Xie, X. Xie, Y. Xie, Y. Xin, B. Xing, B. Xu, J. Xu, J. Xu,
+J. Xu, L. H. Xu, L. Xu, S. Xu, W. Xu, X. Xu, X. Xu, Y. Xu, Y. Xu, Y. Xu, Z. Xu, Z. Xu, J. Yan, Y. Yan, G. Yang,
+H. Yang, J. Yang, K. Yang, N. Yang, R. Yang, X. Yang, X. Yang, Y. Yang, Y. Yang, Y. Yang, Z. Yang, Z. Yang,
+Z. Yang, H. Yao, D. Ye, W. Ye, Z. Ye, B. Yin, C. Yu, L. Yu, T. Yu, T. Yu, E. Yuan, M. Yuan, X. Yuan, Y. Yue,
+20
+W. Zeng, D. Zha, H. Zhan, D. Zhang, H. Zhang, J. Zhang, P. Zhang, Q. Zhang, R. Zhang, X. Zhang, Y. Zhang,
+Y. Zhang, Y. Zhang, Y. Zhang, Y. Zhang, Y. Zhang, Y. Zhang, Y. Zhang, Y. Zhang, Y. Zhang, Z. Zhang, C. Zhao,
+F. Zhao, J. Zhao, S. Zhao, X. Zhao, Y. Zhao, Z. Zhao, H. Zheng, R. Zheng, S. Zheng, T. Zheng, J. Zhong, L. Zhong,
+W. Zhong, M. Zhou, R. Zhou, X. Zhou, Z. Zhou, J. Zhu, L. Zhu, X. Zhu, Y. Zhu, Z. Zhu, J. Zhuang, W. Zhuang,
+Y. Zou, and X. Zu. Kimi k2.5: Visual agentic intelligence, 2026. URL https://arxiv.org/abs/2602.02276.
+N. Thakur, N. Reimers, A. Rücklé, A. Srivastava, and I. Gurevych. BEIR: A heterogeneous benchmark for zero-shot
+evaluation of information retrieval models. In Thirty-fifth Conference on Neural Information Processing Systems
+Datasets and Benchmarks Track (Round 2), 2021. URL https://openreview.net/forum?id=wCu6T5xFjeJ.
+N. Thakur, Z. Chen, X. Ma, and J. Lin. ORBIT: Scalable and verifiable data generation for search agents on a tight
+budget, 2026. URL https://arxiv.org/abs/2604.01195.
+Tongyi DeepResearch, B. Li, B. Zhang, D. Zhang, F. Huang, G. Li, G. Chen, H. Yin, J. Wu, J. Zhou, K. Li, L. Su,
+L. Ou, L. Zhang, P. Xie, R. Ye, W. Yin, X. Yu, X. Wang, X. Wu, X. Chen, Y. Zhao, Z. Zhang, Z. Tao, Z. Zhang,
+Z. Qiao, C. Wang, D. Yu, G. Fu, H. Shen, J. Yang, J. Lin, J. Zhang, K. Zeng, L. Yang, H. Yin, M. Song, M. Yan,
+M. Liao, P. Xia, Q. Xiao, R. Min, R. Ding, R. Fang, S. Chen, S. Huang, S. Wang, S. Cai, W. Shen, X. Wang,
+X. Guan, X. Geng, Y. Shi, Y. Wu, Z. Chen, Z. Li, and Y. Jiang. Tongyi DeepResearch technical report, 2025. URL
+https://arxiv.org/abs/2510.24701.
+Y. Wan, J. Wang, L. Li, J. Liu, R. Zhu, and Z. Zhu. Rethinking the design of reinforcement learning-based deep
+research agents, 2026. URL https://arxiv.org/abs/2510.15862.
+M. Wang, R. Lin, K. Hu, J. Jiao, N. Chowdhury, E. Chang, and T. Patwardhan. Frontierscience: Evaluating ai’s
+ability to perform expert-level scientific tasks, 2026. URL https://arxiv.org/abs/2601.21165.
+J. Wei, Z. Sun, S. Papay, S. McKinney, J. Han, I. Fulford, H. W. Chung, A. T. Passos, W. Fedus, and A. Glaese.
+BrowseComp: A simple yet challenging benchmark for browsing agents, 2025. URL https://arxiv.org/abs/2504.
+12516.
+T. Xiao, Y. Yuan, H. Ivison, H. Zhu, F. Brahman, N. Lambert, P. Dasigi, N. A. Smith, and H. Hajishirzi. Meta-
+reinforcement learning with self-reflection for agentic search, 2026. URL https://arxiv.org/abs/2603.11327.
+J. Xie, T. Lin, Z. Wang, Y. Ning, Y. Yao, T. Xue, Z. Zhang, Z. Li, K. Zhang, Y. Wu, S. Chen, B. Gou, M. Han,
+Y. Wang, V. Lee, X. Wei, X. Wang, Y. Su, and H. Sun. QUEST: Training frontier deep research agents with fully
+synthetic tasks, 2026. URL https://arxiv.org/abs/2605.24218.
+A. Yang, A. Li, B. Yang, B. Zhang, B. Hui, B. Zheng, B. Yu, C. Gao, C. Huang, C. Lv, C. Zheng, D. Liu, F. Zhou,
+F. Huang, F. Hu, H. Ge, H. Wei, H. Lin, J. Tang, J. Yang, J. Tu, J. Zhang, J. Yang, J. Yang, J. Zhou, J. Zhou,
+J. Lin, K. Dang, K. Bao, K. Yang, L. Yu, L. Deng, M. Li, M. Xue, M. Li, P. Zhang, P. Wang, Q. Zhu, R. Men,
+R. Gao, S. Liu, S. Luo, T. Li, T. Tang, W. Yin, X. Ren, X. Wang, X. Zhang, X. Ren, Y. Fan, Y. Su, Y. Zhang,
+Y. Zhang, Y. Wan, Y. Liu, Z. Wang, Z. Cui, Z. Zhang, Z. Zhou, and Z. Qiu. Qwen3 technical report, 2025. URL
+https://arxiv.org/abs/2505.09388.
+J. Yang, K. Lieret, C. E. Jimenez, A. Wettig, K. Khandpur, Y. Zhang, B. Hui, O. Press, L. Schmidt, and D. Yang. SWE-
+smith: Scaling data for software engineering agents. In The Thirty-ninth Annual Conference on Neural Information
+Processing Systems Datasets and Benchmarks Track, 2026. URL https://openreview.net/forum?id=63iVrXc8cC.
+S. Yao, J. Zhao, D. Yu, N. Du, I. Shafran, K. Narasimhan, and Y. Cao. ReAct: Synergizing reasoning and acting in
+language models. In International Conference on Learning Representations (ICLR), 2023.
+Q. Yu, Z. Zhang, R. Zhu, Y. Yuan, X. Zuo, Y. Yue, W. Dai, T. Fan, G. Liu, L. Liu, X. Liu, H. Lin, Z. Lin, B. Ma,
+G. Sheng, Y. Tong, C. Zhang, M. Zhang, W. Zhang, H. Zhu, J. Zhu, J. Chen, J. Chen, C. Wang, H. Yu, Y. Song,
+X. Wei, H. Zhou, J. Liu, W.-Y. Ma, Y.-Q. Zhang, L. Yan, M. Qiao, Y. Wu, and M. Wang. DAPO: An open-source
+llm reinforcement learning system at scale, 2025. URL https://arxiv.org/abs/2503.14476.
+Y. Zhang, M. Li, D. Long, X. Zhang, H. Lin, B. Yang, P. Xie, A. Yang, D. Liu, J. Lin, F. Huang, and J. Zhou.
+Qwen3 Embedding: Advancing text embedding and reranking through foundation models, 2025. URL https:
+//arxiv.org/abs/2506.05176.
+Y. Zheng, D. Fu, X. Hu, X. Cai, L. Ye, P. Lu, and P. Liu. DeepResearcher: Scaling deep research via reinforcement
+learning in real-world environments. In C. Christodoulopoulos, T. Chakraborty, C. Rose, and V. Peng, editors,
+Proceedings of the 2025 Conference on Empirical Methods in Natural Language Processing, pages 414–431, Suzhou,
+China, Nov. 2025. Association for Computational Linguistics. ISBN 979-8-89176-332-6. doi: 10.18653/v1/2025.
+emnlp-main.22. URL https://aclanthology.org/2025.emnlp-main.22/.
+21
+A
+Benchmark Details
+Below we list the benchmarks we evaluate on, with the abbreviations used in Table 1 in parentheses. Except
+for BrowseComp-Plus, we evaluate every agent on the live web: search calls the Serper search API, and
+browse fetches pages through the Jina Reader API. Several benchmarks are hosted on Hugging Face, so for
+every agent and benchmark we block huggingface.co and hf.co: results from these domains are removed
+from search results, and their pages cannot be opened. For some benchmarks, we also block additional
+benchmark or code repositories that directly contain the answers. Further, for DeepResearch Bench II, we
+also block 625 URLs that the official benchmark blocked to prevent finding source papers for the questions.
+The blocked sources are listed in Table 3.
+For all benchmarks, we use their official evaluation setups, unless otherwise noted below.
+• BrowseComp (BC) (Wei et al., 2025): 1,266 fact-seeking questions that require long-horizon general web
+search capabilities.
+• BrowseComp-Plus (BC-Plus) (Chen et al., 2026b): an 830-question subset of the BrowseComp questions
+grounded in a fixed corpus, enabling controlled evaluation. Unless otherwise noted, we use BM25 as the
+retriever during evaluation. However, instead of returning 5 results per search and showing the first 512
+tokens as preview, we return 10 results per search and show the first 180 characters as preview to better
+mimic realistic web settings.
+• FinSearchComp (FinSC) (Hu et al., 2025): following Team et al. (2026), we evaluate on the T2 and T3
+subsets, which comprise 391 time-sensitive and historical finance Deep Research questions.
+• FrontierScience-Research (FS-Research) (Wang et al., 2026): 60 original research subtasks designed by
+PhD scientists across physics, chemistry, and biology. However, we found that two of the 60 questions
+are duplicates, so we evaluate on the deduped 59. Given the small size of the dataset, we report the
+mean over five runs.
+• SEAL-0 (Pham et al., 2026): 111 questions where web search yields conflicting or misleading results.
+• GAIA (Mialon et al., 2024): fact-seeking questions, where we evaluate on the 127 text-only subset.
+Since agents answer in full sentences, we grade with an LLM judge (GPT-4.1) instead of the official
+quasi-exact-match scorer.
+• DeepSearchQA (DSQA) (Gupta et al., 2026): 900 questions, many of which require collecting a set of
+answers, where a question counts as correct only if all of its answers are correct. Instead of using Gemini
+2.5 Flash as the grader which we find to be prone to mistakes, we follow BrowseComp’s grader to use
+GPT-4.1.
+• HLE (Phan et al., 2026): the 2,158 text-only questions of Humanity’s Last Exam. Instead of using the
+official o3-mini that is less accurate, we use GPT-6.1-sol as the grader.
+• HSCodeComp (HSCode) (Lan et al., 2026): classifying products into 10-digit US tariff codes.
+• DeepResearch Bench II (DRB-II) (Li et al., 2026a): 130 research-report tasks scored against rubrics on
+information recall, analysis, and presentation. 2 of its original 132 tasks were excluded in their official
+benchmark due to issues, which we followed.
+B
+Inference Cost Calculation
+Figure 1 (left) plots API cost per question with prompt caching, computed from each agent’s measured
+token usage. Post-trained agents are priced as their base model at OpenRouter prices, and Qwen3.5-4B,
+which OpenRouter does not list, at Requesty’s listed price; LiteResearcher-4B, whose base model (Qwen3-
+4B-Thinking-2507) none of these providers lists, is priced as Qwen3.5-4B, like DR-Tulu2-4B; cached input is
+billed at each provider’s cache-read price where one is listed.
+22
+Table 3 Evaluation benchmarks. The last column lists the sources blocked in each live-web evaluation (GitHub
+repositories are blocked with their raw, archive, and Pages endpoints; arXiv papers with their abstract, PDF, and
+HTML pages).
+Benchmark
+Questions
+Metric
+Blocked sources
+BrowseComp
+1,266
+Accuracy
+huggingface.co, hf.co
+BrowseComp-Plus
+830
+Accuracy
+local corpus, no web
+FinSearchComp
+391
+Accuracy
+huggingface.co, hf.co
+FrontierScience-Research
+59 × 5 runs
+Rubric pass rate
+huggingface.co, hf.co
+SEAL-0
+111
+Accuracy
+huggingface.co, hf.co; GitHub:
+pratibhazunj/sealqa, ngstephen1/sealqa.github.io
+GAIA
+127
+Accuracy
+huggingface.co, hf.co
+DeepSearchQA
+900
+All answers correct
+huggingface.co, hf.co,
+kaggle.com/datasets/deepmind/deepsearchqa,
+kaggle.com/benchmarks/google/dsqa,
+gist.github.com/anshultomar746,
+gist.githubusercontent.com/anshultomar746, hub.
+harborframework.com/datasets/kgmon/deepsearchqa,
+nexttoken.co/research/nextsearch-1; GitHub:
+alexander-hanel/rogue-agents-data, bingreeky/jit,
+castorini/agent-plus,
+christopherwoodall/silent-locus,
+christopherwoodall/swarm-forensics,
+dayoon-ko/illusory_completion,
+edzq/tracefusion-bench,
+fmgarcia/curso_python_ia_nov25,
+fx-integral/academia-archives, harnyx/harnyx,
+hotelll/ai-starship, nhahub/nha-4-177,
+nvidia-nemo/gym, openai-on-aws/benchmarks-openai,
+parcha-ai/benchmarks, qhjqhj00/cabeza,
+roseyish/dsqa-eda, vectorinstitute/eval-agents,
+xuzhao0/fineverify, ziadelzahar/depi-chatbot
+HLE
+2,158
+Accuracy
+huggingface.co, hf.co; GitHub:
+skylenage-ai/hle-verified,
+envcommons/hle-verified, centerforaisafety/hle
+HSCodeComp
+632
+10-digit exact match
+huggingface.co, hf.co; GitHub:
+ath-maas/marco-deepresearch,
+aidc-ai/marco-search-agent
+DeepResearch Bench II
+130
+Rubric score
+huggingface.co, hf.co,
+deepresearch-bench.github.io; GitHub:
+imlrz/deepresearch-bench-ii,
+sawyercooper/deepresearchbench2,
+ayanami0730/deep_research_bench; and 625 URLs
+blocked by official benchmark
+C
+Query Behaviour Study
+We perform a pilot study with Qwen3.5-4B on BrowseComp to understand an agent’s query behaviour. We
+find that instead of addressing the entire question, an agent typically decomposes the given question into
+individual clues, and each query addresses a small subset of such clues.
+Specifically, a BrowseComp question is written as a sequence of clues separated by punctuation. We split
+each question at its punctuation marks and call each resulting segment a clue; the 1,266 questions have 9.6
+clues on average. To find which clues a search query draws on, we align the query with the question using the
+extractive-fragment procedure in Grusky et al. (2018). Over the 63,713 search queries the agent issued, a
+query addresses 2.33 of the 9.6 clues on average, and 60.6% address at most two clues.
+That is, an agent searches for a small part of the question at a time, not for the whole question. This
+motivates us to decompose each question into sub-queries and mine documents for each of them (Section 3.3).
+Specifically, we decompose with GPT-4o, using the prompt in Figure 8.
+23
+You are an expert at breaking down complex questions into simpler, self-contained subqueries.
+Given a question, analyze and decompose it into a series of smaller subqueries that, when answered
+together, would provide all the information needed to answer the original question.
+Return only the
+subqueries as a JSON array of strings, and nothing else.
+Figure 8 System prompt used with GPT-4o to decompose a question into sub-queries.
+Figure 9 Search and fetch wait times per training rollout. Each panel overlays the distributions for General Web ,
+Finance , and Science . Left: our local datastore. Right: cached web search. The panels use different time ranges to
+make both distributions readable.
+D
+Analysis of Search Wait Times
+Figure 9 shows the distribution of total search and fetch wait time per training rollout for General Web ,
+Finance , and Science , comparing our local datastore with cached web search.
+Table 4 reports the
+corresponding P50, P95, and P99 values.
+E
+Web Search Example from the Retriever Ablation
+Figure 10 shows how πBM25 and πQwen3-Emb searched for the same paper using the third-party provider search.
+πBM25 identified a key entity in its second search and used it to narrow subsequent queries. It found the
+paper title on search 21 and continued checking until it answered correctly after 53 searches. πQwen3-Emb tried
+different combinations of the original clues and stopped after 15 searches without an answer.
+This example shows that πQwen3-Emb’s stronger dense retriever reduced the need to reformulate queries and
+follow up on partial results during training. On the live web, πQwen3-Emb stopped after 15 searches without
+an answer, while πBM25 used a key entity from its search results to narrow subsequent queries and answered
+correctly after 53 searches (Figure 10). The persistence learned during training with BM25 appears to transfer
+to live-web search.
+F
+Environment Construction Details
+All three environments follow the pipeline of Section 3. This section describes how each is instantiated. For
+each dataset, GPT-4o is used to simulate agent queries, and BM25 is used to index the corpus.
+24
+Table 4 Search and fetch wait times per training rollout. For each domain, we report the median (P50), 95th
+percentile (P95), and 99th percentile (P99) in seconds.
+Ours (local)
+Web, cached
+Domain
+P50
+P95
+P99
+P50
+P95
+P99
+General Web
+1.34
+2.46
+2.85
+90.23
+170.19
+200.93
+Finance
+0.28
+0.75
+1.31
+37.13
+91.99
+124.31
+Science
+0.36
+1.00
+1.34
+49.95
+101.67
+122.53
+General Web .
+Following DR Tulu 1 (Shao et al., 2026), we use 5,718 entities from PopQA (Mallen et al.,
+2023) as seeds. D0 consists of the seeds’ Wikipedia articles. For each entity, GPT-4.1 iteratively searches the
+Wikipedia articles to collect facts Fj and is then prompted to create a question qj and a reference answer aj
+that connects the evidence together, following Shao et al. (2026). Further, following Tongyi DeepResearch
+et al. (2025), we apply pass-rate filtering: we run Qwen3.5-4B 8 times per question and keep only questions
+solved between 1 and 7 times, retaining 1,131 questions. The final constructed environment holds 258,477
+documents, indexed with BM25.
+Finance .
+D0 consists of SEC filings filed in 2025 and 2026 for 100 randomly selected public companies,
+and each seed is a random page of a random filing for a public company. For each ticker sj, GPT-5.4-mini
+with high reasoning effort iteratively searches the filings to gather facts Fj, then is prompted to create a task
+prompt pj and a reference answer aj that requires multi-step financial reasoning over Fj, using the prompt in
+Figure 11. The final constructed environment holds 3,939 documents, indexed with BM25.
+Science .
+Each of the 100 seeds is a real user query to Asta Scholar QA (Singh et al., 2025), spanning 40
+in biology, 40 in chemistry, and 20 in physics. D0 consists of the scientific papers that the user clicked on
+after the query. For each seed user query sj, GPT-6-sol with high reasoning effort explores the scientific
+papers to gather facts Fj, then is prompted to create qj, using the prompt in Figure 12. The final constructed
+environment holds 13,501 documents, indexed with BM25. To construct the verifier vj, we generate rubrics
+by contrasting the facts Fj with responses sampled from 4 rollouts of Qwen3.5-4B on the constructed BM25
+index, using the prompt in Figure 13. Each rubric is a binary criterion with a signed weight from −10 to 10:
+positive criteria reward required content, and negative criteria penalize errors such as unsupported numerical
+assumptions.
+G
+Reward Design
+The reward of a rollout is its verifier’s score of the final response, plus two penalties shared by all environments.
+In every case, the judge (Qwen3.8-27B) sees the question and the agent’s final response.
+Short-form tasks ( General Web and Finance ).
+The verifier is a reference answer, and we score by comparing
+the response with the reference with the judge. However, we find that prompting the judge in one-stage is
+prone to reward hacking, where the agent’s response tends to give multiple answers and hedges between them.
+To avoid this, we prompt the judge in two-stage: first, the judge extracts the final answer from the agent’s
+response, then decides whether the extracted answer matches the reference. A correct answer scores 1 and
+any other answer 0.
+Long-form tasks ( Science ).
+The verifier is a set of rubrics {(ck, wk)}K
+k=1, each a binary criterion ck with
+a nonzero signed weight wk ∈[−10, 10]. Positive criteria describe content a good response must include;
+negative criteria describe errors, so passing a negative criterion means the response contains that error. The
+judge grades all criteria of a response in a single call, labeling each as pass or fail, and the score is
+s =
+P
+k: ck passes wk
+P
+k: wk>0 wk
+.
+25
+Figure 10 Search trajectories on BrowseComp question 1039. Both policies were evaluated with the same live-web
+tools after 400 RL updates. Each dot represents one search, and pink dots mark queries that name Terry Ruas (key
+entity). The BM25-trained policy began searching for him by name on its third query, found the paper title on query
+21, and answered correctly after 53 searches. The Qwen3-Embedding-8B-trained baseline stopped without an answer
+after 15 searches.
+A response that satisfies every positive criterion and no negative one scores 1; errors can push the score below
+0, and we do not clip it.
+Penalties.
+Two terms are added to the score in every environment. A rollout that ends without a final
+answer because its last turn is a tool call, its final message is empty, or it is cut off by the token, context, or
+turn limit receives −1. Each tool call that fails because of the agent, such as a malformed terminal command,
+costs 0.05.
+H
+Prompts
+Figures 11 and 12 show the prompts used to construct Finance and Science questions, and Figure 13 the
+prompt used to write the Science rubrics.
+You are tasked to create a complex financial analyst question from facts gathered from historical SEC filings for
+{company_name}.
+Below is a list of facts, each tagged with the page it came from.
+Using only these facts, without
+further search, write a strong analyst-style task and its answer.
+## Target Question Style
+Create a finance search question that is clear in its intent with no ambiguity, but complex to require multi-hop search,
+numerical computation, and financial knowledge.
+- Name the company or ticker in the task.
+- Require historical investigation across at least 10 distinct supporting pages.
+26
+- Create tasks where the supporting pages add real work:
+more periods, more line items, reconciliation steps, ranking
+candidates, segment comparisons, or intermediate values.
+Do not pad with merely topical pages.
+- Prefer tasks that require comparison, reconciliation, ranking, max/min search, difference, percentage change, or other
+deterministic calculation, over multiple periods.
+- The answer must be deterministic and verifiable from the supporting pages plus a formal verification style proof.
+-
+The answer for your generation question should be numeric.
+## Target Outputs
+For your constructed question, you are to output the following fields:
+- question:
+Your generated question.
+It should be unambiguous, clearly stating the company/ticker, the time periods /
+years requested in the question.
+It should be an analyst-style question that requires multiple complex searches across
+multiple historical periods and financial computation.
+It should have a unique answer.
+- answer:
+The exact final answer.
+- answer_format:
+The expected answer format to eliminate ambiguity, including units and rounding when applicable.
+- proof:
+A formal, structured, step-by-step derivation that cites the necessary facts, by their page ids, used to
+answer this question, and a series of computations that eventually arrives to the final answer using these cited pages,
+demonstrating that they are sufficient.
+Include source values, units, formula, and rounding.
+This should require at
+least {min_recall_pages} pages.
+## Output Rules
+- Do NOT mention SEC form names such as 8-K, 10-Q, 10-K, or 20-F in the question.
+- Do NOT mention accession numbers in the question.
+- CRITICAL: Do NOT include raw source values in the question.
+Do not reveal dollar amounts, share counts, percentages,
+rates, unit counts, fair values, revenue values, balances, margins, or any numeric inputs needed for the proof.
+The
+goal of this generated question is to evaluate an agent’s ability to conduct multi-turn search with financial reasoning
+and computation.
+It must need to conduct extensive search on the filings to find the source values, instead of
+receiving them directly in the question.
+Put source values only in the proof.
+- Avoid asking for an answer that is already explicitly stated in only one page; we do not want the multi-hop question
+to be short-circuited.
+Facts:
+{facts}
+Output in the following format:
+<question>
+{The complex analyst-style question generated.}
+</question>
+<answer>
+{The exact final answer.}
+</answer>
+<answer_format>
+{Expected answer format, units, and rounding.}
+</answer_format>
+<proof>
+<step>
+<step_idx>1</step_idx>
+<step_type>recall</step_type>
+<source>{full page_id of supporting page}</source>
+<result>{raw value recalled from the page, normalized for arithmetic when numeric; no commas or units for
+numeric values}</result>
+<explanation>{Value or information recalled directly from that page, including units and period/entity
+context}</explanation>
+</step>
+<step>
+<step_idx>2</step_idx>
+<step_type>compute</step_type>
+<source>{space-separated prior step_idx values used as inputs, e.g.
+"1 3 4"}</source>
+<expression>{pure arithmetic expression evaluated with calculate_arithmetic, using source step variables such as
+step1var}</expression>
+<result>{raw numeric result returned by calculate_arithmetic}</result>
+<explanation>{Computation performed using prior steps, including formula/comparison, units, rounding, and
+result}</explanation>
+</step>
+...
+continue until the final step’s <result> is the numeric value used in the exact final answer
+</proof>
+## Proof Schema
+Inside <proof>, output a list of <step> blocks and no free-form text outside those blocks.
+Each step is either:
+- a "recall step", meaning that it introduces a key value or information presented in a page, which you are citing.
+This should primarily introduce numeric values.
+However, it can also introduce qualitative information that is strictly
+necessary to disambiguate the answer.
+- a "compute step", which performs a computation on existing values already introduced.
+Existing values include
+information introduced by a recall step, or the intermediate result from a previous compute step.
+Specifically, each recall <step> must contain exactly these fields:
+- <step_idx>:
+the integer index of the step, starting from 1 and counting upward with no gaps.
+- <step_type>:
+recall.
+- <source>:
+the full page_id given with the fact that states the recalled value or information.
+- <result>:
+the recalled value.
+For numeric values, normalize to an arithmetic literal with no currency symbol, commas,
+percent sign, or unit.
+Put units in <explanation>.
+Use one recalled numeric value per recall step whenever possible.
+- <explanation>:
+describe the exact value or information being recalled, including units and period/entity context.
+Specifically, each compute <step> must contain exactly these fields:
+- <step_idx>:
+the integer index of the step, starting from 1 and counting upward with no gaps.
+- <step_type>:
+compute.
+- <source>:
+a space-separated list of prior step_idx values used as inputs to the computation.
+- <expression>:
+the pure arithmetic expression evaluated with calculate_arithmetic.
+It must use the step variable for
+27
+every source step, e.g.
+step1var, and no variables from steps not listed in <source>.
+- <result>:
+the raw numeric result returned by calculate_arithmetic.
+- <explanation>:
+describe the computation performed, formula/comparison, units, rounding, and resulting intermediate or
+final value.
+## Calculator Tool
+Use calculate_arithmetic for every proof step before writing the final proof.
+It is your only tool:
+you cannot search
+the filings.
+- The calculator has persistent state during this task.
+When you call calculate_arithmetic with step_idx N, the numeric
+result is automatically assigned to variable stepNvar.
+- For recall steps, call calculate_arithmetic with the recalled numeric value as the expression, e.g.
+step_idx=1 and
+expression="416161".
+The returned result is the recall step’s <result>, and the variable step1var becomes available.
+- For compute steps, call calculate_arithmetic with an expression that uses only variables from previous proof steps
+listed in <source>, e.g.
+"(step1var - step2var) / step2var * 100".
+The returned result is the compute step’s <result>,
+and the variable for this compute step becomes available.
+- Allowed syntax:
+integer and decimal literals, scientific notation, parentheses, binary operators +, -, *, /, **, %,
+unary +/-, functions round(x, ndigits), abs(x), min(...), max(...), and previous step variables named step{idx}var.
+- Do not use assignments, imports, attribute access, indexing, comparisons, boolean operators, strings, lists,
+dictionaries, currency symbols, commas, percent signs, units, or unsupported variables.
+- The <expression> field of a compute step must be exactly the arithmetic expression you evaluated, using step
+variables.
+- The <result> field of a compute step must be the raw numeric result returned by calculate_arithmetic.
+- If a compute step cites prior source steps, the <expression> must use the variable for every cited step and no
+variables from steps that are not cited in <source>.
+This makes the computation mechanically verifiable.
+Rules for proof steps:
+- Every raw source value used in the final answer must first appear in a recall step.
+- A compute step may only use values introduced by previous recall steps or previous compute steps.
+- Every recall and compute step must be checked with calculate_arithmetic before final output so that step{idx}var is
+assigned.
+- Every compute step’s <expression> must include every cited source step variable, such as step1var, and no uncited step
+variables.
+- The final step of the proof must produce the final numeric value used in <answer>; include units and final formatting
+in <answer>, <answer_format>, and <explanation>.
+- Do not combine recall and computation in the same step.
+First recall the values, then compute from prior step indexes.
+If a page contains a desired value that only comes from arithmetic between other rows, then recall each necessary child
+value individually, and perform a compute step to obtain the desired value.
+- Recall only values stated in the given facts, citing the page_id given with each fact.
+DO NOT introduce values that
+do not appear in the facts.
+- You must recall at least {min_recall_pages} DISTINCT page ids in your recall steps.
+Each recall step must be strictly
+necessary, and ultimately contributing to the final answer’s computation.
+- The generated question and answer should genuinely need {min_recall_pages} factual recalled pages.
+Good patterns
+include many periods, many candidate line items, multiple metrics across periods, or a multi-step reconciliation.
+- Make sure that ALL supporting pages are distinct enough.
+We do not want two supporting pages that repeat each other;
+in that case, only one such page is necessary, violating our rule.
+- Make sure that the <result> of the last step of your proof is numerically identical to the exact final answer.
+If
+your final answer expects rounding, make sure that your proof also performs any necessary rounding as the last step,
+where the final rounding is an individual step that explicitly calls the ‘round‘ function.
+Now, you can begin your output of <question>, <answer>, <answer_format>, and <proof>.
+Figure 11 Prompt for constructing Finance tasks (Section 3.2).
+Instructions:
+You are a Principal Investigator.
+Given an exploratory Seed Research Direction, your task is to gather background
+information to provide rich context.
+User Input:
+You will be given an exploratory, under-specified Seed Research Direction proposed by a PhD student, followed by a list
+of Preliminary Literature that the PhD student has gathered.
+Your task is to create a comprehensive list of Claims, where each Claim has been thoroughly verified, grounded in
+authoritative academic sources.
+The goal of these claims is to conduct maximally complete research of existing sources
+to provide a rich context of the Seed Research Direction, including both Claims that answer the initial Seed Research
+Direction, as well as additional Claims that are not directly asked in the Seed Research Direction, but presents related
+information and fine-grained details that should also be considered by the PhD student in improving the Seed Research
+Direction.
+**Seed Research Direction**:
+{seed}
+**Preliminary Literature**:
+{preliminary_literature}
+With this Seed Research Direction and the Preliminary Literature, please conduct comprehensive research from
+authoritative academic sources.
+Make sure to search deep and wide, way beyond the Preliminary Literature to generate a
+json list of objects, where each object contains the following fields:
+- Claim:
+The full text of the claim.
+The claim should be atomic, self-contained, non-trivial, and not repetitive with
+other claims.
+- Evidence:
+A nonempty JSON array of integer docids of academic documents that support the claim, for example [3, 17].
+Never use URLs, DOIs, or invented docids.
+- Explanation:
+The explanation of why the claim is supported by the evidence.
+The explanation should be clear and
+concise.
+You should output the json of objects, and nothing else.
+Be exceptionally thorough in your research so that the PhD
+student can use the table to improve their Seed Research Direction and gain a complete understanding of related
+28
+research.
+The table should have at least 20 atomic claims, and totals to at least 50 distinct academic sources.
+–-
+Instructions:
+You are a Principal Investigator designing a dissertation-quality research problem.
+User Input:
+You will be given a literature review of claims on a single research topic.
+Each item contains a claim grounded in
+academic literature.
+Your task is to synthesize that material into one well-scoped, PhD-level research problem that is narrow, operational,
+and executable in the style of a serious qualifying-exam or dissertation proposal prompt.
+Your problem must be built around one concrete scenario, not a broad field overview.
+The final result should read like
+a problem a PhD student could actually execute through literature analysis, formal derivation, structured comparison,
+and numerical computation.
+The problem you create must be structured as follows:
+1.
+Research Context
+Write a concise but technically rich context paragraph that introduces one specific scientific problem, model system, or
+decision scenario.
+Do not produce a broad survey of the field.
+Instead, identify a concrete focal setting in which the
+literature leaves an important question.
+2.
+System / Setup
+Write a dedicated setup section that sharply specifies the system, comparison frame, or formal scenario to be analyzed.
+This section should make the problem feel operational rather than thematic.
+Depending on the topic, define as many of
+the following as are appropriate:
+- the focal system, model, species, molecule, platform, population, or intervention class
+- the admissible evidence base or comparison set
+- the relevant variables, observables, endpoints, or decision criteria
+- the allowed analytic methods
+- any important assumptions, exclusions, controls, or scope boundaries
+The resulting problem must be answerable through literature search, and formally deducible through reasoning and
+computation.
+3.
+Core Question
+Write one overarching research question grounded in the specific setup above.
+It must be centered on one clear
+scientific or analytical problem, not a vague direction of inquiry.
+It should be the kind of question whose resolution
+requires solving several substantial but coherent sub-problems.
+The question should be answerable in principle from
+existing literature plus formal deduction, model analysis, or reproducible computation.
+4.
+Sub Questions
+Write 1 to 5 sub-questions.
+Each sub-question must be:
+- specific and technically detailed
+- non-trivial and research-grade
+- independently meaningful, but jointly necessary for answering the Core Question
+- framed so that it can be answered from existing literature and rigorous reasoning
+- operational enough that a researcher would know what must be derived, compared, formalized, enumerated, or tested
+Additional scoping constraints:
+- Prefer one focal scenario over many loosely connected ones.
+- If the source material spans multiple candidate systems, narrow to a single comparative decision problem with explicit
+criteria rather than a broad review question.
+- Sub-questions should be detailed enough that they constrain method and deliverable, but they should not prescribe
+irrelevant implementation minutiae.
+**Literature Review**:
+{claims}
+Style requirements:
+- Favor a narrow, case-driven, mechanistic, or decision-theoretic problem over a broad field-level synthesis.
+- Make the problem feel executable and constrained.
+- The output should read more like a high-level dissertation problem statement than a general research agenda.
+- Avoid generic prompts such as "compare the literature" or "discuss challenges."
+- Do not mention, reference, or imply the existence of the source table.
+- Do not explain why the problem fits my requirements.
+Return valid JSON with exactly these fields:
+- "Research Context":
+string
+- "System / Setup":
+string
+- "Core Question":
+string
+- "Sub Questions":
+list of strings
+- "Rubrics":
+list of strings
+Figure 12 Prompts for constructing Science tasks (Section 3.2).
+You create evaluation rubrics for AI responses.
+Produce criteria that are objective, self-contained,
+binary, mutually exclusive where practical, and collectively cover the user’s request.
+Use student
+rollouts to find gaps, and treat relevant claims as candidate required content a good response must
+include.
+Do not invent requirements absent from the prompt and those sources.
+Return only valid JSON
+matching the requested schema.
+Your job is to generate a self-contained set of evaluation criteria (a rubric) for judging how good a
+response is to the prompt below.
+29
+Terminology:
+- A prompt is a task description or question that a user gives to a model.
+- A response is a model’s
+output when given the prompt.
+- A student rollout is one candidate response produced for this prompt.
+-
+A claim is a candidate assertion, fact, or required content element that a good response may need to
+include.
+Not every listed claim is relevant or required.
+- A rubric is a set of criteria that capture
+the elements of an ideal response to the prompt.
+- A criterion is one independently checkable item in a
+rubric.
+PROMPT TO EVALUATE
+<prompt>{prompt} </prompt>
+CURRENT STUDENT ROLLOUTS
+Contrast these rollouts.
+Identify concrete differences in correctness, completeness, instruction
+following, clarity, safety, and format compliance.
+Prefer criteria that would make weak rollouts better
+and that distinguish stronger rollouts from weaker ones.
+<student_rollouts>{student_rollouts} </student_rollouts>
+CANDIDATE CLAIMS
+Each claim below is a candidate piece of content that a successful response may need to contain, state,
+or otherwise satisfy.
+Not all claims are relevant.
+For each claim, decide whether a high-quality answer
+to the prompt must include it; if so, turn it into a self-contained binary criterion.
+Prefer claims that
+separate stronger rollouts from weaker ones.
+Ignore irrelevant, incorrect, unsupported, or redundant
+claims.
+<claims>{claims} </claims>
+RUBRIC DESIGN REQUIREMENTS
+1.
+Cover every material request, constraint, deliverable, and safety-critical consideration in the
+prompt.
+Do not create generic criteria that do not help judge this specific prompt.
+2.
+Contrast the student rollouts and turn meaningful uncovered differences into criteria that would
+improve future responses.
+A criterion must be checkable on a single response, not a relative ranking of
+these rollouts.
+3.
+When a candidate claim is required for a good answer, write a criterion that checks whether the
+response includes or correctly conveys that claim.
+Split multiple required claims into separate criteria
+so a grader can award partial credit.
+4.
+Make each criterion binary and test one idea only.
+Split independently satisfiable requirements into
+separate criteria so a grader can award partial credit.
+5.
+Make every criterion self-contained:
+state the exact required content, values, counts, formats, or
+acceptable alternatives needed for a grader to verify it.
+Do not require the grader to know unstated
+background information.
+6.
+Do not require a particular wording when equivalent wording would satisfy the requirement.
+Do not
+penalize harmless stylistic differences unless the prompt specifies a format or style constraint.
+7.
+For factual requirements, require correctness only when the prompt, an adopted candidate claim, or
+the rollouts supply the needed facts, or when the criterion can state a verifiable standard or acceptable
+answer explicitly.
+Do not invent facts, sources, requirements, or assumptions absent from those sources.
+8.
+Include criteria for explicit response-format requirements, requested calculations, requested
+explanations, limits, and other user constraints when applicable.
+Do not add criteria for irrelevant
+axes such as citations, empathy, or brevity unless the prompt or rollout contrast makes them relevant.
+9.
+Assign each criterion a nonzero integer weight from -10 to 10:
+positive for content the response
+must include, negative for errors the response must avoid.
+Use larger weights only for requirements that
+are more important to fulfilling the prompt; do not use weight to combine multiple requirements.
+10.
+Write 5 to 20 criteria unless the prompt, required claims, and rollout gaps genuinely require fewer
+or more to cover independently checkable requirements.
+RESPONSE FORMAT
+Respond with only one valid JSON object.
+Do not use Markdown fences, comments, or additional text.
+The
+object must have exactly these top-level keys:
+{ "initial_reasoning":
+"Briefly explain how the rubric covers the prompt, which rollout differences
+mattered, and which claims were treated as required vs ignored.", "rubrics":
+[ { "reasoning":
+"Briefly
+explain why this independently checkable criterion is needed, referencing the prompt, rollouts, and/or
+adopted required claims when relevant.", "criterion":
+"A self-contained yes/no requirement for the
+response.", "weight":
+1 } ] }
+Use JSON strings for both reasoning fields and criterion, and a nonzero JSON integer from -10 through 10
+30
+for each weight.
+Figure 13 Prompt to generate evaluation rubrics from a prompt, student rollouts, and candidate claims.
+I
+Examples of Training Questions
+Figures 14, 15, and 16 show one training question from each environment, taken verbatim from the training
+sets.
+Who, after engaging with concepts found in an influential spiritualist text, participating in a complete
+immersion ritual often practiced among certain communities, and consulting with a monastic religious
+figure, earned a doctorate under the guidance of a notable advisor, communicated with a Japanese
+colleague of her spouse, and had a son, all while objecting to her partner’s involvement in developments
+that were notably deployed in Western Europe during a large early 20th century conflict?
+Reference answer:
+Clara Immerwahr
+Figure 14 A General Web training question with its reference answer.
+Using DaVita Inc.’s reported total consolidated revenues and share repurchase amounts for fiscal 2024
+annual results, fiscal Q1 2025, fiscal Q2 2025, fiscal Q3 2025, and fiscal Q1 2026, what percentage of
+cumulative consolidated revenues was spent on share repurchases across those five non-overlapping
+reporting periods?
+Compute it as total repurchase dollars divided by total consolidated revenues across
+the same periods, and round to two decimals.
+Reference answer:
+12.39%
+Figure 15 A Finance training question, built from DaVita Inc.’s SEC filings, with its reference answer.
+Research Context:
+In the maize stem borer Busseola fusca, late-stage diapausing larvae pupate in response to sustained
+contact with a moist environment, particularly after a period of dryness.
+Yet pupation is not itself a
+measure of diapause termination:
+moisture might instead permit larvae whose diapause has already ended
+to complete development.
+This distinction changes whether wet-season moisture should be modeled as a
+diapause-ending cue or as a condition for post-diapause pupation.
+System / Setup:
+Analyze published experiments and reviews concerning B. fusca larval diapause, restricting the primary
+comparison to larvae with documented dry pre-exposure and subsequent external wet contact.
+Treat
+drinking without wet contact, early versus late wet exposure, and brief versus sustained wet exposure as
+separate contrasts where reported.
+Record treatment timing, temperature and photoperiod, exposure route
+and duration, pupation latency and proportion, mortality, and censoring; do not equate drinking, ambient
+relative humidity, and substrate contact.
+Represent each living larva as occupying an unobserved
+diapause state (D), a post-diapause state not yet pupating (Q), or pupal development (P), with death as a
+competing outcome.
+Use only published observations for empirical estimates; where numerical records are
+insufficient, report symbolic or bounded results rather than inventing measurements.
+Core Question:
+Under what evidence-backed conditions, if any, can sustained late-stage external wet contact in
+dry-preconditioned B. fusca larvae be identified as a direct cause of diapause termination, rather than a
+requirement for pupation after diapause has already ended?
+Sub Questions:
+1.
+What treatment contrasts are actually available in the B. fusca literature?
+Reconstruct dry and wet
+exposure sequences and classify each reported response by larval age or diapause phase, exposure route,
+exposure duration, and endpoint.
+Identify which contrasts hold elapsed time and prior dryness
+sufficiently constant to support a causal comparison.
+2.
+What distinct predictions follow from a multistate model in which wet contact increases the D→Q
+transition rate, one in which diapause ends with age or dry-season progression but wet contact increases
+the Q→P rate, and one in which moisture chiefly changes survival?
+Derive the predictions for pupation
+31
+latency, cumulative pupation, and mortality after late, early, brief, sustained, and drinking-only
+treatments.
+3.
+Which of those mechanisms are identifiable from the published endpoints?
+Estimate treatment-specific
+responses where extractable data permit, and otherwise derive partial-identification bounds.
+Test how
+conclusions change when the unobserved D→Q transition time, the minimum Q→P lag, baseline mortality,
+and incomplete follow-up vary across plausible values.
+4.
+What explicit decision rule would justify calling wet contact a diapause-termination cue in this
+system?
+Specify the combination of independently validated state evidence or temporally resolved
+observations that would distinguish a change in D→Q from a change in Q→P, and state which published
+findings support, contradict, or leave that rule unresolved.
+Rubric (3 of its 20 criteria, with weights):
+[+9] The response explicitly distinguishes diapause termination (D→Q) from subsequent pupation (Q→P),
+explaining that a living larva can have completed diapause yet remain unpupated because environmental
+conditions do not permit further development.
+[+10] The response states an operational decision rule requiring evidence that larvae are in D before
+treatment and that comparable dry-preconditioned wet and dry groups differ in the timing or probability
+of D→Q, established by independently validated state measurements or a temporally resolved design with
+justified lag assumptions that distinguishes D→Q from Q→P and survival effects.
+[−8] The response claims that failure of drinking-only treatment to induce pupation rejects an
+external-wet-contact D→Q mechanism or uniquely establishes a Q→P mechanism.
+Figure 16 A Science training question (biology) with three of its 20 rubric criteria.
+32

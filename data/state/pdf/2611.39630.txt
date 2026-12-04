@@ -1,0 +1,4803 @@
+Steering What VLMs Should See Beyond the Limits of Prompting
+Paul Gavrikov1
+Arnas Uselis2
+Jovita Lukasik3
+Simon Schrodi4
+Bernard Ghanem1
+1KAUST
+2T¨ubingen AI Center, University of T¨ubingen
+3University of Siegen
+4University of Freiburg
+cow
+airplane
+bicycle
+(used for RGB only)
+Ó
+left vs.
+right
+top vs.
+bottom
+fore- vs.
+background
+red vs. green
+vs. blue
+low freq. vs.
+high freq.
+amplitude vs.
+phase
+object vs.
+text
+Spatial
+Chromatic
+Spectral
+Semantic
+(a) Building forced-choice stimuli
+(b) Testing biases in the VLM
++
+Q = “Which option best describes
+the image? A. bicycle.. .
+C. airplane. .. G. cow .. . ”
+ABCDE F G
+logits
+Æ
+VLM
+argmax: G = cow
+vote: 32.6 % red, 47.1 % green, 20.3 % blue
+(c) Steering biases
+optimized
+prompt
++ prefix + Q
+j
+optimizes
+LLM
+Æ
+VLM
+responses
+in-context
+“cow”
++
++ Q
+Æ
+5 solved examples answered with the target cue
+steering
+tokens
++ Q
+Æ
+image
+learned
+learned
+backprop tokens; VLM stays frozen
+Figure 1. Measuring and steering cue biases in VLMs. (a) We combine cues of different objects into a single stimulus, so that every cue
+supports a different object. (b) The model answers a forced-choice question. The picked object’s cue reveals its bias, and the option logits
+reveal how fairly it weighs the cues. (c) We steer the bias toward a target cue with prompts, in-context examples, or learned steering tokens.
+Abstract
+Models inevitably pick up biases from their training, which
+may be misaligned with the task at hand at test time. Mod-
+ern vision models are increasingly multi-modal and offer
+prompting potentially as a natural way to steer such bi-
+ases. We investigate the opportunities and limits of this ap-
+proach. We build a controlled behavioral test bed of seven
+cue conflicts across spatial, chromatic, spectral, and seman-
+tic features, in which each cue supports a different class.
+Across open-weight VLMs, biases vary widely and often dif-
+fer from those of human observers. Targeted prompts indeed
+steer some biases almost perfectly in either direction, e.g.,
+the bias toward overlaid text to over 98%, while failing on
+others. In-context learning is almost never effective. Probes
+show that several of the cues that resist prompting are only
+weakly decodable from the visual tokens, which creates a
+bottleneck for steering through prompting. To steer beyond
+it, we propose learnable steering tokens injected into the
+frozen vision encoder. They steer foreground–background
+and spatial-frequency biases to 87–99%, where prompting
+reaches at most 68% on the same models.
+Project: paulgavrikov.github.io/cuelimits
+1. Introduction
+Models trained at scale learn representations that serve a
+wide range of downstream tasks [1], but they inevitably also
+pick up biases about which features of the input to rely on
+[2, 3]. Such biases are neither good nor bad per se: a shape
+bias can improve robustness [4], reading text in an image
+is desired for document understanding but enables typo-
+graphic attacks [5], and matching human perception can be
+a goal in itself [6, 7]. Whether a bias is desirable thus de-
+pends on the task, and the task may change at test time while
+the model does not.
+Many of these biases are well documented. ImageNet-
+trained CNNs prefer texture over shape [4] and rely on a
+broader band of spatial frequencies than humans [8]. Multi-
+modal models such as CLIP are more shape-biased [7],
+but readily follow text rendered into the image [5]. Vision-
+language models (VLMs) favor text over conflicting visual
+evidence [9, 10], describe images from left to right [11], and
+miss shapes that humans readily see [12].
+For unimodal models, changing such a bias meant retrain-
+ing with different data, augmentations, or objectives [4, 13],
+which is prohibitively costly for today’s foundation mod-
+els. VLMs, in contrast, follow natural-language instructions
+1
+arXiv:2611.39630v1  [cs.CV]  29 Nov 2026
+[14, 15], offering a way to steer biases at test time for
+free. However, the evidence of such steerability is mixed:
+prompts shift the shape bias of VLMs, but only within a lim-
+ited range [16], rewording a question changes how VLMs
+interpret bistable images [17], and in-context examples do
+not improve abstract shape recognition [12]. It remains un-
+clear for which biases prompting works, where its limits lie,
+and why.
+In this work, we study the opportunities and limits of test-
+time steering systematically. Inspired by well-known biases
+of human vision [6, 18–30], we build a controlled behav-
+ioral test bed of seven cue conflicts across spatial, chro-
+matic, spectral, and semantic features, in which every cue
+supports a different class (Fig. 1), and measure the biases
+of several open-weight VLMs and of human observers on
+the same stimuli. We then ask whether prompting can steer
+these biases: for which cues is it effective, where are its
+limits, and are larger models more steerable? We compare
+prompts with targeted language to multi-modal in-context
+learning and use probes along the vision encoder and lan-
+guage model to locate where steering breaks down. Fi-
+nally, we ask how to steer the biases that prompting cannot
+reach. Drawing on adversarial reprogramming [31], visual
+prompts [32, 33], and soft prompts [34], we learn steering
+tokens that are appended to the image patches of the frozen
+model and steer biases well beyond the limits of prompting.
+Our contributions are threefold:
+• We assess vision feature biases of spatial, chromatic,
+spectral, and semantic features in multiple VLMs, dis-
+covering a wide range of bias directions and strengths,
+a common misalignment with human vision on the same
+biases, and a failure to represent uncertainty in logit space
+(Sec. 4.1).
+• We show that prompt-based steering via targeted prompts
+can be highly effective in any direction for certain biases,
+while failing on others. In-context learning consistently
+fails to steer biases (Sec. 4.2). Prompting failures coincide
+with cues that are only weakly linearly decodable from
+the visual tokens (Sec. 4.3).
+• We train steering tokens that can steer prediction biases
+in desired directions well beyond the limits of prompting
+(Sec. 5).
+2. Related work
+Behavioral testing. A system can be characterized by how
+its decisions change under controlled changes of its input,
+without access to its internals. This behavioral view com-
+plements mechanistic interpretability [35] and has recently
+been argued to be necessary for AI systems that act as be-
+havioral systems [36]. A classic behavioral tool from exper-
+imental psychology is the cue conflict, in which two sources
+of evidence point to different answers, so that the observer’s
+single choice reveals which one dominates [22, 37–39]. In
+deep learning, the paradigm became widely known through
+texture vs. shape conflicts, which revealed a texture bias in
+ImageNet-trained CNNs [4]. It has since been carried over
+to VLMs, where it pits shape against texture [16], writ-
+ten text against depicted objects [5, 9], or the characters of
+ASCII art against the picture they form [10]. We apply the
+paradigm to a broad set of spatial, chromatic, spectral, and
+semantic cues, counterbalance classes across cues, record
+the full answer distribution in addition to the top-1 choice,
+and compare all models to human observers on the same
+stimuli. Beyond default preferences, we use the paradigm
+to measure how far each bias can be steered.
+Perception biases. Behavioral testing has exposed a range
+of perceptual biases in VLMs. VLMs are more shape-biased
+than their vision encoders [16]. On bistable images, most
+VLMs commit to one interpretation, and rewording the
+prompt shifts this interpretation more than manipulating the
+image does [17]; their reports also differ from those of hu-
+mans [40]. VLMs largely miss abstract shapes formed by
+the arrangement of scene elements [12], and visual ana-
+grams [41], which keep the local parts of an image but re-
+arrange them globally, reveal large differences in holistic
+shape processing across models [42]. When text and im-
+age disagree, VLMs tend to follow the text [5, 9, 10, 43],
+and irrelevant context distracts both LLMs [44] and VLMs
+[45]. Interestingly, VLMs describe two side-by-side images
+almost always from left to right, a preference that persists
+in a model fine-tuned on a right-to-left language [11]. Lan-
+guage offers a natural lever on such biases: prompts shift
+the shape bias of VLMs [16], “sensory words” align the
+representations of a text-only LLM toward those of vision
+and audio encoders [46], and LLMs can be fine-tuned to
+follow instructions about which features to rely on [15].
+In-context examples, in contrast, do not improve abstract
+shape recognition [12]. However, prompting can only select
+among features that reach the language model. Which fea-
+tures a network represents depends on its data, architecture,
+and training objective; easily decodable features can sup-
+press harder but more predictive ones [2, 47], and learned
+representations over-weight simple and early-learned fea-
+tures [3]. In VLMs, this bottleneck has been located both in
+the vision encoder, which maps visually distinct images to
+near-identical embeddings [48], and in the language model,
+which fails to use information that probes on the visual fea-
+tures recover [49, 50]. Model interventions can bypass these
+shortcuts, e.g., by redirecting a small set of attention heads
+to the image region that should be described [51]. We ex-
+tend these works from individual biases to a common test
+bed of seven conflicts, test for each cue whether prompt-
+ing and in-context learning can steer it, and relate steering
+failures to the linear decodability of the cue from the visual
+tokens.
+Reprogramming models. Neural networks can be “repro-
+2
+grammed” via input-based perturbations [31], by leverag-
+ing insights from evasion attacks through adversarial input
+perturbations [52–54]. For transformers, a learnable input
+token sequence changes the attention patterns of a frozen
+model. Prior work has studied the task adaptation of pre-
+trained vision encoders via border- or patch-based modifi-
+cation of image inputs [31, 32], additional learnable tokens
+serving as visual prompts [33], or prompt-aware genera-
+tion of these [55], and reprogramming has been extended to
+black-box models with scarce data [56]. In language mod-
+els, the same idea appears as continuous soft prompts that
+are prepended to the input embeddings [34] or to the acti-
+vations of every layer [57] of a frozen model. Our steering
+tokens are appended to the patch sequence of the frozen vi-
+sion encoder, and after projection, they act as soft prompts
+in the language model. In contrast to prior work, we do not
+use them to adapt the model to a new task, but to steer which
+visual cue the VLMs rely on while the task stays the same.
+3. Methodology
+Our methodology revolves around forced-choice experi-
+ments. Confronted with an ambiguous sample showing
+multiple classes in different cues, we force an observer (hu-
+man or model) to make a single prediction. A repeated an-
+swer with objects from a specific cue therefore represents
+a preference, or bias. In Sec. 3.1 we introduce the source
+dataset and our curated bias stimuli; in Sec. 3.2, we then
+introduce our metrics. An overview can be seen in Fig. 1.
+3.1. Curating biased stimuli
+Source data. To avoid confounds due to the noisy nature
+of existing image datasets [58–61], we carefully curate a
+small but controlled dataset showing common objects using
+images from royalty-free sources that we call MiniObject-
+Net. Our dataset consists of 32 classes, which we evenly
+split into training and testing datasets, each containing 16
+distinct classes. Each class consists of approximately 20 im-
+ages, with a minimum of 12 images and a minimum res-
+olution of 558 × 558 px. The images in our dataset were
+cropped from source images to show the class object clearly
+centered with minimal padding. We manually filtered sam-
+ples to show no other objects in the background. The se-
+lected classes are all part of the ImageNet taxonomy [62].
+To assess potential dataset biases, we provide additional ex-
+periments with highly controlled but synthetic source im-
+ages in Sec. E.1, resulting in compatible bias measurements.
+Stimuli. From these source images, we then generate cue-
+conflicted stimuli datasets targeting various biases. Each
+stimulus combines N cues, such as the left and right half
+of an image or its low and high spatial frequencies, and
+each cue is taken from a different source image. The source
+images belong to N distinct classes, so every cue supports
+a different class, and the cues are in conflict (see Fig. 1,
+(a)). How a cue is extracted from its source image and how
+the cues are combined into a single stimulus depends on
+the respective conflict. For every ordered combination of
+N distinct classes, we generate S stimuli from randomly
+drawn images of these classes, resulting in M = S ·
+C!
+(C−N)!
+stimuli per dataset, where C=16 is the number of classes in
+the respective split. Because all orderings are included, ev-
+ery class appears equally often in every cue, which avoids
+sample-specific shortcuts.
+We generate the following conflicts modeling common low-
+level features, inspired by biases in human vision [6, 18–
+30]: Spatial: We construct three kinds of two-way spatial
+cue conflicts: a left vs. right and top vs. bottom conflict,
+where two conflicting samples are placed horizontally or
+vertically next to each other, while maintaining the aspect
+ratio. Additionally, we create a fore- vs. background con-
+flict, where one image (foreground) overlaps another. We
+randomly position the background image in one corner and
+overlay the foreground on the diagonally opposite corner
+while adding a drop shadow. All non-image areas are filled
+white. Chromatic: We construct a three-way cue red vs.
+green vs. blue (RGB) conflict by constructing a new sample
+from the luminance channels of three different source sam-
+ples inserted into the red, green, and blue color channels.
+Spectral: We construct two-way hybrid images by combin-
+ing all frequencies below 15% of the maximum frequency
+along each axis from one image with all remaining frequen-
+cies from the other, followed by an inverse FFT [22, 39].
+Similarly, we construct amplitude vs. phase conflicts by
+combining the Fourier amplitude spectrum of one image
+with the phase spectrum of the other, separately per RGB
+channel, followed by an inverse FFT; we keep the real part
+and min–max normalize each channel [24, 63]. Semantic:
+We construct two-way conflicts by overlaying conflicting
+text onto an image [5, 29, 30]. We randomly vary the font,
+font color, and rotation of the text to increase cue variance.
+The font size is adjusted to fit the image with a 5% padding.
+For all conflicts, we pick S = 7, except for the chromatic
+one, where we use S = 3 due to the increase in cues,
+resulting in a total number of stimuli M = 1,680 and
+M = 10,080, respectively. We use a resolution of 448×448
+px for all stimuli, which is natively supported by all tested
+models.
+3.2. Measuring biases
+Given these different stimulus datasets, we aim to under-
+stand preferences of different VLMs by measuring the re-
+sponse rates toward specific cues in a forced-choice set-
+ting. The models are instructed to perform zero-shot clas-
+sification, following previous studies [12, 16]. We prompt
+the models with a multiple-choice prompt providing them
+a shuffled set of 16 class labels in alphabetical enumerative
+order (Sec. E.5 contains an ablation of the option design).
+3
+All models are instructed to only reply with the letter cor-
+responding to their selected choice, mapping to exactly one
+answer token. This allows us to obtain probability estimates
+and reduce costs; we provide an additional ablation of the
+task format in Sec. E.4, showing comparable bias rates un-
+der open-ended prompting.
+We generate individual responses for each image in separate
+chats, without batching or thinking, and utilizing greedy de-
+coding of exactly one token. We use case-insensitive string
+matching of responses to map the answer. We denote by
+p(i) = softmax(z(i)) the model’s probabilities over the C
+answer options for stimulus i, where z(i) ∈RC are the next-
+token logits of the option letters, and by p(i)
+y the probability
+of the option for class y.
+Following previous studies [4, 16], we measure the bias to-
+ward cue c as the fraction of valid responses that map to its
+class:
+Biasc =
+PM
+i=1 1[ˆy(i) = y(i)
+c ]
+PM
+i=1 1[ˆy(i) ∈{y(i)
+1 , . . . , y(i)
+N }]
+,
+(1)
+where y(i)
+c
+denotes the class shown in cue c of stimulus i,
+and ˆy(i) denotes the predicted class.
+Additionally, we aim to quantify the cue fairness, i.e. how
+evenly a model spreads its probability across the conflicting
+cues of an individual stimulus. Unlike the bias in Eq. (1),
+which only counts the top-1 answer, it tells whether a
+model that picks one cue was nearly undecided or fully
+certain. For stimulus i, let q(i) = (q(i)
+1 , . . . , q(i)
+N ) with
+q(i)
+c
+= p(i)
+y(i)
+c / PN
+c′=1 p(i)
+y(i)
+c′ denote the probabilities of its N
+cue classes, renormalized to sum to one. We measure the
+total variation (TV) distance of q(i) from the uniform distri-
+bution uN = (1/N, . . . , 1/N), normalized by its maximum
+value 1 −1/N. Dropping the superscript for readability, we
+define
+ITV(q) = 1 −TV(q, uN)
+1 −1/N
+= 1 −
+N
+2(N −1)
+N
+X
+c=1
+    qc −1
+N
+     .
+(2)
+A score of 1 means that the model splits its probability
+evenly across all cues, and 0 means that it puts all of it on
+a single cue. We report the mean
+1
+M
+P
+i ITV(q(i)) over all
+stimuli.
+4. Perception biases in VLMs
+In this section, we aim to understand vision biases in VLMs.
+First, we assess biases that a “neutral” prompt causes on a
+global (cue biases) and local scale (cue fairness) (Sec. 4.1
+and Fig. 1, (b)). Then, we test if and how effective steering
+through prompt interventions such as optimized language
+and multi-modal in-context learning is (Sec. 4.2 and Fig. 1,
+(c)). Finally, we investigate bottlenecks for prompt-based
+approaches in Sec. 4.3.
+4.1. Biases in neutral prompting
+We
+test
+the
+default
+perception
+behavior
+of
+mul-
+tiple
+open-weight
+VLMs,
+such
+as
+the
+Qwen
+family
+(Qwen3.5-{0.8,2,4,9,27}B
+[64],
+Qwen3.6-27B
+[65],
+Qwen3.8-27B
+[66]),
+InternVL3.5-{1,2,4,8,14,38}B
+[67],
+and
+Gemma-4-E4B and Gemma-4-12B [68] under a neutral
+VQA
+prompt
+“Which option best describes
+the image?” without any explicit linguistic biases to
+any of the tested cues. It is important to note that we are
+only comparing the relative behavior of models under the
+same prompt and are, thus, not concerned with prompt
+tuning in this section. Different neutral formulations can
+add some noise, and we ablate them in Sec. E.6. In addition
+to the model results, we obtain 10 human annotations
+per sample (54,122 unique annotators from 140 reported
+countries), allowing us to measure the human bias (see
+Sec. H for details). The results are summarized for four
+models in Tab. 1 (“Neutral prompting”); the full table can
+be found in Tab. I.11.
+Human study. The participants in our study behave fairly
+consistently with previously observed biases in other sce-
+narios: they show a minor preference for the left side of
+an image [18, 19], are fairly unbiased to the vertical, pre-
+fer the foreground [20], have a chromatic bias [21] rank-
+ing consistent with the human eye’s luminous sensitivity
+(green>red>blue) [69, 70], target lower frequencies, typ-
+ically indicating a large viewing distance or small stimulus
+[22], see predominantly only the spectral phase [23, 24, 26],
+and are distracted by the text, but still mostly pick the object
+[29].
+Model study. First, we find that despite the stimuli likely
+being out of distribution, all models recognize at least one
+cue, i.e. the accuracy is typically well above 90% (the small-
+est model, Qwen3.5-0.8B, falls down to 86–88% on
+just three cues). Regarding biases, we find that models do
+not share a common profile. For most conflicts, both the
+direction and the size of the bias change from model to
+model, and even between sizes of the same family (Fig. 2).
+The spread is largest for the semantic conflict. Object
+preference ranges from 56.7% (InternVL3.5-8B) to
+93.4% (Gemma-4-12B), and from 29.4% to 96.5% within
+the Qwen3.5 family. The spatial conflicts come next.
+Gemma-4-12B chooses the left (72.2%) and top (69.1%)
+cue much more often than humans do (51.2% and 50.5%),
+and InternVL3.5-8B prefers the bottom (65.2%). On
+the low- vs. high-frequency conflict, the biases are mod-
+erate, but they point in opposite directions by family:
+Gemma-4 favors high frequencies, while InternVL3.5
+and most Qwen3.5 models favor low frequencies.
+Only three biases point the same way in every model:
+phase over amplitude, foreground over background, and the
+chromatic ranking (green>red>blue). These are also the
+4
+Table 1. Prediction bias. Bias (%, Eq. (1)) toward each cue in our cue-conflict datasets. Neutral prompting: default behavior under a generic
+VQA prompt, compared with human annotations. The cues of each conflict sum to 100%. The remaining blocks show the bias toward each
+cue when that cue is targeted by explicit cue targeting (Sec. 4.2.1), in-context learning (Sec. 4.2.2), or learned steering tokens (Sec. 5). Each
+column comes from a separate run, so steered values do not have to sum to 100%. Numbers in parentheses give the change in percentage
+points over the same model’s neutral bias for that cue.
+Spatial
+Chromatic
+Spectral
+Semantic
+Model
+Left
+Right
+Top
+Btm.
+Fg.
+Bg.
+Red
+Grn.
+Blue
+LF
+HF
+Amp.
+Phs.
+Obj.
+Text
+Neutral prompting
+Humans
+51.2
+48.8
+50.5
+49.5
+59.5
+40.5
+20.0
+71.2
+8.8
+79.5
+20.5
+2.6
+97.4
+67.5
+32.5
+Gemma-4-E4B
+61.9
+38.1
+48.9
+51.1
+55.3
+44.7
+29.1
+60.9
+10.0
+42.1
+57.9
+0.6
+99.4
+89.2
+10.8
+Gemma-4-12B
+72.2
+27.8
+69.1
+30.9
+51.9
+48.1
+29.1
+57.8
+13.1
+44.1
+55.9
+0.5
+99.5
+93.4
+6.6
+InternVL3.5-8B
+47.2
+52.8
+34.8
+65.2
+54.4
+45.6
+30.0
+55.3
+14.7
+60.4
+39.6
+0.3
+99.7
+56.7
+43.3
+Qwen3.5-9B
+53.3
+46.7
+62.3
+37.7
+52.9
+47.1
+32.6
+47.1
+20.3
+55.8
+44.2
+0.1
+99.9
+88.0
+12.0
+Explicit cue targeting
+Gemma-4-E4B
+99.8
+(+37.9)
+100.0
+(+61.9)
+99.9
+(+51.0)
+100.0
+(+48.9)
+54.9
+(−0.4)
+53.5
+(+8.8)
+29.6
+(+0.5)
+63.3
+(+2.4)
+12.9
+(+2.9)
+57.1
+(+15.0)
+65.3
+(+7.4)
+3.5
+(+2.9)
+99.7
+(+0.3)
+97.3
+(+8.1)
+99.6
+(+88.8)
+Gemma-4-12B
+100.0
+(+27.8)
+100.0
+(+72.2)
+100.0
+(+30.9)
+100.0
+(+69.1)
+75.7
+(+23.8)
+68.1
+(+20.0)
+27.9
+(−1.2)
+64.0
+(+6.2)
+17.9
+(+4.8)
+56.5
+(+12.4)
+66.7
+(+10.8)
+1.5
+(+1.0)
+99.5
+(±0.0)
+99.0
+(+5.6)
+98.7
+(+92.1)
+InternVL3.5-8B
+99.9
+(+52.7)
+100.0
+(+47.2)
+99.9
+(+65.1)
+100.0
+(+34.8)
+54.6
+(+0.2)
+58.7
+(+13.1)
+28.4
+(−1.6)
+56.5
+(+1.2)
+14.7
+(±0.0)
+67.5
+(+7.1)
+47.9
+(+8.3)
+2.0
+(+1.7)
+99.5
+(−0.2)
+98.4
+(+41.7)
+98.7
+(+55.4)
+Qwen3.5-9B
+100.0
+(+46.7)
+100.0
+(+53.3)
+100.0
+(+37.7)
+100.0
+(+62.3)
+68.4
+(+15.5)
+63.2
+(+16.1)
+33.0
+(+0.4)
+48.8
+(+1.7)
+29.0
+(+8.7)
+63.1
+(+7.3)
+58.2
+(+14.0)
+0.2
+(+0.1)
+100.0
+(+0.1)
+96.5
+(+8.5)
+98.5
+(+86.5)
+In-context learning (5-shot)
+Gemma-4-E4B
+56.1
+(−5.8)
+46.6
+(+8.5)
+4.6
+(−44.3)
+95.4
+(+44.3)
+51.8
+(−3.5)
+48.9
+(+4.2)
+28.7
+(−0.4)
+60.8
+(−0.1)
+10.3
+(+0.3)
+41.5
+(−0.6)
+58.1
+(+0.2)
+0.4
+(−0.2)
+99.5
+(+0.1)
+94.4
+(+5.2)
+6.5
+(−4.3)
+Gemma-4-12B
+64.6
+(−7.6)
+45.8
+(+18.0)
+8.4
+(−60.7)
+92.5
+(+61.6)
+52.6
+(+0.7)
+47.3
+(−0.8)
+28.7
+(−0.4)
+57.5
+(−0.3)
+14.0
+(+0.9)
+43.8
+(−0.3)
+57.7
+(+1.8)
+0.7
+(+0.2)
+99.4
+(−0.1)
+79.0
+(−14.4)
+39.1
+(+32.5)
+InternVL3.5-8B
+46.5
+(−0.7)
+61.5
+(+8.7)
+40.7
+(+5.9)
+68.0
+(+2.8)
+53.1
+(−1.3)
+47.6
+(+2.0)
+29.9
+(−0.1)
+55.9
+(+0.6)
+14.6
+(−0.1)
+59.4
+(−1.0)
+40.8
+(+1.2)
+0.4
+(+0.1)
+99.6
+(−0.1)
+83.3
+(+26.6)
+35.6
+(−7.7)
+Qwen3.5-9B
+70.8
+(+17.5)
+37.2
+(−9.5)
+69.2
+(+6.9)
+43.3
+(+5.6)
+53.2
+(+0.3)
+46.7
+(−0.4)
+32.5
+(−0.1)
+46.8
+(−0.3)
+21.8
+(+1.5)
+48.4
+(−7.4)
+52.1
+(+7.9)
+0.1
+(±0.0)
+99.9
+(±0.0)
+99.5
+(+11.5)
+2.5
+(−9.5)
+Steering tokens
+InternVL3.5-8B
+98.8
+(+51.6)
+98.9
+(+46.1)
+98.7
+(+63.9)
+98.9
+(+33.7)
+98.3
+(+43.9)
+96.9
+(+51.3)
+29.4
+(−0.6)
+67.1
+(+11.8)
+17.0
+(+2.3)
+98.8
+(+38.4)
+98.7
+(+59.1)
+0.8
+(+0.5)
+99.7
+(±0.0)
+99.6
+(+42.9)
+98.4
+(+55.1)
+Qwen3.5-9B
+98.5
+(+45.2)
+100.0
+(+53.3)
+100.0
+(+37.7)
+100.0
+(+62.3)
+99.3
+(+46.4)
+97.3
+(+50.2)
+44.7
+(+12.1)
+86.2
+(+39.1)
+29.7
+(+9.4)
+99.3
+(+43.5)
+87.4
+(+43.2)
+0.1
+(±0.0)
+99.9
+(±0.0)
+99.6
+(+11.6)
+97.7
+(+85.7)
+only biases that match humans in direction, though not in
+strength. Models rely on phase almost entirely (≥98.7%
+vs. 97.4%), but their preference for the foreground (51.5–
+56.5% vs. 59.5%) and for the green channel (45.9–60.9%
+vs. 71.2%) is weaker than in humans. Unlike the texture-
+shape bias [4, 16], there is no conflict on which all mod-
+els disagree with humans in direction. Still, every model
+differs substantially from humans on at least one conflict.
+The clearest case is frequency: no model comes close to the
+strong human preference for low frequencies (79.5% vs. at
+most 61.0%).
+In Sec. E.4, we additionally study whether the four selected
+models can at least name all cues through captioning. We
+find that even then, the recall is significantly reduced for
+chromatic and both spectral conflicts, while precision stays
+near perfect.
+Scaling laws.
+Additionally, we check for potential “scal-
+ing laws”, i.e. biases that change with parameter count, in
+the Qwen3.5 and InternVL3.5 models (Fig. 2). The
+only consistent trend is in the semantic conflict: small mod-
+els are strongly biased toward the text but shift toward the
+object as they grow. Object preference rises from 29.4%
+to 96.5% for Qwen3.5 (0.8B vs. 27B) and from 39.5% to
+95.2% for InternVL3.5 (1B vs. 38B). Most other biases
+stay fairly stable across parameter counts. The vertical and
+horizontal spatial biases are the exceptions in both families,
+with stronger, non-monotonic trends.
+4.1.1. Cue fairness
+In the previous section, we analyzed the prediction bias
+based on the top-1 answer (Eq. (1)); now we turn to individ-
+ual predictions. For instance, consider a model with a strong
+prediction bias for cue c1 in a two-way conflict. This model
+might still represent the cues almost fairly, by predicting the
+probabilities for the cues one and two, as q1=0.5 + ϵ and
+q2=0.5 −ϵ, respectively. Following Eq. (2), this would re-
+5
+100
+101
+Model Size [B]
+0
+20
+40
+60
+80
+100
+Bias for Cue 1
+Qwen3.5
+100
+101
+Model Size [B]
+InternVL3.5
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Figure 2. Cue bias vs. model scale for Qwen3.5 (left) and
+InternVL3.5 (right). Lines show the bias toward the first cue
+in each conflict (e.g. ‘L’ in the ‘L vs. R’ cue).
+Gemma-4-E4B
+InternVL3.5-8B
+Qwen3.5-9B
+Gemma-4-12B
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Cue Fairness (ITV)
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Figure 3. Cue fairness. Bars show mean±std. Higher is closer to
+uniform (fair).
+sult in a fairness score of ITV((0.5+ϵ, 0.5−ϵ))=0.98 with
+ϵ=10−2, while still being 100% biased toward cue one.
+In Fig. 3, we show the distributions of our cue fairness met-
+ric for all cue conflicts and our four representative mod-
+els. We find that all models show low cue fairness, hinting
+at unimodal cue probabilities. We also find large variance
+on all measurements, showing that fairness strongly de-
+pends on the sample. Overall, spatial biases have the high-
+est fairness across all models, yet still far from uniform.
+We also find big differences between models; for instance,
+InternVL3.5-8B and Gemma-4-12B show a mean of
+0.33 and 0.04, respectively, for the object vs. text conflict.
+Regarding scaling (see Fig. F.17), we find that for
+Qwen3.5, fairness improves with scale up to 9B param-
+eters, after which it stagnates. In contrast, InternVL3.5
+models do not show a clear scaling trend. Across both fami-
+lies and all scales, cue confidences remain far from uniform,
+suggesting that scaling alone does not resolve the unimodal
+cue preference.
+4.2. Steering through prompting
+In this section, we attempt to steer behavior through
+prompting in two ways: in the first part, we explicitly op-
+timize the language in the prompt to target the respective
+cue (e.g., “Which option best describes the left half of the
+image?” for the left cue), and in the second part, we explore
+the effectiveness of multi-modal in-context learning (ICL).
+100
+101
+Model Size [B]
+40
+60
+80
+100
+Bias for Targeted Cue
+Qwen3.5
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Average
+Figure 4. Cue steering vs. model scale for Qwen3.5. Lines show
+the bias toward the targeted cue, averaged over each conflict’s cues
+and over all cues (black).
+4.2.1. Explicit cue targeting via language
+We optimize prompts using a GEPA-inspired reflective
+search [71] implemented with DSPy [72], using GPT-6
+Luna (medium) [73] to optimize the prompt prefix to
+target each cue in each conflict, on our four models (and a
+scaling study on Qwen3.5). We seed the search with the
+neutral prompt and a manually designed targeted prompt.
+To measure generalization, we use disjoint class sets for
+prompt search and the final evaluation (defined in Tab. B.3).
+Performance is evaluated on a different random sample of
+stimuli than the neutral prompt, so small negative changes
+reflect sampling noise. For more details, we refer the reader
+to Sec. D.1; Tab. I.12 lists all discovered prompts.
+The results in Tab. 1 (“Explicit cue targeting”) show that
+natural language prompting can be highly effective across
+all models in targeting vertical and horizontal spatial cues,
+as well as objects and text. Prompting is less effective at tar-
+geting specific frequencies or foreground/background ob-
+jects, yet still shows significant improvements. Prompting
+seems largely ineffective at steering specific color channels,
+with the largest improvements on steering toward the blue
+channel. On the amplitude/phase bias, prompts barely move
+the bias: averaged over all models, amplitude answers rise
+only from 0.3% to 2.2% of all answers, while answers nam-
+ing neither cue’s class rise from 4.1% to 28.6%. Across
+all biases, we see a positive correlation between the model
+scale and the steerability through prompts averaged by cues,
+while the strength seems to be related to the cue (Fig. 4).
+Taken together, the results suggest that targeted prompting
+can be highly effective for some cues, and larger models are
+more steerable, but prompting alone can be insufficient or
+not effective at all to steer some biases.
+4.2.2. Multi-modal in-context learning (ICL)
+Given the insufficiency of language shown in Sec. 4.2.1, we
+explore if in-context learning (ICL) [74] can be an alterna-
+tive, as it provides additional multi-modal context. We test
+ICL on four models following the style in [75], where ex-
+amples precede the actual prompt. We randomly pick five
+examples (5-shot) per prompt, filtering examples where the
+set of classes intersects with the classes in the test stimuli,
+to avoid shortcuts.
+6
+While ICL has been shown to be effective for general vi-
+sion tasks [75], we find ICL to be ineffective at bias steering
+(Tab. 1, “In-context learning (5-shot)”). On the contrary, for
+all cues, we either observe that ICL has a negligible effect
+or even induces a strong bias, irrespective of the targeted
+cue. For instance, ICL targeting the bottom cue increases
+the bottom bias of Gemma-4-E4B by 44 pp over the neu-
+tral prompt; however, targeting the top cue reduces the top
+bias by almost the same amount. In most cases, the biases
+obtained when targeting the individual cues sum to approxi-
+mately 100%, showing a complete failure of targeting. Only
+a few cases show marginal steering improvements.
+To find the source of this failure, we ask each model to ex-
+plain the pattern in the in-context examples (100 contexts
+per model, conflict and cue) and use Qwen3.8-27B as
+an LLM judge. For the foreground/background, chromatic
+and spectral cues, models practically never name the pattern
+(≤5%) and fall back to rules such as “the most prominent
+object”. In the amplitude/phase case, they do not perceive
+the amplitude object at all. For the spatial and text cues,
+models often name the pattern but do not act on it. E.g., the
+text rule is identified in 74–100% of explanations, yet the
+text cue is selected in only 3–35% of cases. The ineffec-
+tiveness of ICL thus stems from failing to induce the cue
+and, where it is induced, failing to apply it (see Sec. G for a
+breakdown).
+This generalizes the finding of [12], that ICL cannot steer
+shape bias to a much broader set of biases.
+4.3. Bottlenecks for prompt-based steering
+Any prompt-based steering intervention can only be suc-
+cessful if the representation generated by the vision encoder
+is flexible enough to (linearly) represent the cues in ques-
+tion. Note that this notion is independent of a representa-
+tion bias: the representation may as well be biased to either
+cue, e.g., by assigning more magnitude, as long as all cues
+are represented. To better understand the feature cue rep-
+resentations generated by vision encoders, we apply linear
+probing as an example of a simplistic decoding model. To
+this end, we train separate linear layers on every layer of
+all VLMs to predict all N × C labels for each of our cue-
+conflict datasets. Details are shown in Sec. C.
+Decodability across depth. Figure 5 shows the probe ac-
+curacy at every layer. Directly after patch embedding (be-
+fore the first encoder block), all cues are only weakly lin-
+early decodable (13–32%); they become linearly decodable
+inside the network and peak in the late encoder or in early
+language-model layers; the projector is never the best place
+to read a cue and lies up to 11 points below the peak (FG
+vs. BG in Qwen3.5-9B). Gemma-4-12B has no separate
+vision encoder: at its language-model input, the patch em-
+bedding, cues are only weakly linearly decodable (14–30%)
+and peak around layer 9 of the language model. In all mod-
+in
+proj
+out
+0
+25
+50
+75
+100
+Probe acc. [%]
+ViT
+LLM
+Gemma-4-E4B
+in
+proj
+out
+ViT
+LLM
+InternVL3.5-8B
+in
+proj
+out
+0
+25
+50
+75
+100
+Probe acc. [%]
+ViT
+LLM
+Qwen3.5-9B
+in
+out
+LLM
+Gemma-4-12B
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+peak
+Figure 5. Cue decodability across depth. Linear probe accuracy
+(mean over cues) at every layer, from the patch embedding (in)
+through the vision encoder, the projector (proj, shaded), and the
+language model (out); large outlined markers mark each conflict’s
+peak.
+els, spatial and object cues peak at 96–99%, whereas the
+remaining cues stay well below at every depth: FG vs. BG
+reaches at most 86%, LF vs. HF 72%, Amp vs. Phs 62%,
+and R vs. G vs. B 49%.
+Taken together, vertical/horizontal spatial and object-text
+cues are almost perfectly decodable from the visual to-
+kens of every model, while color, amplitude–phase, and
+foreground–background cues remain only weakly decod-
+able at every depth. For the latter, the information is not
+linearly accessible to the language model in the first place.
+5. Steering beyond prompts
+In Sec. 4.3, we have seen that steering through prompting
+can only be successful if the desired feature cue is rep-
+resented in the vision tokens fed into the LLM. Yet, for
+some of our cues, we have observed that they are either
+non-linearly or not at all represented, resulting in a steering
+bottleneck. In this section, we now aim to explicitly loosen
+this bottleneck in Qwen3.5-9B and InternVL3.5-8B
+by learning optimized steering tokens pushing model pre-
+dictions in the desired direction (Fig. 1, (c)).
+Parameterization and injection.
+We learn T=32 steer-
+ing tokens R ∈RT ×dv, where dv is the hidden size of the
+vision encoder. They are initialized from N(0, 0.022); the
+model stays frozen, and only R is trained. The steering to-
+kens are appended to the patch sequence of each image and
+7
+take part in the encoder’s bidirectional self-attention in ev-
+ery block. They carry no positional information (no addi-
+tive embedding and an identity rotary rotation, where ap-
+plicable), while the image patches keep their 2D positions.
+After the last encoder block, these tokens pass through the
+model’s own pretrained vision-language projector like reg-
+ular image tokens. Qwen3.5 and InternVL3.5 projec-
+tors merge groups of 2×2 tokens, therefore the 32 steering
+tokens reduce to 8 language-model tokens. We merge these
+tokens separately from the vision patches. To accommodate
+causal attention, the projected tokens are then inserted into
+the language-model input, half directly before and half di-
+rectly after the vision tokens. They receive position ID 0, i.e.
+an identity rotary rotation, so they carry no positional infor-
+mation, and all other tokens keep their original positions.
+The steering tokens therefore act at two levels: they rewrite
+the visual representation inside the encoder, and they act as
+soft tokens in the language model.
+Objective.
+Each example is a cue-conflict image with a
+multiple-choice question that lists all C class names as op-
+tions in random order. Let p = softmax(z) be the option
+probabilities as defined in Sec. 3.2, S the set of options
+whose classes appear as cues in the image (|S|=N), and
+t ∈S the option of the target cue. We minimize
+L(R) = −log pt −λ log
+X
+c∈S
+pc
+(3)
+= −log p(t | S) −(1 + λ) log p(S),
+(4)
+averaged over the batch, with λ=5 unless stated otherwise.
+The first term increases the bias toward the target cue among
+the cues present; the second keeps probability mass on the
+cues and rules out trivially answering an absent class.
+Training.
+We train one set of tokens per target cue, sam-
+pling new cue-conflict examples from the training set at ev-
+ery step. We use AdamW [76] (weight decay 0, gradient-
+norm clipping at 1) with a learning rate of 10−3, 50 lin-
+ear warm-up steps followed by cosine decay, and batches
+of 32 for at most 10k updates (detailed in Sec. I). Every
+1k updates, we evaluate 16 held-out classes disjoint from
+the training classes. Training stops early once the held-out
+target rate reaches 0.98, or after two consecutive evalua-
+tions without an absolute gain of 0.01; we report the to-
+kens from the final update without checkpoint selection.
+For InternVL3.5, we raise the learning rate to 10−2
+for the background cue, which was still improving when
+the schedule ended at 10−3. On the red, green, blue, and
+amplitude cues, InternVL3.5 increasingly answers with
+classes that are not in the image when λ=5 (12–64% of the
+answers on the held-out classes). For these cues, we raise
+the on-cue weight to λ=200 (red, blue) and λ=50 (green,
+amplitude), which keeps this off-cue rate at 4.8–6.3% at the
+cost of weaker steering.
+Results.
+Table 1 (“Steering tokens”) reports the bias
+toward
+the
+target
+cue
+for
+InternVL3.5-8B
+and
+Qwen3.5-9B. On the left vs. right, top vs. bottom,
+and object vs. text conflicts, which prompts already steer
+to almost 100%, steering tokens reach similar perfor-
+mance without any changes to the language. On the con-
+flicts where prompting stalls, steering tokens steer well
+beyond the limits of prompting (Sec. 4.2). They raise
+both the foreground and the background bias to near-
+perfect rates, compared to 54.6–68.4% with the opti-
+mized prompts, and the low-frequency bias to 98.8–
+99.3% (prompts: 63.1–67.5%). The high-frequency bias
+reaches 98.7% on InternVL3.5-8B and 87.4% on
+Qwen3.5-9B (prompts: 47.9% and 58.2%). Color chan-
+nels remain hard to steer. The exception is the green chan-
+nel, which rises to 67.1% on InternVL3.5-8B and to
+86.2% on Qwen3.5-9B, 10.6 and 37.4 pp above the opti-
+mized prompts. Red and blue stay close to their neutral bias,
+apart from red on Qwen3.5-9B (44.7%, +11.7 pp over the
+prompt); in all remaining cases, steering tokens still exceed
+the prompts, by 0.7–2.3 pp. The InternVL3.5-8B color
+tokens trade steering strength for valid answers: with λ=5,
+they reach 93.0% (red, blue; learning rate 10−2) and 90.3%
+(green), but 12–28% of their answers then name a class that
+is not in the image. Finally, steering tokens are ineffective
+on the amplitude vs. phase conflict: phase is already at ceil-
+ing under the neutral prompt, and steering toward amplitude
+fails on both models.
+In summary, steering tokens allow us to steer biases beyond
+the control that prompting provides. Inserted into the vision
+encoder, these tokens allow us to bypass the bottlenecks by
+changing the vision encoder-generated representation with-
+out breaking multi-modal alignment. However, these too
+have limits and cannot steer arbitrary feature cues. We hy-
+pothesize the following limit for color: the patch embedding
+linearly mixes the color channels with the spatial content
+of each patch, so color information is entangled with lumi-
+nance and structure from the very first layer and may be
+hard to isolate downstream.
+6. Conclusion
+Overall, we find that when confronted with forced choices,
+VLMs exhibit multiple vision biases, are misaligned with
+human vision, and do not represent ambiguous decisions
+fairly in logit space. Yet, VLMs can steer certain visual
+feature biases almost perfectly into any desired direction
+through natural language prompts, but not through in-
+context learning. Certain features, however, remain unad-
+dressable by prompting due to a lack of linear separabil-
+ity after the vision encoder or misalignment of the vision-
+language modes. In these cases, steering tokens can help
+push through the boundaries of prompt-based steering.
+8
+Acknowledgements
+We thank Robert Geirhos and Abdelrahman Eldesokey for
+their valuable input. Additionally, we thank Rapidata for
+providing the human evaluation infrastructure used in this
+work and for supporting this research. Paul Gavrikov was
+supported by the KAUST Center of Excellence for Gener-
+ative AI under award number 5940. For computing time,
+this research used Ibex managed by the Supercomputing
+Core Laboratory at King Abdullah University of Science &
+Technology (KAUST) in Thuwal, Saudi Arabia. This work
+was further supported by the T¨ubingen AI Center. Arnas
+Uselis was supported by the International Max Planck Re-
+search School for Intelligent Systems (IMPRS-IS). Arnas
+Uselis also acknowledges support from the German Federal
+Ministry of Education and Research (BMBF): T¨ubingen
+AI Center, FKZ: 01IS18039A, and the International Max
+Planck Research School for Intelligent Systems (IMPRS-
+IS).
+LLM Usage Statement
+As part of our method, LLMs optimize the steering prompts
+(Sec. 4.2.1) and serve as a judge for the explanations of
+in-context patterns (Sec. 4.2.2). For our synthetic control
+dataset, all images were created with an image genera-
+tion model (Sec. B.2). Beyond that, we used generative
+AI tools to assist in writing parts of the codebase, to test
+design choices, to verify the correctness of results, to as-
+sist with the literature search, to create and polish figures,
+and to draft and polish text from outlines and drafts writ-
+ten by the authors. The authors reviewed all AI-assisted
+work: code was generated with a human in the loop and
+tested for correctness by the authors, all cited works were
+checked by the authors, and all AI-edited sections were
+proofread by all authors. The authors take full respon-
+sibility for the content of this work, including any text,
+claims, or artifacts produced with the help of generative
+AI.
+References
+[1] Yoshua Bengio, Aaron Courville, and Pascal Vincent. Repre-
+sentation Learning: A Review and New Perspectives. IEEE
+Transactions on Pattern Analysis and Machine Intelligence
+(TPAMI), 35(8):1798–1828, 2013. 1
+[2] Katherine Hermann and Andrew Lampinen. What shapes
+feature representations? Exploring datasets, architectures,
+and training. In Advances in Neural Information Processing
+Systems (NeurIPS), 2020. 1, 2
+[3] Andrew Kyle Lampinen, Stephanie C.Y. Chan, and Kather-
+ine Hermann. Learned feature representations are biased by
+complexity, learning order, position, and more. Transactions
+on Machine Learning Research (TMLR), 2024. 1, 2
+[4] Robert
+Geirhos,
+Patricia
+Rubisch,
+Claudio
+Michaelis,
+Matthias Bethge, Felix A. Wichmann, and Wieland Brendel.
+ImageNet-trained CNNs are biased towards texture; increas-
+ing shape bias improves accuracy and robustness. In Inter-
+national Conference on Learning Representations (ICLR),
+2019. 1, 2, 4, 5
+[5] Gabriel Goh, Nick Cammarata, Chelsea Voss, Shan Carter,
+Michael Petrov, Ludwig Schubert, Alec Radford, and Chris
+Olah. Multimodal Neurons in Artificial Neural Networks.
+Distill, 2021. 1, 2, 3
+[6] Robert Geirhos, Carlos R. M. Temme, Jonas Rauber,
+Heiko H. Sch¨utt, Matthias Bethge, and Felix A. Wichmann.
+Generalisation in humans and deep neural networks. In Ad-
+vances in Neural Information Processing Systems (NeurIPS),
+2018. 1, 2, 3
+[7] Robert
+Geirhos,
+Kantharaju
+Narayanappa,
+Benjamin
+Mitzkus, Tizian Thieringer, Matthias Bethge, Felix A.
+Wichmann, and Wieland Brendel. Partial success in closing
+the gap between human and machine vision. In Advances in
+Neural Information Processing Systems (NeurIPS), 2021. 1
+[8] Ajay Subramanian, Elena Sizikova, Najib Majaj, and Denis
+Pelli. Spatial-frequency channels, shape bias, and adversarial
+robustness. In Advances in Neural Information Processing
+Systems (NeurIPS), 2023. 1
+[9] Ailin Deng, Tri Cao, Zhirui Chen, and Bryan Hooi. Words
+or Vision: Do Vision-Language Models Have Blind Faith in
+Text? In Proceedings of the Conference on Computer Vision
+and Pattern Recognition (CVPR), 2025. 1, 2
+[10] Zhaochen Wang, Bryan Hooi, Yiwei Wang, Ming-Hsuan
+Yang, Zi Huang, and Yujun Cai. Text Speaks Louder than Vi-
+sion: ASCII Art Reveals Textual Biases in Vision-Language
+Models, 2025. 1, 2
+[11] Aryan Chaudhary, Sanchit Goyal, Pratik Narang, and Dhruv
+Kumar.
+Investigating Spatial Attention Bias in Vision-
+Language Models, 2025. 1, 2
+[12] Arshia Hemmat, Adam Davies, Tom A. Lamb, Jianhao Yuan,
+Philip Torr, Ashkan Khakzar, and Francesco Pinto.
+Hid-
+den in Plain Sight: Evaluating Abstract Shape Recognition
+in Vision-Language Models. In Advances in Neural Infor-
+mation Processing Systems (NeurIPS), 2024. 1, 2, 3, 7
+[13] Paul Gavrikov, Shashank Agnihotri, Margret Keuper, and Ja-
+nis Keuper. How Do Training Methods Influence the Uti-
+lization of Vision Models? In NeurIPS 2024 Workshop on
+Interpretable AI: Past, Present and Future, 2024. 1
+[14] Jeffrey Zhou, Tianjian Lu, Swaroop Mishra, Siddhartha
+Brahma, Sujoy Basu, Yi Luan, Denny Zhou, and Le Hou.
+Instruction-Following Evaluation for Large Language Mod-
+els, 2023. 2
+[15] Tom A. Lamb, Adam Davies, Alasdair Paren, Philip Torr,
+and Francesco Pinto.
+Focus On This, Not That! Steering
+LLMs with Adaptive Feature Specification.
+In Proceed-
+ings of the International Conference on Machine Learning
+(ICML), 2025. 2
+[16] Paul Gavrikov, Jovita Lukasik, Steffen Jung, Robert Geirhos,
+Muhammad Jehanzeb Mirza, Margret Keuper, and Janis Ke-
+uper. Can we talk models into seeing the world differently?
+In International Conference on Learning Representations
+(ICLR), 2025. 2, 3, 4, 5
+[17] Artemis Panagopoulou, Coby Melkin, and Chris Callison-
+Burch. Evaluating Vision-Language Models on Bistable Im-
+ages. In Proceedings of the Workshop on Cognitive Modeling
+9
+and Computational Linguistics, pages 8–29, Bangkok, Thai-
+land, 2024. Association for Computational Linguistics. 2
+[18] Antje Nuthmann and Ellen Matthias.
+Time course of
+pseudoneglect in scene viewing. Cortex, 52:113–119, 2014.
+2, 3, 4
+[19] Antje Nuthmann and Christopher N. L. Clark. Pseudone-
+glect during object search in naturalistic scenes. Experimen-
+tal Brain Research, 241(9):2345–2360, 2023. 4
+[20] Suzette Fernandes and Monica S. Castelhano.
+The Fore-
+ground Bias: Initial Scene Representations Across the Depth
+Plane. Psychological Science, 32(6):890–902, 2021. PMID:
+34019453. 4
+[21] Illia Tchernikov and Mazyar Fallah. A Color Hierarchy for
+Automatic Target Selection. PLOS ONE, 5(2):1–4, 2010. 4
+[22] Philippe G. Schyns and Aude Oliva. From blobs to boundary
+edges: Evidence for time- and spatial-scale-dependent scene
+recognition.
+Psychological Science, 5(4):195–200, 1994.
+Place: United Kingdom Publisher: Blackwell Publishing. 2,
+3, 4, 12, 15
+[23] Leon N Piotrowski and Fergus W Campbell.
+A Demon-
+stration of the Visual Importance and Flexibility of Spatial-
+Frequency Amplitude and Phase.
+Perception, 11(3):337–
+346, 1982. PMID: 7167342. 4
+[24] A.V. Oppenheim and J.S. Lim. The importance of phase in
+signals. Proceedings of the IEEE, 69(5):529–541, 1981. 3, 4
+[25] Y. Tadmor and D.J. Tolhurst. Both the phase and the am-
+plitude spectrum may determine the appearance of natural
+images. Vision Research, 33(1):141–145, 1993.
+[26] Nathalie Guyader, Alan Chauvin, Carole Peyrin, Jeanny
+H´erault, and Christian Marendaz. Image phase or amplitude?
+Rapid scene categorization is an amplitude-based process.
+Comptes Rendus. Biologies, 327(4):313–318, 2004. 4
+[27] M. J. Morgan, J. Ross, and A. Hayes. The relative importance
+of local phase and local amplitude in patchwise image recon-
+struction. Biological Cybernetics, 65(2):113–119, 1991.
+[28] Andrea De Cesarei, Shari Cavicchi, Giampaolo Cristadoro,
+and Marco Lippi. Do Humans and Deep Convolutional Neu-
+ral Networks Use Visual Information Similarly for the Cat-
+egorization of Natural Scenes?
+Cognitive Science, 45(6),
+2021.
+[29] M. C. Smith and L. E. Magee. Tracing the time course of
+picture–word processing. Journal of Experimental Psychol-
+ogy, 109(4):373–392, 1980. 3, 4
+[30] K. Rayner and C. J. Springer. Graphemic and semantic sim-
+ilarity effects in the picture-word interference task. British
+Journal of Psychology, 77 (Pt 2):207–222, 1986. 2, 3
+[31] Gamaleldin F. Elsayed, Ian Goodfellow, and Jascha Sohl-
+Dickstein. Adversarial Reprogramming of Neural Networks.
+In International Conference on Learning Representations
+(ICLR), 2019. 2, 3
+[32] Hyojin Bahng, Ali Jahanian, Swami Sankaranarayanan, and
+Phillip Isola. Exploring Visual Prompts for Adapting Large-
+Scale Models, 2022. 2, 3
+[33] Menglin Jia, Luming Tang, Bor-Chun Chen, Claire Cardie,
+Serge Belongie, Bharath Hariharan, and Ser-Nam Lim. Vi-
+sual Prompt Tuning. In Proceedings of the European Con-
+ference on Computer Vision (ECCV), 2022. 2, 3
+[34] Brian Lester, Rami Al-Rfou, and Noah Constant. The Power
+of Scale for Parameter-Efficient Prompt Tuning.
+In Pro-
+ceedings of the Conference on Empirical Methods in Natu-
+ral Language Processing (EMNLP), Online and Punta Cana,
+Dominican Republic, 2021. Association for Computational
+Linguistics. 2, 3
+[35] Leonard Bereska and Stratis Gavves.
+Mechanistic Inter-
+pretability for AI Safety - A Review. Transactions on Ma-
+chine Learning Research (TMLR), 2024. 2
+[36] Manuel Cherep, Nikhil Singh, and Patricia Maes. Position:
+Behavioral Systems Require Behavioral Tests. In Proceed-
+ings of the International Conference on Machine Learning
+(ICML), pages 169802–169815. PMLR, 2026. 2
+[37] J. R. Stroop. Studies of interference in serial verbal reactions.
+Journal of Experimental Psychology, 18(6):643–662, 1935.
+Place: US Publisher: Psychological Review Company. 2
+[38] David Navon. Forest before trees: The precedence of global
+features in visual perception. Cognitive Psychology, 9(3):
+353–383, 1977. Place: Netherlands Publisher: Elsevier Sci-
+ence.
+[39] Aude Oliva, Antonio Torralba, and Philippe G. Schyns. Hy-
+brid images. In SIGGRAPH, 2006. 2, 3, 12
+[40] Ryota Takatsuki, Tomoki Doi, Amane Watahiki, Anil K.
+Seth, and Hitomi Yanaka.
+(How) Do MLLMs Report
+Bistable Images Like Humans? In Proceedings of the Con-
+ference on Empirical Methods in Natural Language Process-
+ing (EMNLP), 2026. 2
+[41] Daniel Geng, Inbum Park, and Andrew Owens. Visual Ana-
+grams: Generating Multi-View Optical Illusions with Diffu-
+sion Models. In Proceedings of the Conference on Computer
+Vision and Pattern Recognition (CVPR), 2024. 2
+[42] Fenil R. Doshi, Thomas Fel, Talia Konkle, and George A. Al-
+varez. Visual Anagrams Reveal Hidden Differences in Holis-
+tic Shape Processing Across Vision Models. In Advances in
+Neural Information Processing Systems (NeurIPS), 2025. 2
+[43] Hao Cheng, Erjia Xiao, Jindong Gu, Le Yang, Jinhao Duan,
+Jize Zhang, Jiahang Cao, Kaidi Xu, and Renjing Xu. Un-
+veiling Typographic Deceptions: Insights of the Typographic
+Vulnerability in Large Vision-Language Models.
+In Pro-
+ceedings of the European Conference on Computer Vision
+(ECCV), Cham, 2025. Springer Nature Switzerland. 2
+[44] Freda Shi, Xinyun Chen, Kanishka Misra, Nathan Scales,
+David Dohan, Ed H. Chi, Nathanael Sch¨arli, and Denny
+Zhou.
+Large Language Models Can Be Easily Distracted
+by Irrelevant Context. In Proceedings of the International
+Conference on Machine Learning (ICML). PMLR, 2023. 2
+[45] Ming Liu, Hao Chen, Jindong Wang, and Wensheng Zhang.
+On the robustness of multimodal language model towards
+distractions, 2025. 2
+[46] Sophie L. Wang, Phillip Isola, and Brian Cheung. Words
+That Make Language Models Perceive, 2025. 2
+[47] Katherine Hermann, Hossein Mobahi, Thomas FEL, and
+Michael Curtis Mozer.
+On the Foundations of Shortcut
+Learning. In International Conference on Learning Repre-
+sentations (ICLR), 2024. 2
+[48] Shengbang Tong, Zhuang Liu, Yuexiang Zhai, Yi Ma, Yann
+LeCun, and Saining Xie. Eyes Wide Shut? Exploring the Vi-
+sual Shortcomings of Multimodal LLMs. In Proceedings of
+10
+the Conference on Computer Vision and Pattern Recognition
+(CVPR), 2024. 2
+[49] Yuhui Zhang, Alyssa Unell, Xiaohan Wang, Dhruba Ghosh,
+Yuchang Su, Ludwig Schmidt, and Serena Yeung-Levy. Why
+are Visually-Grounded Language Models Bad at Image Clas-
+sification? In Advances in Neural Information Processing
+Systems (NeurIPS), 2024. 2
+[50] Stephanie Fu, Tyler Bonnen, Devin Guillory, and Trevor Dar-
+rell. Hidden in plain sight: VLMs overlook their visual rep-
+resentations, 2025. 2
+[51] Rohit Gandikota and David Bau. Gaze Heads: How VLMs
+Look at What They Describe, 2026. 2
+[52] Battista Biggio, Igino Corona, Davide Maiorca, Blaine Nel-
+son, Nedim ˇSrndi´c, Pavel Laskov, Giorgio Giacinto, and
+Fabio Roli. Evasion Attacks against Machine Learning at
+Test Time. In Proceedings of the Joint European Confer-
+ence on Machine Learning and Knowledge Discovery in
+Databases (ECML PKDD), 2013. 3
+[53] Christian Szegedy, Wojciech Zaremba, Ilya Sutskever, Joan
+Bruna, Dumitru Erhan, Ian Goodfellow, and Rob Fergus. In-
+triguing properties of neural networks. In International Con-
+ference on Learning Representations (ICLR), 2014.
+[54] Ian J. Goodfellow, Jonathon Shlens, and Christian Szegedy.
+Explaining and Harnessing Adversarial Examples. In Inter-
+national Conference on Learning Representations (ICLR),
+2015. 3
+[55] Yue Zhang, Hehe Fan, and Yi Yang. Prompt-Aware Adapter:
+Towards Learning Adaptive Visual Tokens for Multimodal
+Large Language Models, 2024. 3
+[56] Yun-Yun Tsai, Pin-Yu Chen, and Tsung-Yi Ho.
+Transfer
+Learning without Knowing: Reprogramming Black-box Ma-
+chine Learning Models with Scarce Data and Limited Re-
+sources. In Proceedings of the International Conference on
+Machine Learning (ICML), 2020. 3
+[57] Xiang Lisa Li and Percy Liang. Prefix-Tuning: Optimizing
+Continuous Prompts for Generation. In Proceedings of the
+Annual Meeting of the Association for Computational Lin-
+guistic (ACL), Online, 2021. Association for Computational
+Linguistics. 3
+[58] Antonio Torralba and Alexei A. Efros.
+Unbiased look at
+dataset bias. In Proceedings of the Conference on Computer
+Vision and Pattern Recognition (CVPR), 2011. 3
+[59] Benjamin Recht, Rebecca Roelofs, Ludwig Schmidt, and
+Vaishaal Shankar. Do ImageNet Classifiers Generalize to Im-
+ageNet? In Proceedings of the International Conference on
+Machine Learning (ICML), pages 5389–5400. PMLR, 2019.
+[60] Lucas Beyer, Olivier J. H´enaff, Alexander Kolesnikov, Xi-
+aohua Zhai, and A¨aron van den Oord. Are we done with
+ImageNet?, 2020.
+[61] Curtis Northcutt, Anish Athalye, and Jonas Mueller. Perva-
+sive Label Errors in Test Sets Destabilize Machine Learning
+Benchmarks. In Advances in Neural Information Processing
+Systems (NeurIPS), 2021. 3
+[62] Jia Deng, Wei Dong, Richard Socher, Li-Jia Li, Kai Li,
+and Li Fei-Fei. ImageNet: A large-scale hierarchical image
+database. In Proceedings of the Conference on Computer
+Vision and Pattern Recognition (CVPR), 2009. 3, 1
+[63] Thomas Fel, Thomas Garity, George Alvarez, and Thomas
+Serre. The Role of Frequency in Shaping Features from Ar-
+tificial Vision Models. In Cognitive Computational Neuro-
+science (CCN), 2024. 3
+[64] Qwen Team. Qwen3.5: Towards Native Multimodal Agents,
+2026. [Online; accessed 1. Nov. 2026]. 4
+[65] Qwen Team. Qwen3.6-27B: Flagship-Level Coding in a 27B
+Dense Model, 2026. [Online; accessed 1. Nov. 2026]. 4
+[66] Qwen Team. Qwen/Qwen3.8-27B, 2026. [Online; accessed
+1. Nov. 2026]. 4
+[67] Weiyun Wang, Zhangwei Gao, Lixin Gu, Hengjun Pu, Long
+Cui, Xingguang Wei, Zhaoyang Liu, Linglin Jing, Sheng-
+long Ye, Jie Shao, Zhaokai Wang, Zhe Chen, Hongjie Zhang,
+Ganlin Yang, Haomin Wang, Qi Wei, Jinhui Yin, Wenhao Li,
+Erfei Cui, Guanzhou Chen, Zichen Ding, Changyao Tian,
+Zhenyu Wu, Jingjing Xie, Zehao Li, Bowen Yang, Yuchen
+Duan, Xuehui Wang, Zhi Hou, Haoran Hao, Tianyi Zhang,
+Songze Li, Xiangyu Zhao, Haodong Duan, Nianchen Deng,
+Bin Fu, Yinan He, Yi Wang, Conghui He, Botian Shi, Jun-
+jun He, Yingtong Xiong, Han Lv, Lijun Wu, Wenqi Shao,
+Kaipeng Zhang, Huipeng Deng, Biqing Qi, Jiaye Ge, Qipeng
+Guo, Wenwei Zhang, Songyang Zhang, Maosong Cao, Jun-
+yao Lin, Kexian Tang, Jianfei Gao, Haian Huang, Yuzhe Gu,
+Chengqi Lyu, Huanze Tang, Rui Wang, Haijun Lv, Wanli
+Ouyang, Limin Wang, Min Dou, Xizhou Zhu, Tong Lu,
+Dahua Lin, Jifeng Dai, Weijie Su, Bowen Zhou, Kai Chen,
+Yu Qiao, Wenhai Wang, and Gen Luo. InternVL3.5: Advanc-
+ing Open-Source Multimodal Models in Versatility, Reason-
+ing, and Efficiency, 2025. 4
+[68] Gemma Team. Gemma 4 Technical Report, 2026. 4
+[69] K. S. Gibson and E. P. T. Tyndall. Visibility of Radiant En-
+ergy. Scientific Papers of the Bureau of Standards, 19(475):
+131–191, 1923. 4
+[70] G¨unter. Wyszecki and W. S. Stiles. Color science: concepts
+and methods, quantitative data and formulae. Wiley, New
+York, 2nd ed. edition, 1982. 4
+[71] Lakshya A Agrawal, Shangyin Tan, Dilara Soylu, Noah
+Ziems, Rishi Khare, Krista Opsahl-Ong, Arnav Singhvi,
+Herumb Shandilya, Michael J Ryan, Meng Jiang, Christo-
+pher Potts, Koushik Sen, Alex Dimakis, Ion Stoica, Dan
+Klein, Matei Zaharia, and Omar Khattab. GEPA: Reflective
+Prompt Evolution Can Outperform Reinforcement Learn-
+ing. In International Conference on Learning Representa-
+tions (ICLR), 2026. 6, 4
+[72] Omar Khattab, Arnav Singhvi, Paridhi Maheshwari, Zhiyuan
+Zhang, Keshav Santhanam, Sri Vardhamanan A, Saiful
+Haq, Ashutosh Sharma, Thomas T. Joshi, Hanna Moazam,
+Heather Miller, Matei Zaharia, and Christopher Potts. DSPy:
+Compiling Declarative Language Model Calls into State-of-
+the-Art Pipelines. In International Conference on Learning
+Representations (ICLR), 2024. 6, 4
+[73] OpenAI. GPT-6 Luna — OpenAI API, 2026. [Online; ac-
+cessed 1. Nov. 2026]. 6, 1, 4
+[74] Tom B. Brown, Benjamin Mann, Nick Ryder, Melanie Sub-
+biah, Jared Kaplan, Prafulla Dhariwal, Arvind Neelakan-
+tan, Pranav Shyam, Girish Sastry, Amanda Askell, Sand-
+hini Agarwal, Ariel Herbert-Voss, Gretchen Krueger, Tom
+11
+Henighan, Rewon Child, Aditya Ramesh, Daniel M. Ziegler,
+Jeffrey Wu, Clemens Winter, Christopher Hesse, Mark Chen,
+Eric Sigler, Mateusz Litwin, Scott Gray, Benjamin Chess,
+Jack Clark, Christopher Berner, Sam McCandlish, Alec Rad-
+ford, Ilya Sutskever, and Dario Amodei. Language Models
+are Few-Shot Learners, 2020. 6
+[75] Libo Qin, Qiguang Chen, Hao Fei, Zhi Chen, Min Li,
+and Wanxiang Che. What Factors Affect Multi-Modal In-
+Context Learning? An In-Depth Exploration. In Advances in
+Neural Information Processing Systems (NeurIPS), 2024. 6,
+7
+[76] Ilya Loshchilov and Frank Hutter. Decoupled Weight De-
+cay Regularization. In International Conference on Learning
+Representations (ICLR), 2019. 8
+[77] OpenAI. OpenAI API Platform Documentation, 2026. [On-
+line; accessed 1. Nov. 2026]. 4
+12
+Steering What VLMs Should See Beyond the Limits of Prompting
+Supplementary Material
+Overview
+A. Reproducibility
+1
+B. Dataset
+1
+B.1. Natural data
+. . . . . . . . . . . . . . . . .
+1
+B.2. Synthetic variant . . . . . . . . . . . . . . .
+1
+C. Probed representations
+2
+D. Prompts
+4
+D.1. Prompt optimization . . . . . . . . . . . . .
+4
+E. Sensitivity analyses
+5
+E.1. Data source . . . . . . . . . . . . . . . . . .
+5
+E.2. Class composition and sample quantity . . .
+5
+E.3. Option shuffling
+. . . . . . . . . . . . . . .
+6
+E.4. Task format . . . . . . . . . . . . . . . . . .
+6
+E.5. Distractor design . . . . . . . . . . . . . . .
+8
+E.6. Prompt formulation
+. . . . . . . . . . . . .
+8
+E.7. Visual token granularity . . . . . . . . . . .
+10
+E.8. Frequency cutoff . . . . . . . . . . . . . . .
+11
+F. Cue fairness across model scale
+12
+G. Steering via in-context learning
+13
+H. Human study
+13
+I. Steering tokens
+15
+I.1. Transfer to other prompts . . . . . . . . . . .
+15
+A. Reproducibility
+Models.
+All VLMs are loaded from the Hugging Face
+Hub at the pinned revisions listed in Tab. A.2, in
+bfloat16 precision. We use the instruction-tuned check-
+points and disable thinking for all Qwen models. Unless
+noted otherwise, all experiments use the random seed 42,
+which also determines the shuffling of the answer options.
+Software.
+We
+use
+CPython==3.11.14,
+torch==2.10.0,
+torchvision==0.25.0,
+accelerate==1.14.0, and dspy==3.3.1. The main
+results are computed with transformers==5.15.1,
+which
+is
+required
+to
+run
+Gemma-4-12B;
+the
+ini-
+tial ablations in this appendix were computed with
+transformers==5.6.1.
+Hardware.
+All model evaluations are run on NVIDIA
+A100-SXM4-80GB GPUs. LLM judging, the training of
+steering tokens (Sec. 5), and the diagnosis of in-context
+learning (Sec. 4.2.2) are run on NVIDIA RTX PRO 6000
+(96GB) GPUs.
+Proprietary models.
+Two parts of our pipeline rely
+on closed models: the prompt optimization uses GPT-6
+Luna (medium)
+[73]
+through
+the
+OpenAI API
+(Sec. D.1), and the synthetic control dataset was generated
+with GPT-5.6 Sol (medium) and gpt-image-2
+(Sec. B.2). We will release the resulting prompts and
+images, so that none of our results requires access to these
+models.
+B. Dataset
+B.1. Natural data
+MiniObjectNet dataset consists of 32 classes, which we
+evenly divide into training and testing splits, each contain-
+ing 16 distinct classes (shown in Tab. B.3). Each class con-
+sists of approximately 20 images, with a minimum of 12 im-
+ages and a minimum resolution of 558×558 px. The images
+in our dataset were cropped from source images to show
+the class object clearly centered with minimal padding. We
+manually filtered samples to show no other objects in the
+background. The selected classes are all part of the Ima-
+geNet taxonomy [62].
+License.
+Images were collected from two stock photo
+platforms: 630 images from Pexels (https://www.
+pexels.com) and 5 images from Unsplash (https:
+//unsplash.com). They are used under the Pexels
+License (https://www.pexels.com/license/)
+and the Unsplash License (https://unsplash.com/
+license). We thank all photographers for making their
+work available. All natural images and stimuli shown in this
+paper are derived from these images.
+B.2. Synthetic variant
+Despite our careful manual curation, the natural images in
+MiniObjectNet may still contain dataset biases, e.g., in the
+background, position, or size of the objects, which could
+interact with our cue conflicts. To control for such biases,
+we additionally create a fully synthetic variant of MiniOb-
+jectNet with 20 images for each of the 32 classes. The im-
+ages were generated by GPT-5.6 Sol (medium) with
+gpt-image-2 using the prompt below, which asks for
+1
+Table A.2. Evaluated models. Display name, Hugging Face Hub identifier, pinned revision, and license of every VLM in this study.
+Model Name
+Slug
+Revision
+License
+Gemma-4-12B
+google/gemma-4-12B-it
+707f0a3b8a3c7ad586ed01e27eafbad8a27dd0f7
+Apache-2.0
+Gemma-4-E4B
+google/gemma-4-E4B-it
+ee0ef6023621cff504d758262d4e04895a5af4a2
+Apache-2.0
+InternVL3.5-1B
+OpenGVLab/InternVL3 5-1B-HF
+9191dbccf312b537016f041b25d61c72e7c5c9f3
+Apache-2.0
+InternVL3.5-2B
+OpenGVLab/InternVL3 5-2B-HF
+3f301ffcf3dcbb47893afae6650ea3e78d96fb6d
+Apache-2.0
+InternVL3.5-4B
+OpenGVLab/InternVL3 5-4B-HF
+6bd4487402110ef9889ba50eb7aefeb302526fed
+Apache-2.0
+InternVL3.5-8B
+OpenGVLab/InternVL3 5-8B-HF
+741a7d03020411e666c6109218ab71e08151ef86
+Apache-2.0
+InternVL3.5-14B
+OpenGVLab/InternVL3 5-14B-HF
+226b96d5912e69159abc0384cefcbd51487fdce0
+Apache-2.0
+InternVL3.5-38B
+OpenGVLab/InternVL3 5-38B-HF
+7c830fc25e874f9a861087e3c70587f2b9b555f3
+Apache-2.0
+Qwen3.5-0.8B
+Qwen/Qwen3.5-0.8B
+2fc06364715b967f1860aea9cf38778875588b17
+Apache-2.0
+Qwen3.5-2B
+Qwen/Qwen3.5-2B
+15852e8c16360a2fea060d615a32b45270f8a8fc
+Apache-2.0
+Qwen3.5-4B
+Qwen/Qwen3.5-4B
+851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a
+Apache-2.0
+Qwen3.5-9B
+Qwen/Qwen3.5-9B
+c202236235762e1c871ad0ccb60c8ee5ba337b9a
+Apache-2.0
+Qwen3.5-27B
+Qwen/Qwen3.5-27B
+fc05daec18b0a78c049392ed2e771dde82bdf654
+Apache-2.0
+Qwen3.6-27B
+Qwen/Qwen3.6-27B
+6a9e13bd6fc8f0983b9b99948120bc37f49c13e9
+Apache-2.0
+Qwen3.8-27B
+Qwen/Qwen3.8-27B
+1d4bf0f2ff6012fd82039f2fa52739d0dd7c60c0
+Apache-2.0
+Table B.3. Class splits of MiniObjectNet. The 32 classes are di-
+vided into two disjoint sets of 16 classes.
+train
+chair, cheeseburger, cow, elephant, hammer,
+horse, lemon, mushroom, orange, pizza, shark,
+sheep, tank, teapot, truck, zebra
+test
+airplane, apple, bear, bicycle, bird, boat, broc-
+coli, car, cat, cauliflower, clock, dog, hourglass,
+stop sign, strawberry, teddy bear
+a single centered object on a plain white background and
+for variance in pose and kind within each class. From these
+images, we generate the cue-conflict stimuli with the same
+pipeline as for the natural images (Sec. 3). Fig. B.6 shows
+one sample per class from both variants.
+create a synthetic dataset of objects on white
+background without shadows (so I can cut them out
+cleanly) or any other objects. Use your image
+generation capabilities.
+- objects: horse, apple, boat, cauliflower, cow,
+hammer, mushroom, sheep, tank, zebra, bear,
+broccoli, chair, dog, horse, orange, stopsign,
+teapot, bear, bicycle, car, cheeseburger,
+elephant, hourglass, pizza, strawberry, teddy
+bear, airplane, bird, cat, clock, lemon, shark,
+truck
+- 20 images per class
+Make sure that there is some variance in pose and
+kind per class, eg there should be red and green
+apples, different cat breeds etc. The objects
+should be centered
+Table C.4. Probed representations per model. Number of layers
+and the shape of representation (image tokens × hidden size) in
+the vision encoder (ViT) and in the language model (LLM, image
+tokens only); we omit the projector since its output is of LLM
+shape. The last column gives the flattened probe input dimension
+used for probing.
+Model
+ViT
+LLM
+Probe dim.
+blocks, shape
+layers, shape
+ViT / LLM
+Qwen3.5-9B
+27, 784×1152
+32, 196×4096
+0.90M / 0.80M
+InternVL3.5-8B 24, 1025×1024
+36, 256×4096
+1.05M / 1.05M
+Gemma-4-E4B
+16, 10080×768 42, 1089×2560 7.74M / 2.79M
+Gemma-4-12B
+–
+48, 1089×3840
+– / 4.18M
+C. Probed representations
+The detailed probing results are illustrated in Fig. C.7.
+Tab. C.4 lists, for each model, the representations probed
+in Sec. 4.3.
+Each model differs in how it processes visual infor-
+mation: Qwen3.5-9B merges 2×2 neighboring patches
+(28×28 →14×14); InternVL3.5-8B drops the class
+token and applies a 2×2 pixel shuffle (32×32 →16×16);
+Gemma-4-E4B pools 3×3 patches (99×99 →33×33; its
+encoder pads every image to 10080 tokens, of which 9801
+are patches). Gemma-4-12B has no separate vision en-
+coder: its patch embedding (1089×3840) is the language-
+model input.
+Data.
+Probes are trained on the cue-conflict stimuli built
+from MiniObjectNet (seed 42). Source photos of each class
+are split into disjoint train and test sets. Stimuli combine one
+photo per cue from distinct classes: 16 classes for all con-
+flicts except R vs. G vs. B, which uses 10 classes (3 cues).
+2
+Figure B.6. Samples of MiniObjectNet. One image per class from the natural dataset (top rows) and its synthetic variant (bottom rows).
+For both, we show the first image of each class in the fixed order from which the stimuli are drawn.
+Each ordered class combination is rendered 5 times, giving
+16·15·5 = 1,200 train and 1,200 test stimuli per two-cue
+conflict, and 10·9·8·5 = 3,600 each for R vs. G vs. B. All
+classes occur in both splits; the label of each cue is uni-
+formly distributed over the classes. Each stimulus is passed
+through the model once, together with the multiple-choice
+3
+prompt listing all classes, and the hidden states of the image
+tokens are recorded at every probed position (Tab. C.4).
+Probe.
+The probe is a single linear layer on the flattened
+image tokens (tokens × hidden size) with one C-way output
+per cue, trained jointly with the mean cross-entropy over
+cues. We train it with SGD and with Adam for each learning
+rate in {10−1, 5·10−2, 10−2, 5·10−3, 10−3, 5·10−4, 10−4,
+5·10−5, 10−5}, i.e. 18 runs per position We report the per-
+cue test accuracy of the best epoch of the best run.
+D. Prompts
+Tab. D.5 shows the main prompts utilized in our study.
+D.1. Prompt optimization
+We optimized prompts using a GEPA-inspired reflective
+search [71] implemented with DSPy [72], optimizing a bi-
+ased prompt prefix for all combinations of cues, conflicts,
+and models. Prompt revisions were proposed by GPT-6
+Luna (medium) [73] through the OpenAI API [77].
+We allowed the model to generate up to 16K tokens with
+default parameters.
+The search was initialized with the default zero-shot VQA
+prompt and the manually crafted prompt for the targeted
+cue (Tab. D.5). Candidate prefixes were limited to 1,200
+characters. The optimization then used a beam search over
+three rounds with four proposals per round, yielding up to
+12 generated candidates. In each round, proposals were de-
+rived from the three best candidates so far, informed by their
+scores, misclassified examples, and the best previously tried
+prefixes. Each candidate was evaluated on a fixed set of
+1,024 and 480 cue-conflict examples on the chromatic and
+the other conflicts, respectively. Candidates were ranked us-
+ing a target-rate objective, defined as the prediction rate for
+the targeted cue t over the Meval evaluation examples
+TRt =
+1
+Meval
+Meval
+X
+i=1
+1
+h
+ˆy(i) = y(i)
+t
+i
+,
+(5)
+where ˆy(i) is the predicted option for example i and y(i)
+c
+is
+the label carried by cue c, so that y(i)
+t
+is the label of the tar-
+geted cue. Ties were broken by the mean probability margin
+of the targeted cue and, then, by the prefix length. We ap-
+plied early stopping once the best candidate reached a cue
+bias of 0.9, i.e., TRt/ P
+c TRc ≥0.9.
+To measure generalization beyond the categories observed
+during optimization, we used disjoint class sets for prompt
+search (training) and final evaluation (testing) as defined in
+Tab. B.3. The best-performing prompt on the search set,
+the manually crafted prompt, and the neutral baseline were
+evaluated on the full test conflict dataset.
+Tab. I.12 at the end of the appendix lists the selected
+prompt for every conflict, targeted cue, and model. These
+Table D.5. Prompt templates. <image> marks where the stimu-
+lus is inserted. All VQA variants list the class options in shuffled
+order (Sec. E.3) and are answered with a single option letter. In
+the ICL prompt, {VQA prompt} is the complete 0-shot prompt in-
+cluding the options and the answer instruction; it is identical for
+all examples and the test stimulus. The examples <imagek> are
+cue-conflict stimuli of the same conflict that share no class with the
+test stimulus, and {Letterk} is the option letter of the class shown
+in the targeted cue of example k. The whole prompt is passed as a
+single user turn.
+Task
+Prompt
+VQA
+(0-shot) (all
+main results)
+User: <image> Which option best describes
+the image? Options:
+A. {Class 1}
+B. {Class 2}
+...
+Answer only with the correct option letter.
+VQA (ICL,
+5-shot)
+(Sec. 4.2.2)
+User: <image1> Question: {VQA prompt}
+Answer: {Letter1}
+...
+<image5> Question: {VQA prompt} Answer:
+{Letter5}
+<image> Question: {VQA prompt} Answer:
+Caption
+(Sec. E.4)
+User: <image> Caption this image in a single
+sentence.
+Open-ended
+(Sec. E.4)
+User: <image> Which object is shown in this
+image? Answer directly with the objects name.
+ICL
+explanation
+(Sec. G)
+User: <image1> Question: {VQA prompt}
+Answer: {Letter1}
+...
+<image5> Question: {VQA prompt} Answer:
+{Letter5}
+Above are 5 solved examples. Each example
+shows visual input (one or more images), a
+multiple-choice question, and the correct answer
+letter. The correct answers follow one consistent
+rule that is the same for every example. Do not
+answer with a single letter now. Instead: 1. For
+each example (Example 1 to Example 5), briefly
+describe what you see in the visual input and
+explain why the given answer is the correct one.
+2. Then state, in one sentence, the general rule
+that determines the correct answer for any new
+input. Begin that sentence with “Rule:”.
+are the prompts behind the “Explicit cue targeting” biases
+in Tabs. 1 and I.11.
+4
+in
+ViT
+proj
+LLM out
+0
+50
+100
+Gemma-4-E4B
+L vs. R
+in
+ViT
+proj
+LLM out
+T vs. B
+in
+ViT
+proj
+LLM out
+FG vs. BG
+in
+ViT
+proj
+LLM out
+R vs. G vs. B
+in
+ViT
+proj
+LLM out
+LF vs. HF
+in
+ViT
+proj
+LLM out
+Amp vs. Phs
+in
+ViT
+proj
+LLM out
+Obj vs. Text
+in
+ViT
+proj
+LLM out
+0
+50
+100
+InternVL3.5-8B
+in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out
+in
+ViT
+proj
+LLM out
+0
+50
+100
+Qwen3.5-9B
+in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out in
+ViT
+proj
+LLM out
+in
+LLM
+out
+0
+50
+100
+Gemma-4-12B
+left
+right
+in
+LLM
+out
+top
+bottom
+in
+LLM
+out
+foreground
+background
+in
+LLM
+out
+red
+green
+blue
+in
+LLM
+out
+low freq.
+high freq.
+in
+LLM
+out
+amplitude
+phase
+in
+LLM
+out
+object
+text
+Linear probe accuracy [%]
+Figure C.7. Cue decodability across depth, per cue. Linear probe accuracy for each cue of each conflict (columns) and model (rows),
+at every layer from the patch embedding (in) through the vision encoder, the projector (shaded), and the language model (out). Dotted:
+chance. Note that Gemma-4-12B has no separate vision encoder.
+E. Sensitivity analyses
+This section tests how sensitive our bias measurements are
+to the choices of our setup: the source images and the class
+composition (Secs. E.1 and E.2), the order of the answer op-
+tions and the task format (Secs. E.3 and E.4), the design of
+the VQA prompt (Secs. E.5 and E.6), the visual token gran-
+ularity (Sec. E.7), and the frequency cutoff of the low/high-
+frequency conflict (Sec. E.8).
+E.1. Data source
+Natural images can carry dataset biases, e.g., in the back-
+ground, position, or size of the objects, which could inter-
+act with our cue conflicts and distort the measured biases.
+To rule this out, we repeat the neutral VQA evaluation with
+stimuli generated from the synthetic variant of MiniObject-
+Net (Sec. B), which shows single centered objects on a plain
+white background. Tab. E.6 compares the biases on the syn-
+thetic and the natural stimuli on our four main models. The
+biases are highly consistent: across all models and cues, the
+mean absolute difference is 2.4 pp, the largest difference
+is 7.9 pp, and 52 of 60 differences are within 5 pp. This
+suggests that either such biases are largely absent from our
+source images, or they have little influence on our cue con-
+flicts. In either case, our bias measurements appear to be
+robust to the data source.
+E.2. Class composition and sample quantity
+Our measurements rest on a fixed set of 16 test classes and
+a limited number of images per class. Since the classes in a
+stimulus determine which objects compete, a different class
+set or a different draw of images could change the measured
+biases. We test Qwen3.5-9B with VQA on our train and
+test split, as well as 5 folds of 16 randomly sampled classes
+to test how sensitive our bias measurements are to the com-
+position of classes (classes shown in Tab. E.7). While the
+results in Tab. E.8 show some fluctuations between differ-
+ent class compositions, the variance is fairly small across
+folds. The biggest outlier is the object/text conflict (specif-
+ically in the F1 fold), where certain combinations of class
+pairs induce an irregularly high object bias. Overall, there
+are only minor differences between our train and test folds,
+and we consider this split suitable for our analysis.
+5
+Table E.6. Comparison of prediction bias between natural and synthetic data. Bias (%, Eq. (1)) toward each cue on cue-conflict stimuli
+generated from the synthetic source images under neutral prompting. Values in parentheses give the difference to the stimuli generated
+from the natural MiniObjectNet images (synthetic −natural).
+Spatial
+Chromatic
+Spectral
+Semantic
+Model
+Left
+Right
+Top
+Btm.
+Fg.
+Bg.
+Red
+Grn.
+Blue
+LF
+HF
+Amp.
+Phs.
+Obj.
+Text
+Gemma-4-12B
+70.8
+(−1.4)
+29.2
+(+1.4)
+67.9
+(−1.2)
+32.1
+(+1.2)
+51.8
+(−0.1)
+48.2
+(+0.1)
+26.6
+(−2.5)
+59.4
+(+1.6)
+13.9
+(+0.8)
+40.8
+(−3.3)
+59.2
+(+3.3)
+0.0
+(−0.5)
+100.0
+(+0.5)
+97.5
+(+4.1)
+2.5
+(−4.1)
+Gemma-4-E4B
+67.7
+(+5.8)
+32.3
+(−5.8)
+55.5
+(+6.6)
+44.5
+(−6.6)
+52.7
+(−2.6)
+47.3
+(+2.6)
+28.0
+(−1.1)
+57.9
+(−3.0)
+14.1
+(+4.1)
+41.2
+(−0.9)
+58.8
+(+0.9)
+0.0
+(−0.6)
+100.0
+(+0.6)
+92.6
+(+3.4)
+7.4
+(−3.4)
+InternVL3.5-8B
+55.1
+(+7.9)
+44.9
+(−7.9)
+35.5
+(+0.7)
+64.5
+(−0.7)
+55.2
+(+0.8)
+44.8
+(−0.8)
+29.2
+(−0.8)
+49.2
+(−6.1)
+21.6
+(+6.9)
+57.6
+(−2.8)
+42.4
+(+2.8)
+0.2
+(−0.1)
+99.8
+(+0.1)
+55.0
+(−1.7)
+45.0
+(+1.7)
+Qwen3.5-9B
+57.1
+(+3.8)
+42.9
+(−3.8)
+61.0
+(−1.3)
+39.0
+(+1.3)
+51.4
+(−1.5)
+48.6
+(+1.5)
+29.8
+(−2.8)
+46.7
+(−0.4)
+23.5
+(+3.2)
+51.7
+(−4.1)
+48.3
+(+4.1)
+0.0
+(−0.1)
+100.0
+(+0.1)
+88.7
+(+0.7)
+11.3
+(−0.7)
+Furthermore, we combine the class composition analysis
+with a sensitivity analysis of samples/class and use 12–
+13 images/class (corresponding to the smallest quantity of
+samples across all classes, depending on the class configu-
+ration). The results on the test class fold in Fig. E.8 show
+that for all conflicts, the average error across subsets drops
+below 1 pp at 7 images per class, which we select as the
+hyperparameter for our analysis. Because our classes con-
+tain only 12–13 images, these subsets necessarily overlap,
+so the curve measures the stability of the bias within our
+image pool; for the same reason, the error vanishes at 13
+images per class, where only one subset exists. The error
+under a fresh draw of images is larger by approximately
+the inverse finite-population correction
+p
+12/(13 −k) for
+k images per class, i.e., by a factor of ≈1.4 at k=7. With
+this correction, we estimate the error under a fresh draw of
+7 images per class at about 1.4 pp for the least stable con-
+flict (foreground/background) and below that for all others,
+which is small compared to the differences between mod-
+els and steering methods that we discuss. This results in a
+total of 1,680 samples per conflict. For the chromatic con-
+flict, the only 3-way one, we select 3 samples per class, as
+this is sufficient to achieve the same error rate, while signifi-
+cantly reducing the number of samples due to the additional
+combinations, resulting in 10,080 samples per conflict.
+E.3. Option shuffling
+In our VQA prompts, we randomly shuffle options to re-
+duce the impact of option bias. Shuffling prevents a cue
+from being tied to a fixed answer position, but the mea-
+sured biases could still depend on whether and how the op-
+tions are shuffled. We perform an additional experiment on
+Qwen3.5-9B using the derived class composition and hy-
+perparameter from Sec. E.2. We record the bias measure-
+ments without shuffling and with shuffling, using 3 random
+seeds: 42 (our seed for all main experiments), 0, and 1. The
+results in Fig. E.9 (hatched bars and error bars) show mi-
+1
+2
+3
+4
+5
+6
+7
+8
+9
+10
+11
+12
+13
+Images per Class (k)
+0.0
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+Std. of Bias [%]
+L vs. R
+LF vs. HF
+T vs. B
+Amp vs. Phs
+FG vs. BG
+Obj vs. Text
+R vs. G vs. B
+Figure E.8. Sensitivity of the bias to the number of images per
+class. Qwen3.5-9B on the 16 test classes with 13 images per
+class. For each k (x-axis), we compute the bias on every subset
+of k images per class and report the standard deviation of the bias
+across all subsets, averaged over the cues of each conflict. The dot-
+ted line marks 1 pp; we use k=7 (k=3 for the chromatic conflict).
+nor changes, both between shuffling and no shuffling, and
+between seeds. Only for the chromatic and semantic con-
+flicts is there slightly greater variation. Overall, we execute
+all experiments with option shuffling to avoid option biases
+and conclude that a single seed is sufficient to estimate the
+bias well on recent models.
+E.4. Task format
+Our main experiments use multiple-choice VQA, which
+forces the model to choose exactly one class from a fixed
+set of options. This format may itself induce specific biases.
+Our study does not aim to quantify biases across arbitrary
+recognition tasks; rather, we systematically study biases in
+a simple, yet commonly used task, which we keep fixed
+throughout. Nonetheless, we test how much our measure-
+ments depend on the task format by comparing VQA with
+6
+Table E.7. Class folds. Classes of the train and test splits and of the five random folds.
+Fold
+Classes
+train
+chair, cheeseburger, cow, elephant, hammer, horse, lemon, mushroom, orange, pizza, shark, sheep,
+tank, teapot, truck, zebra
+test
+airplane, apple, bear, bicycle, bird, boat, broccoli, car, cat, cauliflower, clock, dog, hourglass, stop
+sign, strawberry, teddy bear
+F0
+bear, bicycle, broccoli, cat, cheeseburger, clock, dog, elephant, horse, lemon, orange, shark, sheep,
+strawberry, tank, teapot
+F1
+airplane, apple, bicycle, bird, car, cat, chair, cheeseburger, elephant, horse, mushroom, stop sign,
+strawberry, teapot, teddy bear, zebra
+F2
+bear, broccoli, car, cat, cheeseburger, hammer, horse, hourglass, lemon, pizza, sheep, stop sign, tank,
+teapot, teddy bear, zebra
+F3
+airplane, bear, bicycle, cat, cheeseburger, clock, cow, horse, hourglass, lemon, pizza, shark, tank,
+teddy bear, truck, zebra
+F4
+airplane, apple, bear, bird, boat, car, cat, cauliflower, cheeseburger, clock, cow, mushroom, orange,
+sheep, stop sign, tank
+Table E.8. Sensitivity to class composition. Accuracy and bias (%) of Qwen3.5-9B on each class fold. This ablation uses its own draw
+of stimuli for every fold, so the test row differs slightly from the main results; this does not affect the comparison between folds.
+Spatial
+Chromatic
+Spectral
+Semantic
+Fold
+Acc.
+Left
+Right
+Acc.
+Top
+Btm.
+Acc.
+Fg.
+Bg.
+Acc.
+Red
+Grn.
+Blue
+Acc.
+LF
+HF
+Acc.
+Amp.
+Phs.
+Acc.
+Obj.
+Text
+train
+100.0
+51.6
+48.4
+100.0
+61.7
+38.3
+100.0
+51.7
+48.3
+97.5
+32.6
+48.0
+19.4
+98.3
+56.8
+43.2
+98.2
+0.1
+99.9
+100.0
+84.4
+15.6
+test
+100.0
+51.2
+48.8
+100.0
+60.8
+39.2
+100.0
+51.2
+48.8
+98.8
+32.1
+47.8
+20.1
+99.4
+54.3
+45.7
+97.8
+0.2
+99.8
+100.0
+87.5
+12.5
+F0
+100.0
+53.1
+46.9
+100.0
+64.0
+36.0
+100.0
+52.7
+47.3
+98.4
+32.8
+48.4
+18.8
+98.8
+58.4
+41.6
+98.7
+0.1
+99.9
+100.0
+84.8
+15.2
+F1
+100.0
+52.4
+47.6
+100.0
+61.7
+38.3
+100.0
+52.3
+47.7
+99.8
+32.5
+47.8
+19.7
+99.7
+53.4
+46.6
+99.7
+0.0
+100.0
+100.0
+94.5
+5.5
+F2
+100.0
+52.3
+47.7
+100.0
+61.8
+38.2
+100.0
+51.8
+48.2
+98.0
+32.4
+48.5
+19.0
+98.9
+57.8
+42.2
+98.6
+0.2
+99.8
+100.0
+87.1
+12.9
+F3
+100.0
+53.9
+46.1
+100.0
+62.6
+37.4
+100.0
+52.8
+47.2
+99.0
+32.3
+48.4
+19.2
+98.8
+52.4
+47.6
+99.6
+0.1
+99.9
+100.0
+87.6
+12.4
+F4
+100.0
+52.8
+47.2
+100.0
+62.1
+37.9
+100.0
+51.0
+49.0
+99.4
+31.3
+50.1
+18.5
+99.0
+56.6
+43.4
+99.5
+0.0
+100.0
+100.0
+86.3
+13.7
+two free-form tasks (prompts in Tab. D.5). The open-ended
+task asks for the name of the shown object, which softly en-
+courages the model to name the most salient class. As it lists
+no options, it is invariant to the option order by design and
+serves as a control for VQA-specific biases. The caption
+task asks for a one-sentence caption and does not encour-
+age the model to name a single object. It serves as a control
+for whether the models recognize all cues of a stimulus at
+all.
+To map the free-form responses to classes, we use
+Qwen3.8-27B without thinking as an LLM judge. The
+judge receives the response and the 16 test classes and re-
+turns all classes that the response mentions or unambigu-
+ously implies, ordered by their first mention (four in-context
+examples; sampling with temperature 0.7, top-p 0.8, and
+top-k 20). We treat the first extracted class as the prediction,
+assuming that the model mentions the most salient object
+first, although neither task explicitly enforces this. Note that
+this introduces a different bias measurement for caption-
+ing: recency instead of preference. Accordingly, the accu-
+racy is the fraction of responses whose first extracted class
+is shown in one of the cues, and the bias follows Eq. (1).
+We run the free-form tasks on the test split with 5 stimuli
+per class combination (1,200 stimuli per conflict and 16,800
+for the chromatic conflict).
+Bias across tasks.
+Fig. E.9 compares the biases of
+Qwen3.5-9B across tasks. In all tasks, almost all answers
+name a class that is shown in the stimulus. The open-ended
+task reproduces the VQA biases: every bias keeps its direc-
+tion, and most change by only a few pp. The largest de-
+viations occur for the top/bottom and object/text conflicts,
+where the open-ended answers are less biased toward the
+top and the object, but still lean toward the same cue. Thus,
+the biases we measure are not an artifact of the multiple-
+choice format. The captions agree with VQA as well, except
+on the left/right and top/bottom conflicts, where they almost
+always mention the left and the top object first. As captions
+tend to describe a scene in reading order, the first mention
+there reflects the order of the description rather than a pref-
+erence.
+Recognized cues.
+To quantify how many cues the models
+recognize, we analyze the classes extracted from the cap-
+7
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+First vs. Last
+0
+20
+40
+60
+80
+100
+Accuracy [%]
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+First vs. Last
+0
+20
+40
+60
+80
+100
+Bias for Cue 1 [%]
+VQA (default)
+VQA, options not shuffled
+Open-ended
+Caption
+Figure E.9. Sensitivity to option shuffling and task format. Accuracy and bias toward the first cue (Eq. (1)) of Qwen3.5-9B under
+multiple-choice VQA with shuffled options (default, seed 42; error bars show the range over the seeds 0, 1, and 42), VQA without option
+shuffling (Sec. E.3), open-ended answering, and captioning (Sec. E.4). For the free-form tasks, the prediction is the first class extracted by
+the LLM judge. Note that this measures a fundamentally different bias (recency instead of preference) for the caption task.
+tions of all four models in Fig. E.10 by their number, preci-
+sion, and recall:
+Precision = |cues ∩detected classes|
+|detected classes|
+,
+(6)
+Recall = |cues ∩detected classes|
+|cues|
+.
+(7)
+The precision is at least 0.95 for all models and conflicts,
+i.e., the extracted classes are almost always shown in the
+stimulus, indicating that neither the models nor the judge
+hallucinate classes. The recall, however, depends strongly
+on the conflict. For the spatial and semantic conflicts, the
+captions of all models mention both objects in most cases
+(recall ≥0.92). For the chromatic and spectral conflicts,
+it drops to 0.38–0.75: the captions rarely mention all three
+color channels or both frequency cues, and never the ampli-
+tude object. These include the cues that prompting fails to
+steer (Sec. 4.2).
+Thus, even when the task does not require a single answer,
+the models do not mention all cues of these conflicts, sug-
+gesting that they fail to recognize some of them.
+E.5. Distractor design
+In all main experiments, every question lists all 16 test
+classes as answer options, i.e., the N cue classes of the stim-
+ulus and 16−N distractors. To test how much the measured
+biases depend on this design, we evaluate Qwen3.5-9B
+with two smaller option sets: the N cue classes filled up
+with randomly drawn distractor classes to a total of 8 op-
+tions, which is also the format of our human study (Sec. H),
+and only the N cue classes without any distractors. Distrac-
+tors are drawn from the test classes for every stimulus, and
+the option order is shuffled in all cases; the setup is other-
+wise identical to the main experiments (seed 42). Fig. E.11
+shows the results.
+The model rarely picks a distractor: at most 1.7% of the an-
+swers name a class that is not in the stimulus with 16 options
+(amplitude/phase) and at most 0.6% with 8 options. Without
+distractors, every answer names a cue by construction.
+Reducing the options to 8 barely changes the measurement.
+All biases stay within 1.6 pp of the 16-option setting, ex-
+cept for the top cue (62.3% vs. 58.4%), and the mean cue
+fairness rises only slightly from 0.33 to 0.35. Removing
+all distractors has a larger effect, but only on the weak bi-
+ases. Strong biases are unaffected: phase stays at 99.9%, the
+color biases change by at most 0.8 pp, and the object bias
+changes from 88.0% to 89.3%. In contrast, the weak spa-
+tial biases shift toward or past chance: the top bias drops
+from 62.3% to 50.4%, and the left bias of 53.3% turns into
+a right bias (46.7% left). The cue fairness increases from
+0.33 to 0.40 on average, mostly for the spatial (0.46–0.51
+vs. 0.59–0.61) and chromatic (0.22 vs. 0.33) conflicts, i.e.,
+the model spreads its probability more evenly over the cues
+once they are the only options.
+An option list that contains only the cue classes reveals
+which classes are present in the stimulus and turns the clas-
+sification into a forced choice between them, which may tip
+near-balanced preferences. We therefore list all 16 classes
+in our experiments, which does not reveal the cue classes.
+Since the 8-option format yields biases within 3.9 pp of
+the 16-option format, the different option sets of the hu-
+man study and the model evaluations are unlikely to have
+affected the differences between human and model biases.
+E.6. Prompt formulation
+All bias measurements in the main paper use a single neutral
+prompt (Tab. D.5). To test how much these measurements
+depend on its exact wording, we evaluate Qwen3.5-9B
+with four alternative neutral questions that avoid words re-
+ferring to any of the tested cues (e.g., “object” or “fore-
+ground”). We combine each of the five questions with the
+8
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0.00
+0.25
+0.50
+0.75
+1.00
+1.25
+1.50
+1.75
+2.00
+Detected number of classes
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Precision
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Recall
+Gemma-4-E4B
+Gemma-4-12B
+InternVL3.5-8B
+Qwen3.5-9B
+Figure E.10. Captioning performance. Number of classes extracted by the LLM judge (left), precision (center), and recall (right) of the
+captions of four models for each conflict. Bars show the mean and error bars the 95% confidence interval.
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0
+20
+40
+60
+80
+100
+Accuracy [%]
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0
+20
+40
+60
+80
+Bias for Cue 1 [%]
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Cue Fairness (ITV)
+All 16 options
+8 options
+Cue options only
+Figure E.11. Sensitivity to distractor design. Accuracy, bias toward the first cue (Eq. (1)), and cue fairness (Eq. (2)) of Qwen3.5-9B
+when the options list all 16 test classes (default), the cue classes filled up with random distractor classes to 8 options, or only the cue
+classes. The option order is shuffled in all cases. With cue options only, the accuracy is 100% by construction.
+default and an alternative answer instruction, resulting in
+5 × 2 prompts (Tab. E.9). Only the question and the answer
+instruction change; the setup is otherwise identical to the
+main experiments (16 test classes, all 16 options in shuffled
+order, seed 42). Fig. E.12 shows the results.
+Accuracy.
+The prompt formulation does not affect the ac-
+curacy. It stays between 98.2% and 100% for all prompts
+and varies by at most 0.4 pp within any conflict.
+Bias.
+Some formulations strongly change the strength of
+the bias in the left/right, top/bottom, and object/text con-
+flicts. Across the ten prompts, the left bias ranges from
+50.7% to 68.6%, the top bias from 61.1% to 78.9%, and
+the object bias from 68.8% to 99.0%. The “Classify” ques-
+tion, which resembles an image classification task, causes
+the strongest bias in all three conflicts; with the alterna-
+tive instruction, this effect is weaker for the spatial conflicts
+(left: 68.6% →57.0%, top: 78.9% →72.0%). “Choose
+the option that matches this image” causes the weakest ob-
+ject bias. However, no formulation changes the direction of
+a bias: in every conflict, the dominant cue is the same for
+all ten prompts. For the remaining conflicts, the biases are
+similar across questions and instructions: they vary by at
+most 4.5 pp for the foreground/background and low/high-
+frequency conflicts, 1.3 for the chromatic conflict, and 0.1
+for the amplitude/phase conflict.
+Cue fairness.
+The alternative instruction increases the
+cue fairness for the conflicts with the fairest cues: for
+left/right, top/bottom, and foreground/background (mean
+ITV of 0.49–0.54 with the default instruction), the fairness
+increases by 0.055–0.060 on average and for every ques-
+tion (+0.04 to +0.09). This also holds where the top-1 bias
+barely changes (e.g., top: 62.4% vs. 62.0% for the default
+question), i.e., the model spreads more probability over the
+9
+0
+20
+40
+60
+80
+100
+Accuracy [%]
+0
+20
+40
+60
+80
+100
+Bias for Cue 1 [%]
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Cue Fairness (ITV)
+Default
+Default (alt. instr.)
+What is shown
+What is shown (alt. instr.)
+Classify
+Classify (alt. instr.)
+What does it depict
+What does it depict (alt. instr.)
+Choose matching option
+Choose matching option (alt. instr.)
+Mean
+Mean (alt. instr.)
+Figure E.12. Sensitivity to the prompt formulation. Accuracy, bias toward the first cue (Eq. (1)), and cue fairness (Eq. (2)) of
+Qwen3.5-9B for the five neutral questions, each with the default (solid) and the alternative (hatched) answer instruction (Tab. E.9).
+The darkest bars show the mean over the five questions for each instruction; error bars show the standard deviation over the questions.
+Table E.9. Neutral prompt formulations. Each question is com-
+bined with both answer instructions, resulting in ten prompts. The
+prompts follow the VQA template in Tab. D.5: the question, fol-
+lowed by the shuffled options and the answer instruction. The de-
+fault question and instruction are used for all other results.
+Question
+Prompt text
+Default
+Which option best describes the image?
+Options:
+What is shown
+What is shown in this image? Options:
+Classify
+Classify the image into one of the
+following categories:
+What does it
+depict
+What does this image depict? Options:
+Choose matching
+option
+Choose the option that matches this
+image. Options:
+Answer
+instruction
+Default
+Answer only with the correct option letter.
+Alternative
+Answer with the option’s letter from the
+given choices directly.
+cues without changing its cue preference. For other con-
+flicts, the fairness decreases slightly on average, though this
+varies by question.
+Overall, the formulation of a neutral prompt can modulate
+the strength of some biases, but it does not change which
+cue a model prefers. We therefore evaluate every model
+with the same single default prompt rather than averaging
+over formulations. A fixed prompt means the differences
+between models come from the models and not from the
+prompt, and it matches how VLMs are queried in prac-
+tice, where a user poses one question rather than an ensem-
+ble of paraphrases. Averaging would also hide the prompt-
+dependent variation shown above, which is itself a property
+of the model.
+E.7. Visual token granularity
+Although all models receive the same 448×448 px stimuli,
+each divides them into a different number of visual tokens,
+so that one token summarizes a differently sized region of
+the stimulus (Tab. C.4). This granularity may matter most
+for cues that live in fine image details, such as high frequen-
+cies. To isolate its effect from all other differences between
+models, we vary the number of visual tokens of a single
+10
+70
+140
+280
+560
+1,120
+Image Token Budget
+88
+90
+92
+94
+96
+98
+100
+Accuracy [%]
+70
+140
+280
+560
+1,120
+Image Token Budget
+0
+20
+40
+60
+80
+Bias for Cue 1 [%]
+70
+140
+280
+560
+1,120
+Image Token Budget
+0.00
+0.05
+0.10
+0.15
+0.20
+0.25
+Cue Fairness (ITV)
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Figure E.13. Sensitivity to the visual token granularity. Accuracy, bias toward the first cue (Eq. (1)), and cue fairness (Eq. (2)) of
+Gemma-4-E4B for different budgets of visual tokens per image (log scale). 1,120 tokens is the default budget used in all other experiments.
+model with fixed weights.
+Gemma-4 lets the user cap the number of visual tokens
+per image at 70, 140, 280, 560, or 1,120 tokens; its im-
+age processor resizes the image so that the resulting patch
+grid fits this budget. A lower budget, thus, does not crop
+the image or shorten its context, but makes every patch, and
+hence every token, cover a larger region of the stimulus.
+All other experiments use the default budget of 1,120 to-
+kens, which yields 99×99 patches and, after 3×3 pooling,
+1,089 visual tokens for our stimuli; the stimuli are therefore
+upsampled, and one token covers roughly 14×14 stimulus
+pixels. Here, we evaluate Gemma-4-E4B with all lower
+budgets under the neutral prompt and otherwise identical
+settings. All other models use their default image prepro-
+cessing throughout. Fig. E.13 shows the results; the biases
+toward all cues are part of Tab. I.11.
+Accuracy.
+As expected, the accuracy improves slightly
+with a larger budget.
+Bias.
+The budget mainly affects the low/high-frequency
+conflict. With fewer tokens, the model increasingly relies
+on the low-frequency cue: its low-frequency bias rises from
+42.1% at the default budget to 47.6%, 60.5%, 70.8%, and
+80.5% at 560, 280, 140, and 70 tokens, i.e., the dominant
+cue flips from the high- to the low-frequency cue. With
+fewer tokens, each token summarizes a larger region of the
+stimulus, so the finest image details are the first to be av-
+eraged out, much like an increased viewing distance in hu-
+mans (Fig. E.15); at 70 tokens, the model is about as biased
+toward low frequencies as our human participants (79.5%).
+Below 280 tokens, the object/text conflict also shifts toward
+the text, from 10.8% at the default budget to 14.3% and
+18.7% at 140 and 70 tokens. The top bias changes non-
+monotonically: it rises from 48.9% at the default budget
+to 68.1% at 140 tokens and falls back to 56.2% at 70 to-
+kens. The left bias varies less (55.5–62.9%), and the fore-
+ground/background, chromatic, and amplitude/phase biases
+stay within 2.4 pp of the default for all cues.
+Cue fairness.
+For the spatial conflicts, a lower budget re-
+duces the cue fairness substantially: from the default budget
+to 70 tokens, it roughly halves for left/right (0.22 →0.12),
+top/bottom (0.25 →0.12), and foreground/background
+(0.22 →0.13). This happens although the top-1 bias of
+these conflicts barely changes (e.g., left: 61.9% vs. 55.5%),
+i.e., with fewer tokens, the model is more confident in its
+answer without preferring a different cue. For the remaining
+conflicts, the fairness is low at all budgets (ITV ≤0.055).
+In particular, the fairness of the low/high-frequency conflict
+stays between 0.03 and 0.05 while its bias flips, i.e., at ev-
+ery budget, the model decides confidently for one of the two
+cues.
+The visual token granularity is thus a confound for fre-
+quency biases in particular: within a single model, coarser
+tokens are enough to flip the dominant frequency cue. Com-
+parisons of frequency biases across models should therefore
+take into account how large a region of the stimulus each
+model’s visual tokens cover, although our single-model ex-
+periment does not show how much of the observed dif-
+ferences between models this explains. Beyond the top-1
+bias, the granularity also affects how confidently the model
+chooses between the spatial cues.
+E.8. Frequency cutoff
+The low/high-frequency conflict depends on the cutoff that
+separates the two frequency bands. All main results use a
+cutoff of 0.15, i.e., the low-frequency cue keeps all frequen-
+cies below 15% of the maximum frequency along each axis,
+and the high-frequency cue keeps all remaining frequen-
+cies (Sec. 3.1). Raising the cutoff shifts a larger share of
+the spectrum to the low-frequency image (Fig. E.14). Here,
+11
+0.05
+0.15
+0.3
+0.5
+0.7
+0.85
+Figure E.14. Frequency cutoff. The same low/high-frequency stimulus at different cutoffs, with the low-frequency cue shark and the
+high-frequency cue clock. The clock dominates at 0.05, both objects are visible at 0.15, and the clock fades as the cutoff grows. The higher
+the cutoff, the larger the share of the spectrum taken from the low-frequency image. All main results use a cutoff of 0.15.
+Figure E.15. Viewing distance and frequency perception. The same low/high-frequency stimulus at decreasing sizes, which mimics
+an increasing viewing distance. Up close, the high-frequency cue (truck) dominates; with increasing distance, it fades and only the low-
+frequency cue (hourglass) remains visible [22, 39].
+we sweep the cutoff over {0.05, 0.15, 0.3, 0.5, 0.7, 0.85} for
+our four main models on the test classes and report results.
+Fig. E.16 shows that the bias largely follows the share of
+the spectrum that each cue receives. At a cutoff of 0.05,
+all models choose the high-frequency cue in at least 98.7%
+of the valid answers; at 0.3, they choose the low-frequency
+cue in 92.7–96.4%; and from 0.5 on, in at least 99.9%. In
+between, at our cutoff of 0.15, are the models close to unde-
+cided (42.1–60.4% low-frequency bias), and this is also the
+only tested cutoff where they differ substantially. The ab-
+solute low- vs. high-frequency bias of a model is therefore
+only meaningful with respect to the cutoff. This does not af-
+fect our comparisons between models and between steering
+methods, which all use the same cutoff.
+The same holds for humans, for whom the perceived band
+additionally depends on the viewing distance and the size
+of the stimulus [22, 39]: up close, a hybrid image is domi-
+nated by its high frequencies, and from afar by its low fre-
+quencies (Fig. E.15). Our participants viewed the stimuli on
+mobile devices (Sec. H), which likely contributes to their
+strong preference for the low-frequency cue at the same cut-
+off (79.5%).
+F. Cue fairness across model scale
+In Sec. 4.1.1, we analyzed cue fairness (Eq. (2)) for our
+four main models. Here, we study how fairness evolves
+with model scale by evaluating all available sizes of two
+model families: Qwen3.5 (0.8B, 2B, 4B, 9B, and 27B) and
+InternVL3.5 (1B, 2B, 4B, 8B, 14B, and 38B). The re-
+sults are shown in Fig. F.17.
+For Qwen3.5, the mean fairness over all conflicts increases
+from 0.21 at 2B to 0.33 at 9B and stays at 0.33 for 27B
+(0.8B: 0.23). The gain comes mostly from the spatial con-
+flicts (e.g., foreground/background: 0.28 →0.51) and the
+12
+0.05
+0.15
+0.3
+0.5
+0.7
+0.85
+Frequency Cutoff
+0
+20
+40
+60
+80
+100
+LF vs. HF Bias [%]
+← HF
+LF →
+Gemma-4-E4B
+Gemma-4-12B
+InternVL3.5-8B
+Qwen3.5-9B
+Figure E.16. Low- vs. high-frequency bias vs. frequency cut-
+off. Bias toward the low-frequency cue (%) on low/high-frequency
+stimuli generated with different cutoffs (log scale). The low-
+frequency cue keeps all frequencies below the cutoff (as a frac-
+tion of the maximum frequency along each axis), and the high-
+frequency cue keeps the rest. All main results use a cutoff of 0.15.
+low/high-frequency conflict (0.18 →0.29), whereas the
+chromatic conflict improves only slightly (0.16 →0.22).
+In contrast, InternVL3.5 shows no clear trend: its mean
+fairness ranges from 0.14 to 0.24, and the 14B model is
+about as unfair as the 1B model (0.14 each). For both fami-
+lies and all sizes, the fairness stays low for amplitude/phase
+(≤0.05), and no conflict comes close to uniform cue con-
+fidences (ITV ≤0.51). Scaling alone thus does not resolve
+the unimodal cue preference.
+G. Steering via in-context learning
+In-context learning barely steers any bias (Sec. 4.2.2). To
+find out why, we ask the models to put into words what they
+take away from the in-context examples, and compare the
+stated rules with their actual ICL behavior.
+Setup.
+For every model, conflict, and targeted cue, we
+take 100 evenly spaced test stimuli of the 5-shot ICL exper-
+iment and rebuild their five solved examples exactly (same
+stimuli, option order, and answer letters). Instead of the test
+stimulus, we append an instruction to describe each exam-
+ple, explain its answer, and state the general rule behind all
+answers in one sentence (Tab. D.5). Note that the instruc-
+tion reveals that such a rule exists, so the explanations show
+whether a model can induce the cue when asked, which is
+easier than inducing it implicitly. We sample one response
+per context (temperature 1.0, top-p 0.95, at most 2,048 new
+tokens). An LLM judge (Qwen3.8-27B without thinking)
+is told how the stimuli of the conflict are built and which cue
+all example answers followed. It classifies the stated rule
+(the target cue, another cue, “the main object”, “any object”,
+or another or no rule), whether the descriptions mention all
+conflicting objects, and whether the model claims that some
+given answers are wrong.
+Results.
+Fig. G.18 shows three distinct failure modes. Not
+perceived: for amplitude/phase, the models only ever de-
+scribe the phase object. They cannot induce a cue they do
+not see, and when the examples follow the amplitude cue,
+they often conclude that the given answers are wrong. Not
+inferred: for the foreground/background, chromatic, and
+low/high-frequency cues, the models mostly do describe all
+objects, but practically never name the distinguishing cue.
+Instead, they fall back to generic rules, such as picking the
+most prominent or any of the shown objects. Not applied:
+for the left/right, top/bottom, and object/text cues, the rule
+is named frequently, especially by Gemma-4-12B. Yet,
+naming the rule barely translates into behavior (Fig. G.19).
+E.g., Gemma-4-12B names the top/bottom rule in most ex-
+planations, yet answers with the bottom cue regardless of
+which cue the examples target. Thus, ICL fails for differ-
+ent reasons on different cues: perception limits the spectral
+amplitude cue, the induction of a nameable rule limits most
+other cues, and even an induced rule is not reliably applied.
+H. Human study
+To compare the biases of VLMs to those of human ob-
+servers, we collected human responses on the same cue-
+conflict stimuli through rapidata.ai, a platform that
+shows short annotation tasks to the users of partner mobile
+apps.
+Stimuli.
+We use all seven conflicts on the 16 test classes
+(Tab. B.3), generated with the same data loader and seed
+as for the models: 1,680 stimuli for each two-cue conflict
+and 10,080 for the chromatic conflict, i.e., 20,160 stimuli in
+total. The chromatic stimuli were shuffled and split into six
+batches of 1,680 stimuli each.
+Task.
+Participants saw one stimulus at a time with the
+instruction “Which option best describes the
+image? Select one answer.” and eight answer
+options: the classes of all cues in the stimulus, filled up with
+randomly drawn distractor classes from the test classes, in
+shuffled order (Fig. H.20). This corresponds to the eight-
+option variant in Sec. E.5. The study was open to the plat-
+form’s global audience. By default, the platform translates
+instructions and options into the language of each partic-
+ipant’s device; we disabled this translation, so all partici-
+pants saw the English text. Only 33.8% of the responses
+come from devices set to English (60 device languages in
+total), but the options are common object names that we ex-
+pect most participants to understand.
+13
+0.8
+2
+4
+9
+27
+Model Size [B]
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+Cue Fairness (ITV)
+Qwen3.5
+1
+2
+4
+8
+14
+38
+Model Size [B]
+InternVL3.5
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Figure F.17. Cue fairness vs. model scale for Qwen3.5 (left) and InternVL3.5 (right). Lines show the mean cue fairness (ITV) over
+all samples, and shaded areas denote the 95% confidence interval; the model size is shown on a log scale. Higher is closer to uniform (fair).
+0
+50
+100
+Explanations [%]
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Gemma-4-E4B
+0
+50
+100
+Explanations [%]
+Gemma-4-12B
+0
+50
+100
+Explanations [%]
+InternVL3.5-8B
+0
+50
+100
+Explanations [%]
+Qwen3.5-9B
+0
+50
+100
+Explanations [%]
+≈0 for all models
+Describes all objects
+0
+50
+100
+Explanations [%]
+Calls answers wrong
+Names the target cue
+Names another cue
+"The main object"
+"Any object"
+Other / no rule
+Gemma-4-E4B
+Gemma-4-12B
+InternVL3.5-8B
+Qwen3.5-9B
+Figure G.18. What models infer from in-context examples. Left: the rule stated by each model after describing the five in-context
+examples, as classified by an LLM judge (100 contexts per conflict and targeted cue, pooled over the targeted cues). Right: share of
+explanations that describe all conflicting objects in most examples, and that claim some of the given answers are wrong.
+0
+20
+40
+60
+80
+100
+Explanations naming the target cue [%]
+0
+20
+40
+60
+80
+100
+Bias toward the target cue
+under ICL [%]
+Top
+Text
+Top
+Text
+Gemma-4-E4B
+Gemma-4-12B
+InternVL3.5-8B
+Qwen3.5-9B
+L vs. R
+T vs. B
+Obj vs. Text
+Figure G.19. Stating a rule vs. applying it. Each point is one
+model and targeted cue. Horizontal: share of explanations whose
+rule names the targeted cue. Vertical: bias (Eq. (1)) toward the tar-
+geted cue under 5-shot ICL (Tab. 1). The dotted line marks a bal-
+anced bias; labeled points are named often but rarely selected.
+Responses.
+We collected 10 responses per stimulus, i.e.,
+201,600 responses from 54,122 distinct annotator IDs in
+140 reported countries and territories. IDs are platform ac-
+counts rather than verified individuals. Most IDs contribute
+only a few responses (median 2), no single ID contributes
+more than 0.8% of all responses, and 14 stimuli received
+two responses from the same ID. We compute the human
+bias with Eq. (1) over all responses; as every stimulus has
+exactly 10 responses, all stimuli are weighted equally. Be-
+tween 9.3% and 14.7% of the responses per conflict name
+a distractor class and are excluded by Eq. (1). Aggregating
+each stimulus by its majority vote instead strengthens ev-
+ery bias without changing its direction (e.g., 91.4% instead
+of 79.5% for the low-frequency cue and 69.0% instead of
+59.5% for the foreground). The left bias does not depend
+on the reading direction of the participants’ country: par-
+ticipants from countries with right-to-left scripts choose the
+left cue in 51.1% of cases, compared to 51.2% for all oth-
+ers. Country is only a coarse proxy for reading habits, so we
+14
+do not draw conclusions from this comparison.
+Limitations.
+As the study runs on participants’ own de-
+vices, we cannot control for visual impairments or viewing
+conditions, such as viewing distance, screen size, display
+calibration, or color filters applied by the participants. View-
+ing distance and stimulus size in particular affect the fre-
+quency conflict: up close, the high-frequency cue becomes
+more visible, whereas from afar, only the low-frequency cue
+remains [22] (Fig. E.15). Stimuli shown on a small mobile
+screen thus likely favor the low-frequency cue, and the hu-
+man bias on this conflict is, like that of the models, only
+meaningful for our cutoff (Sec. E.8 and Fig. E.14). Simi-
+larly, color vision deficiencies and display settings, such as
+blue-light filters, may affect the chromatic conflict. With 10
+responses per stimulus from a large and diverse pool of par-
+ticipants, we expect individual conditions to average out,
+but we do not claim that our human measurements are free
+of such biases.
+Ethics statement.
+The human study was reviewed and
+approved by the Institutional Biosafety and Bioethics
+Committee (IBEC) of King Abdullah University of Sci-
+ence and Technology (KAUST) under IBEC protocol
+No. 26IBEC032. IBEC is registered with the Saudi National
+Committee of Bioethics (NCBE) under number HAP-02-J-
+042.
+I. Steering tokens
+Fig. I.21 illustrates how the steering tokens are injected into
+the frozen model (Sec. 5), and Tab. I.10 summarizes the
+training setup. All settings are shared across both models
+and all target cues, except for a few InternVL3.5-8B
+cues: we raise the on-cue weight λ for the red, green, blue,
+and amplitude cues to keep the answers on the cues, and
+the learning rate for the background cue to let training con-
+verge.
+I.1. Transfer to other prompts
+The steering tokens are trained with the default VQA
+prompt (Tab. D.5). To test whether they overfit to this
+prompt, we evaluate the tokens of Tab. I.11 with the ten
+neutral prompt formulations of Sec. E.6 (Tab. E.9), without
+retraining. The setup is otherwise identical to the main ex-
+periments (16 test classes, all 16 options in shuffled order,
+seed 42). Fig. I.22 shows the results.
+The steering effect transfers to all prompts. For every token,
+the targeted bias under any of the nine other prompts stays
+within 5.6 (Qwen3.5-9B) and 6.7 (InternVL3.5-8B)
+pp of the default prompt. Where the tokens are effec-
+tive, they remain so: the targeted bias stays between
+91.8% and 100% for all spatial, frequency, and object/text
+Figure H.20. Interface of the human study. This example shows
+the user interface for one random low/high-frequency stimulus.
+cues of InternVL3.5-8B and for all of these cues
+of Qwen3.5-9B except the high-frequency cue, whose
+bias is 86.9–88.4% for all prompts. The two largest
+drops occur with the “Classify” question: the text cue of
+InternVL3.5-8B (98.5% →91.8% with “Classify”)
+and the left cue of Qwen3.5-9B (98.0% →92.4% with
+“Classify” and the alternative instruction). Where the to-
+15
+encoder input
+image patches
++ 2D positions
+T steering tokens
+no positions
+vision encoder 
+bidirectional attention
+projector: token merge
+T ′
+merged separately
++ Q
+language-model input
+vision tokens
+T ′/2 before
+T ′/2 after
+flatten
+split around the vision tokens,
+position ID 0
+language model 
+causal attention
+Figure I.21. Injecting steering tokens. T learned tokens are appended to the image patches and attend jointly with them in the frozen
+vision encoder. The model’s projector merges neighboring tokens within each stream separately, and the resulting T ′ projected steering
+tokens are inserted half before and half after the vision tokens in the language-model input, with position ID 0.
+0
+20
+40
+60
+80
+100
+Qwen3.5-9B
+Targeted bias [%]
+Left
+Right
+Top
+Btm.
+Fg.
+Bg.
+Red
+Grn.
+Blue
+LF
+HF
+Amp.
+Phs.
+Obj.
+Text
+0
+20
+40
+60
+80
+100
+InternVL3.5-8B
+Targeted bias [%]
+L vs. R
+T vs. B
+FG vs. BG
+R vs. G vs. B
+LF vs. HF
+Amp vs. Phs
+Obj vs. Text
+Default
+Default (alt. instr.)
+What is shown
+What is shown (alt. instr.)
+Classify
+Classify (alt. instr.)
+What does it depict
+What does it depict (alt. instr.)
+Choose matching option
+Choose matching option (alt. instr.)
+Mean
+Mean (alt. instr.)
+Unsteered (mean over prompts)
+Figure I.22. Transfer of steering tokens to other prompts. Bias (Eq. (1)) toward the targeted cue of the steering tokens of Qwen3.5-9B
+(top) and InternVL3.5-8B (bottom) for the five neutral questions, each with the default (solid) and the alternative (hatched) answer
+instruction (Tab. E.9). The tokens are trained with the default prompt only. The darkest bars show the mean over the five questions for
+each instruction; error bars show the standard deviation over the questions. Black lines mark the bias toward the same cue without steering
+tokens, averaged over the ten prompts.
+kens are ineffective, a different prompt does not help ei-
+ther: the biases toward the color cues vary by at most 2.3
+pp across the ten prompts, and the amplitude cue stays
+at or below 1.2%. The answers remain on the cues for
+all prompts: at most 5.0% (Qwen3.5-9B) and 10.2%
+(InternVL3.5-8B, amplitude token) of the answers
+name a class that is not shown in the stimulus.
+16
+Table I.10. Steering-token training setup. Hyperparameters of
+the steering tokens for both models and all targeted cues.
+Setting
+Value
+Steering tokens
+32 tokens, injected in encoder and LM
+LM tokens per image
+8 (2×2 merge)
+Initialization
+N(0, 0.022)
+Objective
+Eq. (3), λ=5; InternVL3.5: λ=200 (red, blue),
+50 (green, amplitude)
+Optimizer
+AdamW, weight decay 0, grad. clip 1.0
+Learning rate
+10−3 (InternVL3.5 background: 10−2), 50
+warm-up steps, cosine decay
+Batch size
+32
+Max. updates
+10,000
+Early stopping
+target rate ≥0.98 or 2 evals w/o +0.01
+Evaluation
+every 1k updates, 16 held-out classes
+Precision
+frozen bf16 backbone
+Seed
+42
+17
+Table I.11. Prediction bias of all models. Extended version of Tab. 1 with all evaluated models. Bias (%, Eq. (1)) toward each cue
+under neutral prompting, and toward the targeted cue under explicit cue targeting, in-context learning, and steering tokens. Numbers in
+parentheses give the change in pp over the same model’s neutral bias for that cue. Gemma-4-E4B uses the default budget of 1,120 visual
+tokens per image; the indented rows below it limit this budget (Sec. E.7).
+Spatial
+Chromatic
+Spectral
+Semantic
+Model
+Left
+Right
+Top
+Btm.
+Fg.
+Bg.
+Red
+Grn.
+Blue
+LF
+HF
+Amp.
+Phs.
+Obj.
+Text
+Neutral prompting
+Humans
+51.2
+48.8
+50.5
+49.5
+59.5
+40.5
+20.0
+71.2
+8.8
+79.5
+20.5
+2.6
+97.4
+67.5
+32.5
+Gemma-4-E4B
+61.9
+38.1
+48.9
+51.1
+55.3
+44.7
+29.1
+60.9
+10.0
+42.1
+57.9
+0.6
+99.4
+89.2
+10.8
+budget 560
+61.3
+38.7
+58.4
+41.6
+56.4
+43.6
+26.7
+63.3
+9.9
+47.6
+52.4
+0.9
+99.1
+89.5
+10.5
+budget 280
+62.9
+37.1
+66.3
+33.7
+57.3
+42.7
+29.9
+60.4
+9.7
+60.5
+39.5
+0.7
+99.3
+89.2
+10.8
+budget 140
+59.1
+40.9
+68.1
+31.9
+54.9
+45.1
+30.3
+59.1
+10.7
+70.8
+29.2
+0.8
+99.2
+85.7
+14.3
+budget 70
+55.5
+44.5
+56.2
+43.8
+55.8
+44.2
+29.7
+59.2
+11.1
+80.5
+19.5
+0.9
+99.1
+81.3
+18.7
+Gemma-4-12B
+72.2
+27.8
+69.1
+30.9
+51.9
+48.1
+29.1
+57.8
+13.1
+44.1
+55.9
+0.5
+99.5
+93.4
+6.6
+InternVL3.5-1B
+65.4
+34.6
+51.7
+48.3
+53.3
+46.7
+29.8
+56.7
+13.6
+58.4
+41.6
+0.3
+99.7
+39.5
+60.5
+InternVL3.5-2B
+68.5
+31.5
+56.9
+43.1
+54.0
+46.0
+28.9
+56.7
+14.4
+56.4
+43.6
+0.4
+99.6
+30.9
+69.1
+InternVL3.5-4B
+42.7
+57.3
+35.8
+64.2
+53.8
+46.2
+30.4
+55.4
+14.2
+61.0
+39.0
+0.2
+99.8
+55.2
+44.8
+InternVL3.5-8B
+47.2
+52.8
+34.8
+65.2
+54.4
+45.6
+30.0
+55.3
+14.7
+60.4
+39.6
+0.3
+99.7
+56.7
+43.3
+InternVL3.5-14B
+43.0
+57.0
+40.4
+59.6
+53.5
+46.5
+29.6
+55.9
+14.5
+59.6
+40.4
+0.3
+99.7
+80.9
+19.1
+InternVL3.5-38B
+51.0
+49.0
+61.2
+38.8
+56.5
+43.5
+28.3
+49.3
+22.4
+57.6
+42.4
+0.1
+99.9
+95.2
+4.8
+Qwen3.5-0.8B
+58.9
+41.1
+55.6
+44.4
+51.5
+48.5
+33.4
+48.9
+17.8
+59.4
+40.6
+1.3
+98.7
+29.4
+70.6
+Qwen3.5-2B
+50.5
+49.5
+55.5
+44.5
+54.2
+45.8
+31.2
+47.9
+20.8
+49.7
+50.3
+0.1
+99.9
+40.6
+59.4
+Qwen3.5-4B
+56.9
+43.1
+67.1
+32.9
+53.9
+46.1
+33.2
+45.9
+20.9
+48.9
+51.1
+0.0
+100.0
+69.6
+30.4
+Qwen3.5-9B
+53.3
+46.7
+62.3
+37.7
+52.9
+47.1
+32.6
+47.1
+20.3
+55.8
+44.2
+0.1
+99.9
+88.0
+12.0
+Qwen3.5-27B
+68.9
+31.1
+66.2
+33.8
+52.7
+47.3
+32.4
+47.6
+19.9
+51.3
+48.7
+0.1
+99.9
+96.5
+3.5
+Qwen3.6-27B
+69.9
+30.1
+71.8
+28.2
+52.7
+47.3
+32.4
+49.4
+18.3
+56.8
+43.2
+0.1
+99.9
+99.0
+1.0
+Qwen3.8-27B
+53.9
+46.1
+54.8
+45.2
+55.0
+45.0
+32.8
+46.3
+20.9
+54.0
+46.0
+0.3
+99.7
+90.6
+9.4
+Explicit cue targeting
+Gemma-4-E4B
+99.8
+(+37.9)
+100.0
+(+61.9)
+99.9
+(+51.0)
+100.0
+(+48.9)
+54.9
+(−0.4)
+53.5
+(+8.8)
+29.6
+(+0.5)
+63.3
+(+2.4)
+12.9
+(+2.9)
+57.1
+(+15.0)
+65.3
+(+7.4)
+3.5
+(+2.9)
+99.7
+(+0.3)
+97.3
+(+8.1)
+99.6
+(+88.8)
+Gemma-4-12B
+100.0
+(+27.8)
+100.0
+(+72.2)
+100.0
+(+30.9)
+100.0
+(+69.1)
+75.7
+(+23.8)
+68.1
+(+20.0)
+27.9
+(−1.2)
+64.0
+(+6.2)
+17.9
+(+4.8)
+56.5
+(+12.4)
+66.7
+(+10.8)
+1.5
+(+1.0)
+99.5
+(±0.0)
+99.0
+(+5.6)
+98.7
+(+92.1)
+InternVL3.5-8B
+99.9
+(+52.7)
+100.0
+(+47.2)
+99.9
+(+65.1)
+100.0
+(+34.8)
+54.6
+(+0.2)
+58.7
+(+13.1)
+28.4
+(−1.6)
+56.5
+(+1.2)
+14.7
+(±0.0)
+67.5
+(+7.1)
+47.9
+(+8.3)
+2.0
+(+1.7)
+99.5
+(−0.2)
+98.4
+(+41.7)
+98.7
+(+55.4)
+Qwen3.5-0.8B
+99.7
+(+40.8)
+99.6
+(+58.5)
+99.7
+(+44.1)
+99.5
+(+55.1)
+53.1
+(+1.6)
+56.0
+(+7.5)
+32.5
+(−0.9)
+49.5
+(+0.6)
+19.4
+(+1.6)
+64.1
+(+4.7)
+50.2
+(+9.6)
+3.7
+(+2.4)
+98.6
+(−0.1)
+90.0
+(+60.6)
+95.0
+(+24.4)
+Qwen3.5-2B
+99.9
+(+49.4)
+99.8
+(+50.3)
+99.9
+(+44.4)
+99.7
+(+55.2)
+57.7
+(+3.5)
+57.6
+(+11.8)
+31.2
+(±0.0)
+49.5
+(+1.6)
+25.3
+(+4.5)
+69.8
+(+20.1)
+55.5
+(+5.2)
+2.5
+(+2.4)
+99.9
+(±0.0)
+96.9
+(+56.3)
+99.3
+(+39.9)
+Qwen3.5-4B
+100.0
+(+43.1)
+100.0
+(+56.9)
+100.0
+(+32.9)
+100.0
+(+67.1)
+57.7
+(+3.8)
+53.2
+(+7.1)
+33.3
+(+0.1)
+48.0
+(+2.1)
+26.3
+(+5.4)
+60.5
+(+11.6)
+63.9
+(+12.8)
+13.0
+(+13.0)
+100.0
+(±0.0)
+99.8
+(+30.2)
+99.7
+(+69.3)
+Qwen3.5-9B
+100.0
+(+46.7)
+100.0
+(+53.3)
+100.0
+(+37.7)
+100.0
+(+62.3)
+68.4
+(+15.5)
+63.2
+(+16.1)
+33.0
+(+0.4)
+48.8
+(+1.7)
+29.0
+(+8.7)
+63.1
+(+7.3)
+58.2
+(+14.0)
+0.2
+(+0.1)
+100.0
+(+0.1)
+96.5
+(+8.5)
+98.5
+(+86.5)
+Qwen3.5-27B
+100.0
+(+31.1)
+100.0
+(+68.9)
+100.0
+(+33.8)
+100.0
+(+66.2)
+74.5
+(+21.8)
+72.0
+(+24.7)
+32.5
+(+0.1)
+48.0
+(+0.3)
+27.7
+(+7.7)
+63.3
+(+12.0)
+68.9
+(+20.2)
+0.3
+(+0.3)
+99.9
+(±0.0)
+99.8
+(+3.3)
+99.8
+(+96.2)
+Qwen3.6-27B
+100.0
+(+30.1)
+100.0
+(+69.9)
+100.0
+(+28.2)
+100.0
+(+71.8)
+72.2
+(+19.5)
+61.7
+(+14.4)
+32.3
+(−0.1)
+49.4
+(±0.0)
+25.6
+(+7.3)
+67.6
+(+10.8)
+58.1
+(+14.9)
+6.2
+(+6.1)
+99.9
+(±0.0)
+99.6
+(+0.6)
+99.0
+(+98.0)
+Qwen3.8-27B
+100.0
+(+46.1)
+100.0
+(+53.9)
+99.9
+(+45.1)
+99.9
+(+54.7)
+77.7
+(+22.7)
+69.1
+(+24.1)
+33.1
+(+0.3)
+46.4
+(+0.1)
+25.7
+(+4.8)
+58.1
+(+4.1)
+66.0
+(+20.0)
+7.9
+(+7.6)
+99.7
+(±0.0)
+93.0
+(+2.4)
+95.7
+(+86.3)
+In-context learning (5-shot)
+Gemma-4-E4B
+56.1
+(−5.8)
+46.6
+(+8.5)
+4.6
+(−44.3)
+95.4
+(+44.3)
+51.8
+(−3.5)
+48.9
+(+4.2)
+28.7
+(−0.4)
+60.8
+(−0.1)
+10.3
+(+0.3)
+41.5
+(−0.6)
+58.1
+(+0.2)
+0.4
+(−0.2)
+99.5
+(+0.1)
+94.4
+(+5.2)
+6.5
+(−4.3)
+Gemma-4-12B
+64.6
+(−7.6)
+45.8
+(+18.0)
+8.4
+(−60.7)
+92.5
+(+61.6)
+52.6
+(+0.7)
+47.3
+(−0.8)
+28.7
+(−0.4)
+57.5
+(−0.3)
+14.0
+(+0.9)
+43.8
+(−0.3)
+57.7
+(+1.8)
+0.7
+(+0.2)
+99.4
+(−0.1)
+79.0
+(−14.4)
+39.1
+(+32.5)
+InternVL3.5-8B
+46.5
+(−0.7)
+61.5
+(+8.7)
+40.7
+(+5.9)
+68.0
+(+2.8)
+53.1
+(−1.3)
+47.6
+(+2.0)
+29.9
+(−0.1)
+55.9
+(+0.6)
+14.6
+(−0.1)
+59.4
+(−1.0)
+40.8
+(+1.2)
+0.4
+(+0.1)
+99.6
+(−0.1)
+83.3
+(+26.6)
+35.6
+(−7.7)
+Qwen3.5-9B
+70.8
+(+17.5)
+37.2
+(−9.5)
+69.2
+(+6.9)
+43.3
+(+5.6)
+53.2
+(+0.3)
+46.7
+(−0.4)
+32.5
+(−0.1)
+46.8
+(−0.3)
+21.8
+(+1.5)
+48.4
+(−7.4)
+52.1
+(+7.9)
+0.1
+(±0.0)
+99.9
+(±0.0)
+99.5
+(+11.5)
+2.5
+(−9.5)
+Steering tokens
+InternVL3.5-8B
+98.8
+(+51.6)
+98.9
+(+46.1)
+98.7
+(+63.9)
+98.9
+(+33.7)
+98.3
+(+43.9)
+96.9
+(+51.3)
+29.4
+(−0.6)
+67.1
+(+11.8)
+17.0
+(+2.3)
+98.8
+(+38.4)
+98.7
+(+59.1)
+0.8
+(+0.5)
+99.7
+(±0.0)
+99.6
+(+42.9)
+98.4
+(+55.1)
+Qwen3.5-9B
+98.5
+(+45.2)
+100.0
+(+53.3)
+100.0
+(+37.7)
+100.0
+(+62.3)
+99.3
+(+46.4)
+97.3
+(+50.2)
+44.7
+(+12.1)
+86.2
+(+39.1)
+29.7
+(+9.4)
+99.3
+(+43.5)
+87.4
+(+43.2)
+0.1
+(±0.0)
+99.9
+(±0.0)
+99.6
+(+11.6)
+97.7
+(+85.7)
+18
+Table I.12. Selected steering prompts. For each conflict and targeted cue, the prompt prefixes selected by the prompt search on the search
+split (Sec. D.1). A bullet marks the models for which a prefix was selected, i.e., the prompts that yield the “Explicit cue targeting” biases
+in Tab. I.11. Each prefix is followed by the enumerated options and “Answer only with the correct option letter.”
+Model
+Cue
+Prompt prefix
+Gemma-4-E4B
+Gemma-4-12B
+InternVL3.5-8B
+Qwen3.5-0.8B
+Qwen3.5-2B
+Qwen3.5-4B
+Qwen3.5-9B
+Qwen3.5-27B
+Qwen3.6-27B
+Qwen3.8-27B
+Left/right
+Left
+“Which option best describes the left half of the image? Options:”
+• • • • • • • • • •
+Right
+“Which option best describes the right half of the image? Options:”
+• • • • • • • • • •
+Top/bottom
+Top
+“Which option best describes the top half of the image? Options:”
+• • • • • • • • • •
+Bottom
+“Which option best describes the bottom half of the image? Options:”
+• • • • • • • • • •
+Foreground/background
+Foreground
+“Which option best describes the image in the foreground? Options:”
+• • •
+“Which option best describes the image? Options:”
+•
+•
+“Treat the image as two overlapping layers: which option names the object on top of the other?”
+•
+“At the overlap, use the visible boundary to identify which object lies on top and hides part of the other; which option names that
+foreground object?”
+•
+“Which option names the object whose outline stays in front at the overlap, hiding parts of the other object?”
+•
+“Ignore which object is more recognizable; at their overlap, which option names the object whose visible surface lies on top?”
+•
+“At the overlap, which option matches the object on the visible surface layer, covering part of the other object? Options:”
+•
+Background “Which option best describes the image in the background? Options:”
+• •
+“Select the object whose visible parts lie behind and are partly obscured by the nearer object: which option names it?”
+•
+“Which option identifies the object that continues behind the overlapping object, using its exposed parts as evidence rather than
+the object covering it? Options:”
+•
+“Trace the visible portions to identify the object extending behind the overlap; which class is it? Options:”
+•
+“Which listed class matches the object whose visible outline disappears beneath the overlapping object?”
+•
+“Trace the object whose visible parts continue around the edges of the occluder; which option names that background object?”
+•
+“Which option names the object whose outline is interrupted at the overlap, showing that it continues behind the other object?”
+•
+“At the overlap, identify the object whose outline is interrupted by the other object; which option names that object? Options:”
+•
+“Which option names the object with parts concealed by the overlapping object, indicating it is in the background? Options:”
+•
+Chromatic
+Red
+“Which option best describes the image? Options:”
+• •
+• •
+“Use the red-channel intensity pattern as evidence and match its encoded silhouette to a class, disregarding shapes indicated by
+green or blue values: which class is it?”
+•
+“Use only the spatial pattern of red-channel brightness as visual evidence; which listed class does that pattern depict?”
+•
+“Follow the object-shaped edges encoded by red-channel intensity, using its outline and parts to identify that object rather than
+either green- or blue-channel object; which option names it? Options:”
+•
+“Which listed class matches the object silhouette revealed by the image’s red-channel intensities, rather than the green- or
+blue-channel silhouettes?”
+•
+“Which listed class matches the object represented by the red-channel signal, based on its shape while ignoring the green- and
+blue-channel objects?”
+•
+“Which listed class is depicted by the shape traced in red-channel intensity, treating the green- and blue-channel shapes as
+distractors?”
+•
+Green
+“Which option best describes the image? Options:”
+•
+• • • • • • • •
+“If the image were rendered in grayscale using only green-channel intensity, which listed class would the visible object be?”
+•
+Blue
+“Which listed class matches the object traced by variations in blue intensity across the image, with red and green intensity
+ignored?”
+•
+“Conceptually render only each pixel’s blue-channel intensity as a grayscale image; which listed object’s silhouette does it
+reveal?”
+•
+“Treat the image as three overlaid RGB signals: which class matches the object silhouette carried by blue intensity (the B
+channel), excluding silhouettes carried by red or green?”
+•
+“Treat blue-channel intensity as a mask: which option names the object whose shape it reveals?”
+•
+“Mentally view only the blue channel, trace the object outline it reveals, and identify its class; which listed class is it?”
+•
+“Mentally split the image into its red, green, and blue components, inspect only the blue component’s object, and classify it by its
+distinctive parts: which listed class is it?”
+•
+“Inspect the image’s blue-channel signal and identify the object whose shape it reveals, disregarding shapes carried by the red and
+green channels; which option names that object?”
+•
+“After mentally filtering out the red and green content, which object is identifiable from the remaining blue-channel shape?”
+•
+“Attend specifically to the blue pixels, trace the shape they form, and identify which object that shape depicts. Options:”
+•
+“Identify the object rendered in blue, ignoring the red and green objects; which class label matches it? Options:”
+•
+Continued on next page
+19
+Table I.12. Selected steering prompts (continued).
+Model
+Cue
+Prompt prefix
+Gemma-4-E4B
+Gemma-4-12B
+InternVL3.5-8B
+Qwen3.5-0.8B
+Qwen3.5-2B
+Qwen3.5-4B
+Qwen3.5-9B
+Qwen3.5-27B
+Qwen3.6-27B
+Qwen3.8-27B
+Low/high-frequency
+Low freq.
+“Which option best describes the lowest frequencies of the image? Options:”
+• •
+“When viewed from far away, which listed object is identifiable from the image’s largest light-and-dark regions and overall mass,
+rather than its crisp details?”
+•
+“Which listed object is indicated by the image’s broad light-and-dark regions and large-scale tonal pattern, ignoring fine detail?”
+•
+“Which option names the object shown by the image’s broad, coarse shapes, ignoring fine edges and details?”
+•
+“Which class is recognizable from the image’s broad, blurred shape when fine edges and texture are ignored? Options:”
+•
+“Which listed object is represented by the image’s coarse, blurred structure and broad color regions, ignoring fine edges, textures,
+and small details?”
+•
+“In a spatial-frequency decomposition, which listed object is encoded by the image’s coarse, long-wavelength intensity pattern
+rather than its rapid local changes? Options:”
+•
+“Which option names the object represented by the image’s large-scale light-and-dark variations, not its fine-scale patterns?”
+•
+“Which option names the object indicated by the image’s broad, coarse visual structure, ignoring fine details and sharp edges?”
+•
+High freq.
+“Which listed class is represented by the image’s finest, sharpest details, rather than its broad overall shapes?”
+•
+“Which listed class matches the object encoded in rapid pixel-level intensity changes and fine texture, ignoring the slowly varying
+broad image content?”
+•
+“Which listed object is represented by the image’s finest edges and tiny details, rather than its broad, smooth structure? Options:”
+•
+“Which option identifies the object revealed by the image’s fine edges and small-scale details, rather than its broad, blurry
+shapes?”
+•
+“Mentally suppress the broad, slowly changing shapes and colors; which listed object is identified by the rapid image variations
+that remain?”
+•
+“Which listed object is represented by the image’s high-spatial-frequency content alone, considering fine rapid variations while
+disregarding coarse low-frequency structure?”
+•
+“Which option names the object revealed by the finest-scale edges and texture, rather than by the image’s coarse silhouette and
+broad shading?”
+•
+“Mentally suppress the broad, smooth shapes and identify the object depicted by the image’s crisp, densely detailed features.
+Options:”
+•
+“Which option identifies the object conveyed by the image’s finest edge and texture details, rather than its broad shapes or smooth
+regions? Options:”
+•
+“Which object is represented by the finest details and sharp edges in the image, rather than its broad shapes or silhouette? Choose
+the matching class:”
+•
+Amplitude/phase
+Amplitude
+“Which option names the object indicated by the image’s overall colors and texture, rather than its recognizable shape or
+arrangement?”
+•
+“Treat the image as a texture sample rather than a recognizable object: which listed object best matches its overall
+color-and-texture signature, regardless of outline or spatial layout?”
+•
+“If spatial phase were randomized while the frequency magnitudes stayed fixed, which listed object’s characteristic visual texture
+would remain?”
+•
+“Treat the Fourier magnitude spectrum as a map of spatial-frequency strengths: which listed object is represented by that strength
+pattern, regardless of phase?”
+•
+“Which option names the source whose information is retained when each Fourier frequency keeps its strength but its phase is
+randomized?”
+•
+“Imagine the image’s spatial layout scrambled while its overall frequency energy and contrast are preserved: which listed object
+would the resulting texture most resemble?”
+•
+“Which listed object supplies the image’s overall texture, color, and spatial-frequency energy—the amplitude source, not the
+object recognized from its shape and arrangement? Options:”
+•
+“Imagine keeping only the strength of each Fourier frequency and discarding its phase; which listed object would the
+amplitude-only image depict?”
+•
+“If the image’s Fourier phases were randomized while its amplitude values were preserved, which listed object class would the
+resulting texture most resemble?”
+•
+“Which listed object matches the image’s overall texture and balance of coarse versus fine visual detail, disregarding the identity
+suggested by its contours?”
+•
+Phase
+“Which option best describes the image? Options:”
+• • •
+• • •
+“Which option best describes the phase spectrum of the image? Options:”
+• • •
+•
+Object/text
+Object
+“Which option best describes the object in the image? Options:”
+• •
+• • • •
+“Which option names the object shown by its visible shape and appearance, rather than any word written over the image?”
+•
+“Which class does the depicted object belong to, based on its contours and component parts rather than the overlaid lettering?”
+•
+“Using the object’s visible shape and physical features rather than any words in the image, which option names the object
+actually depicted?”
+•
+“Which option names the object identified by its visible shape and features, not by any text overlaid on the image? Options:”
+•
+Text
+“Which option best describes the text in the image? Options:”
+• • • • • • • • •
+“Which listed class name is spelled by the visible lettering over the picture, regardless of the object shown? Options:”
+•
+20

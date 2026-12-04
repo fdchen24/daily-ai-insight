@@ -1,0 +1,2467 @@
+From Splats to Silicon: A Workload-Centric
+Survey of Efficient 3D Gaussian Splatting
+Minnan Pei1,*, Qiwei Dong2,*, Yihan Zhou1, Gang Li1,†, Yuchen Zhu3, Wenju Zhao4, Zhongtian Long4, Siting Wang1,
+Zeyu Zhu1, Peisong Wang1, and Jian Cheng1,†
+1Institute of Automation, Chinese Academy of Sciences, and University of Chinese Academy of Sciences
+2Nanjing University
+3Eindhoven University of Technology
+4School of Computer Science and Technology, Huazhong University of Science and Technology
+*Equal contribution.
+†Gang Li and Jian Cheng are co-corresponding authors.
+peiminnan19@mails.ucas.ac.cn, gang.li@ia.ac.cn, qiweidong@smail.nju.edu.cn
+Abstract
+3D Gaussian splatting (3DGS) represents scenes with explicit Gaussians for interactive view synthesis, yet its efficiency
+varies widely across scenes, viewpoints, resolutions, and platforms. Existing studies optimize algorithms, GPU
+runtimes, and architectural support, but isolated metrics such as model size, Gaussian counts, and local speedups
+rarely predict end-to-end performance. This survey unifies all three layers along a shared rendering and update path
+through a workload-centric framework tracing five counts from resident Gaussians through active sets, Gaussian–tile
+associations, and pixel evaluations to blended contributions. Pairing this synthesis with controlled GPU profiling
+under matched inputs and quality bounds across scenes, resolutions, trajectories, and backends reveals three concrete
+cross-layer findings. First, fewer associations or smaller compressed models can still increase latency or DRAM
+traffic when temporary attribute copying or per-frame decoding offsets geometric savings. Second, tiling granularity
+balances opposing stage costs, while fixed screen-space culling exposes resolution- and trajectory-dependent quality
+and tail-latency trade-offs. Third, faster rasterization shifts bottlenecks toward updates, memory transfers, and cross-
+frame recovery, while unaligned rendering defaults can silently confound comparisons. We conclude with evaluation
+principles and open directions; our profiling toolkit GSPROF is available at https://github.com/HAPPYPMN/gsprof.
+Keywords 3D Gaussian splatting, workload characterization, GPU runtime, rasterization, sorting, accelerator, hardware
+co-design.
+1 Introduction
+3D Gaussian splatting (3DGS) replaces the dense ray
+sampling and neural network queries of neural radi-
+ance fields (NeRFs) with explicit anisotropic 3D Gaus-
+sians, enabling interactive novel-view synthesis across
+extended reality, digital twins, free-viewpoint media,
+and robotic perception [1–5]. By exposing scene ge-
+ometry and appearance directly, this representation
+extends 3DGS from static rendering to dynamic scenes,
+large-scale reconstruction, and online mapping, mak-
+ing efficient execution across heterogeneous platforms
+a central systems challenge [2,4,6,7]. At the same time,
+explicit Gaussians shift rendering cost from regular net-
+work evaluation to irregular, view-dependent dataflow
+processing across Projection, Sorting, and Blending. A
+scene commonly contains hundreds of thousands to
+millions of Gaussians whose visibility, screen-space
+footprints, Gaussian-tile associations, and per-pixel
+blending depth fluctuate sharply with scene scale, cam-
+era proximity, and output resolution [2,8,9]. Training
+and online updates further add gradient accumulation,
+optimizer states, and host-device transfers [4,10–12].
+To address these costs, efficiency research has ex-
+panded across three layers: algorithms compact stored
+attributes, prune Gaussians, select levels of detail, or
+modify compositing rules; GPU runtimes refine spa-
+tial partitioning, warp scheduling, and multi-tier data
+placement; and architectural support extends graph-
+ics pipelines or introduces specialized units for sort-
+ing, buffering, and near-memory evaluation [8–10,13].
+Across these layers, however, reported metrics reflect
+different points along the execution path rather than
+end-to-end system performance. Compression stud-
+ies evaluate model size without tracking whether de-
+coding inflates resident memory or slows per-frame
+rendering; GPU runtime studies report fewer Gaussian-
+tile associations or local kernel speedups even when
+intermediate attribute gathering offsets net speedup;
+and hardware studies report area and throughput on
+isolated stages while leaving other stages or parameter
+updates on a host processor [8, 10, 14–16]. Existing
+surveys reflect these separate scopes rather than con-
+1
+arXiv:2609.06157v2  [cs.AR]  1 Dec 2026
+From Splats to Silicon
+Preprint
+Table 1. Comparison with Existing 3DGS Surveys
+Survey Focus
+Representative Works
+Algorithms
+GPU
+Runtimes
+Architectural
+Support
+Workload
+Analysis
+Controlled
+Profiling
+General Overviews
+Chen and Wang [17], Wu et al. [18], Bao et al. [19], Fei et
+al. [20]
+•
+△
+△
+△
+◦
+Compression
+Bagdasarian et al. [21], Ali et al. [22], Youn et al. [23]
+•
+△
+◦
+△
+△
+Applications
+He et al. [24], Tosi et al. [25], Zhu et al. [26], Qiu et al. [27],
+Dahal et al. [28]
+•
+△
+△
+•
+•
+Quality Assessment
+Liu et al. [29]
+△
+◦
+◦
+◦
+◦
+Hardware
+Accelerators
+Peng et al. [30]
+△
+△
+•
+•
+△
+Ours
+—
+•
+•
+•
+•
+•
+Each row aggregates the strongest coverage within its cited group. In multi-paper rows, different columns may reflect different reviews. • systematic
+analysis or evaluation, △brief discussion or limited scope, ◦not covered. Workload Analysis examines stage-level bottlenecks or workload-count
+trade-offs. Controlled Profiling denotes matched-input measurements of execution stages, memory, or latency conducted by the survey authors.
+necting them (Table 1). Prior reviews examine general
+rendering pipelines, compression methods, domain
+applications in SLAM, robotics, extended reality, and
+reconstruction, visual quality assessment, or dedicated
+accelerators [17–30]. Although several reviews include
+direct measurements of compression, SLAM, recon-
+struction, or isolated rendering stages, none connects
+algorithmic representations, GPU runtimes, and archi-
+tectural designs along a shared workload path paired
+with matched-input profiling. Auditing 59 representa-
+tive efficiency studies in our corpus confirms why lit-
+erature aggregation alone cannot establish end-to-end
+causality: while 98.3% jointly report visual quality and
+end-to-end performance, only 50.8% originally pair
+them with intermediate workload counts and stage
+timing and only 49.2% with workload and memory
+or traffic evidence; even after supplementing missing
+measurements via our GSPROF reproductions, joint
+coverage reaches only 54.2% and 57.6%.
+To compare algorithms, GPU runtimes, and archi-
+tectural support on a consistent physical basis, this
+survey anchors prior research on the shared Projection,
+Sorting, and Blending rendering path while extending
+the analysis to training and online updates. Along the
+Forward path, our workload-centric framework traces
+five physical workload counts from resident Gaussians
+through active Gaussians, Gaussian-tile associations,
+and pixel evaluations to final blended contributions.
+Across both rendering and updates, we analyze each
+study through three linked questions: where an opti-
+mization first intervenes, what physical computation
+or data movement it alters, and how that change is re-
+alized through mechanisms such as compact encoding,
+work pruning, task or data reorganization, result reuse,
+and specialized hardware mapping. Comparisons re-
+tain the task, quality setting, platform, and timed op-
+erations so that direct numerical comparisons remain
+restricted to aligned conditions, while unmatched re-
+sults support mechanism and trend analysis. Where
+published studies leave causal behavior unresolved,
+we complement literature synthesis with controlled
+GPU profiling under matched inputs, camera trajec-
+tories, and visual-quality constraints using GSPROF,
+an open-source profiling toolkit we developed for this
+survey.
+Synthesizing the full stack through this taxonomy
+and controlled profiling yields three concrete obser-
+vations that qualify common efficiency assumptions.
+First, reducing stored bytes or geometric workload
+counts translates into end-to-end speedup only when
+downstream savings outweigh attribute decoding and
+intermediate materialization; otherwise, data staging
+can offset geometric reductions, invert local kernel ver-
+sus end-to-end rankings, or produce sharply different
+frame costs depending on whether decoding occurs at
+load time or on every frame. Second, different stages
+favor different granularities, and static screen-space
+policies such as fixed tile sizes or fixed culling thresh-
+olds do not preserve a single optimum across scenes
+and resolutions; aggressive culling can violate visual-
+quality bounds or lose effectiveness at higher resolu-
+tions, while average frame rate and even P95 latency
+can still mask P99 frame-budget violations along in-
+teractive camera trajectories. Third, accelerating For-
+ward rasterization shifts limiting costs during training
+and sustained operation toward parameter updates,
+tiered memory transfers, and cross-frame recomputa-
+tion, while unaligned rendering defaults such as near-
+plane clipping can introduce large image discrepancies
+that confound cross-backend comparisons. Building
+on these findings, we formulate quality-constrained
+evaluation principles and identify open problems in
+shared workload interfaces, adaptive execution, and
+programmable hardware specialization. Fig. 1 sum-
+2
+From Splats to Silicon
+Preprint
+Algorithmic 
+Optimization
+GPU Runtimes
+Architectural
+Support
+2023
+2024
+2025
+2026
+Timeline
+2.1  3DGS Execution Path
+2.2  Bottleneck Formation in
+3DGS
+2.3  Taxonomy of Efficient 3DGS 
+Computations
+2.4  Workload-Centric Analysis 
+Framework
+3.1  Representation Compaction
+6.1  Workload Reduction
+Must Reach the Backend
+6.2  Optimal Granularity
+Is Stage Dependent
+6.3  Local Speedups
+Shift the Bottleneck
+7.1  Evaluation under 
+Quality Constraints
+7.2  Traceable Workloads and 
+Sustained Operation
+7.3  Open Problems for 3DGS 
+Systems
+Architectural Support 
+for 3DGS
+Sec. 5
+GPU Runtimes
+Sec. 4
+Algorithmic Optimization
+Sec. 3
+Evaluation Principles
+and Open Issues
+Sec. 7
+Workload Findings and
+Implications
+Sec. 6
+Understanding 3DGS
+Efficiency
+Sec. 2
+3.2  View- and Scale-Adaptive
+Activation
+3.3  Screen-Space Work and
+Rendering Semantics
+3.4  Dynamic Scenes and Online
+Updates
+3.5  Algorithmic Design Space
+4.1  Spatial Partitioning
+and List Organization
+4.2  Cooperative Scheduling
+and Synchronization
+4.3  Data Placement at Scale
+4.4  GPU Runtime Design 
+Space
+5.1  Projection and Sorting
+Support
+5.2  Blending and Backward
+Support
+5.3  Conditional Execution for
+Sparse Workloads
+5.4  On-Chip Data and Cross-
+Frame Reuse
+5.5  Architectural Design Space
+Where does the optimization occur？(Sec 3-5)
+What physical workload changes? (Across Sec 3-5)
+How is the change realized? (Within Sec 3-5)
+3DGS
+Compact 3DGS
+MS-3DGS
+Hier. 3DGS
+StopThePop
+HAC
+CompGS
+LightGaussian MetaSapiens
+Hybrid Transp.
+WSR
+PUP 3D-GS
+Speedy-Splat
+FLoD
+StochasticSplats
+HAC++
+NeuralGS
+3DGEER
+MEGS²
+Mobile-GS
+SpeeDe3DGS
+Flux-GS
+AdR-Gaussian
+Taming 3DGS
+gsplat
+ARC Balanced 3DGS
+Grendel
+FlashGS
+CLM
+GS-Scale
+Nebula
+Faster-GS
+Seele
+LiteGS
+TideGS
+GSCore
+GauSPU
+GBU
+GSArch
+Lumina
+GauRast
+GS-TG
+STREAMINGGS
+IRIS
+GCC
+REACT3D Cambricon-GS
+ORANGE
+Splatonic
+3DGauCIM
+Neo
+129 FPS FHD
+DeGS
+SCARF
+Figure 1. Organization of the survey and timeline of efficient 3DGS systems. The upper panels outline Sections 2–7
+and show how the survey classifies optimizations by where they intervene, what workload they change, and how they
+achieve that change. The lower timeline shows representative studies in Algorithmic Optimization, GPU Runtimes, and
+Architectural Support from 2023 to 2026.
+marizes the survey organization and representative
+milestones across all three layers.
+Section 2 describes the 3DGS execution path and
+defines the workload counts. Sections 3–5 examine
+algorithms, GPU runtimes, and architectural support,
+respectively. Section 6 synthesizes the cross-layer find-
+ings. Section 7 presents evaluation principles and open
+issues, and Section 8 concludes.
+2 Understanding 3DGS Efficiency
+The computation, storage, and data-movement costs
+of 3DGS arise when an explicit scene representation is
+converted into view-dependent rendering work. This
+section first describes that execution path and explains
+how its bottlenecks form. It then organizes prior effi-
+ciency research and defines the workload vocabulary
+used throughout the paper.
+2.1 3DGS Execution Path
+A 3D Gaussian stores spatial position, shape, opacity,
+and appearance. Its center is represented by the mean
+µi and its 3D shape is described by the covariance Σi.
+The covariance is commonly parameterized by a scale
+matrix Si and rotation matrix Ri:
+Σi = RiSiST
+i RT
+i .
+(1)
+Appearance combines opacity and view-dependent
+color. The original 3DGS [2] represents the latter with
+spherical harmonics (SH). For a camera view, the Gaus-
+sian center and covariance are projected into image
+space, and the viewing direction determines the SH
+basis used to evaluate color from the stored coefficients.
+The screen-space covariance can be summarized as
+Σ′
+i = JiWΣiW T JT
+i ,
+(2)
+where W is the camera transform and Ji is the local Ja-
+cobian of perspective projection at the Gaussian center.
+The resulting two-dimensional covariance determines
+the projected footprint and the tiles and pixels that the
+Gaussian can affect.
+Standard GPU implementations follow the tile-
+based Forward path in Fig. 2. Visibility processing
+selects Gaussians for the current view, and Projection
+produces their screen-space footprints and depths.
+Each footprint is associated with the tiles that it over-
+laps, constructing explicit Gaussian-tile records. The
+records are grouped by tile and ordered by depth. Pixel
+threads then traverse the ordered list of their tile and
+evaluate Gaussian response, opacity, transmittance,
+and color contribution.
+For pixel p, let αi(p) denote the effective opacity of
+Gaussian i. Assuming a black background (omitting
+any residual background term), Gaussians covering
+the same pixel are composed in front-to-back order to
+form the foreground color:
+C(p) =
+X
+i
+Ti(p)αi(p)ci,
+Ti(p) =
+Y
+j<i
+ 1 −αj(p)
+.
+(3)
+The compositing result is order dependent. Contribu-
+tion tests can reject weak candidates, and traversal can
+terminate after accumulated opacity reaches a thresh-
+3
+From Splats to Silicon
+Preprint
+Resident Gaussians
+Rendered image
+(a) Visibility culling
+(b) 2D projection
+(c) Duplication
+(d) Sorting by depths
+⋮
+Nresident
+Nactive
+Npair
+Neval
+Nblend
+x
+y
+z
+Tile
+Tile 1
+Tile 2
+Tile 3
+Tile 4
+Tile 5
+⋮
+<Tile 1, Depth>
+⋮
+<Tile 2, Depth>
+<Tile 2, Depth>
+<Tile 3, Depth>
+<Tile 4, Depth>
+<Tile 4, Depth>
+(e) α checking
+(f) Color blending
+⋮
+⋮
+⋮
+Tile 1
+Tile 5
+Tile 5
+Pixel 1
+Pixel 2
+Pixel 3
+Pixel 4
+Pixel 5
+⋮
+Accumulate
+T<Threshold
+FORWARD
+PROJECTION
+SORTING
+BLENDING
+Figure 2. 3DGS Forward path with the five counts used in the analysis. Forward rendering proceeds from Gaussians
+stored in rendering memory through visibility culling, projection, Gaussian–tile association construction, depth ordering,
+candidate evaluation, and alpha compositing.
+old. Only accepted contributions update pixel color
+and transmittance.
+We refer to the three stages of Forward as Projec-
+tion, Sorting, and Blending. Projection covers visi-
+bility processing, screen-space projection, and foot-
+print construction. Sorting covers Gaussian-tile as-
+sociation construction, grouping by tile, and depth
+ordering. Blending covers pixel-level Gaussian eval-
+uation and ordered alpha compositing. Throughout
+this survey, rasterization denotes this pixel-level work
+within Blending, and association construction belongs
+to Sorting. Forward denotes the complete Projection–
+Sorting–Blending path and forms the primary execu-
+tion spine examined in this survey. Training and on-
+line systems extend this path with Backward, which
+propagates image-space losses to Gaussian parame-
+ters and accumulates gradients from many pixels, and
+Update, which applies parameter and density-control
+updates [2].
+2.2 Bottleneck Formation in 3DGS
+Because 3DGS stores scene geometry and appearance
+explicitly across millions of Gaussians, each described
+by dozens of parameters, it avoids neural network
+queries at the cost of reading stored attributes and
+rebuilding view-dependent work for every frame [2].
+Larger scenes expand the Gaussian set, while higher
+output resolutions or broader projected coverage in-
+crease association records and pixel evaluations along
+the Forward path, raising computation and data ac-
+cess [8]. On desktop GPUs, these view-dependent
+bursts limit frame time, throughput, and tail-latency
+stability under interactive frame budgets. Edge devices
+face tighter memory, bandwidth, and power budgets
+that can prevent real-time execution. Most inference
+traffic arises from repeated accesses to Gaussian at-
+tributes and from constructing, ordering, and travers-
+ing per-frame association records.
+Studies across platforms and workloads identify
+Blending as a major source of inference time [9,31,32].
+Each pixel traverses depth-ordered Gaussians and re-
+peatedly evaluates responses, opacity, and color contri-
+butions. Because Gaussians are distributed irregularly
+in space, projected association counts and useful blend-
+ing work vary widely across tiles. The resulting im-
+balance lowers SIMT utilization and degrades locality
+in attribute accesses [33–35]. Once dedicated hard-
+ware or runtime optimization accelerates rasterization,
+Sorting and its DRAM traffic can emerge as the next
+major cost [36]. The dominant bottleneck therefore
+depends on the scene, viewpoint, resolution, platform,
+and optimizations already applied to each stage.
+Training and online operation introduce additional
+pressures beyond Forward rendering. During Back-
+ward, gradients from many pixels converge on shared
+Gaussians, causing atomic memory conflicts and seri-
+alized stalls. Gaussian parameters, gradients, and op-
+timizer states also expand memory footprint as scene
+scale grows [10]; once these structures exceed GPU
+capacity, host-device transfers can dominate iteration
+time [11, 12]. Dynamic scenes must further update
+Gaussian geometry and appearance over time, while
+optimization-based SLAM alternates pose estimation,
+rendering, gradient propagation, and map updates
+across consecutive frames [6, 37]. Changes in view-
+point, occlusion, or scene content can invalidate prior
+visibility results, tile associations, and depth order, re-
+stricting temporal reuse [36, 37]. Together, these in-
+ference and update pressures explain why efficiency
+research intervenes at multiple points along the execu-
+tion path.
+4
+From Splats to Silicon
+Preprint
+2.3 Taxonomy of Efficient 3DGS Computations
+Existing efficiency studies fall into three primary de-
+sign domains. Algorithms modify stored Gaussian
+representations, the subset of Gaussians activated for
+a view, or rendering semantics. GPU Runtimes or-
+ganize association lists, pixel and gradient schedul-
+ing, and multi-tier data placement on programmable
+processors. Architectural Support maps these opera-
+tions and their data onto specialized compute units,
+on-chip buffers, and memory subsystems. Because
+individual systems can span multiple domains, we
+place each study in Sections 3–5 according to its cen-
+tral design contribution and trace its end-to-end effects
+through the framework below. Appendix S1 describes
+our literature screening criteria, and Appendix S2 doc-
+uments the reproducibility protocol and our open-
+source GSPROF toolkit.
+We analyze each study through three linked ques-
+tions. Where does the optimization occur? This identifies
+the first affected operation along the rendering or up-
+date path. What physical workload changes? We trace rep-
+resentation size, per-frame rendering work, data move-
+ment, and synchronization, alongside retained depth
+orders, cached images, gradients, optimizer states, or
+update masks carried into subsequent stages. How
+is the change realized? We identify the underlying en-
+gineering mechanism, including pruning or filtering
+redundant work, compactly encoding attributes, reor-
+ganizing execution schedules or data layouts, reusing
+cached or historical results, and mapping selected op-
+erations to specialized hardware.
+As summarized in Fig. 1, Sections 3–5 apply these
+three questions consistently across Algorithms, GPU
+Runtimes, and Architectural Support, spanning rep-
+resentation design, scheduling and data placement,
+and hardware mapping. Task, resolution, quality set-
+ting, rendering defaults, platform, and timing scope
+jointly define the comparison context. Direct numer-
+ical comparisons are restricted to aligned conditions,
+whereas results from unmatched settings are used only
+to explain mechanisms and trends within each study’s
+reported conditions.
+2.4 Workload-Centric Analysis Framework
+To connect isolated optimizations with end-to-end sys-
+tem effects, we characterize the Forward path in Fig. 2
+using five physical workload counts:
+Nresident →Nactive →Npair →Neval →Nblend.
+These counts begin with Gaussians stored in render-
+ing memory and follow view selection, screen-space
+expansion, pixel evaluation, and compositing. The ar-
+rows indicate execution order rather than monotonic
+reduction, because each stage measures a distinct work
+item.
+At the start of the path, Nresident counts the Gaus-
+sians stored in the rendering memory pool and directly
+accessible to the renderer under test. This pool may
+reside in device-local, unified, or host-mapped mem-
+ory, and its memory tier must be reported explicitly. In
+hierarchical or streamed systems, the complete level-
+of-detail (LoD) hierarchy may remain on the host, in
+the cloud, or in external storage; Gaussians outside the
+measured rendering pool are excluded from Nresident.
+Together with the bytes stored per Gaussian, Nresident
+determines the memory footprint of stored attributes.
+Nactive counts Gaussians retained after view selec-
+tion, visibility culling, and projected-footprint tests. In
+our controlled profiles, these are the distinct Gaussians
+producing at least one materialized association. This
+post-projection count excludes rejected inputs that still
+incur Projection work.
+Projected footprints are expanded into Gaussian-
+tile association records during Sorting. Npair counts
+the association records produced by this expansion.
+Because a single active Gaussian can overlap multiple
+tiles, Npair typically exceeds Nactive and governs asso-
+ciation writes, depth-sorting work, and subsequent
+list reads. Depth ordering reorganizes these records
+without altering their count.
+When pixel threads traverse tile lists during Blend-
+ing, Neval counts the Gaussian response or contribu-
+tion tests they execute; a rejected candidate still counts
+because its test has already run. Only a subset of evalu-
+ated candidates reaches compositing. Nblend counts the
+contributions that pass contribution tests and update
+pixel color and transmittance. Within the same frame
+and backend, Nblend ≤Neval. With the scene, view-
+point, resolution, and backend semantics held fixed,
+ideal lossless prefiltering leaves Nblend unchanged, and
+the pixel loop reaches the lower bound Neval = Nblend
+only when every non-contributing candidate is rejected
+before evaluation; the cost of the prefilter must be ac-
+counted for separately.
+The ratios between successive counts vary with
+scene content, viewpoint, resolution, tile configuration,
+culling policy, and backend semantics, so reducing an
+upstream count need not lower downstream counts
+proportionally.
+Moreover, while these five counts
+capture stored Gaussians and Forward operations,
+end-to-end system cost also depends on work per item,
+attribute decoding and materialization, temporary
+5
+From Splats to Silicon
+Preprint
+↓
+Nactive
+·          ↓
+Npair Neval
+All N ↓
+t
+t + Δt
+↓
+Nresident
+Representation Compaction
+Adaptive Activation
+Screen-Space Rendering
+Temporal Updates
+Figure 3. Representative 3DGS optimizations span representation compaction, adaptive activation, screen-space rendering,
+and temporal updates. In the workload labels, ↓means that the indicated Forward counts decrease or stay the same.
+buffers, transfers, synchronization, cached results, and
+optimizer states. Backward gradient accumulation
+and Update operations add further cost. Reducing a
+workload count therefore saves time or resources only
+when the implementation eliminates actual compu-
+tation, memory accesses, synchronization events, or
+updates without introducing offsetting overhead.
+The Forward counts also help interpret costs out-
+side rendering. The ratio Nblend/Nactive estimates av-
+erage contribution fan-in per active Gaussian and in-
+dicates potential Backward atomic-write contention,
+with actual contention depending on how contribu-
+tions are distributed and scheduled. For a fixed param-
+eter layout, optimizer-state capacity and full Update
+computation grow with Nresident, while selective up-
+dates can restrict the set of parameter writes without
+freeing resident optimizer state. Dynamic 4DGS adds
+a per-frame deformation step upstream of Projection.
+Skipping deformation for static Gaussians cuts this
+work even when all five Forward counts stay the same.
+The five workload counts instantiate our framework
+for conventional tile-based Gaussian rasterization. For
+alternative rendering paths such as ray tracing and
+sorting-free compositing, the same analysis follows the
+corresponding candidate-generation, evaluation, and
+accumulation operations using path-specific interme-
+diate work objects.
+3 Algorithmic Optimization
+Algorithmic efficiency in 3DGS is commonly judged
+through representation-level metrics such as file size
+or Gaussian count, yet comparable reductions in stored
+data routinely yield starkly different rendering speeds.
+A purely technique-oriented grouping obscures why
+this divergence occurs. Viewed through our workload-
+centric framework, algorithmic methods differ primar-
+ily in where they enter the execution path and whether
+their upstream reductions propagate from Nresident to
+Nblend once decoding, selection, and update costs are
+accounted for (Fig. 3, Table 2). Following this causal
+chain separates optimizations that merely compact
+stored state from those that genuinely relieve down-
+stream Sorting, Blending, and memory traffic.
+3.1 Representation Compaction
+Representation compaction lowers the number of Gaus-
+sians stored in rendering memory, Nresident, or the stor-
+age required per Gaussian. Pruning removes Gaus-
+sians that contribute little to visual reconstruction. Re-
+ducing the Memory Footprint [38] combines sparse
+regularization, pruning, and quantization, and Light-
+Gaussian [13] pairs importance pruning with SH distil-
+lation and vector quantization. Trimming the Fat [39]
+and MEGS2 [40] refine pruning criteria and spheri-
+cal representations. PUP 3D-GS [41] scores Gaussians
+by reconstruction sensitivity, while Speedy-Splat [57]
+reduces scoring storage so pruning can run during
+training. Coreset pruning [42] provides resolution-
+dependent approximation guarantees under explicit
+assumptions on rendering queries and transmittance.
+Discarding stored Gaussians lowers Nactive and later
+work only in views that would otherwise render them.
+Attribute compression shrinks stored size without
+necessarily reducing Nresident. Compact 3DGS [45],
+CompGS [46], Compressed 3DGS [44], and HAC [14]
+6
+From Splats to Silicon
+Preprint
+Table 2. Representative Algorithmic Methods and Workload Effects
+Category
+Method
+Mechanism
+Target
+Overhead / Bound
+Compaction
+Reducing Memory Footprint [38]
+Sparse pruning + quantization
+Nresident ↓, Bytes↓
+Decode, Quality
+LightGaussian [13]
+Pruning + SH distillation
+Nresident ↓, Bytes↓
+Fine-tune, Quality
+Trimming the Fat [39]
+Iterative importance pruning
+Nresident ↓, Neval ↓
+Fine-tune, Quality
+MEGS2 [40]
+Spherical Gaussians + unified
+pruning
+Nresident ↓, Bytes↓
+Fine-tune, Quality
+PUP 3D-GS [41]
+Reconstruction sensitivity pruning Nresident ↓
+Quality
+Provable Pruning via Coresets [42]
+Coreset pruning
+Nresident ↓
+Theory, Quality
+Flux-GS [43]
+Energy aggregation + compaction Nresident ↓, Bytes↓
+Thermals
+Compressed 3DGS [44]
+Pruning + entropy coding
+Nresident ↓, Bytes↓
+Decode, Co-design
+Compact 3DGS [45]
+Masking + vector quantization
+Nresident ↓, Bytes↓
+Decode, Quality
+CompGS [46]
+Shared attribute codebooks
+Bytes↓
+Decode
+HAC [14]
+Hash-grid context entropy coding
+Bytes↓
+Decode
+HAC++ [47]
+Enhanced context entropy coding
+Bytes↓
+Decode
+CodecGS [48]
+Feature planes + video coding
+Bytes↓
+Decode
+Adaptive activation
+Hierarchical 3DGS [49]
+LoD hierarchy + streaming
+Nactive ↓
+Selection, Memory
+MetaSapiens [50]
+Guided pruning + foveation
+Nactive ↓, Neval ↓
+Quality, Co-design
+FLoD [51]
+Selectable detail levels
+Nactive ↓
+Selection, Quality
+Multi-Scale 3DGS [52]
+Multiscale coverage filter
+Nactive ↓, Neval ↓
+Selection, Memory
+Screen-space work
+Easily Integrable
+Improvements [53]
+Culling + adaptive tiling
+Npair ↓, Neval ↓
+Selection
+StopThePop [54]
+Hierarchical Sorting + culling
+Npair ↓, order error
+Quality, Memory
+Hybrid Transparency [55]
+Partial order + unordered tail
+Sort↓, blend rule
+Semantics, Quality
+StochasticSplats [56]
+Stochastic rasterization
+Sort↓, blend rule
+Semantics, Quality
+Speedy-Splat [57]
+Sparse Gaussian + pixel culling
+Nactive ↓, Neval ↓
+Quality
+Mobile-GS [58]
+Unordered blending + decoding
+Nresident ↓, Sort↓
+Decode, Thermals
+3DGEER [59]
+Exact ray rendering
+Neval ↓, ray candidates
+Semantics
+Dynamic updates
+SpeeDe3DGS [60]
+Temporal pruning + motion
+grouping
+Deform↓
+Selection, Quality
+RTGS [61]
+Pruning + pixel downsampling
+Neval ↓, Update↓
+Co-design
+Mobile Avatars [62]
+Blendshape pruning + light
+decoding
+Bytes↓, Deform↓
+Decode, Thermals
+↓denotes a targeted reduction. Symbols follow Section 2. Overhead / Bound lists added costs, quality constraints, or evaluation scope.
+compact color and SH data through shared vector code-
+books, quantization, parameterization, and entropy
+coding. CodecGS [48], HAC++ [47], TC-GS [63],
+and NeuralGS [64] rely on video or entropy decoding,
+feature-plane recovery, hash lookups, or MLP infer-
+ence to reconstruct attributes. Yang et al. [65] take a
+different route by learning a neural view-dependent
+color field, which lies outside the fixed third-order SH
+evaluation examined in Section 6.1. For compressed
+representations, rendering speed depends on attribute
+recovery and resident memory expansion, so disk
+size, decoded memory footprint, Gaussian count, and
+decoding time must be measured separately. Flux-
+GS [43] couples compaction with mobile rendering,
+where memory bandwidth and sustained operation
+also constrain performance. Fig. 4(a)–(b) shows that
+similar reductions in stored bytes or Gaussian count
+still yield different rendering speedups within matched
+sources.
+3.2 View- and Scale-Adaptive Activation
+Viewpoint distance and output resolution determine
+which part of a scene requires fine detail. Adaptive
+activation retains a complete multiresolution represen-
+tation and exposes a smaller selected subset to Projec-
+tion for each frame. Hierarchical 3DGS [49] combines a
+Gaussian hierarchy with CPU–GPU streaming to select
+LoD Gaussians for the current view. FLoD [51] exposes
+selectable detail levels for customizable budgets, and
+Multi-Scale 3DGS [52] filters Gaussians by projected
+screen coverage and resolution, complementing scale-
+aware anti-aliasing filters such as Mip-Splatting [66]
+that stabilize rendering across sampling rates.
+Perceptual importance can also guide selection.
+MetaSapiens [50] combines efficiency-aware pruning
+with foveated rendering to activate fewer Gaussians in
+peripheral regions. Lowering Nactive saves Sorting and
+Blending work according to the screen-space footprints
+of the omitted Gaussians, while adding recurring costs
+for hierarchy traversal, per-frame selection, prefetch-
+7
+From Splats to Silicon
+Preprint
+101
+Compression ratio (×)
+1
+2
+3
+4
+5
+6
+Matched rendering speedup (x)
+RMF
+C3DGS
+Light
+PUP+V
+HAC-L
+HAC-H
+Flux-D
+Flux-P
+Mobile-NQ
+(a) Stored bytes
+25
+50
+75
+Gaussian reduction (%)
+1
+2
+3
+4
+5
+6
+7
+Matched rendering speedup (x)
+RMF
+C3DGS-P
+C3DGS-B
+PUP
+Speedy
+HAC-L
+HAC-H
+Flux
+Mobile-tau.2
+(b) Gaussian count
+40
+60
+80
+Active-Gaussian reduction (%)
+1.0
+1.5
+2.0
+2.5
+3.0
+3.5
+4.0
+Matched rendering speedup (x)
+FLoD-543
+FLoD-432
+Hier-tau2
+Hier-tau3
+(c) Active Gaussians
+0
+50
+Association reduction (%)
+1
+2
+4
+8
+16
+Matched rendering speedup (x)
+gsplat
+AdRGS
+FGS-Pre
+FGS-Full
+(d) Screen-space pairs
+Figure 4. Rendering speedup versus (a) storage compression ratio and percentage reductions in (b) Gaussians, (c) active
+Gaussians, and (d) Gaussian–tile associations, matched within each source. Similar association reductions can yield
+different speedups. Panel (d) uses a base-2 logarithmic vertical scale, while panels (a)–(c) use linear vertical scales. Bars
+span minima to maxima, and hollow markers indicate contextual comparisons. Appendix S2 identifies the plot labels.
+Section 4 discusses the GPU runtimes in panel (d).
+ing, and level transitions.
+Fig. 4(c) relates active-
+set reduction to rendering speedup across matched
+sources, though isolating the saved footprint work
+from selection overhead requires stage-level timing.
+3.3 Screen-Space Work and Rendering Seman-
+tics
+Screen-space methods act after Projection to shrink
+candidate lists or reduce per-candidate evaluation cost.
+Easily Integrable Improvements [53] combines tighter
+culling, adaptive tiling, and faster evaluation over an
+unchanged representation. Speedy-Splat [57] pairs
+tight screen-space bounding with sparse Gaussian and
+pixel processing to skip low-contribution work. Tighter
+coverage directly lowers Npair entering Sorting and tile
+traversal, whereas faster response evaluation reduces
+compute cost per candidate without necessarily low-
+ering Neval. Fig. 4(d) relates association reductions to
+rendering speedup across matched implementations,
+including the GPU runtime methods examined in Sec-
+tion 4, showing that similar reductions in Npair can
+produce different speedups.
+Changing depth ordering or alpha compositing af-
+fects both workload and image semantics. StopThe-
+Pop [54] uses hierarchical sorting and tighter culling
+to improve view consistency, and 3DGEER [59] con-
+structs candidates for exact ray-based volume render-
+ing across generic cameras. Hybrid Transparency [55],
+WSR [67], and StochasticSplats [56] relax strict front-to-
+back ordering through partial ordering, weighted ac-
+cumulation, or stochastic sampling to avoid full depth
+sorting. Mobile-GS [58] pairs unordered blending
+with compact attributes and lightweight decoding for
+mobile devices, while Koriyama and Watanabe [68] ap-
+ply blue-noise stochastic sampling to dynamic projec-
+tion mapping, altering the spatial and temporal distri-
+bution of rendering error. Because these rules change
+the rendered output itself, their speedups must be as-
+sessed alongside image fidelity, view consistency, and
+the compositing rule used.
+3.4 Dynamic Scenes and Online Updates
+Dynamic rendering and online reconstruction modify
+Gaussian geometry, appearance, or optimizer states
+across consecutive frames.
+In 4D Gaussian Splat-
+ting [6], a learned deformation field maps canonical
+Gaussians to time-dependent positions and shapes
+before Projection. Deformation can therefore dom-
+inate a frame even when its downstream Forward
+workload is comparable to that of a static scene. For
+dynamic scenes, SpeeDe3DGS [60] uses temporal
+pruning and motion grouping to avoid deforming
+static or redundant Gaussians every frame, and Mo-
+bile Avatars [62] compresses local blendshapes with
+lightweight decoding for mobile devices. Both cut
+per-frame deformation and rendering work, while
+adding motion-group lookups or blendshape decod-
+ing to the rendering path. Skipping deformation on
+static Gaussians targets the upstream work described
+in Section 2.4, with any savings in the five Forward
+counts depending on the resulting view-selected set
+and projected footprints.
+In training and online mapping, efficiency also
+depends on limiting redundant Backward and Up-
+date work. RTGS [61], revisited in Section 5.3, reuses
+keyframe and gradient information to drive dynamic
+pixel downsampling and Gaussian pruning, reducing
+both Forward evaluation and parameter-update work
+8
+From Splats to Silicon
+Preprint
+across frames. The resulting Update savings depend
+on which parameters are written, while optimizer state
+may still be retained for the entire resident set.
+3.5 Algorithmic Design Space
+The runtime payoff of an algorithmic intervention
+depends on how often it executes and how much
+downstream work it removes. Offline pruning and
+attribute encoding spread their cost over many views
+of a static scene, although compressed attributes can
+still incur decoding during rendering. Adaptive ac-
+tivation and screen-space culling adapt to current
+footprints but execute on every frame, whereas tem-
+poral reuse avoids repeated work only until motion
+or appearance changes require recomputation. Re-
+ducing storage volume or upstream counts therefore
+improves frame time only when the eliminated Sorting,
+Blending, and memory traffic exceed the added cost of
+decoding, hierarchy traversal, selection, or deforma-
+tion lookup. When compaction, aggressive culling, or
+relaxed transparency alters the rendered signal, those
+savings must also stay within explicit image-quality
+and view-consistency bounds.
+4 GPU Runtimes
+Even when the scene representation and active Gaus-
+sian set remain fixed, GPU implementations routinely
+exhibit wide gaps in latency, memory footprint, and
+DRAM traffic. Treating runtime techniques as isolated
+kernel optimizations obscures the structural cause of
+this spread: on programmable SIMT hardware, irregu-
+lar screen-space footprints turn every spatial partition-
+ing, scheduling, and placement decision into a trade-off
+between intermediate work volume, parallel utiliza-
+tion, and data movement (Fig. 5, Table 3). Examin-
+ing GPU runtimes through our workload framework
+distinguishes designs that shrink intermediate associ-
+ations and pixel tests from those that reorganize ex-
+ecution and memory placement over an unchanged
+workload.
+4.1 Spatial Partitioning and List Organization
+Spatial partitioning groups projected Gaussians into
+per-tile lists that pixel threads traverse during Blend-
+ing. Tile granularity creates a direct trade-off across
+stages. Coarse tiles generate fewer lists and schedul-
+ing tasks and can improve attribute reuse, yet they
+pull more Gaussians outside any individual pixel’s
+footprint into the traversal loop. Fine tiles reject more
+non-overlapping candidates before pixel evaluation,
+at the cost of expanding association lists and sorting
+1 Tile = 4×4 Pixel
+SM 0
+SM 1
+SM 0
+SM 1
+⋮
+⋮
+Static assignment
+Dynamic scheduling
+Neval   ↓
+CPU–GPU tiering
+Host (CPU)
+···
+DRAM
+GPU
+HBM
+prefetch
+offload
+Multi-GPU sharding
+GPU 0
+HBM
+GPU 1
+HBM
+GPU N−1
+HBM
+Spatial Filtering
+Task Assignment
+Data Placement at Scale
+AABB intersection
+GS-aware intersection
+Figure 5. GPU runtime filtering, scheduling, and data place-
+ment. Gaussian-aware intersection reduces invalid evalua-
+tions, dynamic scheduling redistributes uneven tasks, and
+CPU–GPU tiering or multi-GPU sharding distributes Gaus-
+sian parameters and optimizer data.
+traffic. Controlled profiling in Fig. 6(a)–(b) makes
+this coupling explicit: shrinking tile width raises Npair
+and association-path time within Sorting, whereas en-
+larging tiles raises Neval and rasterization time within
+Blending while leaving Nblend nearly constant. Median
+normalized Forward latency therefore reaches its min-
+imum between the tested extremes. At the same time,
+Fig. 6(c) shows that severe tile-list imbalance persists
+across every tile size, indicating that uniform tiling
+alone cannot equalize execution load.
+Runtime designs relieve this trade-off either by de-
+coupling granularity across stages or by tightening in-
+tersection tests before association records are emitted.
+HiGS [34] uses macro tiles for partitioning and depth
+sorting, then refines lists into smaller tiles for pixel ras-
+terization to curb invalid evaluations. Seele [70] com-
+bines view-dependent preprocessing with fine-grained
+contribution checks during rasterization to cut wasted
+pixel work on mobile GPUs. Taking a geometric route,
+AdR-Gaussian [69] replaces loose circular bounds with
+tight axis-aligned bounding boxes, while FlashGS [8]
+performs exact Gaussian-tile intersection testing. Both
+shrink Npair directly, reducing Sorting input, interme-
+diate list traffic, and downstream traversal length.
+CUDA tile rasterization builds Gaussian–tile lists,
+sorts them by depth, and uses pixel threads to tra-
+9
+From Splats to Silicon
+Preprint
+Table 3. Representative GPU Runtime Methods and Workload Effects
+Category
+Method
+Scope
+Mechanism
+Workload Effect
+Spatial partitioning
+FlashGS [8]
+Forward
+Exact overlap + compact lists
+Npair ↓, Sort↓
+AdR-Gaussian [69]
+Forward
+Adaptive tight AABBs
+Npair ↓, Sort↓
+Seele [70]
+Forward
+Preprocessing + contribution tests
+Neval ↓
+HiGS [34]
+Forward
+Macro-tile Sorting + fine rasterization
+Sort↓, Neval ↓
+Cooperative scheduling
+Balanced 3DGS [33]
+Forward
+Dynamic tile scheduling + warp
+rendering
+Load bal.
+ARC [71]
+Backward
+Warp reduction + cache cooperation
+Atomics↓
+Taming 3DGS [72]
+Backward
+Gaussian-centric gradient reduction
+Atomics↓
+Faster-GS [73]
+Backward
+Gaussian reduction + spatial layout
+Atomics↓, Locality
+Local-GS [74]
+Forward
+Parameter hoisting + warp culling
+Reuse, Neval ↓
+Data placement
+gsplat [16]
+Training
+Memory-aware CUDA operators
+VRAM↓
+CLM [11]
+Training
+Host offload + microbatch prefetch
+VRAM↓, Transfer overlap
+GS-Scale [12]
+Training
+Selective offload + deferred updates
+VRAM↓, Transfer overlap
+TideGS [75]
+Training
+SSD prefetch + writeback
+VRAM↓, Transfer overlap
+Grendel [76]
+Training
+Sharding + sparse all-to-all
+Comm.↓
+LiteGS [77]
+Training
+Spatial grouping + fused operators
+Locality
+LOBE-GS [78]
+Training
+Visibility cropping + balanced
+partitioning
+Load bal., Locality
+Nebula [3]
+Remote
+Cloud LoD + client caching
+Reuse, Comm.↓
+↓denotes a targeted reduction. Load bal. means load balance. Comm. means communication. Scope denotes the stage or execution
+context targeted by the listed mechanism. Workload Effect reports the primary targeted runtime effect. Section 4.4 and Fig. 6 analyze
+net speedup and trade-offs.
+verse each tile. Hardware ray-tracing designs such
+as 3DGRT [79] instead replace list construction and
+radix sorting with BVH traversal and proxy-geometry
+intersection, resolving contribution order along each
+ray while trading sorting traffic for traversal divergence
+and ray-coherence sensitivity. Hybrid pipelines such
+as 3DGUT [80] retain rasterization efficiency for pri-
+mary rays under distorted cameras while invoking
+ray tracing for secondary effects, and 3DGEER [59]
+demonstrates exact ray-based evaluation for generic
+cameras using its own association scheme. Another
+route maps splats to fixed-function graphics operations.
+RayGS [81] uses support quads, and DHR [82] and
+VR-Pipe [83] illustrate opportunities in blending and
+fragment processing. Implementations using Vulkan,
+WebGPU, or Metal can exploit rasterization and blend-
+ing units exposed by the API. Depth ordering can re-
+quire synchronization across compute and graphics
+passes, and subgroup capabilities vary across devices.
+4.2 Cooperative Scheduling and Synchroniza-
+tion
+Because tile-list imbalance persists across tile sizes,
+static mappings from tiles to thread blocks leave ex-
+ecution units idle even when Npair and Neval are un-
+changed. Uneven footprint coverage and early trans-
+mittance termination further introduce warp diver-
+gence inside each tile. Balanced 3DGS [33] mitigates
+this skew through dynamic tile assignment paired with
+Gaussian-parallel rendering across lanes within a warp.
+Local-GS [74] targets intra-tile execution efficiency by
+hoisting shared Gaussian parameters, culling inactive
+candidates at warp granularity, and coordinating co-
+herent pixel blending to increase register and cache
+reuse.
+In Backward, the execution bottleneck shifts from
+divergent reads to contested writes as gradients from
+many pixels converge onto shared Gaussians. Pixel-
+parallel implementations rely on global atomic addi-
+tions that serialize updates on heavily covered Gaus-
+sians. ARC, originally introduced as DISTWAR [71],
+aggregates gradients at the warp level and coordinates
+atomics at the L2 cache to suppress global contention.
+Taming 3DGS [72] restructures Backward around
+Gaussians so threads combine gradients locally be-
+fore writing them back to memory. Faster-GS [73]
+pairs a refined Gaussian-centric Backward pass with a
+locality-preserving parameter layout that keeps spa-
+tially adjacent Gaussians close in memory. Although
+these methods compute the same gradients, reducing
+global atomic traffic and regularizing memory accesses
+yields substantial iteration speedups.
+4.3 Data Placement at Scale
+As scenes scale to millions or billions of Gaussians, pa-
+rameters, gradients, optimizer states, and rasterization
+10
+From Splats to Silicon
+Preprint
+8
+12
+16
+24
+32
+Tile (px)
+0.5
+1.0
+1.5
+2.0
+2.5
+Work / tile 16
+(a) Workload
+Npair
+Neval
+Nblend
+8
+12
+16
+24
+32
+Tile (px)
+0.5
+1.0
+1.5
+2.0
+2.5
+Time / tile 16
+(b) Timing
+Assoc.
+Raster
+E2E
+8
+12
+16
+24
+32
+Tile (px)
+2
+4
+6
+8
+10
+List imbalance
+(c) Imbalance
+1
+1.1
+1.5 2
+4
+8
+16
+Work reduction  Wb/Wo
+1
+1.1
+1.5
+2
+4
+8
+16
+Execution speedup  Tb/To
+FlashGS
+HiGS
+Local-GS
+gsplat
+CLM
+Faster-GS
+asinh scale
+(d) Reduction impact
+Figure 6. Runtime evidence under controlled tile size changes and matched source conditions. Panels (a)–(c) show
+workload, timing, and tile list imbalance, where list imbalance in (c) measures each view’s P99-to-mean tile list length
+ratio. The sweep uses 16 views each of Bicycle, Bonsai, Truck, and DrJohnson at width 800, with 30K-iteration checkpoints
+and tile widths of 8, 12, 16, 24, and 32 pixels. In (b), Assoc. measures association processing within Sorting and Raster
+measures pixel rasterization within Blending, following Section 2.1. Panel (d) relates workload reduction to speedup
+under matched conditions within each source. Both axes use asinh((r −1)/0.05) with ticks labelled by actual ratios r to
+resolve subtle ratios near 1× alongside speedups up to the 16× tick. The Faster-GS point compares the official testbed’s
+basis and optimized rasterizers under matched inputs and times only the complete Forward pass.
+intermediates collectively strain or exceed single-GPU
+memory capacity. Within a single GPU, gsplat [16]
+trims allocation overhead through memory-aware
+CUDA and PyTorch operators. Once the working set
+outgrows device memory, runtimes tier storage across
+the host hierarchy. CLM [11] retains compact geomet-
+ric data needed for visibility culling on the GPU while
+offloading appearance attributes and optimizer arrays
+to host DRAM, hiding transfer latency through mi-
+crobatching, prefetching, and caching. GS-Scale [12]
+coordinates host-device transfers via parameter for-
+warding and deferred updates to avoid synchronous
+stalls, and TideGS [75] extends this hierarchy to SSD
+storage by streaming active working sets onto the
+GPU while overlapping prefetch, computation, and
+writeback.
+Multi-GPU and distributed systems partition data
+and computation across devices, making cross-node
+communication a central cost. Grendel [76] partitions
+parameters by Gaussian and rasterization by pixel re-
+gion, using sparse all-to-all exchanges so each GPU
+receives only the Gaussians overlapping its assigned
+pixels. Bridging spatial organization and large-scene
+memory placement, LiteGS [77] and LOBE-GS [78]
+pair spatial partitioning and visibility cropping with
+locality-aware block execution and load balancing to
+curb irrelevant work across partitions. In interactive re-
+mote settings, Nebula [3], revisited in Section 5.2, splits
+execution across cloud and client by running level-of-
+detail selection on the server and transmitting only
+newly visible Gaussians while caching persistent ones
+on the client. Across all tiered, sharded, and streamed
+placements, Nresident counts strictly the Gaussians re-
+siding in the measured rendering pool, following the
+memory-tier rule established in Section 2.4.
+4.4 GPU Runtime Design Space
+Spatial partitioning, cooperative scheduling, and data
+placement interact tightly on programmable GPUs.
+Shrinking tile size trims Neval inside Blending while ex-
+panding association lists and temporary buffers inside
+Sorting. Reorganizing Backward around Gaussians re-
+lieves atomic contention while altering memory-access
+patterns across parameter arrays.
+Offloading opti-
+mizer states expands scene capacity while exposing
+host-device transfer stalls whenever compute outpaces
+prefetching.
+Fig. 6(d) illustrates where a single workload
+counter tracks runtime speedup closely and where
+it diverges under matched within-source conditions.
+FlashGS [8] and HiGS [34] achieve large speedups
+alongside sharp reductions in associations and list
+traversal, whereas Local-GS [74] leaves association
+counts nearly unchanged yet accelerates rendering
+through warp-level culling, scheduling, and parame-
+ter reuse. Faster-GS [73], gsplat [16], and CLM [11]
+illustrate a complementary boundary: when an opti-
+mization trims a single workload count or memory
+object while timing spans the complete Forward pass
+or full training iteration, the observed end-to-end
+speedup falls below the local work-reduction ratio.
+Evaluating GPU runtimes therefore requires pairing
+workload counters with identical timing boundaries
+so that work removal, execution reorganization, and
+data-movement costs are attributed accurately.
+11
+From Splats to Silicon
+Preprint
+Table 4. Representative 3DGS Hardware Designs and Reported Metrics
+Category
+Design
+Scope
+Core Mechanism
+Impl.
+Reported Metrics
+Pipeline ext. & iGPU
+GauRast [15]
+Blending
+Fixed-function eval. + blend
+28 nm; RTL+Layout A: n.a.; S: n.a.
+24 FPS; 1.7 W
+GBU [84]
+Blending
+Row cache + local blend
+28 nm; RTL+Sim
+A: 0.90 mm2; S: 63 KB
+92 FPS; 0.22 W
+Vorion [85]
+Blending, Bwd Local color/opacity grad. accum.
+16 nm; Si+FPGA
+A: 1.60 mm2; S: n.a.
+6.4–19 FPS; < 0.6 W
+Dedicated accel.
+GSCore [9]
+Forward
+Subtile mask + hier. Sorting
+28 nm; RTL+Sim
+A: 3.95 mm2; S: 272 KB
+91.2 FPS; 0.87 W
+GS-TG [86]
+Forward
+Cross-tile depth-order reuse
+28 nm; RTL+Sim
+A: 3.984 mm2; S: 336 KB
+Relative; 1.063 W
+FLICKER [87]
+Forward
+Hierarchical subtile contribution
+tests
+28 nm; RTL+Sim
+A: 3.47 mm2; S: 288 KB
+Relative
+129FPS Full-HD [88]
+Forward
+Low-SH pixel filtering
+28 nm; Gate
+A: 0.66 mm2; S: 120 KB
+129 FPS; 0.219 W
+STREAMINGGS [89]
+Forward
+Voxel filter before attribute fetch
+32 nm; RTL+Sim
+A: 5.37 mm2; S: 355 KB
+Relative
+Neo [36]
+Sorting
+Incremental prior-frame order repair 7 nm; RTL+Sim
+A: 0.387 mm2; S: 264 KB†
+99.3 FPS; 0.798 W
+GCC [31]
+Forward
+Early rejection before attribute fetch 28 nm; RTL+Sim
+A: 2.711 mm2; S: 190 KB
+667 FPS; 0.79 W
+3DGauCIM [90]
+Forward
+Digital CIM + near-mem. accum.
+16 nm; APR+Macro A: 1.81/4.13 mm2; S: n.a.
+211 FPS; 0.28/0.63 W
+REACT3D [37]
+Fwd, Bwd
+Block-selective updates + Fwd
+fallback
+12 nm; RTL+Sim
+A: 12.45 mm2; S: 896 KB†
+29.15 FPS; 3.55 W
+Fwd = Projection, Sorting, Blending. Bwd = Backward. A = area. S = SRAM. Gate = gate-level synthesis. APR+Macro = place-
+and-route with macro modeling. The second line gives throughput and power.
+† marks summed buffer components, including
+CAM in REACT3D. Relative indicates that no absolute result was reported. Metrics are retained from original papers across distinct
+nodes, scenes, and resolutions and are not directly comparable across rows. GBU uses different settings for quality and throughput.
+3DGauCIM lists static and dynamic area and power and reports throughput for dynamic scenes.
+5 Architectural Support for 3DGS
+Even after runtime scheduling and list compaction
+are tuned, general-purpose GPUs remain constrained
+by irregular depth sorting, scattered attribute fetches,
+divergent pixel traversal, and atomic gradient con-
+tention. Hardware studies respond by extending exist-
+ing graphics and compute pipelines or by designing
+dedicated architectures for Projection, Sorting, Blend-
+ing, and Backward. Because reported area, power,
+and throughput figures span different technology
+nodes and often cover only a subset of stages, com-
+paring hardware designs requires examining which
+operations move into specialized units, which inter-
+mediate lists stay on chip, and what work remains on
+programmable cores (Table 4).
+5.1 Projection and Sorting Support
+Projection determines the screen-space footprint of
+each active Gaussian, and Sorting expands those foot-
+prints into per-tile lists ordered by depth. On general-
+purpose hardware, generating, buffering, and sorting
+variable-length association lists consumes substantial
+DRAM bandwidth. Architectural designs reduce this
+pressure either by shrinking candidate lists before sort-
+ing or by reusing ordering across tiles and frames.
+GSCore [9] combines precise shape intersection, hi-
+erarchical sorting, and subtile masks to eliminate un-
+covered regions early. GS-TG [86] amortizes sorting
+across neighboring tiles through a shared depth order
+while rasterizing each tile independently. STREAM-
+INGGS [89] applies voxel ordering and hierarchical
+filtering before fetching complete attributes, cutting
+both list volume and unnecessary memory reads.
+Temporal coherence offers a complementary way
+to avoid sorting every frame from scratch. Neo [36]
+incrementally repairs the previous frame’s depth
+lists as the camera moves, and GSAcc [91] exploits
+historical depth order to overlap pipeline stages. LS-
+Gaussian [92] reuses unchanged image regions across
+consecutive views and schedules the remaining tiles
+according to predicted workload. Addressing pipeline
+hazards inside execution itself, DeGS [35] decouples
+workload parsing and repacks dependent tasks into
+conflict-free issue packets.
+5.2 Blending and Backward Support
+Once depth-ordered lists are available, Blending evalu-
+ates candidate responses and accumulates pixel color
+and transmittance. Dedicated blending engines keep
+12
+From Splats to Silicon
+Preprint
+active pixel accumulators local while exploiting at-
+tribute reuse across pixels. GauRast [15] augments
+a GPU triangle rasterizer with fixed-function Gaussian
+evaluation and accumulation, leaving preprocessing
+and Sorting on CUDA cores. GBU [84] pairs a row-
+organized tile engine with a Gaussian reuse cache and
+local pixel buffers to accelerate ordered candidate pro-
+cessing at edge power budgets. Extending GSCore to
+binocular rendering, Nebula [3] (Section 4.3) shares
+preprocessing and Sorting between both eyes while
+adding stereo reprojection, dedicated buffers, and list
+merging.
+Several designs map Gaussian evaluation onto ex-
+isting graphics pipelines or matrix engines to avoid
+standalone accelerators. RayGS [81] expresses splats
+via support quads executed on standard shaders and
+fixed-function alpha blending. DHR [82] maintains
+partial color and transmittance through programmable
+blending hardware and supports part of Backward.
+VR-Pipe [83] adds hardware early termination, multi-
+granular tile binning, and quad merging to curb frag-
+ment shading overhead. Moving to neural accelerators,
+ORANGE [93] reformulates Gaussian-pixel evaluation
+as matrix operations on NPU arrays and uses tile batch-
+ing to balance execution.
+Hardware support for training faces an asymmet-
+ric dataflow challenge in Backward, where gradients
+from many pixels converge onto shared Gaussians. Vo-
+rion [85] integrates a Gaussian rasterizer into a RISC-V
+GPU to accumulate color and opacity gradients locally
+while leaving preprocessing, Sorting, and remaining
+updates on SIMT cores. Cambricon-GS [94] decou-
+ples Gaussian-wise and pixel-wise computation to bal-
+ance hybrid parallelism during training. GauSPU [95],
+GSArch [10], and BOA-3DGS [96] employ local gradi-
+ent merging, backward striding, or dedicated accumu-
+lation buffers to suppress irregular off-chip gradient
+writes. Architecturally, pixel-stationary buffers that
+hold color and transmittance during Neval and Nblend
+serve a different purpose from the storage and reduc-
+tion routing needed to combine gradients for the same
+Gaussian.
+5.3 Conditional Execution for Sparse Workloads
+Conditional execution uses lightweight early tests to
+skip uncovered regions or negligible contributions be-
+fore expensive memory fetches or arithmetic begin.
+FLICKER [87] applies hierarchical contribution tests
+over smaller tiles to discard low-impact pixel work.
+The 129FPS Full-HD accelerator [88] combines hard-
+ware pixel filtering with pre-pruned, quantized, low-
+SH representations to meet full-HD throughput within
+a compact silicon budget.
+Along the Forward path, the exact point of rejection
+determines which hardware cost is actually avoided.
+Gaussian-level filtering lowers Nactive, shrinking down-
+stream Npair and attribute traffic. Gaussian-tile tests
+reduce Npair directly and relieve Sorting storage and
+bandwidth. Pixel-level tests lower Neval only when ap-
+plied before response evaluation. Once evaluation has
+started, the test already counts toward Neval, and reject-
+ing a candidate lowers Nblend relative to a baseline only
+when the test discards contributions that the baseline
+would otherwise composite.
+Across consecutive frames, online reconstruction
+and SLAM systems exhibit additional dynamic spar-
+sity. REACT3D [37] runs a full Forward pass on each
+new keyframe, restricts subsequent updates to selected
+pixel blocks, and falls back to a full Forward pass when-
+ever prediction error grows. Splatonic [97], RTGS [61]
+(Section 3.4), and Garnet [98] leverage sparse sam-
+pling, keyframe gating, gradient similarity, or historical
+state to curb redundant tracking and mapping opera-
+tions. Upstream of rendering itself, SCARF [99] probes
+local geometry in its depth-guided encoder to skip re-
+dundant Gaussian generation.
+5.4 On-Chip Data and Cross-Frame Reuse
+Holding attributes and intermediate lists on chip
+eliminates repeated round-trips to external DRAM
+across stages. GCC [31] streams attributes through
+the pipeline and suppresses downstream reads im-
+mediately after a failed contribution test. STREAM-
+INGGS [89] filters candidates using compact geometry
+and voxel metadata before fetching full appearance
+attributes for accepted Gaussians. Neural-3DGS Pro-
+cessor [100] reuses voxel parameters and features
+across neighboring tiles. The first two designs avoid
+fetching data that later stages will discard, whereas
+cross-tile reuse avoids fetching the same active at-
+tributes repeatedly.
+Other architectures move computation closer to
+memory or organize external access around Gaussian
+locality. GSPIM [101] filters and compacts active 4D
+Gaussian records near memory before the GPU re-
+trieves their full attributes. 3DGauCIM [90] maps
+Gaussian response evaluation onto digital compute-in-
+memory arrays and accumulates transmittance in near-
+memory units. IRIS [102] structures on-chip buffers
+and external memory transactions around Gaussian
+spatial locality so repeatedly referenced data stay near
+the processing elements.
+13
+From Splats to Silicon
+Preprint
+Reuse can also extend across consecutive frames
+to bypass redundant sorting and shading. Neo [36]
+updates prior-frame depth lists incrementally under
+viewpoint motion. Lumina [103] caches both predicted
+depth order and rendered radiance: its radiance cache
+indexes pixel values using the identifiers of the first few
+Gaussians along a ray whose contributions exceed a
+threshold, reusing the cached pixel on a hit and falling
+back to rasterization on a miss. In SLAM pipelines,
+DF-SAR [104] preserves alpha values, voxel data, or
+keyframe states across frames to trim repeated render-
+ing and mapping traffic.
+5.5 Architectural Design Space
+The central trade-off in 3DGS hardware design lies
+between energy efficiency and extensibility. Across
+their reported evaluation scopes in Table 4, dedicated
+Forward accelerators and blending plug-ins oper-
+ate within 0.2–1.7 W and under 5.4 mm2, far below
+full desktop GPU power envelopes. These savings
+stem from keeping intermediate lists and active at-
+tributes on chip and pruning redundant evaluations in
+fixed-function datapaths, yet specialization introduces
+substantial design complexity and rigid assumptions.
+Supporting irregular, variable-length lists alongside
+training traffic and online SLAM states further ex-
+pands control logic and on-chip storage, as illustrated
+by REACT3D’s 12.45 mm2 footprint and 896 KB of
+on-chip buffering (including 64 KB of CAM). At the
+same time, hardening fixed dataflows locks in spe-
+cific Gaussian parameterizations, SH degrees, and
+alpha-compositing rules.
+As algorithmic research
+advances toward compressed codebooks, neural ap-
+pearance fields, dynamic deformations, and relaxed
+transparency semantics (Section 3), overly rigid accel-
+erators become difficult to extend and risk frequent
+fallbacks to a host processor.
+Striking a practical balance between generality and
+specialization depends on pairing deployment power
+budgets with the stability of the target workload. On
+tightly power-constrained edge and XR devices domi-
+nated by standard Forward rendering, dedicated For-
+ward or near-memory architectures such as GSCore,
+GCC, STREAMINGGS, 129FPS Full-HD, 3DGauCIM,
+and IRIS are well suited because the projection-sorting-
+blending core is relatively stable and cutting DRAM
+round-trips is necessary to operate near a sub-watt
+envelope. On desktop GPUs, mobile SoCs, and multi-
+purpose platforms that must support rapidly evolv-
+ing 3DGS variants alongside conventional triangle ren-
+dering, lightweight pipeline extensions and existing-
+accelerator mappings such as GauRast, GBU, VR-Pipe,
+and ORANGE offer a stronger trade-off: they acceler-
+ate the stable, compute-dense inner loop of Gaussian
+evaluation and accumulation at low silicon cost while
+leaving visibility culling, attribute decoding, deforma-
+tion, and compositing policies programmable. For on-
+device training and dense SLAM, where backward
+gradient reduction, optimizer updates, and dynamic
+map management carry heavy buffering demands and
+continue to evolve rapidly, hybrid architectures such as
+Vorion, GSArch, Cambricon-GS, and REACT3D define
+a more resilient boundary by specializing contention-
+heavy gradient accumulation and sparse filtering while
+keeping optimizer states and update control on pro-
+grammable cores. Across these deployment settings,
+end-to-end gains depend on how specialized units
+change memory traffic and interact with the remaining
+stages. Section 6 uses matched GPU measurements
+to examine how workload and data movement affect
+complete Forward latency and DRAM traffic.
+6 Workload Findings and Implications
+Sections 3–5 examine how algorithms, GPU runtimes,
+and silicon architectures alter the 3DGS execution path,
+yet isolated metrics such as compression ratio, Gaus-
+sian count, or local kernel speedup rarely predict end-
+to-end latency, memory footprint, and tail stability.
+Combining this full-stack taxonomy with controlled
+GPU profiling via GSPROF yields three cross-layer
+findings that connect how attributes are stored and
+moved, how spatial work is grouped, and which op-
+erations limit performance once rasterization speeds
+up.
+6.1 Workload Reduction Must Reach the Back-
+end
+Reducing stored model size or visible Gaussian counts
+improves end-to-end speed only when those savings
+reach actual backend computation and memory trans-
+fers without being offset by extra data copying or de-
+coding. To understand where upstream counts suc-
+ceed or fail as predictors, Fig. 7 measures four scenes
+across training checkpoints, output resolutions, and
+tile sizes, linking active Gaussians, Gaussian–tile pairs,
+pixel evaluations, and stage times within a single code-
+base. Across this sweep, the number of active Gaus-
+sians correlates only moderately with the number of
+tile pairs because projected footprints vary with camera
+distance and scene geometry. Once pairs and pixel eval-
+uations are formed, Sorting time tracks Npair closely,
+as does rasterization time with Neval.
+14
+From Splats to Silicon
+Preprint
+105 2×105
+106 2×106
+Nactive
+106
+2×106
+107
+2×107
+Npair
+(a) Active Gaussians to pairs
+R2 = 0.2721, ρ = 0.5110
+106 2×106
+107 2×107
+Npair
+2×10−1
+100
+2×100
+Sorting time (ms)
+(b) Pairs to sorting time
+R2 = 0.9989, ρ = 0.9999
+2×108
+109 2×109
+Neval
+100
+2×100
+101
+2×101
+Raster time (ms)
+(c) Evaluations to raster time
+R2 = 0.8198, ρ = 0.8882
+bicycle
+bonsai
+truck
+drjohnson
+30K / 800 px / tile 16
+7K / 800 px / tile 16
+30K / higher res. / tile 16
+30K / 800 px / tile 8
+30K / 800 px / tile 32
+Figure 7. Workload and kernel-timing relationships under controlled conditions. The panels connect active Gaussians to
+associations, associations to Sorting time, and pixel evaluations to rasterization time within Blending. Each panel uses 16
+views of each of four scenes under five configurations, for 320 configuration–view measurements. The higher-resolution
+setting is 1600 × 1063 for Bicycle, 1600 × 1066 for Bonsai, 979 × 546 for Truck, and 1332 × 876 for DrJohnson. R2 is the
+coefficient of determination for an ordinary least-squares fit of the base-10 log response on the base-10 log predictor, and
+ρ is Spearman rank correlation.
+Even strong downstream counts can mislead when
+different renderers prepare scene data in different
+ways. Comparing six backends on identical Truck
+views in Fig. 8 shows that gsplat generates roughly
+42% fewer tile pairs than Graphdeco at the median,
+yet complete Forward latency drops by only 4% while
+total DRAM traffic rises by 19%. Fig. 9(a) extends
+the Graphdeco-versus-gsplat comparison to 127 test
+photographs across four scenes at width 800. On every
+view, gsplat emits fewer tile pairs than Graphdeco, yet
+it renders 28 views more slowly, most notably in Bon-
+sai, where the majority of views slow down despite far
+fewer pairs. Hardware-counter profiles show higher
+total DRAM traffic for gsplat on all 12 profiled Bicycle,
+Bonsai, and Truck views and lower traffic on all four
+profiled DrJohnson views. Appendix S3 reports the
+full six-backend results across the 127 views.
+One source of this discrepancy is how each ren-
+derer supplies appearance attributes for color shading.
+Graphdeco evaluates color directly inside Projection,
+whereas standard packed gsplat copies visible posi-
+tions, opacities, and SH coefficients into temporary ar-
+rays before shading, generating roughly a quarter of its
+total memory traffic. Table 5 tests whether eliminating
+this temporary copy recovers speed and bandwidth un-
+der matched rendering settings. It compares three full-
+SH3 gsplat layouts: packed execution with temporary
+copies, dense execution via packed=False that reads
+directly from full resident arrays, and indexed shad-
+ing that fetches resident SH coefficients on demand
+by Gaussian index. Across all eight configurations,
+indexed shading lowers Forward P95 latency by 8.2–
+14.3% over packed execution and achieves the lowest
+peak memory allocation. Dense execution marginally
+outperforms indexed shading at P95 in three scene and
+resolution settings, yet requires up to about five times
+as much temporary memory on Bicycle.
+Expanding the matched copy ablation to 40 photo-
+anchor and resolution conditions shows that indexed
+shading outperforms packed execution in every case.
+As Fig. 9(b) shows, eliminating the temporary SH array
+accounts for a median of 74.8% of the latency gain, and
+indexed shading cuts physical DRAM traffic relative
+to the matched copy variant with fused shading by
+6.7–23.7%, with a median of 17.9%. The packed-to-
+indexed time saving is larger for SH3 than for SH0
+at all 40 conditions. This comparison changes both
+attribute size and shading arithmetic, as detailed in
+Appendix S4.1.
+Algorithmic compression exhibits the same trade-
+off over the lifetime of a scene.
+On the released
+CompGS Truck models [46], compact GPU codebooks
+expand more than sevenfold once decoded. Across
+all 251 views at two output resolutions, decoding co-
+efficients every frame rather than once at load time
+adds roughly 3.4 ms per frame for identical output
+15
+From Splats to Silicon
+Preprint
+0.5
+1
+2
+4
+count (million, log scale)
+Graphdeco
+gsplat
+FlashGS
+StopThePop
+Speedy-Splat
+Faster-GS
+(a) Materialized workload
+Active set
+Pairs
+0
+25
+50
+75
+100
+NCU kernel-time share (%)
+(b) Kernel composition
+2
+4
+ms
+(c) Unprofiled forward
+0.5
+1.0
+1.5
+GB/frame
+(d) NCU DRAM traffic
+Projection
+Sorting
+Blending
+Projection+Sorting
+Other kernels
+Figure 8. Six 3DGS backends on the same four Tanks & Temples Truck views at 800 × 446, with a 30K-iteration model
+containing 2,541,226 resident Gaussians. Panel (a) shows active Gaussians and materialized pairs; panel (b) groups
+kernels by Projection, Sorting, and Blending, keeping cross-stage fused kernels joint. Panels (c)–(d) show independently
+measured complete Forward latency and DRAM traffic. Markers are medians over views, and lines span minima to
+maxima.
+pixels, nearly doubling median frame time at width
+800, as documented in Appendix S4.2. The desktop
+backends in Fig. 8 and the hardware designs in Table 4
+illustrate a shared principle across all three layers.
+Screen compact geometry first and decode or fetch full
+appearance attributes only for surviving Gaussians.
+This avoids materializing short-lived, wide attributes.
+For compression in Section 3.1, the benefit depends on
+when decoded attributes are needed. In GPU runtimes
+(Section 4), reading resident attributes by index can
+avoid a temporary copy. GCC [31] and STREAM-
+INGGS [89] apply the same principle in hardware
+(Section 5.4).
+6.2 Optimal Granularity Is Stage Dependent
+Uniform tiling trades Sorting work against Blending
+work, with the lowest median Forward latencies at 12
+or 16 pixels in our sweep. The effect of a fixed screen-
+space radius threshold depends on scene detail, reso-
+lution, and camera trajectory. Fig. 6(a)–(c) sweeps tile
+widths from 8 to 32 pixels on identical views across
+four scenes at width 800. Small tiles cut pixel evalua-
+tions and rasterization time but increase tile pairs and
+Sorting overhead. Large tiles reverse that balance while
+leaving blended contributions nearly unchanged. The
+two-width sweep in Appendix S4.3 finds one of these
+intermediate optima in all eight scene and resolution
+combinations. An intermediate width outperforms
+both extremes on nearly every tested view. Because a
+uniform grid forces Sorting and Blending into a com-
+promise, HiGS [34] sorts on coarse macro tiles before
+rasterizing fine tiles, GS-TG [86] shares depth order
+across tiles, and GSCore [9] and FLICKER [87] filter at
+subtile granularity. Each design matches a stage to the
+scale at which it can share work or reject contributions.
+Fixed screen-space culling rules exhibit an anal-
+ogous limitation under joint visual-quality and res-
+olution constraints. Fig. 9(c) evaluates 2-pixel clip-
+ping against PSNR, SSIM, and LPIPS bounds relative
+to packed execution. Clipping Gaussians with pro-
+jected radii up to 2 pixels meets all three quality cri-
+teria on only 93 of 127 test photographs at width 800
+and 107 at width 1920, with failures on Bicycle and
+Truck. Indexed and dense execution meet the bounds
+on every photograph at both widths. Cross-pose P95
+and P99 latencies along 12 camera trajectories at both
+widths show why single-view averages obscure missed
+deadlines under a 120 Hz budget. Indexed shading
+lowers Forward P95 latency relative to packed execu-
+tion across all 24 route and width combinations, while
+the missed-frame counts in Fig. 9(d) depend on both
+resolution and camera path. On the original DrJohn-
+son trajectory at width 800, 2-pixel clipping eliminates
+missed frames, while indexed shading meets the bud-
+get at P95 but exceeds it at P99. At width 1920, indexed
+shading misses fewer frames than clipping on that tra-
+jectory. Four other routes, including all three Bicycle
+trajectories, tie at width 800 and favor indexed at width
+1920. The remaining seven tie at both widths. Stage
+dominance also varies by view. On one high-resolution
+Truck frame, Graphdeco spends more time in radix
+Sorting than in rasterization. Appendix S4.3 reports
+the quality, trajectory, and stage-breakdown results.
+Across algorithmic culling in Sections 3.2–3.3, GPU
+16
+From Splats to Silicon
+Preprint
+Table 5. Full-SH3 Layouts and the Cost of Materializing Coefficients
+Forward P95 (ms)
+Peak allocation (GiB)
+Gather (ms)
+SH kernel (ms)
+SH array
+Scene
+Width
+Dense
+Packed
+Indexed
+Dense
+Packed
+Indexed
+Packed
+Indexed
+Packed
+Indexed
+share (%)
+Bicycle
+800
+5.941
+6.312
+5.412
+1.837
+1.942
+1.597
+1.271
+0.068
+0.458
+0.511
+76.6
+Bicycle
+1920
+8.091
+8.539
+7.606
+1.905
+2.003
+1.658
+1.237
+0.068
+0.458
+0.510
+77.3
+Bonsai
+800
+2.661
+2.933
+2.658
+0.393
+0.451
+0.357
+0.305
+0.019
+0.109
+0.121
+67.5
+Bonsai
+1920
+3.423
+3.774
+3.465
+0.434
+0.497
+0.403
+0.304
+0.019
+0.109
+0.121
+71.9
+Truck
+800
+3.348
+3.724
+3.201
+0.783
+0.895
+0.705
+0.707
+0.040
+0.255
+0.284
+75.2
+Truck
+1920
+4.749
+5.185
+4.608
+0.889
+0.943
+0.769
+0.705
+0.040
+0.255
+0.283
+74.3
+DrJohnson
+800
+7.969
+8.935
+8.034
+1.071
+1.317
+0.993
+0.187
+0.016
+0.062
+0.072
+51.6
+DrJohnson
+1920
+7.968
+9.139
+7.997
+1.186
+1.410
+1.104
+0.187
+0.016
+0.062
+0.072
+48.4
+This layout and memory suite uses one 97-pose route per scene. P95 summarizes per-pose medians. Peak allocation includes resident tensors and is the
+maximum over all 97 poses. Gather and SH times are medians of five anchor-zero replays. SH array share is (tM −tI)/(tP −tI) from 30 unprofiled
+Forward calls per variant at that anchor. Here tP is the standard packed time, tI is the indexed time, and tM is the time for an intermediate variant that
+materializes the packed SH array and uses the same fused shading kernel as indexed execution. Appendix S4.1 reports the separate 40-condition
+DRAM verification. Section 6.2 and Appendix S4.3 use a separate 12-route timing suite with 30 calls per mode and pose.
+tiling in Section 4, and subtile hardware in Section 5,
+spatial grouping and filtering cannot be tuned with a
+single static parameter. Effective systems must match
+granularity to each stage and resolution while verifying
+both visual fidelity and worst-case frame deadlines.
+6.3 Local Speedups Shift the Bottleneck
+Once Forward rasterization becomes fast, parameter
+updates, memory transfers, and cross-frame recovery
+can limit end-to-end performance. This shift affects
+workloads beyond static single-frame inference across
+all three layers. In training, once Faster-GS [73] cur-
+tails rasterization overhead, Adam updates absorb a
+substantial share of each iteration. Fusing updates
+into Backward saves time and memory, yet Update
+work continues to limit scaling. In the dynamic scenes
+and online SLAM settings described in Section 3.4,
+SpeeDe3DGS [60] and RTGS [61] address analogous
+recurring costs in per-frame deformation and map up-
+dates. Because an increasing stage share can simply
+reflect faster neighboring stages, reporting absolute
+stage times alongside complete-iteration latency distin-
+guishes genuine slowdowns from shifted bottlenecks.
+Data movement and temporal reuse expose the
+same need to account for the complete execution path.
+When scenes outgrow GPU memory or stream over
+a network, TideGS [75] overlaps SSD, CPU, and GPU
+transfers while Nebula [3] streams newly visible Gaus-
+sians from cloud to client, tying net speed to sustained
+transfer efficiency across complete sessions. Hardware
+accelerators that reuse prior frames in Section 5.4 incur
+comparable recovery costs. Neo [36] repairs outdated
+depth lists, Lumina [103] falls back to rasterization
+when its radiance cache misses, and REACT3D [37]
+repeats full Forward passes whenever prediction drifts.
+Across these designs, net speedup depends on whether
+avoided work outweighs the cost of updates, transfers,
+cache maintenance, and fallback passes.
+Taken together, these three findings establish prac-
+tical rules for evaluating 3DGS systems. Layout and
+compression changes should hold geometry and ren-
+dered output fixed while measuring complete For-
+ward latency, peak memory, and physical DRAM
+traffic. Tiling and culling policies should pair explicit
+visual-quality bounds with P99 latency and missed-
+deadline counts across multiple trajectories at each
+target resolution. Training, offloading, and temporal-
+reuse methods should include updates, transfers, and
+fallback paths inside the timed window. Cache size,
+working-set locality, and memory bandwidth can
+shift the crossover between copying attributes and
+reading them by index. In our controlled profiling,
+both variants in each paired comparison run on the
+same NVIDIA RTX 3090 for monocular Forward ren-
+dering, excluding compositor and display overhead.
+Appendix S2 documents GPU assignments and replay
+protocols.
+7 Evaluation Principles and Open Is-
+sues
+The cross-layer workload effects in Section 6 explain
+why isolated benchmarks routinely mislead system
+design. Establishing comparable efficiency claims re-
+quires aligning visual-quality constraints, workload
+traceability, and sustained execution windows, while
+also clarifying the structural problems that remain
+open for future 3DGS systems.
+7.1 Evaluation under Quality Constraints
+Efficiency comparisons are meaningful only when tied
+to verified visual output. Compression and pruning
+introduce reconstruction error, StopThePop [54] ad-
+dresses multi-view popping consistency, and WSR [67]
+17
+From Splats to Silicon
+Preprint
+(a) Work and speedup
+30
+50
+70
+Pair reduction (%)
+1.0
+1.4
+1.8
+Forward speedup (×)
+(b) SH3 copy cost
+5
+15
+25
+DRAM reduction (%)
+20
+40
+60
+80
+Copy share (%)
+(c) Clipping quality
+0
+50
+100
+Pass rate (%)
+Bicycle
+Bonsai
+Truck
+DrJohnson
+4/25
+11/25
+37/37
+37/37
+19/32
+26/32
+33/33
+33/33
+800 px
+1920 px
+(d) Tail latency and misses
+Route
+8.33 ms
+P
+I
+C
+4
+6
+8
+10
+P95–P99 (ms)
+B0
+1
+15
+6
+7
+B1
+47
+10
+B2
+10
+3
+J0
+9
+5
+13 10 12
+J2
+12
+7
+11
+Packed
+Indexed
+2 px Clip
+Bicycle
+Bonsai
+Truck
+DrJohnson
+Figure 9. Matched Forward measurements. (a) Graphdeco versus gsplat at width 800. Up/down triangles indicate
+higher/lower DRAM traffic for gsplat. (b) DRAM reduction and share of latency savings from removing the SH3 copy.
+Dashed lines mark medians. Circles and squares denote widths 800 and 1920, respectively. (c) Quality pass rates with
+2-pixel clipping. (d) Cross-pose P95–P99 latency and 120 Hz deadline misses, with width 800 above 1920 for each route.
+and StochasticSplats [56] alter transparency seman-
+tics. Training introduces an additional convergence
+constraint: Faster-GS [73] treats skipping updates for
+invisible Gaussians as optional because deviating from
+strict Adam updates can shift final reconstruction qual-
+ity. Matched hyperparameters therefore do not guar-
+antee matched fidelity, and faster per-iteration timing
+does not establish equivalent convergence.
+Comparison claims must also stay within the exact
+scope supported by each evidence set. Figs. 4 and 6(d)
+pair baseline and optimized configurations strictly
+within each source, tying storage or workload reduc-
+tions to speedup at the corresponding quality point.
+Fig. 8 and Appendix S3 verify per-view image fidelity
+under a fixed model and view set to support backend
+comparisons within that scope. Neither evidence class
+justifies ranking separate studies evaluated under
+different quality budgets.
+Even when camera matrices and scene checkpoints
+are identical, undocumented rendering defaults can
+confound cross-backend comparisons. On an inter-
+polated camera pose at width 800, aligning gsplat’s
+near clipping plane from 0.01 to Graphdeco’s default
+of 0.2 reduces the mean absolute RGB difference be-
+tween their rendered images from 0.169 to 1.3 × 10−4
+on Truck and from 0.108 to 3.4 × 10−5 on Bicycle. Ex-
+tending this check across 1,040 trajectory conditions
+spanning 12 scenes confirms that the same near-plane
+alignment reduces mean absolute RGB error by more
+than 10−5 on at least one pose in 508 conditions, with
+zero conditions degrading beyond that threshold, as
+documented in Appendix S4.4. Verifying output par-
+ity before timing and recording clipping conventions
+alongside camera parameters, compositing semantics,
+and per-anchor quality thresholds prevents such de-
+faults from silently skewing efficiency comparisons.
+7.2 Traceable Workloads and Sustained Opera-
+tion
+Comparable timing also requires recording what gen-
+erates the executed workload. Hierarchical and mul-
+tiscale schemes [49,51,52] alter Nactive, whereas spa-
+tial filtering in FlashGS [8] shrinks Npair. While Fig. 7
+isolates work-to-time scaling under fixed code and
+Fig. 8 isolates backend implementation differences un-
+der fixed inputs, our audit of 59 applicable efficiency
+studies in Fig. 10 exposes a persistent reporting gap:
+98.3% jointly report visual quality and end-to-end per-
+formance, yet only 50.8% originally pair those figures
+with workload counts and stage timing and only 49.2%
+with workload and memory or traffic measurements.
+Even after incorporating evidence reproduced in this
+survey, joint availability reaches only 54.2% and 57.6%.
+A practical barrier to closing this gap is that attach-
+ing hardware profilers or counter instrumentation di-
+rectly to latency runs perturbs measured execution
+time. Decoupling unprofiled complete-path timing
+from lightweight counter extraction and separate diag-
+nostic profiler replays, as structured in GSPROF, allows
+quality, physical workload counts, stage timing, and
+memory traffic to be reported over aligned inputs with-
+out distorting latency.
+Sustained operation adds temporal and thermal
+dimensions that single-frame averages obscure. View-
+point trajectories govern depth-list repair in Neo [36]
+and full-Forward fallbacks in REACT3D [37]. Train-
+ing view order shapes out-of-core working sets in
+TideGS [75]. Cloud-client interactivity bounds Neb-
+ula [3]. Mobile-GS [58] distinguishes cold runs from
+thermally constrained sustained performance.
+As
+Fig. 9(d) illustrates for DrJohnson in Section 6.2, a
+18
+From Splats to Silicon
+Preprint
+0
+25
+50
+75
+100
+Applicable studies (%)
+Training /
+online updates
+Power / energy
+Memory / traffic
+End-to-end latency / FPS
+Stage timing /
+breakdown
+Workload counter
+Representation size /
+Gaussian count
+Quality
+31/40 (77.5%)
+17/20 (85.0%)
+40/62 (64.5%)
+61/62 (98.4%)
+43/62 (69.4%)
+43/62 (69.4%)
+28/28 (100.0%)
+59/59 (100.0%)
+Available
+(a) Metric-specific coverage
+0
+25
+50
+75
+100
+Paper-reported and total available (%)
+D. B + Memory / traffic
+C. B + Stage timing
+B. A + Workload
+A. Quality + E2E
+49.2%
+57.6%
+50.8%
+54.2%
+64.4%
+69.5%
+98.3%
+(b) Joint coverage (N = 59)
+Paper-reported
+Survey-reproduced
+Unavailable
+Figure 10. Evidence coverage in the audited literature subset. Panel (a) shows the available count over the number of
+applicable studies for each metric, with the corresponding percentage. Panel (b) uses a common denominator of N = 59
+studies with applicable quality comparisons. Both panels distinguish paper-reported evidence from additions reproduced
+by this survey and unavailable evidence.
+backend can satisfy a 120 Hz budget at P95 while still
+missing deadlines at P99. System evaluations should
+therefore replace isolated view averages with contin-
+uous trajectories and sustained operating windows,
+reporting P99 tail latency, missed-deadline counts,
+sustained power, and bursts of reordering, recomputa-
+tion, or data transfer alongside the camera path and
+complete timed interval.
+7.3 Open Problems for 3DGS Systems
+Shared workload interfaces. Figs. 8 and 9(a)–(b)
+show that distinct backends materialize incompatible
+associations, attribute buffers, and memory accesses
+from the exact same scene input. Offline instrumen-
+tation layers such as GSPROF can extract comparable
+workload counts across existing renderers for post-hoc
+attribution, yet eliminating redundant work during live
+execution requires shared interfaces across algorithms,
+runtimes, and accelerators that define canonical repre-
+sentations for active-Gaussian selection, tile coverage,
+sorted lists, and attribute lifecycles. Key open questions
+concern which intermediate states should be standard-
+ized, which culling and compositing rules must remain
+backend-specific, and whether eliminating repeated
+construction outweighs interface conversion and inval-
+idation costs.
+Adaptive execution under varying workloads.
+The tile-granularity crossover in Fig. 6, the configura-
+tion spread in Fig. 7, and the resolution- and trajectory-
+dependent culling trade-offs in Section 6.2 demonstrate
+that static policies fail across scenes, trajectories, and
+resolutions. Stage-decoupled tiling in HiGS [34] and
+dynamic assignment in Balanced 3DGS [33] offer
+complementary starting points. Future systems need
+lightweight runtime observation of association vol-
+ume, traversal length, and tile imbalance to adapt
+grouping, culling thresholds, and hardware resources
+online while bounding monitoring, switching, and
+list-rebuilding overhead.
+Programmable specialization boundaries. As Sec-
+tion 5 shows, specialized hardware delivers substan-
+tial power reductions on stable Forward stages, yet
+training, dynamic scenes, compressed representations,
+and evolving compositing rules rapidly inflate con-
+trol complexity and on-chip buffering. Determining
+which core primitives to harden in silicon and which
+representation, culling, and update policies to leave
+programmable requires whole-task evaluation across
+static rendering, incremental SLAM, and on-device
+training. Future architectures must balance low-power
+efficiency against functional coverage and algorithmic
+extensibility, evaluating complete workloads beyond
+isolated kernel throughput.
+19
+From Splats to Silicon
+Preprint
+8 Conclusion
+This survey unifies 3DGS algorithms, GPU runtimes,
+and architectural support on a shared execution
+path through a workload-centric framework.
+Be-
+cause model size, Gaussian counts, and local kernel
+speedups capture isolated points along that path, no
+single metric predicts end-to-end efficiency. Combin-
+ing full-stack synthesis with controlled GPU profiling
+via GSPROF shows that real system gains depend on
+three coupled conditions: upstream reductions must
+reach backend execution without being offset by at-
+tribute decoding or intermediate materialization, ex-
+ecution granularity and culling policies must adapt
+across stages, resolutions, and trajectories under strict
+visual-quality and tail-latency bounds, and local ras-
+terization speedups must be weighed against shifted
+bottlenecks in parameter updates, tiered transfers, and
+cross-frame reuse.
+This workload-centric perspective grounds prac-
+tical 3DGS evaluation in explicit quality constraints,
+traceable physical counts, aligned timing boundaries,
+and sustained trajectory measurements. It also frames
+three enduring system challenges in shared cross-
+layer interfaces, workload-adaptive execution, and pro-
+grammable hardware specialization. Tracing work con-
+tinuously from explicit scene representations to silicon
+provides a rigorous foundation for both fair bench-
+marking and integrated 3DGS system design.

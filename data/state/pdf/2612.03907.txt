@@ -1,0 +1,1988 @@
+Recurloop Transformer:
+Superposition Across Depth and Tokens
+Wenjun Feng1,3
+Yifei Shen1,2
+Hao Liu2,4
+Jinbo Sun2,5
+Haoxiang Guan1,3
+Guang Liang1,6
+Xiaoqian Cheng1,3
+Zhouchen Lin4*
+Bin Shao1,2
+Jiyan He1,2*
+1 Zhongguancun Academy
+2 Zhongguancun Institute of Artificial Intelligence
+3 University of Science and Technology of China
+4 Peking University
+5 University of Chinese Academy of Sciences
+6 Nanjing University
+Abstract
+Scaling large language models has relied on growing parameters, data, and compute together, leaving open
+how far efficiency can be pushed at fixed parameter count, in both finite-data and fresh-data regimes. A nat-
+ural route is superposition, reusing shared weights for multiple computation steps along the two orthogonal
+dimensions of autoregressive modeling. Vertical depth loops iterate shared layers within each token, while
+horizontal cross-token loops pass each position’s final state to the next token. Unifying both promises
+compounding gains, yet naive single-stream composition creates a representational conflict between token
+identity and carried history, trailing a plain Looped baseline at matched compute. Guided by ablations
+and mechanistic analysis, we introduce the Recurloop Transformer, combining gated RMS-rescaled
+feedback, asymmetric two-stream multiplexing, and a periodic multi-pass schedule, where preserving an
+unperturbed token pathway enables cleaner information fusion between current tokens and carried
+history. Across 113M–1.3B parameters, Recurloop outperforms standard and looped baselines at every
+scale under matched tokens and FLOPs, delivering up to 2.39× FLOP efficiency (2.0× without data
+repetition), higher effective dense capacity, and 1.64×–1.85× H100 wall-clock training speedups. At 1.3B,
+Recurloop also achieves substantially stronger entity tracking and scratchpad-free code execution while
+surpassing Qwen3.5-2B-Base on the ten-task mean and all four math and coding benchmarks. Full-prefix
+decoding with Parallel KV caching aligns inference with training, adding +7.6 points at 1.3B while
+retaining 87%–93% of single-pass decode speed. We release all models, data, and code.
+Model: https://huggingface.co/collections/zgcagi/recurloop
+Data: https://huggingface.co/datasets/zgcagi/ZGCM-Recurloop-Data
+Code: https://github.com/zgcagi/Recurloop
+(a) Ten-task mean (%)
+(b) Score vs. training compute
+(c) Compute at equal loss
+55.65
+Qwen3.5-2B
+53.60
+ARLoop-1.2B
+52.24
+Qwen3-1.7B
+51.90
+Huginn-3.5B
+36.35
+Parcae-1.3B
+21.83
+0.36%
+1.9%
+of training tokens
+of est. FLOPs
+0.418×FLOPs at matched CE
+400M validation CE
+585
+1,000
+1,400
+Training FLOPs (10¹⁸)
+1.80
+1.81
+1.82
+1.83
+Looped Transformer
+CE = 1.814
+1
+3
+10
+30
+100
+300
+1k
+Estimated pretraining FLOPs (1021)
+20
+30
+40
+50
+60
+70
+Ten-task mean (%)
+Pareto frontier
+Parcae-1.3B
+ARLoop-1.2B
+Huginn-3.5B
+Ouro-1.4B
+Gemma 3 1B
+OLMo 2 1B
+Llama 3.2 1B
+Qwen3-1.7B
+Qwen3-4B
+Recurloop-1.3B
+Recurloop vs. Qwen3-1.7B
+Recurloop
+Recurloop-1.3B
+Figure 1 Downstream performance and training efficiency of Recurloop. (a) Ten-task mean for selected base models under the
+evaluation protocol of Table 2. (b) Empirical Pareto frontier for models with estimated training FLOPs. Qwen3’s estimates use the
+reported corpus size, and Qwen3.5-2B-Base has no published training budget. (c) Smoothed 400M validation trajectories on a fixed
+84B-token dataset: Recurloop matches the looped baseline’s terminal cross-entropy using 0.418× its training FLOPs (Figure 8).
+*Corresponding authors: Zhouchen Lin (zlin@pku.edu.cn), Jiyan He (hejiyan@zgci.ac.cn).
+1
+arXiv:2612.03907v1  [cs.CL]  2 Dec 2026
+(a) Looped Transformer
+xt​
+xt−1​
+ht−1​
+et−1​
+xt+1​
+xt​
+ht​
+et​
+LM head + decode
+Shared Core θ
+Shared Core θ
+Depth loop (T steps)
+xt​
+xt−1​
+ht−1​
+et−1​
+xt+1​
+xt​
+ht​
+et​
+xt+2​
+xt+1​
+ht+1​
+et+1​
+LM head + decode
+Shared Core θ
+Shared Core θ
+Depth loop (T steps)
+Fuse
+Fuse
+Fuse
+ht−2​
+Token loop
+ht​
+Coda
+Shared Core
+× T
+Feedforward (HC)
+Causal self-attention (HC)
+Prelude
+Stream 2: et​ + αat​
+Stream 1: et​
++
+Scaled gated feedback
+ht−1​
+Previous state
+et​
+(b) Recurloop Transformer
+(c) Recurloop backbone
+Recurloop backbone
+Figure 2 Recurloop Transformer unifies vertical depth loops and horizontal cross-token loops. (a) A Looped Transformer
+repeats a shared Core at each position. (b) Recurloop also carries the final state ht to the next position while outputting the next-token
+prediction ˆxt+1. (c) Stream 1 preserves the unperturbed token embedding et and Stream 2 adds gated state feedback from ht−1,
+dynamically mixed by Dynamic Hyper-Connections (Dynamic HC) [37] across every shared Core iteration.
+1
+Introduction
+Progress in large language models has largely been driven by scaling parameters, training data, and compute together [17,
+19]. Beyond scaling model size alone, an equally fundamental question is how far performance can be pushed at a
+fixed parameter count. Pushing this limit matters in two complementary regimes. When high-quality data is finite and
+multi-epoch repetition faces diminishing returns [26], the goal is to extract maximum capability from a fixed dataset.
+When fresh data is abundant, the goal is to maximize performance per training FLOP.
+Improving performance at a fixed parameter count requires investing more computation in the same weights rather than
+applying each layer once per token. A natural route is superposition, reusing shared weights and hidden states to layer
+multiple steps of computation without adding parameters. Because autoregressive sequence modeling unfolds along two
+orthogonal dimensions, depth and tokens, prior work explores this reuse along two corresponding loop axes. Along the
+vertical (depth) axis, Looped Transformers iterate shared layers within each token [9, 10, 28], superposing multi-step
+refinement into fixed weights yet discarding the refined state once the next token is predicted. Along the horizontal
+(token) axis, cross-token feedback models pass each position’s continuous final state to the next token [6, 32, 36],
+superposing continuous prefix computation onto the next position through a fixed-depth stack. The two axes are naturally
+complementary: vertical loops build richer token representations, while horizontal loops let that computation compound
+across the sequence. This raises a central architectural question:
+How can we unify vertical and horizontal loops to maximize parameter efficiency?
+Answering this question is non-trivial. Simply grafting existing cross-token feedback [6, 32] onto a Looped Transformer
+degrades performance below a plain Looped baseline at matched compute (Section 3.2). The reason is structural:
+unifying both loops depends critically on how carried states enter and propagate alongside raw token representations.
+Our analysis shows that the key is to preserve an unperturbed token pathway, so that carried history can be fused
+with current tokens without eroding token identity. Guided by controlled design ablations and mechanistic analysis
+(Sections 3.3–3.4), we introduce the Recurloop Transformer (Section 4, Figure 2). Recurloop pairs gated state feedback
+with asymmetric two-stream multiplexing and a periodic multi-pass schedule, turning two-axis loop unification into
+compounding gains within one shared backbone.
+Applying unified multi-pass recurrence to autoregressive decoding raises a second practical challenge. Prior cross-token
+feedback models [6, 32] decode with one cached pass per generated token, rolling feedback forward unboundedly rather
+than matching the finite K-pass training horizon. Re-running K passes over the entire prefix at every step restores
+train–test alignment, but is prohibitively slow. We resolve this trade-off with full-prefix decoding and Parallel KV
+2
+caching (Section 4.2). Maintaining one KV cache per pass makes all K passes for each new token independent, letting
+them run concurrently as a batch of size K. This recovers train–test alignment and its accuracy gains at near single-pass
+decoding speed.
+We evaluate Recurloop across four model scales (113M to 1.3B unique parameters), covering both data-constrained
+(fixed-dataset) and fresh-data (single-epoch) pretraining (Figure 1, Section 5). Our main contributions are:
+• A novel two-axis looped architecture. We show that naive single-stream unification degrades a looped backbone,
+systematically explore the design space and underlying mechanism, and formulate Recurloop with gated feedback,
+asymmetric two-stream multiplexing, and periodic multi-pass training (Sections 3–4).
+• Strong parameter and compute efficiency. Across 113M–1.3B, Recurloop outperforms standard and looped
+baselines at every scale under matched tokens and FLOPs. It delivers up to 2.39× FLOP efficiency under finite
+data and 2.0× without data repetition, while lifting effective dense capacity from ≈1.6× (Looped) to ≈1.8×
+unique parameters. At 1.3B, Recurloop surpasses Qwen3.5-2B-Base on the ten-task mean and all four math
+and coding benchmarks, and achieves substantially stronger entity state tracking (≈5× on updated boxes) and
+scratchpad-free code execution than FLOP-matched baselines (Figure 1, Section 5).
+• Efficient systems and open release. Our fused BF16 training engine translates FLOP savings into 1.64×–1.85×
+iso-loss wall-clock speedups on H100. At inference, full-prefix decoding with Parallel KV caching boosts
+1.3B four-task generation accuracy by +7.6 points, running 18.9×–23.3× faster than naive recomputation (up
+to 33.2× with three passes) while retaining 87%–93% of single-pass batch-1 decode speed. We release all four
+pretrained models, pretraining data, and code.
+2
+Related Work
+Vertical depth recurrence.
+Parameter sharing across layers increases effective depth without growing model size,
+from early recurrent Transformers such as Universal Transformers [9] and ALBERT [22] to implicit fixed-point models
+including Deep Equilibrium and Path Independent Equilibrium Models [2, 5]. Recent autoregressive language models
+instead adopt finite-step end-to-end depth recurrence at billion-parameter scale. Relaxed Recursive Transformers [3] pair
+shared layers with lightweight layer-wise LoRA adapters, while Mixture-of-Recursions [4] learns token-level routing to
+allocate adaptive recursion depth per token. Huginn [10] introduces a Prelude–Core–Coda recurrent-depth architecture
+(input Prelude, iterated shared Core, output Coda) that scales test-time latent compute by iterating a shared Core block,
+and Ouro [38] scales looped pretraining to 7.7T tokens with an entropy-regularized adaptive exit objective for latent
+reasoning. More recently, Parcae [28] stabilizes deep looped pretraining through stochastic-depth sampling, truncated
+backpropagation, and learned channel-wise decay, while ARLoop [35] replaces standard residual accumulation across
+iterations with sliding-window attention residuals over depth. Yet all of these models confine refinement within each
+token and discard the continuous final state once the next token is predicted.
+Horizontal cross-token state propagation.
+Standard Transformers communicate across positions only through dis-
+crete tokens and KV caches; alternative models carry continuous states via state-space transitions [11], fast weights [29],
+or segment recurrence [8, 18]. Most closely related are methods passing each token’s continuous final state directly to
+the next position: Huginn [10] warm-starts its Core from the previous token; Full-bandwidth [32] (multiplicative gating)
+and Recycler [6] (additive adapter) inject prior states into a fixed-depth single-stream stack via parallel right-shifted
+passes, decoding with one cached pass per token; concurrently, Recurrent Looped Transformers (RLT) [36] pair a causal
+encoder with a fixed-depth, single-stream recurrent decoder trained sequentially via BPTT on small-scale algorithmic
+state tracking. None unify vertical depth loops with sequence-parallel horizontal feedback, and Section 3.2 shows
+directly grafting single-stream feedback onto a Looped Transformer degrades performance.
+Multi-stream residual architectures.
+Standard Transformers inherit ResNet’s single-stream shortcut [15], forcing
+distinct signals to compete inside one d-dimensional pathway. Recent work enriches residual topology through depth-
+weighted aggregation in DenseFormer [27], learned residual operators in LAuReL [24], dynamic multi-stream mixing
+in Hyper-Connections [37], and manifold-constrained mixing in mHC [33]. Building on these three lines of work, we
+study how to unify vertical depth loops and horizontal cross-token loops via asymmetric multi-stream routing, and how
+to align finite multi-pass training with fast test-time decoding.
+3
+3
+Motivation Examples and Design Space Exploration
+3.1
+Problem Formulation: Unifying Vertical and Horizontal Loops
+A standard Looped Transformer (Figure 2a) runs a vertical loop that refines each token xt through T iterations of a
+shared block, but discards its continuous final state ht once xt+1 is predicted. Conversely, cross-token feedback models
+run a horizontal loop across positions without iterating through depth. To unify both axes (Figure 2b), each position t
+fuses its token embedding with the preceding position’s continuous final state ht−1 into a persistent condition X. A
+shared causal block fθ then refines working representations H(r) over T iterations and reads out ht both to predict xt+1
+and to condition position t+1:
+bt = Fuseθ(xt, ht−1),
+X = Preludeθ(b1:S),
+H(r+1) = fθ(H(r), X),
+0 ≤r < T,
+ht = Readoutθ(H(T ))t.
+(1)
+Iterating fθ under fixed X deepens per-token computation without adding parameters. Conditioning bt on ht−1 carries
+refined prefix states across tokens at every depth step. Here S is the sequence length and Preludeθ is a causal input
+stack (Section 4), so Xt depends only on b1:t; Equation (1) thus defines the ideal token-recurrent update. In practice, to
+preserve sequence parallelism during pretraining and align training and inference horizons, we execute a finite K-pass
+right-shifted approximation (primarily K = 2, i.e., one-hop state feedback; Section 4.1).
+3.2
+Naive Single-Stream Unification Underperforms
+Before designing a new architecture, we test a straightforward baseline: attaching existing single-stream cross-token feed-
+back mechanisms directly onto a 113M Looped Transformer backbone. Under matched training FLOPs (Appendix C.1),
+we compare a plain single-stream Looped Transformer (K = 1) against two direct single-stream adaptations on the
+same looped backbone (formulas in Appendix D): Loop + Recycler (additive adapter) [6] and Loop + Full-bandwidth
+(multiplicative gating) [32]. Following the same constant-LR training and feedback protocol used in our design ablations
+(0.008 LR, 200-step warmup; Appendix D), we track validation cross-entropy (Val CE) and OLMES QA bits per byte
+(QA BPB [13], reference-answer negative log-likelihood per byte across 83 QA tasks, a smooth downstream proxy;
+Appendix E) across the full compute trajectory.
+Collapsed into one d-dim stream
+Looped
+et (no token loop)
++Recycler
+et + W Norm(ht −1)
++Full-bw
+Norm(Uht −1 ⊙gt)
+(a) Single-stream inputs (113M)
+10
+20
+30
+40
+Training FLOPs (1018)
+2.10
+2.13
+2.16
+2.19
+Validation CE ↓
+2.098
+2.102
+2.118
+(b) Validation CE vs. FLOPs
+Plain Looped
+Loop + Recycler
+Loop + Full-bw
+10
+20
+30
+40
+Training FLOPs (1018)
+1.32
+1.34
+1.36
+1.38
+1.40
+1.42
+OLMES QA BPB ↓
+1.321
+1.338
+1.370
+(c) OLMES QA BPB vs. FLOPs
+Figure 3 Naive single-stream unification degrades performance at 113M (iso-FLOPs, constant LR). (a) Both prior cross-token
+feedback mechanisms collapse token identity et and carried state ht−1 into a single d-dimensional input stream. Up to ≈38.6 × 1018
+FLOPs, both Loop + Recycler and Loop + Full-bandwidth trail the plain Looped Transformer on (b) Val CE throughout training and
+on (c) OLMES QA BPB at the matched-FLOP endpoint.
+Across the matched-FLOP trajectory up to ≈38.6 × 1018 FLOPs (Figure 3), both single-stream fusions trail the plain
+Looped Transformer at every Val CE checkpoint and finish behind on both Val CE (2.102 and 2.118 vs. 2.098) and
+OLMES QA BPB (1.338 and 1.370 vs. 1.321). Simply grafting single-stream cross-token feedback onto a looped
+backbone therefore degrades performance rather than compounding gains.
+4
+From single-stream degradation to a multi-stream hypothesis.
+Both baselines share one structural constraint:
+whether via additive fusion (Recycler) or multiplicative gating (Full-bandwidth), they collapse the token embedding
+et and the preceding state ht−1 into a single d-dimensional residual stream before entering the looped backbone.
+This observation suggests a clear design hypothesis. Instead of forcing raw token identity and carried state into one
+d-dimensional pathway, widening the residual backbone into multiple streams, keeping an unperturbed et pathway
+alongside a feedback stream with learned dynamic mixing, may reverse this performance drop.
+3.3
+Design Space Exploration
+To test this multi-stream hypothesis cleanly, we adopt Dynamic Hyper-Connections (HC) [37], a lightweight multi-
+stream residual mechanism that mixes streams dynamically around every sublayer. Rather than assuming Dynamic
+HC alone explains any gain, we directly compare asymmetric stream separation against symmetric injection on the
+identical Dynamic HC backbone. More broadly, we decompose Equation (1) into four controlled design axes: feedback
+transformation, stream separation, feedback strength, and pass scheduling. We ablate each axis with single-seed 113M
+runs (200-step warmup, constant LR 0.008; Figure 4). Because generation scores are noisy at 113M, we evaluate all
+variants at K = 2, T = 8 on Val CE (2,048 sequences) and OLMES QA BPB (85,722 examples; Appendix E).
+Gated
+et
+ht −1
+U
+Gate
+Rescale
+at
+Linear
+ht −1
+Projection Wf
+at
+(a) Feedback transform
+Stream 1
+Stream 2
+et
+et + αat
+et
+αat
+Equal split
+et + α
+2at
+et + α
+2at
+(b) Stream separation
+at
+× α
++
+et
+Stream 2
+Fixed or learned gain α
+(c) Feedback strength
+Example K per step
+Periodic
+2
+2
+2
+2
+2
+2
+2
+3
+Shuffled
+2
+1
+3
+2
+3
+2
+1
+3
+Staged
+1
+1
+2
+2
+2
+3
+3
+3
+(d) Pass schedule
+2.07
+2.10
+2.13
+2.16
+2.19
+Validation CE ↓
+Gated
+Linear
+Equal split
+α = 0
+α = 0.05
+α = 0.1
+α = 0.3
+α = 0.6
+Learned α
+A Periodic
+B Shuffled
+C Staged
+2.5
+5.0
+7.5
+10.0
+Training tokens (B)
+1.32
+1.34
+1.36
+1.38
+1.40
+1.42
+OLMES QA BPB ↓
+1.328
+1.344
+2.5
+5.0
+7.5
+10.0
+Training tokens (B)
+1.328
+1.330
+1.338
+2.5
+5.0
+7.5
+10.0
+Training tokens (B)
+1.328
+1.340
+1.347
+1.349
+1.351
+1.361
+10
+20
+30
+40
+Training FLOPs (1018)
+1.328
+1.347
+1.356
+Augmented
+Concatenated
+Augmented
+Concatenated
+Figure 4 113M four-axis design-space ablations. Top: variant schematics; middle: Val CE; bottom: OLMES QA BPB (blue
+denotes the shared reference run throughout). Panels (a)–(d) identify the winning choices: gated rescaling, Asymmetric stream
+multiplexing, α = 0.3, and a 7:1 Periodic pass schedule. Panels (a)–(c) match training tokens; (d) matches cumulative training
+FLOPs.
+1. Feedback transformation.
+With et = Eθ(xt) and transformed feedback at, we compare an embedding-gated,
+RMS-rescaled projection (Section 4.1) [32] against an unnormalized linear projection [6]. Gated rescaling wins
+clearly on both Val CE (2.080) and QA BPB (1.328; Figure 4a). Conditioning the gate on et lets each token selectively
+filter relevant information from ht−1, while RMS rescaling matches the feedback scale to et so the carried signal neither
+vanishes nor overwhelms the token embedding.
+2. Stream separation and asymmetric multiplexing.
+Fixing the two-stream Dynamic HC backbone and gated
+transform, we compare three input layouts for feedback passes (pass 1 uses [et, et]; Figure 4b): Augmented [et, et+αat],
+Concatenated [et, αat], and symmetric Equal split [et + α
+2 at, et + α
+2 at]. Both asymmetric designs clearly beat Equal
+split on both metrics, and Augmented achieves the best overall performance (Appendix Table D.1). Keeping Stream 1
+5
+unperturbed preserves a clean anchor for current token identity so dynamic routing can separate token and history signals
+cleanly, while Augmented acts as a smoother perturbation around the Pass-1 [et, et] input than Concatenated (analyzed
+mechanistically in Section 3.4).
+3. Feedback strength.
+Sweeping α ∈{0, 0.05, 0.1, 0.3, 0.6} and a learned scalar gain in [et, et + αat] (Figure 4c),
+every nonzero choice beats the no-feedback control (α = 0). Smaller gains (α ∈{0.05, 0.1}) reach slightly lower Val
+CE, but α = 0.3 wins on QA BPB by a clear margin and is our chosen setting. This reflects a clear trade-off: too small a
+gain under-utilizes carried context on downstream reasoning, whereas too large a gain (or an unconstrained learned gain
+that drifts upward) distorts the token residual in Stream 2; α = 0.3 strikes the best balance between history utilization
+and representation stability.
+4. Training-pass schedule.
+At matched training FLOPs, we compare three schedules for K ∈{1, 2, 3} (Figure 4d,
+Appendix Table D.2): Periodic (A) (repeating seven K = 2 updates and one K = 3 update), Shuffled (B) (randomly
+interleaving a fixed multiset of K ∈{1, 2, 3} steps), and Staged (C) (running the same multiset sequentially from
+K = 1 to K = 3). Shuffling beats staging, and Periodic (A) wins on both metrics. Unlike Staged (which delays
+feedback learning and introduces abrupt horizon shifts) and Shuffled (which spends a quarter of updates at K = 1 with
+the feedback path idle), Periodic (A) keeps feedback active on every step, providing steady supervision for both two-
+and three-pass propagation.
+3.4
+Mechanistic Analysis: Why Asymmetric Multi-Stream Routing Works
+To understand why naive single-stream fusions degrade performance (Section 3.2) while asymmetric two-stream routing
+succeeds (Section 3.3), we analyze the 113M 10B constant-LR endpoints from four perspectives under the identical
+training and feedback protocol (Figure 5): projected history diversity (a), linear recoverability of current tokens and
+carried history (b), learned Layer-1 routing weights (c), and cross-pass backward gradient magnitude (d).
+Why naive single-stream fusions fail.
+Next-token prediction must preserve current token identity et. Held-out linear
+probes [1] of the Pass-2 Prelude output P [2] (the Core input) show why forcing et and ht−1 into one pathway fails
+(Figure 5a–b; protocol in Appendix D.1):
+• Loop + Full-bandwidth (multiplicative carrier collapse). Gating gt(et) by Uht−1 collapses it onto a near-
+constant carrier (13.4% dynamic variance, Figure 5a), cutting token R2 to 48.5% (−34.3 pp vs. Augmented).
+• Loop + Recycler (single-stream token-identity erosion). Adding unconstrained feedback directly onto et keeps
+history diverse (83.5% dynamic variance), yet corrupts the shared representation: current-token R2(et | P [2])
+drops 24.0 pp below Augmented to 58.8% (and history R2 trails by 5.7 pp), leaving it behind plain Looped.
+Why asymmetric two-stream Dynamic HC succeeds: cleaner information fusion.
+Widening the residual stream
+alone does not resolve this conflict; the input streams must span both signals independently (Figure 5c):
+• Equal split (entry collapse). Feeding identical mixtures [mt, mt] (mt = et + 0.15at) into both streams collapses
+the first Dynamic HC router’s rows identically, locking the feedback-to-token ratio at 0.15 across all three of
+its outputs (Attn, Out 1, Out 2). Because both signals are compressed into one d-dimensional vector before
+entering Layer 1, later layers, even after diverging through sublayer outputs, cannot fully disentangle et and at,
+leaving Prelude history recoverability 7.1 pp lower than Augmented (Figure 5b).
+• Augmented (differential amplification). Keeping Stream 1 as unperturbed et makes the two streams linearly
+independent (jointly spanning {et, at}). The first Dynamic HC sublayer then spontaneously learns opposite-sign
+weights that act like a differential amplifier: subtracting Stream 1 from Stream 2 keeps Stream 1 token-dominated
+while boosting the feedback-to-token ratio by 2.2× into Attention and Stream 2.
+• Concatenated (subspace check vs. continuity). Pre-separating the inputs as [et, 0.3at] lets Concatenated reach
+the same functional split using positive weights alone. We select Augmented because it forms a smooth residual
+perturbation around the [et, et] input used on Pass 1 and at document boundaries (inter-stream cosine 0.958 vs. an
+abrupt jump to 0.027 in Concatenated), edging out Concatenated on both Val CE and QA BPB.
+6
+Recycler
+Full-bw
+Equal
+split
+Aug.
+(ours)
+0%
+25%
+50%
+75%
+100%
+Dynamic variance (%)
+83.5%
+13.4%
+92.7%
+85.8%
+(a) History diversity
+Recycler Full-bw
+Equal
+split
+Aug.
+(ours)
+Recycler Full-bw
+Equal
+split
+Aug.
+(ours)
+0%
+25%
+50%
+75%
+100%
+Linear probe R² (%)
+58.8%
+50.7%
+48.5%
+51.7%
+81.6%
+49.3%
+82.8%
+56.4%
+Current token  eₜ
+Carried history  hₜ₋₁
+(b) Prelude P⁽²⁾ linear probe
+Attn
+Out 1
+Out 2
+Stream 1
+(s1)
+Stream 2
+(s2)
++0.26
++0.40
++0.27
++0.26
++0.40
++0.27
+Equal split
+Attn
+Out 1
+Out 2
++0.98
++0.85
+-0.58
+-0.66
+-0.29
++1.07
+Augmented (ours)
+Attn
+Out 1
+Out 2
++0.41
++0.71
++0.18
++0.76
+-0.15
++1.11
+Concatenated
+0 hops
+(Pass 3)
+1 hop
+(Pass 2)
+2 hops
+(Pass 1)
+1%
+2%
+5%
+10%
+25%
+50%
+100%
+Grad RMS / Pass 3 (%)
+2.96%
+4.80%
+1.88%
+3.69%
+(d) Backward gradient across passes
+Loop + Recycler
+Loop + Full-bw
+Equal split
+Augmented (ours)
+(c) Layer-1 HC routing α(x)
+uAttn = α1, Attns1 + α2, Attns2
+Out k = α1, Out ks1 + α2, Out ks2 + βk Attn(uAttn) (k ∈{1, 2})
+Figure 5 Mechanistic diagnostics at 113M (10B constant-LR endpoints). (a) Dynamic variance ratio Var(vt)/E[∥vt∥2] of
+projected history vt = Uht−1 (non-constant variance fraction over 4.19M tokens). (b) Held-out linear probe R2 [1] of current
+token et and carried history ht−1 from Pass-2 Prelude output P [2] (2.09M fit / 2.09M test tokens). (c) Learned Layer-1 Prelude
+routing weights α(x) on Pass 2 (Hyper-Connections notation [37], distinct from the feedback gain α in Equation (2)). (d) Cross-pass
+hidden-state gradient RMS relative to Pass 3 from the final-pass loss at K = 3 (32 paired batches, 95% bootstrap intervals).
+Overall, asymmetric separation enables cleaner information fusion: an unperturbed Stream 1 yields the highest history
+R2 (56.4%) and strong token R2 (82.8%, highest of the four in Figure 5b; unplotted Concatenated reaches 89.4%
+token / 45.3% history R2, Appendix D.1, showing balanced fusion matters most). Finally, cross-pass backward gradient
+magnitude alone does not explain these performance differences (Figure 5d): although Augmented retains stronger
+two-hop gradients than Equal split (3.69% vs. 1.88%), Loop + Full-bandwidth shows the largest raw two-hop gradient
+norm (4.80%) yet yields the worst Val CE, reflecting sensitivity along its collapsed carrier rather than useful history
+routing. Forward information fusion, rather than raw backward gradient magnitude, therefore governs cross-axis loop
+unification.
+4
+Recurloop Transformer
+Combining the winning choices from our four-axis exploration (gated RMS-rescaled feedback, Augmented asymmetric
+stream multiplexing [et, et + 0.3at], and the 7:1 Periodic pass schedule) defines the Recurloop Transformer. Under
+the same constant-LR iso-FLOPs protocol as Section 3.2, this final design lowers Val CE below the plain Looped
+Transformer (2.080 vs. 2.098) while using only half its training tokens, whereas both single-stream fusions fall behind it.
+We use this recipe across all four scales in Section 5.
+4.1
+Final Architecture and Multi-Pass Training
+Forward pass.
+Recurloop constructs its asymmetric two-stream input bt via
+gt = σ(Gθ RMSNorm(et)) ,
+at = s(et) RMSNorm((Uθht−1) ⊙gt) ,
+bt =
+
+et, et + αat
+
+,
+(2)
+7
+where brackets stack along the stream dimension, s(et) rescales to the detached RMS norm of et, α = 0.3, and feedback
+is zeroed at sequence and document boundaries. Recurloop adopts the three-stage Prelude–Core–Coda structure (input
+Prelude, iterated Core, and output Coda) and learned channel-wise decay Dθ of Parcae [28], with Dynamic HC [37]
+mixing the two streams around every attention and feedforward sublayer:
+X = Preludeθ(B),
+H(r+1) = Coreθ
+
+Dθ ⊙H(r) + Jθ(X)
+
+,
+h = Readoutθ(H(T )).
+(3)
+Here Jθ is a linear input-injection projection cached across Core iterations, and H(0) uses a sampled initialization copied
+into both streams. Readoutθ applies the Coda, aggregates both streams, and normalizes to yield ht, giving next-token
+probabilities pθ(xt+1 | x1:t) = softmax(Woutht) (details in Appendix A).
+Parallel multi-pass training and loss.
+Writing Fθ,T (E, Z) for Equation (3) with embeddings E and aligned feedback
+Z, we train with K right-shifted feedback passes processed in parallel across sequence positions [32] (Figure 6a):
+h[1] = Fθ,T (E, 0),
+h[k] = Fθ,T
+
+E, ShiftRight(h[k−1] + ϵ[k−1])
+
+,
+k = 2, . . . , K,
+(4)
+where ShiftRight shifts states right by one position with boundary zeros, and uniform jitter ϵ[k−1] ∼U(−0.02, 0.02)
+regularizes training feedback (omitted at evaluation). Let Lk be the mean next-token cross-entropy of h[k]. We omit the
+prediction loss on pass 1 and supervise passes k ≥2:
+L =
+1
+K −1
+K
+X
+k=2
+Lk,
+(5)
+where 1/(K −1) keeps the loss scale invariant to K. Pass 1 is shaped purely by gradients flowing backward through
+the feedback path from passes k ≥2. In the Section 3.3 schedule ablation, the auxiliary K = 1 steps in Schedules B
+and C fall back to standard single-pass supervision L = L1, whereas our default 7:1 schedule uses only K ∈{2, 3}. We
+sample T per sequence and truncate backpropagation to at most the final b = 4 Core iterations per pass while retaining
+gradients through Jθ(X) and feedback (algorithms in Appendix A.2).
+4.2
+Inference and Dual Decoding Modes
+At inference, the same Recurloop weights support two KV-cached decoding modes (Figure 6b–c):
+Single-pass KV-cached decoding (1× KV cache, highest throughput).
+Following the standard autoregressive
+inference mode of prior latent-feedback models [6, 32], prefill runs Kp right-shifted passes over the prompt, caching
+the final pass’s iteration-specific KV caches (Prelude, T Core iterations, and Coda; Appendix A.1) and last state hprev.
+Each generated token then runs one cached pass conditioned on hprev (1× KV storage and decode compute; denoted
+Standard (1-pass) for Kp = 1 and Cached (Kp) for Kp > 1), maximizing throughput but rolling feedback forward
+unboundedly across generated tokens rather than matching the finite K-pass training horizon.
+Full-prefix decoding with Parallel KV caching (K× KV cache, train-aligned, highest accuracy).
+To eliminate
+this train–inference feedback-horizon mismatch, we propose full-prefix decoding (denoted Full prefix (K)), which
+applies all K right-shifted passes to every generated token so inference exactly mirrors the finite-K training recurrence.
+Naively implementing full-prefix decoding requires recomputing the entire prefix across passes (Figure 6c, left). We
+make it practical via Parallel KV caching: at position t, pass 1 takes zero feedback while each pass k > 1 depends
+diagonally only on h[k−1]
+t−1
+from the preceding position, making all K passes for the new token mutually independent.
+Maintaining one KV cache per pass (Figure 6c, right) executes all K passes concurrently as a single batch of size K
+without prefix recomputation, predicting xt+1 from h[K]
+t
+. Although KV storage and per-token decode FLOPs scale by
+K, batching amortizes weight reads during memory-bandwidth-bound decoding to sustain high throughput.
+8
+(a)  Parallel training
+Token loop example (K=3)
+Round 1
+x1
+x2
+x3
+x4
+h [1]
+1
+h [1]
+2
+h [1]
+3
+h [1]
+4
+Round 2
+x1
+x2
+x3
+x4
+Next-token
+loss
+h [2]
+1
+h [2]
+2
+h [2]
+3
+h [2]
+4
+Round 3
+x1
+x2
+x3
+x4
+Next-token
+loss
+h [3]
+1
+h [3]
+2
+h [3]
+3
+h [3]
+4
+(b)  Cached decoding
+Token-loop rounds in prefill
+Prefill
+Round Kp
+Round 1
+⋮
+x1
+x2
+x3
+x4
+Decode 1
+KV cache
+Process x4
+x5
+x1
+x2
+x3
+x4, h3
+Decode 2
+KV cache
+Process x5
+x6
+x1
+x2
+x3
+x4
+x5, h4
+(c)  Full-prefix decoding
+Apply K passes per token
+Prefill
+Round K
+Round 1
+⋮
+x1
+x2
+x3
+x4
+Decode 1
+Round K
+Round 1
+⋮
+x1
+x2
+x3
+x4
+x5
+Decode 2
+Round K
+Round 1
+⋮
+x1
+x2
+x3
+x4
+x5
+x6
+Parallel KV caching (2× KV storage at K=2)
+Predict x5
+h [1]
+4
+h [2]
+4
+x4
+Predict x6
+h [1]
+5
+h [2]
+5
+x5
+Predict x7
+h [1]
+6
+h [2]
+6
+x6
+Round 1
+KV[1]
+1:3
+KV[1]
+1:4
+KV[1]
+1:5
+Round 2
+KV[2]
+1:3
+KV[2]
+1:4
+KV[2]
+1:5
+Input
+h [1]
+3
+prefill
+h [k]
+t = output state at position t after pass k
+KV cache
+Feedback
+Next-token prediction
+Figure 6 Training and decoding token loops (xt: input token; ˆxt+1: predicted next token; h[k]
+t : output state after pass k, each
+running T Core iterations). (a) Parallel training with right-shifted feedback (K = 3; losses on passes 2–3). (b) Single-pass cached
+decoding from the final prompt cache and state. (c) Full-prefix decoding (left) and its Parallel KV execution (right): dashed arrows
+carry per-pass caches and diagonal arrows carry feedback from the preceding position.
+For generation in Section 5.2, Recurloop uses two-pass full-prefix decoding with Parallel KV (K = 2, T = 8);
+Section 5.4 compares both modes.
+5
+Experiments and Analysis
+5.1
+Experimental Setup
+We pretrain four Recurloop configurations (Mini 113M, Small 400M, Medium 766M, and Large 1.3B unique parameters)
+on 10B, 40B, 80B, and 130B tokens using the architecture and training recipe from Section 4. The 113M and 400M
+models train on Ai2’s Dolma 3 Dolmino Mix (100B-1025, a curated mid-training mix) [31], while the 766M and 1.3B
+models train on a curated mixture from the ZGCM-1 training corpus [14]. At each scale, standard Transformers, Looped
+Transformers, and Recurloop share the same tokenizer, context length, and fixed dataset (10B, 40B, 80B, and 130B
+unique tokens, matching one epoch for Recurloop). We compare all models at both Recurloop’s token count and its
+training-FLOP budget (counting Core iterations and feedback passes). The matched-FLOP protocol directly evaluates
+data-constrained compute allocation [26]: given a fixed parameter budget, fixed dataset, and fixed compute budget,
+lower-compute-per-token baselines must spend extra FLOPs repeating the dataset across multiple epochs, whereas
+Recurloop invests the same compute into deeper vertical and horizontal recurrence within a single epoch.
+Evaluation covers Val CE, OLMES QA BPB [13], the chance-centered multiple-choice suites CORE22 (22 tasks,
+9
+scaled so random guessing scores 0 and perfect accuracy 100) and Extended46 (46 tasks spanning knowledge, compre-
+hension, and reasoning) [20], and greedy generation on GSM8K, MATH-500, HumanEval+, and MBPP+ [7, 16, 23]
+under common per-question output budgets (Appendix E.2). Full model, budget, and evaluation protocols appear in
+Appendices B–E.
+5.2
+Controlled Scaling Results
+Table 1 Matched-token and matched-FLOP comparisons. Both sets of baselines share the Recurloop row at each scale. Darker and
+lighter blue mark the best and second-best distinct scores within each scale. Gray marks matched budgets. Generation scores are
+percentages (MATH denotes MATH-500). Recurloop uses two-pass Parallel KV decoding at T = 8 in BF16. See Appendices C.1,
+E.1, and E.2 for the protocols.
+Match
+Model
+Tokens
+(B)
+FLOPs
+(1018)
+Language modeling
+Aggregate scores
+Generation
+Val CE↓QA BPB↓CORE22↑Ext.46↑GSM8K↑MATH↑HE+↑MBPP+↑
+Tokens Transformer
+10
+8
+2.01
+1.32
+12.70
+9.30
+4.25
+2.20
+4.88
+3.70
+Looped Transformer
+10
+19
+1.93
+1.25
+14.31
+10.11
+9.25
+4.00
+6.10
+5.03
+Recurloop (ours)
+10
+39
+1.89
+1.23
+15.74
+10.77
+16.00
+5.00
+8.54
+9.79
+FLOPs Transformer
+48
+39
+1.95
+1.29
+13.71
+10.15
+4.93
+2.20
+4.88
+2.91
+Mini
+113M
+Looped Transformer
+20
+39
+1.91
+1.23
+14.85
+10.24
+13.04
+3.20
+7.93
+10.32
+Tokens Transformer
+40
+130
+1.68
+1.10
+20.30
+13.83
+24.34
+10.00 10.37
+8.73
+Looped Transformer
+40
+322
+1.62
+1.05
+25.11
+16.36
+37.83
+16.00 15.85
+24.60
+Recurloop (ours)
+40
+676
+1.61
+1.03
+27.30
+19.22
+45.56
+17.60 17.07
+29.37
+FLOPs Transformer
+208
+676
+1.63
+1.06
+21.92
+14.69
+30.63
+11.40 16.46
+17.46
+Small
+400M
+Looped Transformer
+84
+676
+1.63
+1.05
+24.60
+16.17
+36.01
+14.60 17.68
+24.34
+Tokens Transformer
+80
+615
+1.50
+1.05
+25.50
+17.27
+23.88
+20.80 20.12
+20.11
+Looped Transformer
+80
+1244
+1.45
+0.99
+29.82
+20.74
+40.56
+24.00 25.00
+35.45
+Recurloop (ours)
+80
+2627
+1.43
+0.97
+31.86
+24.62
+52.01
+29.60 31.71
+41.80
+FLOPs Transformer
+342
+2627
+1.48
+1.02
+27.35
+19.07
+29.19
+17.80 20.73
+29.63
+Medium
+766M
+Looped Transformer
+169
+2627
+1.43
+0.98
+29.31
+21.11
+46.55
+23.00 28.05
+41.53
+Tokens Transformer
+130
+1623
+1.43
+0.98
+29.00
+20.36
+34.72
+20.40 21.34
+38.10
+Looped Transformer
+130
+3305
+1.33
+0.92
+33.18
+24.31
+52.99
+32.00 37.20
+47.88
+Recurloop (ours)
+130
+6997
+1.30
+0.88
+44.02
+37.09
+73.24
+41.20 41.46
+54.76
+FLOPs Transformer
+561
+6997
+1.35
+0.94
+34.20
+24.67
+46.63
+25.40 26.83
+35.71
+Large
+1.3B
+Looped Transformer
+275
+6997
+1.30
+0.89
+35.87
+27.33
+59.67
+35.60 32.93
+50.53
+Recurloop’s advantage widens with scale and amplifies reasoning (Table 1).
+At matched tokens, Recurloop
+improves Val CE, QA BPB, CORE22, and Extended46 across all four scales and ranks first (or tied for first) on every
+generation benchmark. At matched training FLOPs, where baselines see at least twice as many tokens, Recurloop still
+leads on both aggregate scores at every scale, and its Extended46 margin over the looped baseline grows monotonically
+from +0.53 at 113M to +9.76 at 1.3B, winning 43 of 46 Extended46 tasks at 1.3B (including all 11 symbolic and math
+tasks; Appendix E.3). Note that Table 1 matches training budgets while Recurloop’s two-pass Parallel KV decoding
+uses 2× KV cache at inference (1×-KV trade-offs are analyzed in Section 5.4).
+Two patterns stand out. First, reasoning gains outpace raw validation loss: at 1.3B FLOP-matched, Val CE is
+comparable (1.30 vs. 1.30), yet CORE22 (+8.15), Extended46 (+9.76), and GSM8K (+13.57) all open wide gaps.
+Second, investing compute into two-axis recurrence beats multi-epoch repetition under data constraints: consistent
+with data-constrained scaling [26], repeating a fixed dataset across epochs yields diminishing returns and can even
+degrade baselines (as at 400M, where Looped slips from 40B to 84B tokens), whereas Recurloop extracts substantially
+higher capability from every unique token in a single epoch. Section 5.4 further shows a 2.0× FLOP-efficiency
+advantage over Looped even in a strictly single-epoch regime with zero data repetition.
+5.3
+Public Base Model Benchmarks
+Recurloop-1.3B sits on the public compute–performance Pareto frontier (Table 2, Figure 1(b)).
+Trained on 130B
+tokens (7.0×1021 estimated FLOPs), Recurloop-1.3B lies on the empirical compute–performance Pareto frontier among
+10
+public base models with disclosed training budgets. Against larger fixed-depth models, it surpasses Qwen3.5-2B-Base
+on the ten-task mean (55.65 vs. 53.60) and all four math and coding benchmarks, and outperforms Qwen3-1.7B-Base
+using less than 1/50 of its estimated pretraining compute. Among public looped models, Recurloop-1.3B and Ouro-1.4B
+define the upper frontier (above the lower-compute Parcae-1.3B at 21.83), and Recurloop-1.3B outperforms both
+ARLoop-1.2B and Huginn-3.5B while using less estimated pretraining compute. Because public checkpoints differ in
+pretraining corpora and recipes (such as our ZGCM-1 mixture), Table 2 reflects end-to-end system efficiency rather than
+an architecture-only comparison, which is isolated under shared data in Table 1.
+Table 2 Downstream scores (%) across eleven pretrained base models (likelihood scoring for multiple choice and one greedy
+completion per generation problem). For ARLoop and Ouro, HumanEval+ trims trailing docstring whitespace to match their released
+code-prefix formatting (Appendix E.2). Loops denotes Core iterations per pass; Recurloop uses two-pass Parallel KV (T = 8, BF16).
+Pretraining FLOPs are estimated (Llama uses its 9T upper bound). For Qwen3-1.7B and Qwen3-4B, token counts are estimated from
+the family-wide corpus size reported in the Qwen3 Technical Report [34]. Blue shading marks looped Transformers. Bold marks
+the highest score per column. Rows are sorted by Mean, which averages all ten tasks before rounding. Abbreviations: ARC-C (ARC-
+Challenge), OBQA (OpenBookQA), HE+ (HumanEval+), BBH (BIG-Bench Hard [30]), and GSM Symb. (GSM-Symbolic [25]).
+Model
+Type
+Loops
+Training
+General
+Math
+Code
+Reasoning
+Mean
+Tokens
+(T)
+FLOPs
+(1021) ARC-C HellaSwag WinoGrande OBQA GSM8K MATH
+500
+HE+ MBPP+ BBH GSM
+Symb.
+Ouro-1.4B
+Looped
+4
+7.7
+259
+60.32
+74.54
+71.74
+41.80
+79.98
+70.00 60.98
+63.76 68.41 75.00 66.65
+Qwen3-4B Base
+Fixed
+–
+≈36
+864
+64.33
+75.65
+72.06
+41.20
+82.56
+53.80 52.44
+59.79 70.08 77.70 64.96
+Recurloop-1.3B
+Looped
+8
+0.13
+7.0
+52.30
+62.45
+63.93
+39.20
+73.24
+41.20 41.46
+54.76 60.39 67.54 55.65
+Qwen3.5-2B Base
+Fixed
+–
+–
+–
+53.84
+67.73
+66.46
+37.60
+67.70
+35.00 29.27
+45.50 62.77 70.10 53.60
+ARLoop-1.2B
+Looped
+3
+0.50
+10
+55.89
+71.33
+66.93
+43.60
+67.78
+35.60 32.32
+42.59 48.23 58.16 52.24
+Qwen3-1.7B Base
+Fixed
+–
+≈36
+367
+55.03
+67.03
+64.80
+39.20
+55.34
+38.40 46.34
+59.52 51.87 41.48 51.90
+Huginn-3.5B (0125)
+Looped
+32
+0.80
+127
+44.28
+68.21
+60.46
+40.20
+33.06
+13.00 19.51
+31.22 31.75 21.82 36.35
+OLMo 2 1B Base
+Fixed
+–
+4
+24
+45.56
+68.69
+67.56
+40.00
+38.67
+6.80 7.93
+7.67 29.10 27.32 33.93
+Llama 3.2 1B Base
+Fixed
+–
+≤9
+54
+39.59
+65.58
+63.22
+37.00
+6.97
+3.60 17.07
+26.72 30.58
+3.92 29.43
+Gemma 3 1B Base
+Fixed
+–
+2
+12
+38.48
+59.85
+55.56
+30.40
+3.11
+1.80 7.93
+7.67 26.97
+1.30 23.31
+Parcae-1.3B
+Looped
+8
+0.10
+1.5
+39.93
+57.18
+59.98
+38.20
+2.20
+0.60
+0.00
+0.00 19.04
+1.20 21.83
+Across nine checkpoints under the same protocol (Appendix Table E.2), Recurloop-1.3B’s ten-task mean climbs
+monotonically under constant LR and accelerates during cosine decay to surpass Qwen3.5-2B-Base before completion.
+5.4
+Model Efficiency and Inference-Time Loop Scaling
+Beyond the fixed-dataset benchmarks in Section 5.2, we isolate Recurloop’s compute and effective-capacity gains in a
+strictly single-epoch, zero-repetition regime (113M), test scaling and Dynamic HC attribution on a larger 84B fixed
+dataset (400M), characterize inference-time loop scaling, and probe persistent latent state maintenance and multi-step
+implicit reasoning at 1.3B.
+Single-epoch (no-repetition) 2.0× FLOP advantage and dense parameter bounds at 113M.
+To eliminate multi-
+epoch repetition entirely and express Recurloop’s iso-FLOPs gain in dense model scale, we train five standard dense
+Transformers (159M–222M parameters) alongside 113M Looped and 113M Recurloop under a matched 1020-FLOP
+budget on a shared 83.8B-token fresh-data stream where every model stays below one epoch (constant LR 0.008, no
+annealing; Figure 7, Appendix H). Without any token repetition, Recurloop matches the 113M Looped Transformer’s
+terminal loss (2.1143 at 52.9B unique tokens) using only 0.50× its training FLOPs (2.0× FLOP efficiency). At the
+full 1020-FLOP budget, the dense anchors separate the two recurrent models into adjacent brackets: plain Looped falls
+within [172M, 185M], whereas Recurloop shifts effective dense capacity upward into [185M, 210M].
+Larger fixed-dataset scaling (84B tokens) and Dynamic HC attribution at 400M.
+To test larger budgets and
+separate cross-token feedback from Dynamic HC routing, we double the 400M budget on a larger 83.8B-token fixed
+dataset (constant LR 0.008; Figure 8, Appendix G), where Recurloop trains for one full epoch (84B tokens) while
+lower-compute-per-token baselines cycle over the same dataset (Looped 2.1 epochs, Transformer 5.2 epochs). Across
+the entire trajectory, Recurloop achieves the lowest validation loss, ahead of LOOP + HC (a Looped Transformer
+with two-stream Dynamic HC but no cross-token feedback), plain Looped Transformer, and standard Transformer:
+Dynamic HC accounts for roughly one-third of the reduction over plain Looped, while cross-token feedback provides
+11
+30
+40
+50
+60
+70
+80
+90
+100
+Cumulative Training FLOPs (×1018)
+2.08
+2.09
+2.10
+2.11
+2.12
+2.13
+2.14
+2.15
+Validation CE (lower = better)
+159M–185M band
+185M–222M band
+Dense 159M (2.1289)
+Dense 172M (2.1175)
+Looped (2.1143)
+Dense 185M (2.1044)
+Dense 210M (2.0881)
+Dense 222M (2.0831)
+Dense 172M
+Looped (113M)
+Dense 210M
+0.48× FLOPs
+−0.022 CE
+Recurloop (2.0922)
+Recurloop (113M)
+0
+350
+700
+1050
+1400
+Cumulative training FLOPs (1018)
+1.80
+2.00
+2.20
+2.35
+Validation cross-entropy
+1.797
+1.814
+1.874
+1.808
+585
+1000
+1400
+1.795
+1.815
+1.835
+Target CE = 1.81379
+0.418× FLOPs
+Looped Transformer
+Transformer
+Loop + HC
+Recurloop
+Figure 7 Single-epoch 1020-FLOP sweep at 113M (no data repetition): Re-
+curloop matches 113M Looped’s terminal loss at 0.50× FLOPs and shifts
+effective dense capacity from [172M, 185M] to [185M, 210M] (Appendix H).
+Figure 8 Larger fixed-dataset comparison at 400M (84B unique
+tokens): Recurloop beats LOOP + HC and reaches plain Looped’s
+terminal loss at 0.418× FLOPs (Appendix G).
+the remaining two-thirds. Under this larger fixed-dataset budget, Recurloop matches plain Looped’s terminal loss using
+0.418× its training compute (2.39× FLOP efficiency) while also leading at matched token exposure.
+Inference-time horizontal (K) and vertical (T) loop scaling.
+Holding each scale’s checkpoint fixed, we vary the
+number of token passes K and Core iterations per pass T. The largest drop in validation loss comes from adding the
+second token pass (Figure 9). During training, pass 1 supplies a state to the next pass and receives no direct next-token
+supervision (Equation (5)). The K = 1 readout evaluates this intermediate state directly; across all four scales, K = 2
+achieves the lowest Val CE and QA BPB (Figure 9, Appendix Figure 15), whereas increasing vertical depth T alone at
+K = 1 cannot compensate.
+113M
+3.44 3.16 3.01 2.96 2.96 2.96 2.96
+2.17 2.00 1.91 1.89 1.89 1.89 1.89
+2.15 1.99 1.91 1.90 1.90 1.90 1.90
+2.15 1.99 1.91 1.90 1.90 1.90 1.90
+2.15 1.99 1.91 1.90 1.90 1.90 1.90
+2.15 1.99 1.91 1.90 1.90 1.90 1.90
+1
+2
+4
+8
+12
+16
+24
+400M
+4.07 3.66 3.45 3.40 3.40 3.40 3.40
+1.86 1.70 1.62 1.61 1.61 1.61 1.61
+1.84 1.69 1.63 1.61 1.61 1.61 1.61
+1.84 1.69 1.63 1.61 1.61 1.61 1.61
+1.84 1.69 1.63 1.61 1.61 1.61 1.61
+1.84 1.69 1.63 1.61 1.61 1.61 1.61
+1
+2
+4
+8
+12
+16
+24
+766M
+3.19 3.05 3.01 3.01 3.01 3.02 3.02
+1.50 1.45 1.43 1.43 1.43 1.43 1.43
+1.50 1.45 1.44 1.44 1.44 1.44 1.44
+1.50 1.45 1.44 1.44 1.44 1.44 1.44
+1.50 1.45 1.44 1.44 1.44 1.44 1.44
+1.50 1.45 1.44 1.44 1.44 1.44 1.44
+1
+2
+4
+8
+12
+16
+24
+1.3B
+3.87 3.71 3.65 3.65 3.65 3.66 3.66
+1.37 1.32 1.31 1.30 1.30 1.30 1.30
+1.36 1.32 1.31 1.31 1.31 1.31 1.31
+1.37 1.33 1.31 1.31 1.31 1.31 1.31
+1.37 1.33 1.31 1.31 1.31 1.31 1.31
+1.37 1.33 1.31 1.31 1.31 1.31 1.31
+1
+2
+4
+8
+12
+16
+24
+Passes (K)
+1
+2
+3
+4
+6
+8
+Core iterations per pass (T)
+CE above panel minimum
+0.00
+0.01
+0.03
+0.10
+0.30
+Figure 9 Validation CE across passes K and Core depth T. Cells show absolute CE. Darker blue indicates lower loss within a scale. Gray marks the
+unsupervised first pass and gold outlines (2, 8).
+At K = 2, raising T from 4 to 8 changes Val CE by only 0.001–0.002 at 766M and 1.3B, yet improves GSM8K and
+MATH-500 at every scale under Full prefix (2), our default decoding mode (Figure 10). We therefore use (K, T) = (2, 8)
+by default. Appendix F reports the full sweep.
+Decoding-mode generation accuracy.
+Figure 11 compares four-task generation accuracy across five decoding
+modes on the same weights at T = 8 (per-task breakdown in Appendix Table F.1). Prompt-only multi-pass looping
+(Cached (2/3)) improves over Standard (Recurloop single-pass cached decoding, Kp = 1) at 113M, 400M, and 1.3B, but
+not at 766M. By contrast, Full prefix (2) aligns inference with the finite K = 2 training horizon: it achieves the highest
+four-task average at 113M, 766M, and 1.3B (reaching 52.67% at 1.3B, +7.57 points over Standard) and essentially
+matches the peak at 400M. A third full-prefix pass rarely adds further accuracy, consistent with a 7:1 training schedule
+dominated by K = 2.
+12
+0
+20
+40
+60
+Score (%)
+GSM8K
+0
+15
+30
+MATH-500
+0
+15
+30
+HumanEval+
+0
+15
+30
+45
+MBPP+
+1
+2
+4
+8
+16
+80
+100
+120
+140
+Mean tokens
+1
+2
+4
+8
+16
+300
+450
+600
+750
+1
+2
+4
+8
+16
+0
+200
+400
+600
+1
+2
+4
+8
+16
+0
+80
+160
+240
+Core iterations per pass (T)
+113M
+400M
+766M
+1.3B
+Cached (2)
+Full prefix (2)
+Figure 10 Vertical depth T boosts downstream reasoning at K = 2, with Full prefix (2) leading on math and at larger
+scales. BF16 generation scores (top) and mean tokens (bottom) across Core depths T (solid: Cached (2), dashed: Full prefix (2);
+Appendix F.3).
+Std
+C(2)
+C(3) FP(2) FP(3)
+8
+10
+4-task avg. (%)
+1 × KV
+2 ×
+3 ×
+113M
+7.5
+9.4
+8.7
+9.8
+8.9
++2.4 pp
+Std
+C(2)
+C(3) FP(2) FP(3)
+26.5
+27.0
+27.5
+28.0
+1 × KV
+2 ×
+3 ×
+400M
+26.5
+27.0
+27.5
+27.4
+27.6
++0.9 pp
+Std
+C(2)
+C(3) FP(2) FP(3)
+35.0
+37.5
+40.0
+1 × KV
+2 ×
+3 ×
+766M
+37.1
+34.2
+34.6
+38.8
+35.6
++1.7 pp
+Std
+C(2)
+C(3) FP(2) FP(3)
+45
+50
+55
+1 × KV
+2 ×
+3 ×
+1.3B
+45.1
+48.6
+50.7
+52.7
+50.1
++7.6 pp
+Figure 11 Greedy BF16 generation accuracy across decoding strategies (T = 8). Equal-weighted four-task average across GSM8K, MATH-500,
+HumanEval+, and MBPP+ (per-task breakdown in Appendix Table F.1). Standard (Std) and Cached (C(2), C(3)) use 1× KV cache (shaded);
+Full-prefix modes (FP(2), FP(3)) use 2× and 3× KV cache, respectively. Badges report the accuracy gain of FP(2) over Std in percentage points.
+Persistent latent state maintenance and multi-step implicit reasoning at 1.3B.
+To test whether cross-position
+feedback strengthens latent computation beyond standard benchmarks, we evaluate the FLOP-matched 1.3B checkpoints
+without retraining on two public exact-match benchmarks (Table 3; Appendix F.4): (i) Entity Tracking (Boxes) [21],
+where models track objects across seven boxes after 0–7 sequential state-changing operations (5,012 box queries
+across 716 worlds); and (ii) CRUXEval-O Direct [12], which requires predicting the execution output of 800 short
+Python functions directly without chain-of-thought. Despite seeing 2.1–4.3× fewer tokens, Recurloop-1.3B leads on
+both benchmarks, with paired 95% intervals excluding zero against both baselines. On Boxes, the Transformer and
+vertical-only Looped baselines largely copy the initial state (89.3% / 78.6% at 0 ops) and collapse to 4.9% on actively
+updated boxes (≥1 op), whereas Recurloop reaches 24.1% (about 5× both baselines; 39.3% overall vs. 26.8% / 24.1%,
+including 36.2% at 1 op). On CRUXEval-O Direct, vertical looping lifts accuracy from 24.3% (Transformer) to 30.9%
+(Looped), and Recurloop further reaches 34.8% (+10.5 pp over Transformer, +3.9 pp over Looped), indicating that
+coupling cross-position state propagation with depth iteration drives both persistent state tracking and scratchpad-free
+implicit execution.
+Table 3 Persistent latent state tracking and scratchpad-free execution (no retraining) across FLOP-matched 1.3B checkpoints (greedy
+BF16 accuracy, %; default K=2, T=8 for Recurloop and T=8 for Looped). Left: Entity Tracking (Boxes) [21] by local operations
+per box (5,012 box queries across 716 worlds; ≥1: 3,709 updated boxes). Right: CRUXEval-O Direct [12] by function length in
+non-empty lines (N = 800, no CoT). Official protocols and paired 95% bootstrap intervals appear in Appendix F.4.
+Entity Tracking / Boxes (local ops)
+CRUXEval-O Direct (lines)
+Model (1.3B, iso-FLOPs)
+0
+1
+2
+3
+4
+5–7
+≥1
+All
+≤4
+5–6
+7–8
+≥9
+All
+Transformer (561B tok)
+89.3
+1.6
+10.3
+4.2
+4.2
+2.2
+4.9
+26.8
+24.9
+25.4
+24.8
+16.9
+24.3
+Looped (275B tok)
+78.6
+2.7
+8.7
+4.3
+4.5
+3.2
+4.9
+24.1
+33.6
+31.9
+30.6
+19.3
+30.9
+Recurloop (130B tok, ours)
+82.6
+36.2
+22.0
+15.4
+9.7
+5.8
+24.1
+39.3
+38.1
+34.6
+38.2
+18.1
+34.8
+13
+5.5
+Training and Inference Systems Efficiency
+Training hardware efficiency and 1.64×–1.85× iso-loss wall-clock speedup.
+Table 4 benchmarks all three architec-
+tures on one H100 80 GB (shared fused BF16 engine, T = 8 Core iterations, b = 4 truncated-BPTT steps, fastest fitting
+microbatch; 989.4 TFLOPS peak). Because Looped (K = 1) and Recurloop (7:1 K = 2/3) execute 2.1–2.4× and
+4.2–5.1× more active causal FLOPs per token than Standard, we report both throughput and model FLOPs utilization
+(MFU). Recurloop sustains 31%–42% MFU on a single GPU; the gap to Looped (38%–59%) comes mainly from
+two-stream FP32 Dynamic HC residual traffic (saturating 96%–97% of HBM3 bandwidth) and selective checkpointing
+at 8K (Appendix I details the K = 2/3 split, distributed data-parallel (DDP) scaling, and FP8). Combined with our
+equal-loss FLOP ratios, Recurloop translates algorithmic efficiency into real wall-clock speedups over plain Looped:
+1.64× faster (0.61× time; 31.3% vs. 38.1% MFU at 0.502× FLOPs) on single-epoch 113M, and 1.85× faster (0.54×
+time; 39.7% vs. 51.2% MFU at 0.418× FLOPs) on the 400M 84B fixed dataset.
+Table 4 Single-H100 BF16 training efficiency (T = 8, b = 4; Mem in GiB, throughput in k tok/s, MFU in %). Context length follows
+each parameter count.
+113M (2k)
+400M (4k)
+766M (8k)
+1.3B (8k)
+Model
+Mem
+tok/s
+MFU
+Mem
+tok/s
+MFU
+Mem
+tok/s
+MFU
+Mem
+tok/s
+MFU
+Standard
+11.8
+454.1
+33.5
+32.2
+168.7
+47.6
+30.0
+86.5
+53.3
+45.6
+57.2
+58.2
+Looped
+11.9
+250.5
+38.1
+32.4
+78.9
+51.2
+30.1
+37.9
+55.2
+45.7
+24.0
+58.5
+Recurloop
+53.9
+101.8
+31.3
+51.4
+29.2
+39.7
+66.5
+13.6
+41.7
+67.4
+8.2
+42.0
+Inference latency, throughput, and Parallel KV acceleration.
+Table 5 and Figure 12 report single-H100 batch-1
+BF16 time-to-first-token (TTFT) and decoding throughput across Recurloop decoding modes (here Standard (1-pass)
+denotes Recurloop single-pass cached decoding at Kp = 1, distinct from the fixed-depth Transformer baseline in
+Table 4). Because bandwidth-bound decoding amortizes shared weight reads across batched passes, two-pass Parallel
+KV (Full prefix (2)) retains 87%–93% of Standard (1-pass) throughput (148.1 tok/s at 1.3B) with TTFT within 2.1% of
+Cached (2).
+Table 5 Single-H100 BF16 Recurloop inference TTFT and decoding throughput (T = 8, batch 1, 128 decode steps). Standard (1-pass)
+denotes Recurloop single-pass cached decoding (Kp = 1); KV cache is relative to 1× single-pass cache, and full-prefix modes run via
+Parallel KV.
+Strategy
+KV cache
+113M
+400M
+766M
+1.3B
+TTFT
+(ms)
+Rate
+(tok/s)
+TTFT
+(ms)
+Rate
+(tok/s)
+TTFT
+(ms)
+Rate
+(tok/s)
+TTFT
+(ms)
+Rate
+(tok/s)
+Standard (1-pass)
+1×
+29.8
+942.9
+56.5
+389.7
+60.9
+236.5
+111.4
+159.5
+Cached (2)
+1×
+58.0
+897.6
+110.2
+380.9
+117.5
+233.3
+217.3
+157.6
+Cached (3)
+1×
+85.2
+898.2
+164.3
+380.9
+174.1
+233.1
+325.6
+157.6
+Full prefix (2)
+2×
+58.6
+816.6
+112.5
+354.2
+119.2
+218.2
+220.1
+148.1
+Full prefix (3)
+3×
+88.3
+810.7
+168.5
+348.8
+179.7
+215.7
+329.9
+146.1
+Std
+C(2)
+C(3) FP(2) FP(3)
+0
+500
+1000
+Decode (tok/s)
+943
+817
+87% speed
+1 × KV
+2 ×
+3 ×
+113M
+Std
+C(2)
+C(3) FP(2) FP(3)
+0
+200
+400
+390
+354
+91% speed
+1 × KV
+2 ×
+3 ×
+400M
+Std
+C(2)
+C(3) FP(2) FP(3)
+0
+100
+200
+236
+218
+92% speed
+1 × KV
+2 ×
+3 ×
+766M
+Std
+C(2)
+C(3) FP(2) FP(3)
+0
+50
+100
+150
+160
+148
+93% speed
+1 × KV
+2 ×
+3 ×
+1.3B
+Figure 12 Single-H100 BF16 decoding throughput across KV budgets (T = 8, batch 1). Companion to Table 5 and Figure 11; badges show
+FP(2) throughput relative to Std.
+Eliminating per-step prefix recomputation speeds up decoding by 18.9×–23.3× (K = 2) and 26.8×–33.2× (K = 3)
+over CUDA-graphed naive recomputation across 113M–1.3B (Appendix Table F.2), widening to 84.8× and 108.6× at
+1.3B / 4K context while retaining 92.5% of single-pass speed (Figure 13b).
+14
+113M
+400M
+766M
+1.3B
+Model scale
+101
+102
+103
+Decode throughput (tok/s, log)
+18.9× / 26.8×
+19.3× / 27.0×
+19.7× / 28.2×
+23.3× / 33.2×
+(a) Speedup across model scales (K = 2 / K = 3)
+Standard (1× KV)
+Naive full-prefix (K = 2)
+Naive full-prefix (K = 3)
+Parallel KV (K = 2)
+Parallel KV (K = 3)
+256
+512
+1k
+2k
+4k
+Prompt length (tokens)
+100
+101
+102
+Decode throughput (tok/s, log)
+140
+130
+113
+84.8× (K = 2)
+108.6× (K = 3)
+(b) 1.3B throughput vs. prompt length
+Standard (1× KV)
+Parallel KV (K = 2)
+Parallel KV (K = 3)
+Naive recompute (K = 2)
+Naive recompute (K = 3)
+Figure 13 Parallel KV speedup on one H100 (BF16, T = 8, batch 1). (a) Throughput across 113M–1.3B vs. CUDA-graphed naive
+full-prefix recomputation and Standard (dashed). (b) 1.3B throughput over 256–4,096 prompt tokens (84.8×/108.6× faster at 4K).
+6
+Conclusion
+We introduced the Recurloop Transformer, which unifies vertical depth loops and horizontal cross-token loops within
+one shared backbone to push performance at a fixed parameter count in both finite-data and fresh-data regimes. Returning
+to our central question, the two loops do not compose naively: single-stream cross-token feedback degrades a Looped
+Transformer. The answer lies in how carried states enter the backbone. Preserving an unperturbed token pathway,
+realized through gated RMS-rescaled feedback, asymmetric two-stream multiplexing, and a periodic multi-pass schedule,
+enables cleaner information fusion between current tokens and carried history.
+Across 113M to 1.3B parameters, Recurloop outperforms standard and looped baselines at every scale under matched
+tokens and FLOPs, lifts effective dense capacity without data repetition, strengthens entity state tracking and scratchpad-
+free code execution, and achieves real H100 training wall-clock speedups alongside a strong public compute–performance
+Pareto point. At inference, full-prefix decoding with Parallel KV caching closes the train–inference horizon gap at near
+single-pass speed. More broadly, our results suggest that superposing computation across depth and tokens offers a
+practical path to parameter efficiency beyond scaling model size; extending Recurloop to more residual streams and
+larger scales is a natural next step. We release all four Recurloop models, pretraining data, and code to support future
+research on recurrent language models.
