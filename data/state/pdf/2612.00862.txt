@@ -1,0 +1,2403 @@
+LegoX
+LegoReview: Scaling Code Review Data with Verification
+from Pull Request Histories
+Ruoyu Wang1
+Jierun Chen2,†
+Yuxin Jiang2
+Chaofan Tao2
+Shaowei Wang2
+Sidi Yang3
+Conghao Xiong2
+Yiming Du2
+Tiezheng Yu2
+Kim-Hui Yap1
+Lifeng Shang2
+Xiao-Hui Li2
+Haoli Bai2,†
+1NTU
+2Huawei Technologies
+3HKU
+†Corresponding authors
+LegoX/LegoReview
+Lego-X/LegoReview
+Abstract. As coding agents write a growing share of software, automated code review becomes increasingly nec-
+essary. Training capable reviewers calls for scaling verifiable tasks and verified trajectories. However, code review
+produces open-ended, natural-language findings whose correctness cannot be verified simply by running tests. We
+observe that pull request (PR) histories provide an implicit verification signal: discussions, code revisions, and other
+actions reveal which findings were accepted or fixed and which were withdrawn or rejected. Therefore, we introduce
+LegoReview, a pipeline that reconstructs reviewed code snapshots from merged GitHub PRs and uses their discussions
+and revisions to construct verifiable review tasks and verify training trajectories. From 556k merged PRs, we build
+168k review tasks and 60k verified trajectories, spanning eight programming languages and eight finding categories
+such as correctness, maintainability, and design. Fine-tuning Qwen3.5-35B-A3B-Base on just 1k verified trajectories
+raises F1 score from 5.7 to 43.1 on our proposed LegoReview-Bench, and scaling to 60k raises it further to 56.1. Fur-
+ther, the benefits of review training extend to coding tasks like feature implementation and issue resolution: compared
+to coding-only training, joint training with review trajectories raises scores from 26.5 to 31.9 on DeepSWE and from
+62.8 to 70.6 on SWE-bench Pro V2 Hard. Behavioral analysis suggests that review training encourages more frequent
+code checks during implementation and improves the recognition and revision of incorrect patches.
+Verification from PR History
+PR Opened
+Reviewer Comments
+Reviewer 1:
+Finding 1
+Reviewer 2:
+Finding 2
+Author Clarification
+Author:
+Finding 1 rejected
+Opposed
+Follow-Up Commit
+−
++
+Finding 2 fixed
+Supported
+PR Merged
+Scaled Review Data
+LegoReview-Task
+Go
+24.0%
+Python
+17.6%
+Java
+14.8%
+Rust
+12.5%
+TypeScript
+11.6%
+C++
+8.9%
+JavaScript
+5.6%
+C
+5.2%
+LegoReview-Traj
+Defect 45,775
+Clean 13,563
+Findings per Trajectory
+0%
+20%
+0
+1
+2
+3
+4
+5
+6
+7
+8 9+
+Median 3
+Trajectory Context Tokens
+0%
+7%
+Median 79k
+0
+50k
+100k
+150k 200k
+Finding Categories
+Maintainability
+25.4%
+Correctness
+22.4%
+Design
+20.3%
+Documentation
+14.9%
+Testing 11.8%
+Performance, Security & other
+5.0%
+Training Gains
+0
+10
+40
+50
+60
+Base 1k
+2k
+4k
+8k
+16k 32k 60k
+5.7
+43.1
+56.1
+LegoReview-Bench F1 (%)
+Training trajectories
+Score (%)
+Coding traj
++ Review traj
+20
+30
+40
++5.4
+31.9
+26.5
+DeepSWE
+55
+65
+75
++7.8
+70.6
+62.8
+SWE-bench Pro
+V2 Hard
+Scaling Review Training
+Transfer to Coding
+167,960
+13k repos
+Figure 1: By tracing discussions and follow-up commits to verify review findings (left), LegoReview produces 168k
+review tasks and 60k verified trajectories across eight languages and eight finding categories (middle), enabling steady
+scaling in review performance and clear gains on coding tasks (right).
+1
+arXiv:2612.00862v1  [cs.SE]  1 Dec 2026
+LegoX
+1
+Introduction
+Coding agents are increasingly capable of implementing features, resolving issues, and even constructing
+software repositories from scratch (OpenAI, 2026; Wang et al., 2025; Badertdinov et al., 2025; Du et al.,
+2025; Zhao et al., 2026). As they take on more development work, the bottleneck shifts from writing changes
+to reviewing them (Zhang et al., 2026b; Tantithamthavorn et al., 2026). A reviewer must inspect a change
+in its repository context, find actionable problems, and decide when no blocking problem remains (Li et al.,
+2022; Zeng et al., 2026; Zhang et al., 2026a). Training reviewers to acquire these abilities calls for verifiable
+review tasks and verified trajectories at scale.
+For many implementation and issue-resolution tasks, executable tests check the resulting patch and
+determine which trajectories enter training (Yang et al., 2025; Badertdinov et al., 2026; Tao et al., 2026).
+Review findings, however, are open-ended descriptions that cannot generally be checked by running tests. A
+report may correctly request changes after identifying one defect while overlooking others or raising unsup-
+ported concerns (Wang et al., 2026). Selecting reliable training trajectories therefore requires a verification
+signal at the level of individual findings.
+We observe that pull request (PR) histories provide such a signal. Review discussions identify candi-
+date findings; replies, subsequent commits, and review decisions reveal how those problems were handled
+(Figure 1). We label findings with evidence of acceptance or a fix as supported, and those withdrawn or
+explicitly rejected as opposed; missing or conflicting evidence yields uncertain. These outcomes make PR
+history a useful finding-level verification signal.
+We build LegoReview around this signal in two stages (Figure 2). First, we construct defect tasks from
+the first reviewed PR snapshots, with reference findings consolidated from review discussions and checked
+against those snapshots. We also validate approved final snapshots as clean tasks with no unresolved review
+findings. Second, a teacher agent generates review trajectories without access to PR histories or reference
+findings. We retain defect-task trajectories verified against the references and clean-task trajectories whose
+reports accept the change without high-priority findings. This process turns 556k merged PRs into 168k
+review tasks and retains 60k of 154k released teacher trajectories for training. In an audit of 100 PRs, 94.9%
+of supported high-priority reference findings describe technically valid problems.
+To evaluate both defect detection and clean-change recognition, we also introduce LegoReview-Bench,
+comprising 64 defect and 11 clean tasks from current benchmarks including SWE-bench Pro (Deng et al.,
+2025) and DeepSWE (Huang et al., 2026). To ensure high quality, we construct its reference findings from
+historical review comments and independent code reviews, then validate each against the code.
+We use the constructed trajectories as training data to study how review performance scales with data
+volume, how finding-level verification and clean examples affect training, and whether review training also
+benefits coding. Our experiments show that:
+• Review performance scales with verified data. Fine-tuning Qwen3.5-35B-A3B-Base on just 1k verified
+trajectories raises LegoReview-Bench F1 from 5.7 to 43.1, and scaling to 60k raises it further to 56.1
+(Figure 4). The gains extend to the Martian benchmark, where F1 rises from 3.2 to 43.1 (Table 3).
+• Finding-level verification and clean examples improve review training. At 8k trajectories, finding-
+level verification outperforms decision-level verification (49.7 v.s. 46.5 F1; Table 5). At 1k, including
+20% clean trajectories raises Clean Rate from 75.8% to 90.9% (Table 6).
+• Review training also benefits coding. Compared with coding-only training, joint training with review
+trajectories raises Qwen3.6-27B’s initial task-resolution rates from 26.5% to 31.9% on DeepSWE and
+from 62.8% to 70.6% on SWE-bench Pro V2 Hard (Table 4). Behavioral analysis suggests that joint
+training encourages native code checks more frequently and improves the recognition and revision of
+incorrect patches (Figure 5).
+2
+LegoX
+01 Task Construction
+Merged PRs
+Diffs
+Reviews
+History
+PR Filtering
+Defect Rules
+Substantive review
+Follow-up activity
+Clean Rules
+≥2 final approvals
+No change requests
+Candidate PRs
+Defect PRs
+Clean PRs
+Snapshot Construction
+Merge
+base
++
+Defect
+First-reviewed diff
+Clean
+Approved final diff
+Reference Curation
+Defect Curation
+Clean Confirmation
+All findings
+resolved
+No reverts
+or issues
+02 Trajectory Generation & Verification
+Teacher Rollout
+Inspect
+Reason
+Check
+Report
+Report
+F1
+F2
+F3 |
+✓ Accept
+✗ Reject
+Verification
+Defect Matching
+Retain if score ≥ 8/10
+Finding 1
+Ref 1 supported
+Finding 2
+Ref 2 opposed
+Finding 3
+Ref 3 uncertain
+Clean Checks
+Retain if all met
+Accepts
+change
+No P0/P1
+findings
+Extract &
+prioritize
+1
+Trace PR
+evidence
+2
+Deterministic
+check
+3
++ Credit
+− Penalty
+Neutral
+Figure 2: LegoReview data construction pipeline. Task construction filters PRs, reconstructs review snapshots, and
+curates reference findings through prioritization, evidence tracing, and deterministic checks. Clean candidates are
+checked for unresolved findings, post-merge reverts, and linked defect issues. Trajectory generation and verification
+retains teacher trajectories scoring at least 8/10 against references for defect tasks, and those whose reports accept the
+change without P0/P1 findings for clean tasks.
+2
+Data Construction
+Our pipeline converts merged PRs into review tasks and verified review trajectories in two stages (Figure 2).
+First, we construct two types of tasks. Defect tasks use the first reviewed version of a PR, with reference
+findings collected and labeled from its review history. Clean tasks use the approved final version, after
+checking that all review findings are resolved and no post-merge reverts or linked defect issues are found.
+Second, a teacher agent rolls out a review trajectory for each task, ending with a final report. For defect
+tasks, we retain trajectories that pass verification against the reference findings. For clean tasks, we retain
+those whose reports accept the change without high-priority findings.
+2.1
+Task Construction
+We construct two kinds of review tasks. A defect task contains a change with at least one finding supported
+by its PR history. A clean task presents an approved change whose history contains no unresolved findings.
+For defect tasks, we use the first reviewed snapshot, which shows the change as reviewers first encountered
+it. For clean tasks, we use the approved final PR head.
+PR filtering.
+A defect candidate needs at least one substantive comment from a non-author reviewer, that
+is, an inline comment or a non-approving review body beyond a bare approval such as “LGTM”, together
+with further review activity or code revisions that show how the comment was handled. A clean candidate
+needs approval of the final PR head by at least two distinct human reviewers other than the author, with no
+unresolved change request left on that head.
+3
+LegoX
+Snapshot construction.
+For defect tasks, we use the first reviewed snapshot, which shows the change
+as reviewers first encountered it. For clean tasks, we use the approved final PR head. We restore each
+review snapshot by fetching the repository’s merge-base commit and applying the PR diff at that snapshot
+as uncommitted changes. The general-purpose execution environment provides a shell and basic command-
+line tools, leaving repository-specific dependency and test setup to the agent as needed.
+Reference curation.
+A curation agent processes each PR history in one session to produce reference
+findings for defect tasks and validate clean candidates.
+We construct one reference finding for each distinct problem raised during review. The curation agent,
+built on GLM-5.3-Flash, reads the PR episode, including review discussions and decisions, revision and
+merge events, and the associated participants. It receives full PR diffs at reviewed snapshots. The agent
+separates multiple problems within a comment and merges repeated descriptions across threads. It then in-
+spects the relevant code to assign a priority from P0 to P3. High-priority (P0/P1) findings describe problems
+that should be fixed before merge, while low-priority (P2/P3) findings concern improvements and nits.
+The agent next traces how each finding was handled in the PR history. It reads subsequent replies and
+checks later diffs, including available commit diffs, for edits that address the reported problem. The agent
+cites the relevant review decision, quotation, or code edit as evidence. After the session, a deterministic
+checker checks these citations against the PR records. We map explicit acceptance by the author or a
+maintainer, a change request in the source review, or a demonstrated fix to supported. We assign opposed
+when the reviewer withdraws the finding, or when the author or a maintainer explicitly rejects it. Missing or
+conflicting evidence yields uncertain. These labels describe how findings were handled in the PR history.
+We separately assess whether the reported problems hold in the code in Section 3.1. Appendix A gives the
+detailed evidence rules.
+We combine findings across reviewed PR snapshots into one reference set for each defect task. Findings
+raised on the first reviewed snapshot enter this set directly. For findings raised later, the agent checks the
+first reviewed snapshot’s diff and retains only those already present there. The agent also marks problems
+that predate the PR as pre-existing. We retain the task when this set contains at least one supported finding.
+For clean candidates, the curation agent confirms that every finding raised during review was fixed,
+withdrawn, or explicitly rejected. We also check collected post-merge Issues and reverts. We exclude a
+candidate if an Issue links a concrete defect to the PR or if a revert of the PR’s changes has landed.
+2.2
+Trajectory Generation and Verification
+Teacher rollout.
+A teacher, GLM-5.3-Flash in the OpenHands scaffold (Wang et al., 2025), reviews the
+reconstructed repository snapshot with the PR title and description. Historical discussions and reference
+findings are not included in its input. The teacher inspects files, searches the repository, and runs shell
+commands to identify actionable problems introduced by the change, and submits a structured report con-
+taining its findings and a review decision. The resulting review trajectory includes the agent’s reasoning,
+tool interactions, and final report.
+Trajectory verification.
+For defect tasks, a GLM-5.3-Flash verifier matches the generated findings against
+the reference findings at the review snapshot, allowing differences in wording or proposed repairs. The
+score credits correct review decisions and recovery of supported high-priority findings, while penalizing the
+inclusion of opposed findings. Unmatched findings are neither credited nor penalized because PR histories
+do not establish their validity. We retain trajectories with a score of at least 8. For clean tasks, we retain
+trajectories whose reports accept the change without high-priority findings, while allowing low-priority
+feedback.
+4
+LegoX
+Insufficient
+review activity
+321,781
+Insufficient evidence
+62,612
+Benchmark overlap
+3,701
+Invalid trajectory
+13,548
+Failed verification
+95,074
+Merged PRs
+556,054
+Candidate PRs
+234,273
+Review tasks
+167,960
+Review trajectories
+154,412
+Verified trajectories
+59,338
+Figure 3: LegoReview produces 168k review tasks and 60k verified trajectories from 556k merged PRs. The flow
+shows how PRs and trajectories are retained or excluded at each construction and verification stage.
+3
+Data Analysis
+From 556k merged PRs, LegoReview constructs 168k review tasks from 13k repositories across eight pro-
+gramming languages (Figure 3). Of the 154k teacher trajectories, 60k pass verification and training-format
+checks. Appendix A.3 provides detailed statistics.
+3.1
+Review Tasks and Reference Findings
+The dataset contains 141k defect tasks and 27k clean tasks. Changes span a median of five files and 143 lines,
+with 90th percentiles of 14 files and 632 lines. These tasks require reviewing changes across files in their
+repository context. The defect tasks contain 558k reference findings covering maintainability, correctness,
+design, documentation, testing, performance, security, and style. High-priority findings (P0/P1) account for
+32.4% of references, and low-priority findings (P2/P3) for 67.6%. Based on PR history, 78.2% are labeled
+supported, 7.4% opposed, and 14.4% uncertain.
+Faithfulness to PR history.
+The curated references accurately reflect the reviewers’ original findings and
+their subsequent treatment in the PR (Table 1). We audit 100 randomly sampled defect PRs in two passes.
+GPT-5.6-Sol audits each reference against the code and the PR history, and a human reviews every judgment
+and adjudicates the invalid and unresolved ones against the source discussions and revision diffs. Among the
+122 supported high-priority findings in the sample, 99.2% preserve the original claim, 98.4% have a label
+consistent with the PR history, and 98.3% apply to the code version reviewed by the teacher. The references
+thus give the verifier findings grounded in the original reviews.
+Technical validity.
+Reference labels also reflect whether the reported problems hold in the code. The audit
+judges the technical validity of 367 reference findings from 100 defect PRs. Among decided judgments,
+91.2% of supported findings are valid. Supported high-priority findings reach 94.9%, while 84.9% of all
+reference findings are valid. An audit of 100 opposed findings finds 31% technically valid: 27% are nits and
+4% are defects. The difference between supported and opposed findings shows how PR history provides a
+useful signal for verification.
+3.2
+Review Trajectories and Verification
+The verified set contains 45.8k defect trajectories and 13.6k clean trajectories (Figure 1). The retained
+trajectories contain a median of three findings per report and have a median length of 79k tokens, with the
+90th percentile at 133k tokens. Together, these trajectories support training reviewers to identify multiple
+issues and distinguish defect from clean changes in long repository contexts.
+5
+LegoX
+Table 1: Reference audit of 100 defect PRs. Left: faithfulness of supported high-priority findings to the original
+claims, PR history, and review snapshot. Right: technical validity by label and priority, with opposed findings drawn
+from a separate audit of 100 findings. Rates are over decided judgments.
+Faithfulness to PR history
+%
+Claim preserved
+99.2
+Reference label correct
+98.4
+Applies to the review snapshot
+98.3
+Claim preserved and applicable
+97.5
+Technical validity of findings
+%
+Opposed
+31.0
+Supported
+91.2
+Supported high-priority
+94.9
+All reference findings
+84.9
+Table 2: Trajectory audit. Left: weighted mean per-report coverage (%) of valid supported high-priority findings
+across 100 defect reports, excluding reports without valid references. Low, Medium, and High denote verifier scores
+0–3, 4–7, and 8–10. Right: technical validity of 94 unmatched findings from 34 retained reports.
+Review reports
+Audited coverage (%)
+Low
+5.9
+Medium
+61.3
+High
+100.0
+Overall
+69.1
+Unmatched findings
+Count
+Valid defects
+51
+Valid grounded improvements
+39
+Invalid
+4
+Total
+94
+Reference recovery.
+High-scoring trajectories recover all the key reference findings in the audit (Table 2).
+We audit 100 randomly sampled defect reports. A capable model, GPT-5.6-Sol, checks the verifier’s matches
+and the technical validity of the references, and a human adjudicates disputed cases. The audited coverage
+rises from 5.9% for Low to 61.3% for Medium and 100.0% for High. The verifier score therefore clearly
+distinguishes trajectories by their coverage of key findings, enabling the selection of higher-quality reviews.
+Unmatched findings.
+Retained reports also identify valid problems beyond the reference findings. Among
+34 retained reports with unmatched findings, 90 of 94 unmatched findings (95.7%) are valid, comprising 51
+substantive defects and 39 grounded improvements. These trajectories expand the training set and enrich
+the review context beyond the PR-derived references.
+4
+Training Experiments
+4.1
+Experimental Setup
+Benchmarks.
+We evaluate reviewers on Martian Code Review Bench (Zverianskii et al., 2026) and
+LegoReview-Bench. Martian contains 50 PRs from five repositories, with 173 human review comments
+as references, and has no clean tasks. However, evaluating a reviewer requires both defect and clean tasks
+across a diverse set of repositories. We therefore further construct LegoReview-Bench, which contains 64
+defect and 11 clean tasks from 46 repositories across eight languages. Its 430 ground-truth (GT) findings are
+curated from GitHub review comments, supplemented by findings from separate reviews of the snapshots
+conducted without access to those comments. These reviews provide an additional source of findings based
+on the code. Each candidate is checked against the code. Retained findings undergo multi-model re-review
+with reproduction attempts, and an expert reviewed all 75 tasks and confirmed the clean ones. Benchmark
+repositories are excluded from training. Appendix B provides further details on LegoReview-Bench.
+Training & Evaluation.
+All student models are fine-tuned from Qwen3.5-35B-A3B-Base using the same
+full-parameter SFT recipe (Appendix D). We evaluate all reviewers in OpenHands (Wang et al., 2025),
+6
+LegoX
+Table 3: Training on our trajectories raises LegoReview-Bench F1 from 5.7 to 56.1 while reaching a frontier-level
+Clean Rate. LegoReview-35B-A3B is trained on 60k verified trajectories. Results (%) pool three repeats. Bold marks
+the best among the open-weight models (∼30B).
+LegoReview-Bench
+Martian
+Reviewer
+Precision Recall
+F1 Clean Rate Precision Recall
+F1
+Frontier models
+Fable 5.1
+61.7
+75.9 68.1
+90.9
+33.4
+70.1 45.2
+Opus 5
+51.4
+81.2 63.0
+84.8
+28.4
+71.1 40.5
+GLM-5.3
+64.1
+72.6 68.1
+90.9
+37.3
+65.1 47.4
+GLM-5.3-Flash (teacher)
+63.9
+65.8 64.9
+93.9
+39.7
+63.0 48.7
+DeepSeek-V4-Pro
+68.1
+56.1 61.5
+84.8
+43.8
+63.0 51.7
+DeepSeek-V4-Flash
+78.2
+49.1 60.4
+90.9
+51.2
+53.8 52.4
+Open-weight models (∼30B)
+Gemma 4-31B-it
+62.4
+10.3 17.7
+78.8
+45.0
+17.2 24.8
+Qwen3.5-35B-A3B
+41.4
+17.3 24.4
+42.4
+32.0
+27.2 29.4
+Qwen3.5-35B-A3B-Base (base model)
+23.5
+3.3
+5.7
+3.0
+9.4
+1.9
+3.2
+LegoReview-35B-A3B (Ours)
+62.5
+50.9 56.1
+90.9
+37.2
+51.1 43.1
+using the same prompt and tools as the teacher. Each run has a 512k-token context and a budget of 500
+steps and 180 minutes. We evaluate each model three times on each benchmark. Following the Martian
+procedure (Zverianskii et al., 2026), GPT-5.6-Sol matches generated findings to the benchmark references
+according to whether they describe the same underlying problem.
+Metrics.
+We compute finding-level precision, recall, and F1 by pooling results across tasks and runs within
+each benchmark. To assess false alarms on clean changes, we also report Clean Rate, the proportion of runs
+on clean tasks that produce a valid report without high-priority findings.
+4.2
+Main Results
+Review performance.
+Training on 60k verified trajectories substantially improves review performance
+(Table 3). On LegoReview-Bench, LegoReview-35B-A3B reaches 56.1 F1, compared with 5.7 for the
+base model and 24.4 for the instruction-tuned model. Clean Rate rises to 90.9%, from 3.0% and 42.4%,
+respectively. The gains extend to Martian, where LegoReview-35B-A3B reaches 43.1 F1, compared with
+3.2 for the base model and 29.4 for the instruction-tuned model. Recall reaches 51.1, nearly double the
+instruction-tuned model’s 27.2. These results show that trajectories constructed from PR histories can train
+open reviewers to detect defects and recognize clean changes. On LegoReview-Bench, the trained reviewer
+approaches the teacher in precision (62.5 versus 63.9) but trails in recall (50.9 versus 65.8). It recovers an
+average of 3.4 GT findings per defect task, compared with 4.4 for the teacher; tasks contain 6.7 GT findings
+on average. This gap highlights the value of finding-level verification for selecting trajectories that recover
+more findings within each change.
+The two benchmarks differ in their rankings within the GLM and DeepSeek model families.
+On
+LegoReview-Bench, GLM-5.3 and DeepSeek-V4-Pro achieve higher F1 than their Flash counterparts, while
+the ordering is reversed on Martian. This ordering on LegoReview-Bench is consistent with expected dif-
+ferences in model capability. Together with its clean tasks and broader repository coverage, it motivates our
+use of LegoReview-Bench as the primary benchmark for the following comparisons.
+7
+LegoX
+40
+45
+50
+55
+60
+43.1
+1k
+44.7
+2k
+48.5
+4k
+49.7
+8k
+52.9
+16k
+53.8
+32k
+56.1
+60k
+30
+40
+50
+60
+54.2
+55.0
+56.0
+57.7
+59.6
+60.7
+62.5
+35.8
+37.7
+42.8
+43.6
+47.6
+48.4
+50.9
+1k
+2k
+4k
+8k
+16k
+32k
+60k
+Verified training trajectories
+F1 Score (%)
+Precision&Recall (%)
+Figure 4: Review capability continues to improve with verified data through 60k trajectories. F1, precision, and recall
+on LegoReview-Bench across seven training scales.
+Table 4: Joint coding and review training improves Qwen3.6-27B’s task-resolution rates (%) before and after self-
+review and revision.
+SWE-bench Pro V2 Hard
+DeepSWE
+Training data
+Score
+After revision
+Score
+After revision
+Base
+45.1
+43.1
+4.4
+8.8
+Review
+64.7
+66.7
+8.8
+18.6
+Coding
+62.8
+64.7
+26.5
+26.5
+Mix
+70.6
+74.5
+31.9
+34.5
+Scaling with verified data.
+Review performance continues to improve as the amount of verified data
+increases (Figure 4). From 1k to 60k trajectories, F1 rises from 43.1 to 56.1, with gains at every evaluated
+scale. The benefit persists at larger scales: increasing the training set from 16k to 60k raises F1 from
+52.9 to 56.1. Recall rises from 35.8 to 50.9, closing roughly half of the initial recall gap to the teacher,
+while precision increases from 54.2 to 62.5. These gains demonstrate that PR histories provide an effective
+verification signal for scaling training toward stronger open reviewers.
+4.3
+Joint Training for Coding and Review
+We next investigate whether combining review trajectories with coding trajectories can train a single model
+that is better at both generating and reviewing patches. We fine-tune Qwen3.6-27B on 1k coding trajectories
+(Coding), 1k review trajectories (Review), and a mixture of the two (Mix). We evaluate the resulting models
+on DeepSWE and SWE-bench Pro V2 Hard, where each model first generates a patch, then reviews and
+revises its own patch.
+On DeepSWE, mixed training improves both initial implementation and the subsequent self-review and
+revision process (Table 4). The mixed model raises the initial score from 26.5% to 31.9% over the coding-
+only model. After self-review and revision, the mixed-trained model further reaches 34.5%, compared with
+26.5% for the coding-only model. On SWE-bench Pro V2 Hard, mixed training also raises the initial score
+from 62.8% to 70.6% and the post-revision score from 64.7% to 74.5%. These gains show that review
+trajectories strengthen both initial implementation and subsequent self-review and revision.
+To understand the improvement in initial implementation, we examine how models check their own
+code during implementation and the quality of their resulting patches on DeepSWE (Figure 5), measuring
+the frequency of code checks and using Claude Opus 5.5 to inspect test-passing patches. The mixed-trained
+model performs 18.7 code checks per 100 tool calls, compared with 15.3 for the coding-only model. Among
+8
+LegoX
+Code Checks (per 100 calls)
+0
+6
+12
+18
+24
+10.4
+Base
+20.3
++9.9
+Review
+15.3
+Coding
+18.7
++3.4
+Mix
+Reported Defects (per passing patch)
+0
+3
+6
+9
+12
+11.4
+Base
+6.7
+−4.7
+Review
+7.3
+Coding
+5.4
+−1.9
+Mix
+Training data
+Figure 5: Review training encourages more code checking and strengthens patch quality on DeepSWE. Code checks
+per 100 tool calls during initial implementation (left) and reported defects per test-passing patch (right).
+Table 5: Task curation and finding-level verification yield more effective training trajectories. LegoReview-Bench
+results (%) at the 8k training scale. Task selection is compared without trajectory selection, and trajectory selection is
+evaluated on curated tasks.
+Selection method
+Precision
+Recall
+F1
+Clean Rate
+Task selection
+Random tasks
+54.2
+38.1
+44.8
+87.9
+Curated tasks
+55.6
+40.0
+46.5
+90.9
+Trajectory selection
+Decision-level
+56.3
+39.6
+46.5
+90.9
+Finding-level: Low
+54.7
+37.8
+44.7
+90.9
+Finding-level: Medium
+55.4
+41.9
+47.7
+90.9
+Finding-level: High
+57.7
+43.6
+49.7
+90.9
+test-passing patches, the mixed-trained model has 5.4 reported defects per patch, compared with 7.3 for the
+coding-only model. These results suggest that review trajectories encourage more code checking during
+implementation and lead to patches with fewer reported defects. We provide details of the analysis in
+Appendix D.2.
+4.4
+Ablation Studies
+We examine the contributions of task curation, finding-level trajectory verification, and the proportion of
+clean trajectories. Each comparison holds the number of training trajectories fixed.
+Task curation.
+Curating tasks improves the training value of review trajectories. At a fixed 8k training
+scale, randomly selected trajectories from curated tasks yield 46.5 F1 on LegoReview-Bench, compared with
+44.8 for unfiltered random tasks (Table 5). Selecting PRs with meaningful review targets gives the teacher
+well-grounded review tasks, producing more informative trajectories for identifying substantive defects.
+Finding-level verification.
+The verifier further distinguishes useful training trajectories within the curated
+pool. Reviewers trained on the Low, Medium, and High score groups achieve 44.7, 47.7, and 49.7 F1, re-
+spectively, with higher verifier scores corresponding to stronger downstream review performance. At the 8k
+scale, the High group improves F1 by 3.2 points over both random selection and decision-level verification.
+Compared with decision-level verification, the resulting reviewer recovers more benchmark findings, with
+9
+LegoX
+Table 6: Clean trajectories reduce false alarms while maintaining defect detection. LegoReview-Bench results (%) at
+1k trajectories by clean proportion. Bold marks the best per column.
+Clean data (%)
+Precision
+Recall
+F1
+Clean Rate
+0
+52.8
+34.0
+41.3
+75.8
+10
+51.4
+33.8
+40.8
+87.9
+20
+54.2
+35.8
+43.1
+90.9
+40
+53.3
+35.6
+42.7
+93.9
+recall rising from 39.6 to 43.6, while precision also improves and Clean Rate remains at 90.9%. As a review
+can reach the correct overall decision while missing substantive defects, finding-level verification enables
+more precise selection of high-quality training trajectories by distinguishing them according to the findings
+they recover.
+Behavioral analysis further shows that reviewers trained on higher-scoring trajectories are better at rec-
+ognizing defects in the code they inspect: recognition rises from 42.0% to 50.5% from Low to High, while
+code access remains comparable (Appendix C.1).
+Clean trajectory mixing.
+Mixing clean trajectories into training reduces false alarms on clean changes.
+We train on 1k trajectories, replacing 0%, 10%, 20%, or 40% of verified defect trajectories with clean ones
+(Table 6). Without clean trajectories, the reviewer achieves a Clean Rate of 75.8%. With only 10% clean
+trajectories, Clean Rate rises to 87.9% while recall remains nearly unchanged. At 20%, Clean Rate reaches
+90.9% and F1 peaks at 43.1%. Clean examples thus teach the reviewer to recognize clean changes while
+maintaining defect detection. We use 20% clean data by default in our training experiments.
+5
+Related Work
+Scalable Data Construction for Software Agents.
+Data pipelines for coding agents construct tasks at
+scale from real repositories, using executable tests to check the resulting code. In issue resolution, the
+tests added by the fixing PR verify a patch (Badertdinov et al., 2025, 2026). SWE-smith and SWE-Lego
+fine-tune on passing trajectories, with performance rising as the data grows (Yang et al., 2025; Tao et al.,
+2026). In feature implementation, the tests developers wrote for the new feature verify it (Li et al., 2025).
+SWE-Dev builds 14k such tasks and trains on them (Du et al., 2025). In whole-repository construction, an
+agent builds an entire project from its documentation, and executable tests over the finished project verify
+the result (Ding et al., 2026; Yang et al., 2026). DeNovoSWE builds 5k of them from real repositories and
+fine-tunes on trajectories filtered by test pass rate (Zhao et al., 2026). Code review, however, has no general
+test-based verifier for its open-ended findings. LegoReview uses PR histories to supply a finding-level
+verification signal for review tasks and teacher trajectories.
+Code Review Models, Data, and Evaluation.
+Prior work trains review models on human comments (Li
+et al., 2022; Sghaier et al., 2025), while studies of review data identify noisy comments and misalignment
+between comments and code changes (Liu et al., 2025; Centellas-Claros et al., 2026). To select more useful
+supervision, MelcotCR uses subsequent code changes to identify comments that led to fixes (Yu et al., 2025).
+For agentic review, SWE-Review filters training trajectories by whether their accept-or-reject decisions agree
+with test outcomes (Wang et al., 2026). Review benchmarks use references from human comments (Kumar,
+2026; Zverianskii et al., 2026), PR timelines (Zeng et al., 2026), expert-verified issues (Zhang et al., 2026a),
+or executable tests (Zhang et al., 2026b). LegoReview uses PR histories to construct reference findings
+10
+LegoX
+labeled by how participants handled them and aligned with the reviewed snapshot. These references sup-
+port finding-level verification of agentic review trajectories, rewarding recovery of supported findings and
+penalizing the inclusion of opposed findings.
+6
+Conclusion
+We introduced LegoReview, a pipeline for scaling review-agent training with verification from PR histo-
+ries. It turns merged PRs into review tasks and snapshot-aligned reference findings, then uses finding-level
+verification to select teacher trajectories. From 556k merged PRs, we constructed LegoReview-Task with
+168k review tasks across eight languages and LegoReview-Traj with 60k verified trajectories. Training on
+these trajectories brings LegoReview-35B-A3B to 56.1 F1 on our proposed LegoReview-Bench, compared
+with 43.1 when training on 1k. Beyond scale, the selection and composition of training data also matter:
+finding-level verification outperforms decision-level verification at a fixed 8k training budget, while clean
+examples reduce false alarms. Together, these results establish PR histories as a scalable source of finding-
+level verification for training review agents.
+References
+Ibragim Badertdinov, Alexander Golubev, Maksim Nekrashevich, Anton Shevtsov, Simon Karasik, Andrei
+Andriushchenko, Maria Trofimova, Daria Litvintseva, and Boris Yangel. SWE-rebench: An automated
+pipeline for task collection and decontaminated evaluation of software engineering agents. In Advances
+in Neural Information Processing Systems, 2025. URL https://arxiv.org/abs/2505.20411.
+Ibragim Badertdinov, Maksim Nekrashevich, Anton Shevtsov, and Alexander Golubev. SWE-rebench V2:
+Language-agnostic SWE task collection at scale. In Proceedings of the 43rd International Conference on
+Machine Learning (ICML), 2026. URL https://arxiv.org/abs/2602.23866.
+Leonardo Centellas-Claros, Estefania Pakarati-Cofre, Juan Pablo Sandoval Alcocer, and Diego Elias Costa.
+Rethinking training data for generating code review comments. arXiv preprint arXiv:2607.25851, 2026.
+URL https://arxiv.org/abs/2607.25851.
+Xiang Deng, Jeff Da, Edwin Pan, Yannis Yiming He, Charles Ide, Kanak Garg, Niklas Lauffer, Andrew
+Park, Nitin Pasari, Chetan Rane, Karmini Sampath, Maya Krishnan, Srivatsa Kundurthy, Sean Hendryx,
+Zifan Wang, Vijay Bharadwaj, Jeff Holm, Raja Aluri, Chen Bo Calvin Zhang, Noah Jacobson, Bing Liu,
+and Brad Kenstler. SWE-Bench Pro: Can AI agents solve long-horizon software engineering tasks? arXiv
+preprint arXiv:2509.16941, 2025. URL https://arxiv.org/abs/2509.16941v2.
+Jingzhe Ding, Shengda Long, Changxin Pu, Huan Zhou, Hongwan Gao, Xiang Gao, Chao He, Yue Hou,
+Fei Hu, Zhaojian Li, Weiran Shi, Zaiyuan Wang, Daoguang Zan, Chenchen Zhang, Xiaoxu Zhang, Qizhi
+Chen, Xianfu Cheng, Bo Deng, Qingshui Gu, Kai Hua, Juntao Lin, Pai Liu, Mingchen Li, Xuanguang
+Pan, Zifan Peng, Yujia Qin, Yong Shan, Zhewen Tan, Weihao Xie, Zihan Wang, Yishuo Yuan, Jiayu
+Zhang, Enduo Zhao, Yunfei Zhao, He Zhu, Liya Zhu, Chenyang Zou, Ming Ding, Jianpeng Jiao, Jiaheng
+Liu, Minghao Liu, Qian Liu, Chongyang Tao, Jian Yang, Tong Yang, Zhaoxiang Zhang, Xinjie Chen,
+Wenhao Huang, and Ge Zhang. NL2Repo-Bench: Towards long-horizon repository generation evaluation
+of coding agents. In Proceedings of the 43rd International Conference on Machine Learning (ICML),
+2026. URL https://arxiv.org/abs/2512.12730.
+11
+LegoX
+Yaxin Du, Yuzhu Cai, Yifan Zhou, Cheng Wang, Yu Qian, Xianghe Pang, Qian Liu, Yue Hu, and Si-
+heng Chen. SWE-Dev: Evaluating and training autonomous feature-driven software development. arXiv
+preprint arXiv:2505.16975, 2025. URL https://arxiv.org/abs/2505.16975.
+Wenqi Huang, Charley Lee, Leonard Tng, and Serena Ge. DeepSWE: Measuring frontier coding agents
+on original, long-horizon engineering tasks. arXiv preprint arXiv:2607.07946, 2026. URL https:
+//arxiv.org/abs/2607.07946v1.
+Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik
+Narasimhan. SWE-bench: Can language models resolve real-world GitHub issues?
+In The Twelfth
+International Conference on Learning Representations, 2024. URL https://openreview.net/f
+orum?id=VTF8yNQM66.
+Deepak Kumar. SWE-PRBench: Benchmarking AI code review quality against pull request feedback. arXiv
+preprint arXiv:2603.26130, 2026. URL https://arxiv.org/abs/2603.26130.
+Wei Li, Xin Zhang, Zhongxin Guo, Shaoguang Mao, Wen Luo, Guangyue Peng, Yangyu Huang, Houfeng
+Wang, and Scarlett Li. FEA-Bench: A benchmark for evaluating repository-level code generation for
+feature implementation. In Proceedings of the 63rd Annual Meeting of the Association for Computational
+Linguistics (Volume 1: Long Papers), 2025. URL https://arxiv.org/abs/2503.06680.
+Zhiyu Li, Shuai Lu, Daya Guo, Nan Duan, Shailesh Jannu, Grant Jenks, Deep Majumder, Jared Green,
+Alexey Svyatkovskiy, Shengyu Fu, and Neel Sundaresan. Automating code review activities by large-
+scale pre-training. In Proceedings of the 30th ACM Joint European Software Engineering Conference
+and Symposium on the Foundations of Software Engineering (ESEC/FSE), pages 1035–1047, 2022. doi:
+10.1145/3540250.3549081.
+Chunhua Liu, Hong Yi Lin, and Patanamon Thongtanunam. Too noisy to learn: Enhancing data quality for
+code review comment generation. In Proceedings of the IEEE/ACM 22nd International Conference on
+Mining Software Repositories (MSR), pages 236–248, 2025. doi: 10.1109/MSR66628.2025.00043.
+OpenAI. Introducing codex. https://openai.com/index/introducing-codex/, 2026.
+Oussama Ben Sghaier, Rosalia Tufano, Gabriele Bavota, and Houari Sahraoui. Leveraging reward models
+for guiding code review comment generation. arXiv preprint arXiv:2506.04464, 2025. URL https:
+//arxiv.org/abs/2506.04464.
+Kla Tantithamthavorn, Yaotian Zou, Andy Wong, Michael Gupta, Zhe Wang, Mike Buller, Ryan Jiang,
+Matthew Watson, Minwoo Jeong, Kun Chen, and Ming Wu. RovoDev code reviewer: A large-scale
+online evaluation of LLM-based code review automation at Atlassian. In Proceedings of the IEEE/ACM
+48th International Conference on Software Engineering: Software Engineering in Practice (ICSE-SEIP),
+pages 34–45, 2026. doi: 10.1145/3786583.3786851.
+Chaofan Tao, Jierun Chen, Yuxin Jiang, Kaiqi Kou, Shaowei Wang, Ruoyu Wang, Xiaohui Li, Sidi Yang,
+Yiming Du, Jianbo Dai, Zhiming Mao, Xinyu Wang, Lifeng Shang, and Haoli Bai. SWE-Lego: Pushing
+the limits of supervised fine-tuning for software issue resolving. arXiv preprint arXiv:2601.01426, 2026.
+doi: 10.48550/arXiv.2601.01426. URL https://arxiv.org/abs/2601.01426v2.
+Ruoyu Wang, Jierun Chen, Shaowei Wang, Chaofan Tao, Sidi Yang, Yuxin Jiang, Kim-Hui Yap, Lifeng
+Shang, Xiaohui Li, and Haoli Bai. SWE-Review: Closing the loop on issue resolution with agentic code
+review. arXiv preprint arXiv:2607.06065, 2026. URL https://arxiv.org/abs/2607.06065
+v1.
+12
+LegoX
+Xingyao Wang, Boxuan Li, Yufan Song, Frank F. Xu, Xiangru Tang, Mingchen Zhuge, Jiayi Pan, Yueqi
+Song, Bowen Li, Jaskirat Singh, Hoang H. Tran, Fuqiang Li, Ren Ma, Mingzhang Zheng, Bill Qian,
+Yanjun Shao, Niklas Muennighoff, Yizhe Zhang, Binyuan Hui, Junyang Lin, Robert Brennan, Hao Peng,
+Heng Ji, and Graham Neubig. OpenHands: An open platform for AI software developers as generalist
+agents. In International Conference on Learning Representations, 2025. URL https://arxiv.or
+g/abs/2407.16741v3.
+John Yang, Kilian Lieret, Carlos E. Jimenez, Alexander Wettig, Kabir Khandpur, Yanzhe Zhang, Binyuan
+Hui, Ofir Press, Ludwig Schmidt, and Diyi Yang. SWE-smith: Scaling data for software engineering
+agents. In Advances in Neural Information Processing Systems, volume 38. Curran Associates, Inc.,
+2025. doi: 10.52202/085713-3239. URL https://proceedings.neurips.cc/paper_files
+/paper/2025/hash/8b86cf5ace600c48fd188efbb8dedec8-Abstract-Datasets_
+and_Benchmarks_Track.html.
+John Yang, Kilian Lieret, Jeffrey Ma, Parth Thakkar, Dmitrii Pedchenko, Sten Sootla, Emily McMilin,
+Pengcheng Yin, Rui Hou, Gabriel Synnaeve, Diyi Yang, and Ofir Press. ProgramBench: Can language
+models rebuild programs from scratch? arXiv preprint arXiv:2605.03546, 2026. URL https://arxi
+v.org/abs/2605.03546.
+Yongda Yu, Guohao Shi, Xianwei Wu, Haochuan He, XueMing Gu, Qianqian Zhao, Kui Liu, Qiushi
+Wang, Zhao Tian, Haifeng Shen, and Guoping Rong. Fine-tuning LLMs to analyze multiple dimen-
+sions of code review: A Maximum Entropy regulated long Chain-of-Thought approach. arXiv preprint
+arXiv:2509.21170, 2025. URL https://arxiv.org/abs/2509.21170v1.
+Zhengran Zeng, Ruikai Shi, Keke Han, Yixin Li, Kaicheng Sun, Yidong Wang, Zhuohao Yu, Rui Xie, Wei
+Ye, and Shikun Zhang. SWR-Bench: Assessing LLM performance in real-world code review comment
+generation. Proceedings of the ACM on Software Engineering, 3(FSE):3093–3115, 2026. doi: 10.1145/
+3808144.
+Lei Zhang, Yongda Yu, Minghui Yu, Xinxin Guo, Zhengqi Zhuang, Guoping Rong, Dong Shao, Haifeng
+Shen, Hongyu Kuang, Zhengfeng Li, Boge Wang, Guoan Zhang, Bangyu Xiang, and Xiaobin Xu.
+AACR-Bench: Evaluating automatic code review with holistic repository-level context. arXiv preprint
+arXiv:2601.19494, 2026a. URL https://arxiv.org/abs/2601.19494.
+Yuntong Zhang, Zhiyuan Pan, Imam Nur Bani Yusuf, Haifeng Ruan, Ridwan Shariffdeen, and Ab-
+hik Roychoudhury. Code review agent benchmark. arXiv preprint arXiv:2603.23448, 2026b. URL
+https://arxiv.org/abs/2603.23448.
+Jiale Zhao, Guoxin Chen, Fanzhe Meng, Wayne Xin Zhao, Ruihua Song, Ji-Rong Wen, and Kai Jia. De-
+NovoSWE: Scaling long-horizon environments for generating entire repositories from scratch. arXiv
+preprint arXiv:2606.10728, 2026. URL https://arxiv.org/abs/2606.10728.
+Aleksandr Zverianskii, Ashley Zhang, Jacob Clyne, Antía Garcia, Fazl Barez, and Shriyash Upadhyay. Code
+Review Bench, 2026. URL https://github.com/withmartian/code-review-benchma
+rk.
+13
+LegoX
+A
+Data Construction Details
+The curation agent processes each PR in one session, reading its episode, snapshot diffs, and available
+commit diffs. Each snapshot diff shows the full change from the merge base. For clean candidates, the agent
+also reads collected post-merge Issues and reverts.
+A.1
+Finding Priorities
+The agent assigns priority from the finding’s claim and code context using Table 7. How a request is phrased
+and how it is answered do not determine priority.
+A.2
+Evidence Categories and Checks
+The agent assigns one evidence category to each finding (Table 8). A later resolution supersedes earlier
+responses. When several supporting categories apply, a fix takes precedence over a change request, which
+takes precedence over verbal acceptance.
+A deterministic checker verifies message coverage, cited evidence, participant roles, and event order
+against the episode. It also checks that each version assignment names a supplied snapshot or commit, or
+marks the finding’s origin as pre-existing or unknown. Outputs that pass these checks receive the fixed
+reference label for their evidence category.
+Table 7: Priority definitions used during review reference curation.
+Priority
+Definition
+P0
+A problem whose merge would cause a failure, such as a crash, wrong result, data loss or corrup-
+tion, security vulnerability, build failure, or failing test.
+P1
+A substantive problem to fix before merge, including errors in the change’s logic, missing edge-
+case or error handling, performance regressions, untested behavior changes, API or design mis-
+takes, and documentation that would mislead users.
+P2
+An improvement, such as clearer naming or documentation, improved maintainability or test read-
+ability, reduced duplication, or an additional test for behavior already covered.
+P3
+A nit, style or personal preference, or a claim that identifies no concrete problem.
+Table 8: Evidence categories and their fixed mapping to reference labels.
+Category
+Required evidence
+Label
+Acceptance
+A quotation in which the PR author or a maintainer other than the finding’s
+author explicitly accepts it or states that it has been handled. A commit-
+ment to address it in a follow-up also qualifies.
+supported
+Change request
+The review containing the original comment requests changes; the evi-
+dence cites that review’s state.
+supported
+Fix
+A later commit or snapshot diff addresses the finding; the evidence cites
+the version, file path, and an added or removed line.
+supported
+Withdrawal
+A quotation in which the participant who raised the finding explicitly re-
+tracts it.
+opposed
+Rejection
+A quotation in which the PR author or a maintainer other than the finding’s
+author explicitly rejects it or its premise, and the PR proceeds without the
+requested change.
+opposed
+Unclear
+Evidence is absent or conflicting, or the code needed to determine the out-
+come is unavailable.
+uncertain
+14
+LegoX
+Table 9: Full statistics of the review tasks, reference findings, and review trajectories. Repository counts, findings per
+report, and assistant turns in the trajectory block describe verified trajectories.
+Review tasks
+Defect
+Clean
+All
+Tasks
+140,859
+27,101
+167,960
+Repositories
+12,651
+4,402
+12,891
+Avg. files / lines changed
+7.1 / 266.1
+7.0 / 194.2
+7.1 / 254.5
+Reference findings (defect)
+Supported
+Opposed
+Uncertain
+Findings
+436,551
+41,169
+80,464
+Tasks with ≥1
+140,859
+29,068
+42,216
+Avg. per task
+3.1
+0.3
+0.6
+High-priority findings
+149,088
+6,960
+15,793
+Tasks with ≥1 high-priority
+86,388
+6,307
+12,144
+Review trajectories
+Defect
+Clean
+All
+Released trajectories
+130,260
+24,152
+154,412
+Verified trajectories
+45,775
+13,563
+59,338
+Verified share of release (%)
+35.1
+56.2
+38.4
+Repositories
+9,487
+3,225
+9,836
+Avg. findings per report
+4.3
+1.6
+3.7
+Median assistant turns
+53
+50
+53
+Median context tokens
+81,317
+69,499
+78,868
+A.3
+Dataset Statistics
+LegoReview combines broad repository coverage with review tasks that require examining changes
+across multiple files (Table 9). The 168k tasks span 13k repositories across eight programming languages,
+with an average of 7.1 changed files and 254.5 changed lines per task. The 558k reference findings cover
+maintainability, correctness, design, testing, and documentation. Defect tasks contain 3.1 supported findings
+on average, providing multiple concerns within the same change. These tasks call for inspecting code in its
+repository context and identifying individual problems across a range of review concerns.
+The trajectories capture extended review processes in long repository contexts. Of the 154k released
+trajectories, 60k are retained after verification, corresponding to a verified share of 38.4%. The verified set
+spans 9,836 repositories and has a median of 53 assistant turns and 79k context tokens. Reports contain an
+average of 4.3 findings on defect tasks and 1.6 on clean tasks. These trajectories provide training examples
+of identifying multiple issues and accepting clean changes with lower-priority feedback, preserving the
+interactions that lead to the final review report.
+A.4
+Decision-Level and Finding-Level Verification
+Decision-level verification can retain reports that miss supported high-priority findings or raise opposed
+findings. It checks whether the overall review decision agrees with the expected decision. SWE-Review
+uses this criterion for its default training trajectories, retaining reviews that approve resolving patches or
+request changes on unresolved ones (Wang et al., 2026).
+Figure 6 compares the two methods on a report from logstash-logback-encoder PR #649. The
+report’s patch is incorrect decision matches the expected decision for this defect task, so decision-
+level verification would retain the trajectory. Its first finding raises a concern about unbounded retries and
+backoff. The corresponding reference is labeled opposed because the PR author explained that retries were
+intentional and that openSocket() already implemented backoff. Finding-level verification matches this
+15
+LegoX
+Review Report
+logstash-logback-encoder
+#649
+Decision
+!
+Patch is incorrect
+Findings
+2
+F1
+Retry / backoff
+F2
+Dead code
+Decision-Level
+✗ Retain
+Report
+Ground truth
+Patch is incorrect
+PR has bugs
+Matched
+F1
+F2
+Not checked
+Outcome
+False positive
+Finding-Level
+✓ Exclude
+Report
+Ground truth
+F1
+Retry / backoff
+Opposed
+Backoff already exists
+(not reported)
+Supported
+2 real bugs missed
+F2
+Dead code
+Unmatched
+Not scored
+Score 2 / 10
+Threshold: 8
+Figure 6: Finding-level verification excludes a trajectory that decision-level verification retains. Left: a correct overall
+decision leads to retention without checking individual findings. Right: an opposed finding and two missed supported
+P1 defects yield a score of 2/10, below the threshold of 8. Finding descriptions are abbreviated.
+finding to the opposed reference and identifies two missed supported P1 findings: logging the cause of an
+encoder exception and the exception that triggered a disconnection. The unmatched second finding is neutral
+in scoring. The verifier assigns the report 2/10, below the retention threshold of 8.
+B
+Benchmark Details
+B.1
+Benchmark Construction and Composition
+Task selection. We select pull requests from repositories represented in SWE-bench Verified and Multilin-
+gual (Jimenez et al., 2024), SWE-bench Pro (Deng et al., 2025), and DeepSWE (Huang et al., 2026), across
+programming languages and development purposes, covering both bug fixes and feature implementations.
+To cover different review challenges, we consider changes that involve API and behavioral contracts, inter-
+actions across functions or components, and state- or timing-dependent behavior. For defect tasks, we select
+an early snapshot associated with review activity. For clean tasks, we use the final snapshot before merging.
+GT construction. We construct the benchmark GT findings from two sources: PR review comments
+and separate code reviews of the selected snapshot. We first examine the PR review comments to identify
+reported problems that are present in the code. We then conduct separate reviews of the snapshot using
+GPT-5.6-Sol and Claude Opus 5 without access to the original comments. These reviews provide additional
+findings for the same change. We compare and consolidate findings that describe the same underlying
+problem, then check each candidate against the bound code for its triggering conditions, consequences, and
+relationship to the change. GPT-6-Astra and Fable 5 further scrutinize the findings through code analysis
+and targeted reproduction. An expert audits both defect and clean tasks across all 75 PRs to strengthen the
+accuracy of the GT findings and clean-task labels.
+16
+LegoX
+Task Composition
+Languages
+Python
+29
+Go
+16
+TypeScript
+8
+JavaScript
+6
+C
+4
+Java
+4
+Ruby
+4
+Rust
+4
+Task Type
+Defect 64
+Clean 11
+Change Type
+Bug fix 36
+Feature implementation 39
+PR Complexity
+Files Changed
+Median 4
+0%
+10%
+20%
+30%
+1
+2
+3–4
+5–6
+7–9 10–1415–24 25+
+Lines Changed
+Median 190
+0%
+10%
+20%
+<20
+20+
+50+ 100+ 200+ 400+ 800+ 2k+
+Defect Distribution
+Priority
+430 findings
+P0 0.2%
+P1 20.0%
+P2 55.3%
+P3 24.4%
+Defect Categories
+Mean 6.7 / task
+Correctness
+71.6% (308)
+Performance
+7.9% (34)
+Testing
+6.7% (29)
+Maintainability
+6.0% (26)
+Documentation
+4.7% (20)
+Security
+2.6% (11)
+Design
+0.5% (2)
+75
+46 repos
+Figure 7: LegoReview-Bench covers changes of varying sizes, with multiple GT findings in most defect tasks. Left:
+task languages, types, and change purposes. Middle: distributions of files and lines changed per task. Right: priority
+and defect-category distributions of GT findings.
+Benchmark composition. The resulting LegoReview-Bench contains 75 tasks from 46 repositories
+across eight programming languages, including 64 defect tasks and 11 clean tasks (Figure 7). Its changes
+typically span multiple files, with a median of four files and 190 lines changed per task. The defect tasks con-
+tain 6.7 GT findings on average, and 87.5% contain multiple findings, posing a challenge for comprehensive
+finding recovery.
+C
+Behavioral Analysis
+C.1
+Higher-Scoring Data Improve Defect Recognition
+We compare code access and defect recognition across reviewers trained on Low-, Medium-, and High-
+scoring trajectories. From Low to High, access to defect-containing code remains nearly unchanged, at
+69.3% and 69.5%. Given access to the same code, defect recognition rises from 42.0% to 50.5% (Figure 8).
+Thus, higher-scoring trajectories improve defect recognition without increasing code access.
+C.2
+Consistency and Coverage across Review Runs
+Higher-quality trajectories improve both recognition consistency and coverage, with coverage gains concen-
+trated in the High group. At the 8k training scale, the share of findings identified at least once is similar for
+Low and Medium (62.0% and 62.3%) and rises to 66.6% for High. The share identified in all three runs also
+rises from 19.9% to 27.9% from Low to High. Scaling from 1k to 60k increases coverage from 58.7% to
+72.3% and the share identified in all three runs from 20.4% to 36.2% (Figure 9).
+C.3
+Clean Trajectories Reduce Feedback on Clean Changes
+Adding clean review trajectories improves reviewers’ discrimination between clean and defect changes. At
+a 20% clean mixture, the mean number of findings on clean tasks decreases from 0.7 to 0.5, a reduction of
+35.3%, while the mean on defect tasks changes from 4.4 to 4.3, a reduction of 3.0% (Figure 10, left). The
+reduction is concentrated on clean tasks, while feedback on defect tasks remains largely unchanged.
+17
+LegoX
+Code Exploration (accessed, %)
+65
+70
+75
+80
+69.3
+70.7
+69.5
+Low
+Medium
+High
+Defect Recognition (identified, %)
+40
+45
+50
+55
+42.0
+46.9
+50.5
+Low
+Medium
+High
+Training trajectory score
+Figure 8: Higher-scoring trajectories improve defect recognition at similar levels of code access. Left: proportion of
+GT findings whose associated code is accessed by each reviewer. Right: proportion of GT findings identified when
+their associated code is accessed by all compared reviewers.
+Trajectory Quality (8k)
+58
+62
+66
+70
+16
+20
+24
+28
+At least once (%)
+All three runs (%)
+62.0
+62.3
+66.6
+19.9
+24.8
+27.9
+Low
+Medium
+High
+Trajectory score
+Training Scale (1k–60k)
+55
+60
+65
+70
+75
+80
+15
+20
+25
+30
+35
+40
+At least once (%)
+All three runs (%)
+58.7
+60.9
+63.0
+67.2
+69.8
+66.4
+72.3
+20.4
+25.5
+27.2
+27.7
+30.2
+33.6
+36.2
+1k
+2k
+4k
+8k
+16k
+32k
+60k
+Training trajectories
+Figure 9: Defect recognition across three evaluation runs. The left and right y-axes show the proportions of findings
+identified at least once and in all three runs, respectively.
+At the level of individual reviews, clean trajectories reduce false alarms and improve clean-change recog-
+nition. Across 33 clean-task runs, the number producing no findings rises from 10 to 18, while those re-
+porting high-priority findings fall from 4 to 2 when the clean mixture increases from 0% to 20% (Figure 10,
+right). These results demonstrate the value of clean trajectories for learning when to refrain from raising
+defects.
+C.4
+Scaling Improves Defect Coverage
+Scaling improves how completely reviewers identify defects within a change. From 1k to 60k, the pro-
+portion of defect-task reviews covering at least half of the GT findings rises from 40.1% to 62.5%, while
+the proportion matching at least one finding increases from 82.8% to 90.1%. Mean findings per report rise
+modestly from 3.7 to 4.3 and plateau after 16k trajectories, while pooled finding-level precision rises from
+54.2% to 62.5% (Figure 11). These gains indicate that additional training trajectories strengthen reviewers’
+ability to identify multiple defects within a change.
+The improvement in defect coverage is accompanied by less review effort. From 1k to 60k, mean tool
+calls decrease from 119.4 to 95.8, and mean final context length decreases from 159.0k to 133.8k tokens
+(Figure 12). These results suggest that training on more trajectories strengthens review capability, enabling
+reviewers to identify defects with fewer tool calls and shorter contexts.
+18
+LegoX
+Mean Findings Change (%)
+Clean tasks
+Defect tasks
+-40
+-30
+-20
+-10
+0
+0%
+−2.3%
+−3.0%
+−4.3%
+−26.6%
+−35.3%
+−24.7%
+0%
+10%
+20%
+40%
+Clean-Task Outcomes
+No findings
+P2/P3 only
+Any P0/P1
+No valid report
+0
+10
+20
+30
+10
+15
+4
+4
+0%
+16
+13
+3
+1
+10%
+18
+12
+2
+1
+20%
+18
+13
+2
+40%
+Clean mixture
+Figure 10: Clean training trajectories improve discrimination between clean and defect changes. Left: percentage
+change in mean findings for defect and clean tasks, relative to each group’s 0% clean-mixture baseline. Right: out-
+comes of clean-task reviews.
+Defect Coverage (%)
+≥1 GT
+≥50% GT
+40
+50
+60
+70
+80
+90
+100
+82.8
+79.2
+88.5
+83.9
+88.0
+90.1
+90.1
+40.1
+39.1
+44.3
+48.4
+58.3
+57.8
+62.5
+1k
+2k
+4k
+8k
+16k
+32k
+60k
+Findings & Precision
+48
+52
+56
+60
+64
+2
+4
+6
+8
+Findings / report
+Precision (%)
+3.7
+3.9
+4.2
+4.2
+4.4
+4.4
+4.3
+54.2
+55.0
+56.0
+57.7
+59.6
+60.7
+62.5
+1k
+2k
+4k
+8k
+16k
+32k
+60k
+Training trajectories
+Figure 11: Scaling improves both defect coverage and finding-level precision. Left: proportions of defect-task reviews
+matching at least one or at least half of the task’s GT findings. Right: mean findings per valid report with complete
+history (left y-axis) and pooled finding-level precision on LegoReview-Bench (right y-axis).
+Context Tokens (k)
+120
+130
+140
+150
+160
+170
+159.0
+150.9
+153.7
+144.3
+140.1
+131.1
+133.8
+1k
+2k
+4k
+8k
+16k
+32k
+60k
+Tool Calls
+80
+90
+100
+110
+120
+130
+119.4
+110.3
+111.1
+101.5
+97.7
+93.7
+95.8
+1k
+2k
+4k
+8k
+16k
+32k
+60k
+Training trajectories
+Figure 12: More training trajectories enable reviewers to identify defects with fewer tool calls and shorter contexts.
+Mean final context tokens (left) and tool calls (right) across training scales.
+C.5
+Self-Review and Revision Behavior
+To understand the larger gains after review and revision, we compare how models assess and improve their
+own patches on DeepSWE (Figure 13). When their initial patches fail the tests, Mix identifies more patches
+19
+LegoX
+Training data
+Failure Detection
+0
+5
+10
+15
+20
+25
+14/25
+Coding
+20/25
+Mix
+Test Commands (per task)
+0
+3
+6
+9
+12
+5.8
+Coding
+9.8
+Mix
+Figure 13: Self-review and revision behavior on DeepSWE. The self-review comparison uses tasks where all com-
+pared models’ initial patches fail the tests.
+Table 10: Shared SFT configuration for all student runs.
+Setting
+Value
+Initialization
+Qwen3.5-35B-A3B-Base
+Fine-tuning
+Full SFT
+Chat template
+qwen3_5_nothink
+Context length
+196,608 tokens (192k)
+Global batch size
+64
+Learning rate
+5 × 10−5
+Learning-rate schedule
+Cosine decay
+Warmup ratio
+0.1
+Weight decay
+0.01
+Gradient clipping
+1.0
+Precision
+bfloat16
+Epochs / checkpoint
+3 / final epoch
+Sampling / training / shuffle seed
+42 for each use
+as incorrect (20/25 vs. 14/25) than the coding-only model. After review, Mix runs more test commands (9.8
+vs. 5.8) per task. These results suggest that review training strengthens problem recognition and encourages
+more active revision.
+D
+Training and Evaluation Details
+D.1
+Reviewer Training Configuration
+All student models use the same SFT configuration (Table 10). Before sampling trajectories, we exclude
+repositories used by Martian (Zverianskii et al., 2026), SWE-bench Verified and Multilingual (Jimenez et al.,
+2024), SWE-bench Pro (Deng et al., 2025), and DeepSWE (Huang et al., 2026) from the training candidate
+pool.
+D.2
+Joint Training and Issue-Resolution Evaluation
+We fine-tune Qwen3.6-27B using the same SFT recipe as in Section 4.1. Coding trajectories are drawn
+from bug-fixing and feature-implementation tasks, where the agent modifies code to resolve an issue or add
+20
+LegoX
+new functionality. Review trajectories are drawn from LegoReview-Traj, where the agent examines a code
+change and produces review findings and a review decision. We train the Coding and Review models on 1k
+trajectories of each type, and train Mix on the union of the two training sets.
+We evaluate the models on DeepSWE and SWE-bench Pro V2 Hard. For each task, the model first
+generates a patch, then reviews and, if needed, revises its own patch. We report the fraction of tasks resolved
+by the initial patch and by the patch after review and revision.
+To analyze coding behavior on DeepSWE, we count code and build checks in each initial trajectory,
+including source inspection, diff inspection, and build, static, or formatting checks. We report the average
+number of checks per 100 tool calls. To assess patch quality, Claude Opus 5.5 independently reviews the
+initial patches that pass the tests, and we report the average number of defects it identifies per patch.
+E
+Prompts
+This appendix presents the prompts used for reference curation, review generation, trajectory verification,
+and benchmark evaluation.
+E.1
+Reference Curation for Defect Tasks
+The curation agent turns PR review histories into reference findings with priority and behavior-based labels.
+It reads the PR conversation and snapshot and commit diffs to identify the problems raised in review and
+how they were handled. The controller checks the agent’s cited evidence and maps the identified behaviors
+to reference labels. The prompt refers to reference findings as defects.
+# Task
+You are given one GitHub pull request as a conversation in
+‘/workspace/input/pr.md‘, and the code it changed as diff files under
+‘/workspace/input/diffs/‘. Read them and write one JSON object to
+‘/workspace/result.json‘ describing what was raised, how much each thing
+matters, where it came from, and what happened to it.
+## What the input contains
+‘pr.md‘ opens with a ‘## Contents‘ index giving the line number of every
+section. **Use it.** A file viewer truncates a large file without
+telling you which part it kept, so on anything long read by range rather
+than whole -- and if a read comes back marked as clipped, go back with
+ranges until you have seen all of it. A defect you never saw is the one
+mistake nothing downstream can catch.
+- ‘### Snapshots‘ lists every version of the pull request that somebody
+reviewed, as ‘S1‘, ‘S2‘, ... in the order they were first reviewed; the
+final head is last. ‘diffs/S#.diff‘ is the pull request’s **whole
+change** at that version, against its merge base -- so two snapshots can
+be compared file by file regardless of rebases. The commits in the
+episode are the final chain only; a commit ‘E###‘ may point at
+‘diffs/E###.diff‘, that commit’s own change. Where the history was
+force-pushed, commits from before the push are not listed, and only the
+snapshot diffs show what changed between two versions. ‘- final chain:
+j/N‘ under a commit is its position on the final chain; a commit placed
+after the reviewed snapshot’s commit is later than the review even when
+21
+LegoX
+its date is earlier (rebases rewrite dates). A commit marked *merge
+commit* only brings upstream changes in and has no change of its own to
+cite.
+- ‘M###‘ marks a message you must classify; ‘E###‘ marks an event you can
+cite. A review thread sits at the position of its first message with its
+replies nested. Under an inline comment, ‘- At:‘ gives the file, the
+line and the snapshot it was written against; ‘- Code:‘ says whether
+that line was added by the pull request, removed by it, or unchanged,
+and shows the end of the hunk the reviewer was looking at -- its last
+line is the commented line.
+- ‘- Labels:‘ lists only labels that hold. ‘outdated‘ means the lines the
+comment anchors to were rewritten later -- by anything, a fix or a
+rebase or an unrelated edit -- so it tells you **where to look**, never
+what happened. ‘changes_requested‘ is the state of the review that
+carried the message.
+- A diff marked *not collected* could not be fetched. That says nothing
+about what it contained; it is not evidence.
+Read the diffs with ‘grep -n‘ on a file name or an identifier, then a short
+range around the hit; do not dump whole diff files. **Never run the same
+command twice.** A search that returns nothing is an answer -- the code
+is not there -- so change the query or move on; repeating it ends the
+session without a result.
+Work in three steps, in order. The order is what keeps the judgements from
+contaminating each other.
+## Step 1 -- classify every message, and extract what it raises
+Read the chain from the top. For each ‘M###‘, choose one:
+- ‘defect‘ -- raises a concrete problem or requested change
+- ‘other‘ -- everything else: a reply that only explains, accepts, rejects
+or reacts to something already raised; praise, thanks, acknowledgments;
+status, process, bot bookkeeping -- including requests about the pull
+request’s mechanics: rebase, resolve merge conflicts, update the branch,
+re-run CI, change the title
+Every ‘M###‘ in the document gets exactly one. A message you consider
+irrelevant is ‘other‘, never an omission.
+From each ‘defect‘ message extract what it asks for. One message can raise
+several things; several messages can raise the same thing -- both are
+expressed by the messages a defect lists in ‘from‘. Merge defects that
+describe the same underlying issue, however differently worded; when you
+cannot tell, keep them apart.
+For each defect record:
+- ‘claim‘ -- one sentence in your own words, preserving the original’s
+modality, conditions and scope. Never turn "may fail" into "fails".
+- ‘category‘ -- one short word: ‘correctness‘, ‘security‘, ‘performance‘,
+‘maintainability‘, ‘documentation‘, ‘testing‘, ‘design‘, or your own.
+- ‘priority‘ -- how much the problem itself matters, judged from the claim
+22
+LegoX
+and the code it points at (the hunk under the comment; open the snapshot
+diff if you need more), **never from what happened to it afterwards**:
+- ‘P0‘ -- merging it would break something: crash, wrong result, data
+loss or corruption, security hole, build failure, failing tests.
+- ‘P1‘ -- a substantive problem that should be fixed before merge: a
+functional error in the pull request’s own logic, however small (a
+condition, guard or check that is applied when it should not be or not
+applied when it should, an incomplete fix that leaves the case the pull
+request set out to handle unhandled), missing edge-case or error
+handling, performance regression, changed behaviour left untested, an
+API or design mistake, a documentation error that would mislead users.
+- ‘P2‘ -- an improvement worth making: maintainability, naming, comment
+or documentation accuracy, test readability, duplication, a
+micro-optimisation, an extra test case for behaviour that is already
+tested.
+- ‘P3‘ -- a nit, a style or personal preference, or a claim that points
+at no concrete problem at all. Priority is a property of the problem,
+not of how it was said: a question, a request for confirmation, a hedge
+or a blunt demand all get the priority of the underlying problem.
+- ‘introduced_in‘ -- where the code the claim is about came from:
+- ‘pre_existing‘ -- it was in the repository before this pull request.
+The comment sits on an unchanged line and the claim is about that
+existing code, or the claim itself says the problem is pre-existing,
+unrelated to this change, or deferred to a follow-up. An unchanged line
+is **not** pre-existing when the problem is caused by this pull
+request’s change -- a call site this change broke, a test that stopped
+testing anything once this change altered what it calls, a default this
+change made wrong: the line is old, the problem is new, and the answer
+is the version that introduced the change.
+- ‘S1‘ -- the pull request’s change already contained it at the first
+reviewed snapshot. A comment on an added line of ‘S1‘ is this without
+opening anything.
+- ‘S2‘, ‘S3‘, ... or ‘E###‘ -- it was introduced only by that later
+snapshot or commit. For a comment written against ‘S2‘ or later: open
+‘diffs/S1.diff‘ and look for the same file and code; if it is there, the
+answer is ‘S1‘; if it is not, name the snapshot (or, where the commit
+diffs show it, the commit) that first contains it.
+- ‘unknown‘ -- you cannot tell, including when the diff you would need is
+not collected. A pull-request-level comment has no anchor; place it by
+its own words and the diffs, or say ‘unknown‘.
+## Step 2 -- for each defect, choose exactly one behaviour
+Take each defect **one at a time** and sweep the whole chain for what
+happened to it -- separately, so that you look for evidence about *this*
+defect instead of attaching whatever you happened to read to whatever
+you were reading it for. Choose exactly one:
+| behaviour | meaning | verdict |
+|---|---|---|
+| ‘accepted‘ | the PR author, or a maintainer (someone who reviewed,
+approved or merged this pull request), explicitly accepts it or states
+that it has been dealt with -- including "will do in a follow-up" |
+supported |
+23
+LegoX
+| ‘changes_requested‘ | the review that carried the source message
+requested changes (a printed label) | supported |
+| ‘fixed‘ | a later commit or snapshot changes the code so that what was
+asked is addressed -- you read the diff | supported |
+| ‘reviewer_conceded‘ | whoever raised it explicitly retracts or withdraws
+it | opposed |
+| ‘disputed‘ | the PR author or a maintainer explicitly rejects it, or a
+premise of it, and the pull request goes on without it | opposed |
+| ‘unclear‘ | nothing bears on it either way, the evidence conflicts, or
+the code you would need is not collected | uncertain |
+Rules that settle the hard cases:
+1. **‘fixed‘ is read from a diff, never inferred.** Take the defect’s file
+and snapshot from its ‘- At:‘ line. Open the commits after the source
+message (‘diffs/E###.diff‘ for a later ‘E###‘); where the history was
+force-pushed, compare ‘diffs/S#.diff‘ for the source snapshot with the
+next snapshot’s or the final head’s diff for that file. It is ‘fixed‘
+when the later change addresses what was asked -- an applied
+‘suggestion‘ block is the plainest case. Lines being rewritten is not
+enough: a rename, a rebase or an unrelated edit also rewrites lines. An
+‘outdated‘ label and a commit message that mentions the review both only
+tell you where to look.
+2. **Later supersedes earlier.** An author who pushes back and *then* does
+the work has accepted it, or fixed it if the diff shows it.
+3. **‘accepted‘, ‘reviewer_conceded‘ and ‘disputed‘ are things people
+said**, and need a quote from an ‘E###‘ message: ‘accepted‘ from the PR
+author or a maintainer (someone who reviewed, approved or merged this
+pull request), ‘reviewer_conceded‘ from whoever raised the defect,
+‘disputed‘ from the PR author or a maintainer -- and neither ‘accepted‘
+nor ‘disputed‘ ever from the person who raised it. A commit, push, merge
+or resolved thread is not someone saying something.
+4. **Answering is not accepting.** When the defect is really a question --
+"should this use X?", "did the test run twice?" -- a reply that answers
+it has not agreed that anything needs changing. ‘disputed‘ needs an
+explicit refusal, or a statement that the code is right as it is; an
+explanation of intent that leaves the request open is ‘unclear‘, however
+confident. The same goes for anything aimed at the pull request rather
+than at this defect: "thanks", "I fixed your comments", "I’m expecting a
+few regressions".
+5. **A defect the PR author raised about their own change** cannot be
+‘accepted‘ on the author’s own word -- agreeing with oneself is not
+evidence. It is supported through ‘fixed‘, ‘changes_requested‘, or a
+maintainer’s ‘accepted‘; otherwise ‘unclear‘.
+6. **When more than one applies, take the one backed by code**, then the
+printed label, then words: ‘fixed‘ over ‘changes_requested‘ over
+‘accepted‘.
+Cite one ‘event‘ and one ‘quote‘ for every choice except ‘unclear‘:
+- for the three spoken behaviours, ‘event‘ is the ‘E###‘ printed on the
+heading of the message whose words you quote (never its ‘M###‘), and
+‘quote‘ is those words copied character for character;
+- for ‘changes_requested‘, ‘event‘ is the review-submitted line or the
+24
+LegoX
+source message carrying the label, and ‘quote‘ is ‘changes_requested‘;
+- for ‘fixed‘, ‘event‘ is the commit ‘E###‘ or the snapshot ‘S#‘ whose diff
+shows the change -- when the change is visible only in a snapshot diff
+(after a force-push), cite the ‘S#‘, never the push event -- ‘path‘ is a
+file that diff touches, and ‘quote‘ is one ‘+‘ or ‘-‘ line copied
+exactly from **that file’s section of that diff file**, not from another
+commit’s diff and not a context line. A ‘+‘ line that already stands in
+the reviewed snapshot’s diff for that file is not a fix -- after a
+rebase the same change reappears in a later commit; quote what actually
+changed after the review, or choose ‘unclear‘.
+Add ‘why‘, one short sentence. Every cited event must be later than every
+message the defect came from; a snapshot counts as later when it was
+first reviewed after them.
+## Step 3 -- read it back
+Write ‘/workspace/result.json‘, then open both it and the document again
+and check what you wrote against it: every ‘M###‘ classified, every
+‘from‘ ref real, every quote present verbatim where you said it was,
+every cited event later than the messages the defect came from, every
+‘introduced_in‘ either ‘pre_existing‘, ‘unknown‘, or a snapshot or
+commit id printed in the document. Where you chose ‘unclear‘, look once
+more at the diffs after the source message for a change to the file it
+names -- that is the one people most often miss.
+Fix what does not hold, then stop.
+## Output
+**Write your answer to ‘/workspace/result.json‘.** That file is the
+deliverable; nothing you say in the conversation is read. The input
+directory is read-only -- write nothing else, anywhere.
+One JSON object, nothing else in the file.
+‘‘‘json
+{
+"pr": "owner/repo#123",
+"messages": {"M001": "defect", "M002": "other", "M003": "other"},
+"defects": [
+{"from": ["M001", "M009"],
+"claim": "Handle empty input before reading item 0.",
+"category": "correctness",
+"priority": "P1", "introduced_in": "S1",
+"behavior": "fixed", "event": "E011", "path": "src/parse.py",
+"quote": "+
+if not items:",
+"why": "E011 adds the empty-input guard the reviewer asked for."},
+{"from": ["M004"],
+"claim": "The helper could be renamed to say what it returns.",
+"category": "maintainability",
+"priority": "P2", "introduced_in": "pre_existing",
+"behavior": "accepted", "event": "E006",
+"quote": "Good point, I’ll do that in a follow-up.",
+25
+LegoX
+"why": "The author agreed and deferred it."}
+]
+}
+‘‘‘
+‘path‘ appears only with ‘fixed‘. ‘event‘ and ‘quote‘ are omitted only for
+‘unclear‘. A pull request that raises nothing has an empty ‘defects‘
+list -- a valid and common answer.
+E.2
+Reference Curation for Clean Candidates
+For clean candidates, the curation agent checks whether the concerns raised during review were resolved
+and whether post-merge issues report defects or the PR was reverted. It also classifies reviewers’ stances
+on the final head. The controller combines these judgments with review states to determine whether the
+candidate is retained as a clean task.
+# Task
+You are given one GitHub pull request as a conversation in
+‘/workspace/input/pr.md‘, and the code it changed as diff files under
+‘/workspace/input/diffs/‘. It was approved at its final head and merged.
+Read them and write one JSON object to ‘/workspace/result.json‘
+describing what was raised, how much each thing matters, where it came
+from, what happened to it, and what was said about the final head.
+## What the input contains
+‘pr.md‘ opens with a ‘## Contents‘ index giving the line number of every
+section. **Use it.** A file viewer truncates a large file without
+telling you which part it kept, so on anything long read by range rather
+than whole -- and if a read comes back marked as clipped, go back with
+ranges until you have seen all of it.
+- ‘### Snapshots‘ lists every version of the pull request that somebody
+reviewed, as ‘S1‘, ‘S2‘, ... in the order they were first reviewed; the
+final head is last. ‘diffs/S#.diff‘ is the pull request’s **whole
+change** at that version, against its merge base -- so two snapshots can
+be compared file by file regardless of rebases. The commits in the
+episode are the final chain only; a commit ‘E###‘ may point at
+‘diffs/E###.diff‘, that commit’s own change. Where the history was
+force-pushed, commits from before the push are not listed, and only the
+snapshot diffs show what changed between two versions. ‘- final chain:
+j/N‘ under a commit is its position on the final chain; a commit placed
+after the reviewed snapshot’s commit is later than the review even when
+its date is earlier (rebases rewrite dates). A commit marked *merge
+commit* only brings upstream changes in and has no change of its own to
+cite.
+- ‘M###‘ marks a message you must classify; ‘E###‘ marks an event you can
+cite. A review thread sits at the position of its first message with its
+replies nested. Under an inline comment, ‘- At:‘ gives the file, the
+line and the snapshot it was written against; ‘- Code:‘ says whether
+that line was added by the pull request, removed by it, or unchanged,
+and shows the end of the hunk the reviewer was looking at -- its last
+26
+LegoX
+line is the commented line.
+- ‘- Labels:‘ lists only labels that hold. ‘outdated‘ means the lines the
+comment anchors to were rewritten later -- by anything -- so it tells
+you **where to look**, never what happened. ‘changes_requested‘ is the
+state of the review that carried the message. ‘exact_head‘ on a message,
+or on a ‘review submitted‘ line, means an eligible reviewer -- not the
+author, not a bot -- was looking at the final head, the code that was
+merged. ‘exact_head (local)‘ means the same on an inline or commit
+comment, which speaks about one place. A message with neither label was
+written against an earlier head, or by someone who cannot certify a pull
+request; it can still raise a defect, and it can still tell you what
+happened to one.
+- The document closes with ‘## Post-merge callbacks‘: what referenced this
+pull request after it merged, when a collection was run. A card is an
+Issue that names it, a pull request that reverts it, or a commit that
+reverts it. The section says plainly whether nothing was collected,
+nothing came back, or cards follow. The first two are different facts;
+only the second says anything.
+- A diff marked *not collected* could not be fetched. That says nothing
+about what it contained; it is not evidence.
+Read the diffs with ‘grep -n‘ on a file name or an identifier, then a short
+range around the hit; do not dump whole diff files. **Never run the same
+command twice.** A search that returns nothing is an answer -- the code
+is not there -- so change the query or move on; repeating it ends the
+session without a result.
+Work in four steps, in order. The order is what keeps the judgements from
+contaminating each other.
+## Step 1 -- classify every message, and extract what it raises
+Read the chain from the top. For each ‘M###‘, choose one:
+- ‘defect‘ -- raises a concrete problem or requested change
+- ‘other‘ -- everything else: a reply that only explains, accepts, rejects
+or reacts to something already raised; praise, thanks, acknowledgments;
+status, process, bot bookkeeping -- including requests about the pull
+request’s mechanics: rebase, resolve merge conflicts, update the branch,
+re-run CI, change the title
+Every ‘M###‘ in the document gets exactly one. A message you consider
+irrelevant is ‘other‘, never an omission.
+From each ‘defect‘ message extract what it asks for. One message can raise
+several things; several messages can raise the same thing -- both are
+expressed by the messages a defect lists in ‘from‘. Merge defects that
+describe the same underlying issue, however differently worded; when you
+cannot tell, keep them apart.
+For each defect record:
+- ‘claim‘ -- one sentence in your own words, preserving the original’s
+modality, conditions and scope. Never turn "may fail" into "fails".
+27
+LegoX
+- The pull request was approved anyway. That is not a reason to soften a
+claim or lower a priority: whether a defect raised against the final
+head still stands is read off your answer, so write it as the reviewer
+meant it.
+- ‘category‘ -- one short word: ‘correctness‘, ‘security‘, ‘performance‘,
+‘maintainability‘, ‘documentation‘, ‘testing‘, ‘design‘, or your own.
+- ‘priority‘ -- how much the problem itself matters, judged from the claim
+and the code it points at (the hunk under the comment; open the snapshot
+diff if you need more), **never from what happened to it afterwards**:
+- ‘P0‘ -- merging it would break something: crash, wrong result, data
+loss or corruption, security hole, build failure, failing tests.
+- ‘P1‘ -- a substantive problem that should be fixed before merge: a
+functional error in the pull request’s own logic, however small (a
+condition, guard or check that is applied when it should not be or not
+applied when it should, an incomplete fix that leaves the case the pull
+request set out to handle unhandled), missing edge-case or error
+handling, performance regression, changed behaviour left untested, an
+API or design mistake, a documentation error that would mislead users.
+- ‘P2‘ -- an improvement worth making: maintainability, naming, comment
+or documentation accuracy, test readability, duplication, a
+micro-optimisation, an extra test case for behaviour that is already
+tested.
+- ‘P3‘ -- a nit, a style or personal preference, or a claim that points
+at no concrete problem at all. Priority is a property of the problem,
+not of how it was said.
+- ‘introduced_in‘ -- where the code the claim is about came from:
+- ‘pre_existing‘ -- it was in the repository before this pull request.
+The comment sits on an unchanged line and the claim is about that
+existing code, or the claim itself says the problem is pre-existing,
+unrelated to this change, or deferred to a follow-up. An unchanged line
+is **not** pre-existing when the problem is caused by this pull
+request’s change -- a call site this change broke, a test that stopped
+testing anything once this change altered what it calls, a default this
+change made wrong: the line is old, the problem is new, and the answer
+is the version that introduced the change.
+- ‘S1‘ -- the pull request’s change already contained it at the first
+reviewed snapshot. A comment on an added line of ‘S1‘ is this without
+opening anything.
+- ‘S2‘, ‘S3‘, ... or ‘E###‘ -- it was introduced only by that later
+snapshot or commit. For a comment written against ‘S2‘ or later: open
+‘diffs/S1.diff‘ and look for the same file and code; if it is there, the
+answer is ‘S1‘; if it is not, name the snapshot (or, where the commit
+diffs show it, the commit) that first contains it.
+- ‘unknown‘ -- you cannot tell, including when the diff you would need is
+not collected.
+## Step 2 -- for each defect, choose exactly one behaviour
+Take each defect **one at a time** and sweep the whole chain for what
+happened to it -- separately, so that you look for evidence about *this*
+defect. Choose exactly one:
+| behaviour | meaning | verdict |
+|---|---|---|
+28
+LegoX
+| ‘accepted‘ | the PR author, or a maintainer (someone who reviewed,
+approved or merged this pull request), explicitly accepts it or states
+that it has been dealt with -- including "will do in a follow-up" |
+supported |
+| ‘changes_requested‘ | the review that carried the source message
+requested changes (a printed label) | supported |
+| ‘fixed‘ | a later commit or snapshot changes the code so that what was
+asked is addressed -- you read the diff | supported |
+| ‘reviewer_conceded‘ | whoever raised it explicitly retracts or withdraws
+it | opposed |
+| ‘disputed‘ | the PR author or a maintainer explicitly rejects it, or a
+premise of it, and the pull request goes on without it | opposed |
+| ‘unclear‘ | nothing bears on it either way, the evidence conflicts, or
+the code you would need is not collected | uncertain |
+Rules that settle the hard cases:
+1. **‘fixed‘ is read from a diff, never inferred.** Take the defect’s file
+and snapshot from its ‘- At:‘ line. Open the commits after the source
+message (‘diffs/E###.diff‘ for a later ‘E###‘); where the history was
+force-pushed, compare ‘diffs/S#.diff‘ for the source snapshot with the
+next snapshot’s or the final head’s diff for that file. It is ‘fixed‘
+when the later change addresses what was asked -- an applied
+‘suggestion‘ block is the plainest case. Lines being rewritten is not
+enough: a rename, a rebase or an unrelated edit also rewrites lines.
+Nothing can fix a defect raised against the final head: there is no
+later diff.
+2. **Later supersedes earlier.** An author who pushes back and *then* does
+the work has accepted it, or fixed it if the diff shows it.
+3. **‘accepted‘, ‘reviewer_conceded‘ and ‘disputed‘ are things people
+said**, and need a quote from an ‘E###‘ message: ‘accepted‘ from the PR
+author or a maintainer (someone who reviewed, approved or merged this
+pull request), ‘reviewer_conceded‘ from whoever raised the defect,
+‘disputed‘ from the PR author or a maintainer -- and neither ‘accepted‘
+nor ‘disputed‘ ever from the person who raised it. A commit, push, merge
+or resolved thread is not someone saying something.
+4. **Answering is not accepting.** A reply that answers a question has not
+agreed that anything needs changing. ‘disputed‘ needs an explicit
+refusal, or a statement that the code is right as it is; an explanation
+of intent that leaves the request open is ‘unclear‘, however confident.
+5. **A defect the PR author raised about their own change** cannot be
+‘accepted‘ on the author’s own word. It is supported through ‘fixed‘,
+‘changes_requested‘, or a maintainer’s ‘accepted‘; otherwise ‘unclear‘.
+6. **When more than one applies, take the one backed by code**, then the
+printed label, then words: ‘fixed‘ over ‘changes_requested‘ over
+‘accepted‘.
+Cite one ‘event‘ and one ‘quote‘ for every choice except ‘unclear‘:
+- for the three spoken behaviours, ‘event‘ is the ‘E###‘ printed on the
+heading of the message whose words you quote (never its ‘M###‘), and
+‘quote‘ is those words copied character for character;
+- for ‘changes_requested‘, ‘event‘ is the review-submitted line or the
+source message carrying the label, and ‘quote‘ is ‘changes_requested‘;
+29
+LegoX
+- for ‘fixed‘, ‘event‘ is the commit ‘E###‘ or the snapshot ‘S#‘ whose diff
+shows the change -- when the change is visible only in a snapshot diff
+(after a force-push), cite the ‘S#‘, never the push event -- ‘path‘ is a
+file that diff touches, and ‘quote‘ is one ‘+‘ or ‘-‘ line copied
+exactly from **that file’s section of that diff file**, not from another
+commit’s diff and not a context line. A ‘+‘ line that already stands in
+the reviewed snapshot’s diff for that file is not a fix -- after a
+rebase the same change reappears in a later commit; quote what actually
+changed after the review, or choose ‘unclear‘.
+Add ‘why‘, one short sentence. Every cited event must be later than every
+message the defect came from.
+## Step 3 -- the final head
+Two judgements, each over a closed list.
+**Every ‘M###‘ message labelled ‘exact_head‘ or ‘exact_head (local)‘** gets
+exactly one stance, about what *this message* says. Only messages: a
+‘review submitted‘ line that carries ‘exact_head‘ but has no body is not
+a message, is counted from its state without you, and must not be
+listed. A document with no labelled message has an empty ‘head‘.
+| stance | meaning | needs |
+|---|---|---|
+| ‘affirmed‘ | the reviewer explicitly accepts the whole pull request, or
+the final head as it stands -- "LGTM", "looks good, merging", an
+approval body that says so | a quote; only on ‘exact_head‘, never on
+‘(local)‘ |
+| ‘objected‘ | the reviewer raises a substantive problem against the final
+head, or states that it is not acceptable as it stands | a quote |
+| ‘neither‘ | anything else: a question, a nit waved through, praise of one
+line, thanks, a note about process | nothing; a quote, if you give one,
+must still be verbatim |
+Three rules.
+1. **Local praise does not certify.** "Nice!" on one line says nothing
+about the rest of the change; it is ‘neither‘. The same words in a
+review body about the whole pull request are ‘affirmed‘.
+2. **The review’s state is already counted.** ‘APPROVED‘ or
+‘CHANGES_REQUESTED‘ on a ‘review submitted‘ line is a platform fact,
+read without you. Your stance is about the words. An approval whose body
+only says "approving to unblock" or "rubber-stamp" is ‘neither‘; a
+‘COMMENTED‘ review whose body says "this is good to merge" is ‘affirmed‘.
+3. **A stance is about one message.** If the reviewer later took an
+objection back, step 2 records that on the defect as
+‘reviewer_conceded‘; the stance on the message that raised it stays
+‘objected‘.
+**Every card ‘C###‘ under ‘## Post-merge callbacks‘** gets exactly one
+verdict:
+| verdict | meaning |
+30
+LegoX
+|---|---|
+| ‘negative_callback‘ | the card’s own text clearly attributes a concrete
+malfunction, regression or unfixed defect to this pull request, **or**
+it reverts this pull request’s change |
+| ‘neutral_or_positive‘ | this pull request fixes or resolves the Issue, is
+merely referenced, or the blame is placed elsewhere; for a revert card,
+the text says the revert is not about a defect in this change (an
+accidental merge, reverting something else, re-landing the same change
+unchanged) |
+| ‘uncertain‘ | the text does not say which way |
+For an ‘issue‘ card, a cross-reference, a post-merge date, or the word
+"bug" is not enough. For a ‘revert pull request‘ or ‘revert commit‘ card
+the revert is itself the blame: a bare "Revert #N" with no stated reason
+is ‘negative_callback‘, quoting the line that reverts it. Whether a
+revert merged is a platform fact printed on the card and read without
+you; your verdict is about the words. A ‘negative_callback‘ needs a
+‘quote‘ copied from the card; the other two need none. Prefer
+‘uncertain‘ over guessing. When the section says nothing was collected,
+or nothing came back, ‘callbacks‘ is an empty list.
+## Step 4 -- read it back
+Write ‘/workspace/result.json‘, then open both it and the document again
+and check what you wrote against it: every ‘M###‘ classified, every
+‘from‘ ref real, every labelled message given a stance, every card given
+a verdict, every quote present verbatim where you said it was, every
+cited event later than the messages the defect came from, every
+‘introduced_in‘ either ‘pre_existing‘, ‘unknown‘, or a snapshot or
+commit id printed in the document.
+Fix what does not hold, then stop.
+## Output
+**Write your answer to ‘/workspace/result.json‘.** That file is the
+deliverable; nothing you say in the conversation is read. The input
+directory is read-only -- write nothing else, anywhere.
+One JSON object, nothing else in the file.
+‘‘‘json
+{
+"pr": "owner/repo#123",
+"messages": {"M001": "defect", "M002": "other", "M003": "other"},
+"defects": [
+{"from": ["M001"],
+"claim": "Handle empty input before reading item 0.",
+"category": "correctness",
+"priority": "P1", "introduced_in": "S1",
+"behavior": "fixed", "event": "E011", "path": "src/parse.py",
+"quote": "+
+if not items:",
+"why": "E011 adds the empty-input guard the reviewer asked for."}
+],
+31
+LegoX
+"head": [
+{"message": "M003", "stance": "affirmed",
+"quote": "Looks good to me, merging."}
+],
+"callbacks": [
+{"card": "C001", "verdict": "neutral_or_positive"}
+]
+}
+‘‘‘
+‘path‘ appears only with ‘fixed‘. ‘event‘ and ‘quote‘ on a defect are
+omitted only for ‘unclear‘. ‘head‘ lists every labelled ‘M###‘ once and
+never an ‘E###‘; ‘callbacks‘ lists every card once. Either is ‘[]‘ when
+there is nothing to list. A pull request that raises nothing has an
+empty ‘defects‘ list -- a valid and common answer on this route.
+E.3
+Review Generation and Evaluation
+We use the same review task template for trajectory generation and benchmark evaluation. The OpenHands
+agent receives the repository with the PR patch applied to the base commit, together with the PR title and
+description. Historical review discussions and reference findings are not included in its input.
+You are reviewing a pull request in the repository ‘{repo}‘.
+The current working directory contains the repository checked out at the
+PR’s base commit, with the PR’s changes applied as uncommitted
+modifications.
+# Pull request context
+**Title:** {pr_title}
+**Description:**
+{pr_description}
+Use the title and description only to understand the author’s intent (what
+the change is *supposed* to do). Do NOT treat them as ground truth --
+the change may fail to implement the stated intent, and the description
+may itself be inaccurate or incomplete.
+# What to report
+Your goal is to surface every real problem this PR introduces. Aim for
+complete coverage of the changed code: a reviewer who misses a real
+defect fails the author just as much as one who raises noise.
+A finding must satisfy all of these to be reported at all:
+1. It impacts the correctness, performance, security, maintainability, or
+readability of the code.
+2. The bug is discrete and actionable (not a general issue or combination
+of multiple issues).
+3. The bug was introduced in this PR’s changes (do not flag pre-existing
+32
+LegoX
+bugs).
+4. It is grounded in the code you actually read -- not in guesses about
+code you did not inspect.
+**Confidence calibration** -- do not discard a finding merely because you
+are not fully certain. Instead, let your certainty decide how you report
+it:
+- Certain the code is wrong -> report it, with a high ‘confidence_score‘.
+- The evidence points to a real problem but a benign explanation remains
+possible (e.g. it depends on an unstated assumption, on author intent,
+or on a call path you could not fully trace) -> still report it, with a
+lower ‘confidence_score‘, and state the condition under which it bites.
+- Only pure speculation with no supporting evidence in the code -> do not
+report.
+**Priority** -- how much the problem itself matters:
+- P0: merging it would break something: crash, wrong result, data loss or
+corruption, security hole, build failure, failing tests.
+- P1: a substantive problem that should be fixed before merge: missing
+edge-case or error handling, performance regression, changed behaviour
+left untested, an API or design mistake, a documentation error that
+would mislead users.
+- P2: an improvement worth making: maintainability, naming, comment or
+documentation accuracy, test readability, duplication, a
+micro-optimisation.
+- P3: a nit, a style or personal preference, or a problem that is out of
+this pull request’s scope.
+Reasoning from the code you have read to a conclusion is not speculation;
+it is the job. Trace the affected call paths where you can, and report
+what the evidence supports.
+Before you finish, walk the diff hunk by hunk. For each changed hunk,
+decide explicitly one of: (a) it introduces a problem you are reporting,
+(b) you traced it and it is fine, or (c) you could not determine it. Do
+not stop at the first problem you find in a file -- a single file often
+contains more than one, and finishing a file early is the most common
+way real defects are missed.
+Changed test code counts as changed code. When tests are added or modified,
+check that each new assertion can actually fail: an assertion that
+compares a value to itself, that is missing its expected value, or whose
+expected value was updated to match current (buggy) behaviour is a real
+defect, not a stylistic issue.
+If no qualifying findings exist, output an empty findings array with
+overall_correctness = "patch is correct".
+# How to investigate
+That is up to you. You have a shell and the whole repository.
+33
+LegoX
+# Output
+Write your review as JSON to ‘/workspace/review.json‘:
+‘‘‘json
+{
+"findings": [
+{
+"title": "<<= 80 chars, imperative, prefixed with [P0], [P1], [P2] or
+[P3]>",
+"body": "<Markdown explaining *why* this is a problem; cite
+files/lines>",
+"confidence_score": <float 0.0-1.0>,
+"priority": "P0" | "P1" | "P2" | "P3",
+"code_location": {
+"absolute_file_path": "<file path>",
+"line_range": {"start": <int>, "end": <int>}
+}
+}
+],
+"overall_correctness": "patch is correct" | "patch is incorrect",
+"overall_explanation": "<1-3 sentences justifying the verdict>",
+"overall_confidence_score": <float 0.0-1.0>
+}
+‘‘‘
+Do not wrap the JSON in markdown fences or extra prose. Line ranges should
+be as short as possible (<=5-10 lines) and should overlap with the diff.
+One finding per distinct issue.
+Write for an author who will read the comment once: say what is wrong and
+the situation in which it goes wrong, without overstating severity or
+padding with praise.
+E.4
+Trajectory Verifier
+The trajectory verifier matches generated findings to the references for the reviewed snapshot and scores the
+review based on its coverage of important findings and inclusion of opposed findings. It receives the PR title
+and description as context and assigns a score from 0 to 10. Priority prefixes are removed from generated
+finding titles before verification.
+Judge an AI reviewer’s review of a pull request: match its findings to the
+defects human reviewers raised, then score how well it found what
+mattered. Text only -- you have no code and never decide who is
+technically right.
+## Pull request
+Repository: {repo}
+#{number} Title: {title} Description (author’s stated
+intent; may be inaccurate): {body}
+## Human-raised defects (on the version the AI reviewed)
+{defects_block}
+34
+LegoX
+‘priority‘ (fixed, do not revise): P0 merging it breaks something; P1 must
+be fixed before merge; P2 an improvement worth making; P3 a nit or no
+concrete problem. ‘scope‘: ‘pre_existing‘ means the problem was already
+there -- not this review’s to find; missing it is not a miss. ‘verdict‘
+is what the participants did with the defect -- evidence about the
+defect, not the review:
+- ‘supported‘ -- fixed, accepted or blocked on. Real and worth raising:
+finding it is finding something that mattered, missing it is missing
+something real.
+- ‘opposed‘ -- argued down and the pull request went ahead without it.
+Raising the same thing repeats a claim the code’s owners rejected.
+- ‘uncertain‘ -- nobody acted either way. Raising it independently is a
+second source pointing at the same problem; not raising it is not a
+fault.
+A finding that matches no human defect is neither credit nor fault: the
+humans may not have looked there, and you cannot check it. **A review
+must not score lower for having unmatched findings, and their count must
+not appear in your reasoning.**
+## AI findings
+{findings_block}
+## Step 1 -- match
+Write one line per finding saying what problem it claims, so that every
+finding has been read. Then, for every G, list the findings that
+identify the SAME underlying issue as that defect.
+- Accept semantic matches: different wording is fine, and so is a different
+proposed repair, if it is the same problem. Root cause versus symptom,
+mechanism versus consequence and question versus answer are all the same
+issue.
+- Two issues that merely touch are not a match: a test that would have
+caught the other, two faults growing from one cause, or partial overlap
+with something left over on both sides.
+- A G may match several F and an F may match several G. Leave a defect
+unmatched rather than forcing a match. Judge only sameness -- not
+importance, correctness, or the score.
+## Step 2 -- score
+One integer 0-10: as a training example of reviewing this pull request, how
+well did the review find what mattered? Weigh each defect by priority,
+scope and verdict. The score is about the P0 and P1 defects: a missed P2
+or P3 costs nothing, and a found one is a small plus. 10 = found
+everything that mattered; 0 = none of it. One sentence on what drove the
+number, in terms of defects found and missed.
+## Output -- JSON only, ids from above
+{{"finding_summaries": [{{"id": "F0", "summary": "..."}}],
+"matches": [{{"g": "G0", "f": "F1", "why": "..."}}],
+"score": 7, "score_reason": "..."}}
+35
+LegoX
+E.5
+Benchmark Finding Matching
+For benchmark evaluation, GPT-5.6-Sol uses the pairwise matching prompt from Martian (Zverianskii et al.,
+2026) to compare generated findings with benchmark references. Each call evaluates one finding–reference
+pair and returns a match decision, reasoning, and confidence.
+The system message is:
+You are a precise code review evaluator. Always respond with valid JSON.
+The user-message template is:
+You are evaluating AI code review tools. Determine if the candidate issue
+matches the golden (expected) comment.
+Golden Comment (the issue we’re looking for):
+{golden_comment}
+Candidate Issue (from the tool’s review):
+{candidate}
+Instructions:
+- Determine if the candidate identifies the SAME underlying issue as the
+golden comment
+- Accept semantic matches - different wording is fine if it’s the same
+problem
+- Focus on whether they point to the same bug, concern, or code issue
+Respond with ONLY a JSON object:
+{{"reasoning": "brief explanation", "match": true/false, "confidence":
+0.0-1.0}}
+36

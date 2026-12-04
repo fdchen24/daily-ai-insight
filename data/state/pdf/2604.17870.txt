@@ -1,0 +1,1180 @@
+GraSP: Graph-Structured Skill Compositions for LLM Agents
+Tianle Xia∗, Lingxiang Hu∗, Yiding Sun∗, Ming Xu†, Lan Xu, Ning Zheng
+Tencent
+{tianlexia,lingxianghu,emanuelsun}@tencent.com
+{flemingxu,lanxu,yodazheng}@tencent.com
+Abstract
+Skill ecosystems for LLM agents have matured rapidly, yet re-
+cent benchmarks show that providing agents with more skills
+does not monotonically improve performance—focused sets
+of 2–3 skills outperform comprehensive documentation, and
+excessive skills actually hurt. The bottleneck has shifted from
+skill availability to skill orchestration: agents need not more
+skills, but a structural mechanism to select, compose, and
+execute them with explicit causal dependencies. We propose
+GraSP, the first executable skill graph architecture, which
+introduces a compilation layer between skill retrieval and ex-
+ecution. GraSP transforms flat skill sets into typed directed
+acyclic graphs (DAGs) with precondition–effect edges, exe-
+cutes them with node-level verification, and performs locality-
+bounded repair through five typed operators—reducing re-
+planning from O(N) to O(dh). Compilation, verification, and
+repair are fully automatic: GraSP requires no per-task graph
+or metadata annotation beyond the reusable skill interfaces
+themselves. Across ALFWorld, ScienceWorld, WebShop, and
+InterCode with eight LLM backbones, GraSP attains the
+highest mean reward in all 48 (model, split) cells—up to +19
+points over the strongest baseline—while cutting environment
+steps by up to 41%; a paired hierarchical bootstrap confirms
+significance on five of six splits after Holm correction. Full
+end-to-end accounting, including retrieval, compilation, veri-
+fication, and repair calls, puts GraSP at 0.95× the API cost of
+ReAct and 42.5% fewer input tokens than flat skill execution.
+GraSP is deployed in a production agent system serving over
+10,000 daily active users, where it improves task success by
+up to +14.9 points on 387 sampled live cases.
+1
+Introduction
+LLM-powered
+agents
+that
+interact
+with
+external
+environments—household
+simulators
+(Shridhar
+et
+al.
+2021), scientific laboratories (Wang et al. 2022), web
+interfaces (Yao et al. 2022)—must execute long sequences
+of actions to achieve complex goals. A promising direction is
+skill-based agents (Wang et al. 2023a; Liang et al. 2023; Xu
+and Yan 2026), which retrieve reusable high-level behaviors
+(skills) from a library to amortize successful strategies
+∗These authors contributed equally.
+†Corresponding author.
+Copyright © 2027, Association for the Advancement of Artificial
+Intelligence (www.aaai.org). All rights reserved.
+across episodes. By operating at the skill level rather than
+the token level, these agents reduce inference costs and
+improve consistency on tasks that share common subgoal
+structures.
+Skill availability is no longer the bottleneck: large-scale
+repositories with rich relational metadata and fast-growing
+community ecosystems now exist. Yet a recent large-scale
+benchmark reveals a counter-intuitive finding—providing
+more skills does not monotonically improve performance:
+2–3 focused skills yield the largest gains, 4+ skills give di-
+minishing returns, and comprehensive documentation actu-
+ally hurts. This “less is more” phenomenon exposes a deeper
+issue: the bottleneck has shifted from skill availability to skill
+orchestration.
+Current skill-based agents treat orchestration trivially—
+retrieved skills are dumped into the prompt as a flat list or
+run as a fixed sequence. This has two costs: cognitive over-
+load, as irrelevant skills consume context budget and force
+the LLM to implicitly decide which skills to apply, in what
+order, and when—reasoning that degrades as tasks lengthen;
+and loss of causal structure, as preconditions, effects, and
+dependencies are discarded after retrieval, so a failure at step
+k of an N-skill trajectory forces O(N) replanning even when
+its impact is local. The root cause is the absence of a com-
+pilation stage between retrieval and execution: without an
+intermediate structural representation, agents cannot control
+skill quantity, enforce precondition–effect order, or repair
+failures locally.
+To fill this gap, we propose GraSP, the first executable
+skill graph architecture for LLM agents. GraSP introduces
+a compilation stage that transforms a flat set of retrieved
+skills into a typed directed acyclic graph (DAG) where
+nodes are instantiated skill invocations and edges encode
+explicit precondition–effect dependencies (state, data, or-
+der). This graph structure simultaneously addresses all three
+limitations: it controls skill quantity through principled DAG
+construction, enforces causal execution order via topologi-
+cal traversal, and enables locality-bounded repair—a fail-
+ure only invalidates its topological descendants, reducing re-
+planning from O(N) to O(dh). As illustrated in Figure 1,
+GraSP operates in four stages—memory-conditioned re-
+trieval, DAG compilation, verified execution with local re-
+pair, and confidence-based routing—detailed in §2.
+Our contributions are as follows:
+arXiv:2604.17870v2  [cs.CL]  1 Dec 2026
+• We identify that the bottleneck has shifted from skill avail-
+ability to skill orchestration, with the missing compilation
+layer between retrieval and execution as the root cause of
+flat-sequence brittleness.
+• We propose GraSP, the first executable skill graph archi-
+tecture: it compiles retrieved skills into a typed DAG with
+explicit causal dependencies, and pairs it with a complete
+runtime featuring node-level verification and a formal al-
+gebra of five typed local repair operators. Compilation,
+verification, and repair are automatic: no per-task graph
+or metadata is authored by hand (§2.6).
+• Across four benchmarks and eight LLM backbones,
+GraSP attains the highest mean in all 48 (model, split)
+cells while reducing execution steps, and we substanti-
+ate the gains with a paired hierarchical bootstrap and full
+end-to-end cost accounting rather than environment steps
+alone (§3.3, §3.4).
+• We report a production deployment in an agent system
+with over 10,000 daily active users, including the sam-
+pling protocol for 387 live cases, latency and cost under
+deployment, and the failure modes that structure actually
+fixes (§3.6).
+2
+The GraSP Architecture
+2.1
+Formulation and Overview
+Problem setting.
+We consider an interactive agent setting
+where an LLM agent receives a task q, observes state x0, and
+interacts with the environment until a goal g is reached or
+a budget is exhausted. The agent has access to a typed skill
+library L and an experience memory M.
+Definition 1 (Skill Graph). A skill graph for task q un-
+der state x0 is a DAG G
+=
+(V, E) with node set
+V
+= {vsrc} ∪Vskill ∪{vsnk} and typed edges E
+⊆
+V × {state, data, order} × V , satisfying: (1) acyclicity,
+(2) reachability from vsrc to vsnk, (3) goal completeness, and
+(4) executability (every node has bound schema, arguments,
+and verifier).
+Flat sequences are the special case of GraSP with only
+order edges; the typed graph additionally provides par-
+allel branches, bounded failure propagation (a failure at
+v invalidates only its descendants, O(dh)≪O(N)), and
+compilation-time pruning to a minimal plan.
+Architecture overview.
+GraSP proceeds through four
+stages (Figure 1): memory-conditioned retrieval (§2.2), DAG
+compilation (§2.3), verified execution with local repair
+(§2.4), and confidence-based routing (§2.5).
+2.2
+Memory-Conditioned Skill Retrieval
+Pure semantic retrieval—matching task descriptions to skill
+names—often selects skills that are topically relevant but
+operationally inappropriate for the current state. Episodic
+experience provides a complementary signal: skills that suc-
+ceeded in similar past situations are more likely to succeed
+again.
+Given task q, current state x, skill library L, and experi-
+ence memory M, we retrieve the top-k successful memory
+records R with normalized similarities ρ1, . . . , ρk. We fuse
+a direct semantic distribution pdir(s | q, x) with a memory-
+induced distribution that weights skills by their frequency in
+successful trajectories:
+p(s | q, x, R) = λ pdir(s | q, x)
++ (1−λ) 1
+Z
+Pk
+j=1 ρj · freq(s, τij),
+(1)
+from which we select the top-M skills ˆS.
+Retrieval confidence.
+To decide whether to trust the re-
+trieved skills (§2.5), we compute a calibrated confidence
+from four features—mean memory similarity ¯ρ, distribu-
+tional agreement 1 −JSD(pdir∥pmem), top-skill margin
+p(1) −p(2), and goal coverage |Cover( ˆS, g)|/|g|:
+cret = η σ(w⊤f + b) + (1 −η) chist,
+(2)
+where chist is the historical success rate in the confidence
+bin.
+2.3
+DAG Compilation
+A flat list of retrieved skills discards the dependency informa-
+tion needed for structured execution. The compilation stage
+recovers this structure by organizing skills into a skill graph
+(Definition 1) where precondition–effect relationships and
+data flows are made explicit.
+Each skill node v ∈Vskill carries attributes a(v) =
+⟨κv, θv, ϕpre
+v , ϕeff
+v , νv, ζv, cv, bv⟩: the skill schema κv, bound
+arguments θv, pre/postconditions ϕpre
+v /ϕeff
+v , verifier νv, ex-
+ecution status ζv, confidence cv, and repair budget bv. The
+three edge types encode different dependencies:
+• State edges (u, state, v): an effect of u satisfies a precon-
+dition of v.
+• Data edges (u, data, v): an output of u binds an input of
+v.
+• Order edges (u, order, v): a soft precedence constraint
+from experience or resource conflicts.
+State and data edges are hard (cannot be removed without
+proof of obsolescence); order edges are soft (may be rewired
+during repair). The compilation process uses an LLM to pro-
+pose skill invocations, validates argument bindings against
+the library, infers edges from precondition–effect matching
+and memory-induced precedence priors, resolves cycles by
+removing low-confidence soft edges, and attaches verifiers.
+If compilation fails, the system falls back to reactive control.
+2.4
+Verified Execution with Local Repair
+Runtime failures are unavoidable—preconditions may break
+under stochastic dynamics, or skill implementations may
+misbehave. Rather than discarding all progress, the local
+repair algebra recovers through typed, structure-aware oper-
+ators.
+The GraSP executor traverses the DAG in topological
+order. For each ready node v, it (i) verifies the precon-
+dition xt |= ϕpre
+v , (ii) runs the skill implementation fκv
+Repair
+Retrieve
+Compile
+Execute & Verify
+ReAct
+Figure 1: Overview of GraSP. Top: Flat skill execution (left) treats skills as a sequential chain where any failure invalidates the
+entire suffix at O(N) cost; GraSP (right) compiles skills into a typed DAG with explicit dependencies, enabling O(dh) local
+repair. Bottom: The four-stage GraSP pipeline: (1) Retrieve selects a focused subset of skills from a large library conditioned on
+experience memory; (2) Compile organizes them into a verified DAG with typed edges (state, data, order); (3) Execute & Verify
+traverses the graph, checking pre/postconditions at every node; (4) Repair patches only the failed subgraph while preserving
+verified progress. When retrieval confidence is low, the system falls back to ReAct.
+with bound arguments θv, and (iii) checks the postcondi-
+tion νv(xt, xt+1); if all pass, v is marked verified and
+execution proceeds to the next ready node.
+When any check fails, the system generates a failure event
+ϵ = ⟨v, τϵ, mϵ, xt⟩, where τϵ classifies the failure type (pre-
+condition, execution, postcondition, or timeout). The system
+then invokes local graph repair.
+Repair operators.
+We define five typed repair operators,
+each a local graph transformation r : (G, ϵ, xt) 7→G′ that
+preserves DAG validity and all unaffected verified nodes:
+• Rebind(vf, θ′): updates the arguments of the failed node
+when the skill is appropriate but bindings are incorrect.
+• InsertPrereq(U, vf): inserts a subgraph U that estab-
+lishes missing preconditions P −(vf, xt) = {p ∈ϕpre
+vf :
+xt̸ |= p}.
+• Substitute(vf, κ′): replaces the skill schema while
+preserving downstream interface compatibility: ϕeff
+κ′ ⊇
+Φ↓(vf).
+• Rewire(vf, ∆E): locally edits edges (add/remove/re-
+type) in the neighborhood of vf.
+• Bypass(vf): skips the node when the current state already
+satisfies its downstream requirements: xt |= Φ↓(vf).
+Repair is bounded: the patch size is limited to |∆V | ≤
+Lmax nodes and |∆E| ≤Emax edges within an h-hop neigh-
+borhood of vf. If local repair fails, the system escalates to
+global replanning or ReAct fallback. The complete main loop
+is given in Algorithm 1 (Appendix H).
+2.5
+Confidence-Based Routing
+Not all tasks benefit from structured execution. When the
+calibrated retrieval confidence cret (Eq. 2) falls below τlow,
+GraSP falls back to ReAct; above τhigh it runs the full DAG
+with local repair, and in between it raises repair budgets as
+a precaution. Since GraSP subsumes ReAct as a special
+case, this yields an empirical no-regression property (see
+Appendix H.5 for the full policy and calibration).
+2.6
+Where Schemas and Verifiers Come From
+A typed DAG is only useful if its types can be obtained
+cheaply. Because the node attributes of §2.3 look annotation-
+heavy, we state precisely what is authored by hand and what
+is derived automatically.
+The only hand-authored artifact is the skill.
+Each entry
+of the library L is a reusable procedural module whose inter-
+face declares its callable arguments, inputs and outputs, se-
+mantics, and state requirements and effects—the same spec-
+ification a developer must write for the skill to be usable at
+all. GraSP adds no per-task, per-episode, or per-environment
+annotation on top of this. Given the task q, the current state
+x, and the retrieved specifications ˆS, the compiler auto-
+matically selects invocations, binds arguments, normalizes
+preconditions and effects into comparable predicates, con-
+structs state/data/order edges from effect–precondition and
+output–input matching, and attaches postconditions. Inter-
+faces then validate the bindings and hard dependencies, and
+cycle resolution removes low-confidence soft order edges.
+Manual effort is thus amortized at the level of a reusable
+skill rather than repeated per task, which is what makes the
+approach scale with a growing library.
+Verification prefers cheap, deterministic evidence.
+The
+verifier νv is likewise assembled automatically, following a
+strict preference order that resorts to model judgment only
+when nothing cheaper applies: (1) a deterministic environ-
+ment success signal, when the environment exposes one;
+(2) structured state comparison, when the relevant state is
+machine-readable; (3) an executable assertion over that state;
+(4) an observation predicate, when the state is exposed only
+as text; and (5) a constrained semantic verifier prompted to
+emit one of three labels (Appendix L). Because most nodes
+resolve at levels (1)–(3), verification adds little to the token
+accounting of §3.3. Appendix E reports which level each
+benchmark actually uses.
+Failure types select repairs.
+The structured failure type
+τϵ makes operator choice a lookup rather than a search:
+an unsatisfied precondition proposes InsertPrereq, an in-
+valid binding proposes Rebind, and an unmet postcondition
+proposes Substitute or Rewire, with Bypass reserved for
+nodes whose downstream requirements the current state al-
+ready satisfies. Operators are attempted in ranked order and
+each must yield a valid skill graph, so a repair can be rejected
+without consulting the environment.
+3
+Experiments
+3.1
+Setup
+Benchmarks and metrics.
+We evaluate on four interactive
+benchmarks: ALFWorld (Shridhar et al. 2021) (household
+tasks, seen/unseen), ScienceWorld (Wang et al. 2022) (30
+science task types), WebShop (Yao et al. 2022) (500 shop-
+ping sessions), and InterCode (Yang et al. 2023) (NL2Bash).
+We report average reward (success rate for InterCode) and
+average environment steps.
+Baselines.
+We compare against ReAct (Yao et al. 2023b),
+Reflexion (Shinn et al. 2023), ExpeL (Zhao et al. 2024),
+and ReAct + Skills (skills as callable tools without DAG
+compilation). All skill-augmented methods (ExpeL, ReAct
++ Skills, GraSP) share the same skill library and episodic
+memory; only the organization and execution of skills dif-
+fer. ReAct + Skills is the primary comparison throughout,
+because it isolates the contribution of compilation: it has ac-
+cess to exactly the same skills as GraSP and differs only in
+presenting them as a flat callable set rather than a compiled
+graph.
+Skill library and memory.
+Each benchmark uses one li-
+brary of reusable skills, authored once per environment and
+shared unchanged across all skill-augmented methods and
+all eight backbones. A skill declares its callable arguments,
+its inputs and outputs, its semantics, and its state require-
+ments and effects—the interface a developer must write for
+the skill to be callable at all—and nothing further is anno-
+tated for GraSP’s benefit (§2.6). The experience memory
+M is populated from successful trajectories collected on the
+training split of each benchmark, and is likewise shared, so
+no method sees episodes the others do not.
+Models.
+We use eight LLM backbones—DeepSeek V3.2
+(primary), GPT-4.1, Claude-4-Sonnet, GLM-5, Gemini 2.5
+Pro, o4 Mini, Qwen3-235B, and Kimi-K2.5—via official
+APIs at temperature 0.0. Hyperparameters are in Appendix I
+(Table 13).
+3.2
+How Well Does GraSP Perform?
+Table 1 reports results on four representative backbones; the
+full eight-backbone sweep is in Appendix A (Table 8).
+Finding 1: GraSP attains the highest mean in every
+configuration.
+Across the full eight-backbone sweep (Ta-
+ble 8), GraSP records the best mean in all 48 (model, split)
+cells, with average gains of +12.7 over ExpeL and +6.9 over
+the strongest per-cell baseline, alongside ∼24% fewer en-
+vironment steps than ReAct (∼10% over ReAct + Skills, up
+to 41%). The gains hold across reasoning-focused, general-
+purpose, and open-weight models, suggesting GraSP ad-
+dresses an architectural bottleneck rather than model-specific
+idiosyncrasies. Uniformity of the mean is not by itself evi-
+dence of a reliable effect, so §3.4 tests each split individually
+and reports where the difference is not significant.
+Finding 2: Graph structure improves both effective-
+ness and interaction efficiency.
+GraSP simultaneously
+increases reward and reduces steps: on ALFWorld (seen) it
+averages 10.2–18.9 steps per episode vs. 14.8–23.3 for ReAct,
+reaching a 41% reduction on long-horizon ScienceWorld un-
+seen tasks (Gemini 2.5 Pro: 19.1→11.3). Steps measure only
+interaction efficiency, however, and GraSP spends additional
+model calls on compilation and verification that no step count
+reveals; §3.3 therefore accounts for inference cost directly.
+3.3
+Is GraSP Actually Cheaper End-to-End?
+Environment steps are the wrong sole metric for a method
+that adds retrieval, compilation, verification, confidence esti-
+mation, and repair. Table 2 therefore reports per-episode ac-
+counting in which every model call is charged to the method
+that made it, including all GraSP-specific stages.
+Model
+Method
+ALFWorld
+WebShop
+ScienceWorld
+InterCode
+Seen
+Unseen
+Seen
+Seen
+Unseen
+NL2Bash
+R ↑
+S ↓
+R ↑
+S ↓
+R ↑
+S ↓
+R ↑
+S ↓
+R ↑
+S ↓
+R ↑
+S ↓
+DeepSeek V3.2
+ReAct
+66.4
+19.5
+69.4
+19.3
+31.6
+24.1
+69.9
+17.6
+64.7
+19.3
+72.6
+14.8
+Reflexion
+70.1
+18.2
+73.6
+18.0
+35.3
+22.4
+72.4
+16.3
+67.8
+17.9
+75.8
+14.0
+ExpeL
+67.9
+18.9
+76.1
+17.4
+29.2
+24.0
+74.9
+16.0
+74.1
+17.5
+74.2
+14.3
+ReAct + Skills
+74.9
+17.2
+80.3
+16.3
+40.2
+21.3
+79.6
+15.0
+78.2
+16.6
+79.1
+13.2
+GraSP
+80.6
+14.5
+83.6
+14.8
+46.2
+17.8
+84.9
+11.9
+81.3
+12.5
+79.6
+11.2
+GPT-4.1
+ReAct
+58.6
+20.1
+56.1
+20.4
+30.4
+21.8
+57.4
+19.1
+52.3
+20.2
+72.4
+14.6
+Reflexion
+64.2
+18.5
+62.8
+18.6
+34.6
+20.1
+66.8
+17.0
+61.6
+18.2
+72.4
+13.8
+ExpeL
+65.7
+17.6
+64.8
+17.4
+32.6
+18.4
+72.1
+14.4
+66.8
+15.6
+70.8
+14.6
+ReAct + Skills
+72.3
+16.2
+72.4
+16.5
+41.6
+17.8
+76.7
+14.0
+72.0
+14.9
+75.1
+13.3
+GraSP
+84.3
+13.1
+88.1
+12.4
+55.2
+16.8
+81.6
+13.7
+79.1
+13.2
+75.8
+12.5
+Claude-4-Sonnet
+ReAct
+63.4
+16.4
+61.2
+17.1
+32.8
+19.8
+66.4
+16.3
+62.1
+17.0
+70.8
+14.8
+Reflexion
+69.6
+15.0
+67.4
+15.7
+34.2
+18.0
+71.2
+15.3
+67.8
+15.7
+73.6
+14.0
+ExpeL
+71.2
+14.2
+69.6
+15.4
+33.4
+16.6
+74.6
+14.6
+72.4
+15.0
+73.4
+13.6
+ReAct + Skills
+77.0
+13.6
+75.5
+14.7
+42.9
+16.0
+78.8
+14.2
+76.6
+14.6
+76.7
+13.2
+GraSP
+86.4
+12.6
+85.1
+13.4
+62.3
+14.7
+82.4
+13.8
+80.2
+14.2
+77.6
+13.2
+Gemini 2.5 Pro
+ReAct
+60.0
+18.7
+61.9
+19.2
+31.7
+22.1
+58.2
+18.4
+56.1
+19.1
+70.8
+15.6
+Reflexion
+67.2
+17.3
+69.4
+17.7
+38.2
+19.9
+66.8
+16.9
+63.2
+17.5
+74.3
+14.6
+ExpeL
+68.6
+17.9
+70.2
+17.0
+33.1
+19.3
+72.8
+15.0
+67.4
+14.9
+73.4
+14.8
+ReAct + Skills
+76.1
+16.2
+77.3
+15.8
+44.0
+18.2
+78.8
+13.8
+74.1
+14.0
+77.7
+14.1
+GraSP
+91.4
+12.8
+91.0
+12.0
+53.0
+14.9
+88.8
+11.5
+86.3
+11.3
+78.3
+12.0
+Table 1: Main results across four interactive benchmarks on four representative backbones (full eight-backbone results in
+Appendix A). R = average reward/score (↑), S = average environment steps (↓). Best in bold, second-best underlined. For
+ALFWorld and WebShop, R is average reward (0–100); for ScienceWorld, average score (0–100); for InterCode, success rate
+(%). Averaged over 3 runs.
+Steps Calls Tok. in/out Lat.
+Cost
+Method
+↓
+↓
+(K) ↓
+(s) ↓
+↓
+ReAct
+19.5
+19.5
+40.9 / 4.9
+43.2 1.00×
+ReAct + Skills
+17.2
+17.2
+72.2 / 4.3
+53.8 1.58×
+GraSP
+14.5
+15.1
+41.5 / 3.4
+39.8 0.95×
+Table 2: End-to-end per-episode cost on ALFWorld (seen)
+with DeepSeek V3.2. All model calls are counted, includ-
+ing GraSP’s retrieval, compilation, verification, and repair.
+Cost is API spend relative to ReAct. Per-split results are in
+Appendix C.
+Finding 3: Structure pays for itself.
+GraSP issues 15.1
+model calls per episode against ReAct’s 19.5 and Re-
+Act + Skills’ 17.2, and lands below ReAct on both latency
+(39.8 s vs. 43.2 s) and API cost (0.95×) despite the extra
+compilation and verification calls. The token columns show
+why: GraSP carries more context per call than ReAct (2.75K
+vs. 2.10K input tokens) because each call includes graph con-
+text, but makes few enough calls that episode totals come out
+comparable (41.5K vs. 40.9K), while output tokens fall to
+3.4K because a compiled node emits a bound invocation
+rather than free-form deliberation. Flat skill execution shows
+what this avoids: ReAct + Skills re-sends the full skill con-
+text every call, inflating input to 72.2K and cost to 1.58×, so
+GraSP cuts input tokens by 42.5% against its direct coun-
+terpart. Compilation overhead is real but dominated by the
+interaction savings it buys.
+3.4
+How Reliable Are the Gains?
+Claiming a uniform win across 48 cells invites the question
+of whether the differences survive scrutiny. Table 3 reports
+the complete analysis for the primary backbone against Re-
+Act + Skills, GraSP’s direct flat-skill counterpart.
+Finding 4: Five of six splits are significant; InterCode is
+not.
+The hierarchical bootstrap resamples runs and then
+paired task instances, which matters because the same tasks
+recur across runs and treating them as independent would un-
+derstate variance. Under Holm correction, five of the six dif-
+ferences remain significant (p ≤0.033), with confidence in-
+tervals excluding zero. The exception is InterCode, where the
++0.5 point difference has a CI of [−0.9, +1.9] and p = 0.410:
+we therefore do not claim an improvement on InterCode.
+This is the expected pattern rather than an anomaly. Inter-
+Code NL2Bash episodes are short, single-command tasks
+with little dependency structure to compile, so the mecha-
+nism GraSP supplies has almost nothing to act on—the same
+reasoning that predicts the complexity trend in Finding 7. Ap-
+pendix D gives the bootstrap procedure and per-benchmark
+diagnostics for the compiler and verifiers.
+3.5
+Why Does Graph Structure Help?
+Finding 5: Every component contributes; DAG compila-
+tion is the most critical.
+Added cumulatively (Table 4, up-
+Split
+Metric
+ReAct + Skills
+GraSP
+∆
+95% CI
+Holm p
+ALFWorld seen
+Reward
+74.9 ± 1.2
+80.6 ± 0.9
++5.7
+[+3.1, +8.2]
+0.015
+ALFWorld unseen
+Reward
+80.3 ± 0.8
+83.6 ± 0.7
++3.3
+[+0.8, +5.8]
+0.033
+WebShop
+Reward
+40.2 ± 1.4
+46.2 ± 1.1
++6.0
+[+2.8, +9.2]
+0.012
+ScienceWorld seen
+Avg. score
+79.6 ± 1.5
+84.9 ± 1.0
++5.3
+[+2.6, +8.0]
+0.016
+ScienceWorld unseen
+Avg. score
+78.2 ± 1.3
+81.3 ± 1.1
++3.1
+[+0.7, +5.5]
+0.033
+InterCode
+Success (%)
+79.1 ± 0.6
+79.6 ± 0.5
++0.5
+[−0.9, +1.9]
+0.410
+Table 3: Uncertainty and significance for DeepSeek V3.2 against ReAct + Skills. Values are mean ± sample standard deviation
+over three independent runs. Confidence intervals come from a paired hierarchical bootstrap that resamples runs and then task
+instances while preserving method pairing; two-sided p-values use null-centered bootstrap distributions with Holm correction
+over the six comparisons. Bold marks differences that remain significant at α=0.05 after correction.
+Configuration
+ALF SciW
+ReAct (no skills)
+66.4
+69.9
+Monolithic (all skills, no selection)
+67.1
+71.0
+ReAct + Skills (flat)
+74.9
+79.6
++ Experience Memory
+76.5
+81.1
++ DAG Compilation
+78.4
+82.7
++ Local Repair
+79.7
+84.1
++ Routing (GraSP)
+80.6
+84.9
+GraSP w/o DAG (sequential)
+76.8
+81.5
+GraSP w/o Local Repair
+78.6
+82.9
+GraSP w/ Global Replan
+77.4
+81.8
+Table 4: Component ablation on ALFWorld (seen, SR%)
+and ScienceWorld (seen, reward) using DeepSeek V3.2.
+per block), experience memory contributes +1.6/+1.5, DAG
+compilation +1.9/+1.6, local repair +1.3/+1.4, and routing
++0.9/+0.8; the monolithic baseline (67.1/71.0) is worse than
+selective retrieval (74.9/79.6). The leave-one-out block is
+more informative: compilation is worth about twice as much
+in place as on arrival, buying +1.9/+1.6 when added to a flat
+skill agent but costing −3.8/ −3.4 when removed from the
+complete system. The components are thus not independent
+terms to be summed: repair operators are graph transforma-
+tions and routing scores a compiled plan, so both lose their
+substrate without the DAG.
+Finding 6: Global replanning is worse than no repair.
+Disabling repair scores 78.6/82.9; replacing it with global
+replanning scores 77.4/81.8—1.2/1.1 points below doing
+nothing, on both benchmarks. Regenerating a plan discards
+verified progress and re-executes completed work, spending
+steps to return to a state already reached, whereas leaving
+a failure unhandled at least preserves what succeeded. This
+isolates locality, not retry, as the operative property behind
+the repair algebra.
+Finding 7: GraSP advantage grows with task complexity.
+Figure 2(a) shows the gap over ExpeL grows from ∼6% on
+short tasks (≤10 steps) to ∼18% on long tasks (≥20 steps):
+as chains lengthen, a single mid-sequence failure forces flat
+agents to discard all downstream progress, while GraSP
+localizes damage to the affected subgraph. This matches the
+O(N) versus O(dh) analysis in §2.1: with d≈2 and h=2 on
+Figure 2: Why graph structure helps. (a) GraSP’s advan-
+tage over ExpeL grows monotonically with task complexity
+(from ∼6% on short tasks to ∼18% on long tasks). (b) Typed
+repair operators recover from precondition failures at 84.2%,
+22.4% above global replanning, and lead by ∼16% on post-
+condition failures.
+ALFWorld, the affected subgraph stays at four to five nodes
+regardless of plan length, so the marginal cost of a failure is
+essentially constant.
+Finding 8: Typed repair outperforms global replanning
+on all failure types.
+Figure 2(b) shows GraSP recovers
+from precondition failures at 84.2% vs. 61.8% for global re-
+plan (+22.4%), and leads by ∼16% on postcondition failures:
+typed edges encode why a node failed, so a missing precon-
+dition triggers targeted re-retrieval of the upstream producer
+rather than rediscovering the full chain.
+Finding 9: Orchestration beats volume.
+Figure 3 con-
+firms the “less is more” thesis on skill quantity: flat execution
+peaks at M=3 (68.2) and then declines to 66.4 by M=8,
+because irrelevant skills compete for the LLM’s attention
+and induce hallucinated action sequences. GraSP instead
+stays robust to over-retrieval, holding 78.2 at M=8—still
+10.0 points above flat execution at its own optimum. DAG
+compilation acts as a structural filter: skills that cannot be
+connected via precondition–effect edges never enter the exe-
+cution graph, so retrieving more skills costs compilation time
+rather than execution reliability. Skill quality shows the same
+robustness (Figure 5, Appendix B): degrading descriptions
+from High to Low costs GraSP 6.4 points (80.6 →74.2),
+leaving it well above the flat-execution optimum even with
+the worst skill descriptions, because compilation-time verifi-
+cation rejects ill-formed preconditions before they enter the
+Figure 3: Skill quantity. Reward on ALFWorld as a function
+of the number of retrieved skills M. Flat execution peaks
+around M=3 and then drops, whereas GraSP is robust to
+over-retrieval and stays above flat-at-optimum even at M=8.
+Figure 4: Repair escalation. Stacked distribution of episode
+outcomes across benchmarks. Most episodes resolve di-
+rectly or via local repair; only 13–18% remain unresolved.
+The dashed line marks the total resolved fraction, which is
+GraSP’s own termination criterion rather than benchmark
+reward. GraSP’s three-layer fault tolerance (local repair →
+global replan →ReAct fallback) progressively catches fail-
+ures.
+graph and typed repair compensates for imprecise descrip-
+tions by re-routing through alternative dependency paths.
+Finding 10: Gains concentrate on the task types with the
+deepest dependencies.
+Table 5 breaks ALFWorld down by
+task type and shows the improvement is not uniform across
+them. GraSP gains most on Clean (+15.5) and Heat (+15.4),
+the two types whose canonical solutions chain four or more
+dependent subgoals—locate, acquire, operate an appliance
+or basin, then place—and least on Place (+9.4), which is es-
+sentially a two-step pick-and-drop. Pick, Cool, and Examine
+sit in between at +11.6 to +13.0. This within-benchmark gra-
+dient is the same effect Finding 7 shows across benchmarks,
+which matters because it rules out a confound: since all six
+task types share one skill library, one retriever, and one back-
+bone, the spread cannot be attributed to differences in skill
+coverage or model capability, leaving dependency depth as
+the operative variable.
+Finding 11: Three layers of fault tolerance catch failures
+of increasing severity.
+Figure 4 decomposes episode out-
+Method
+Pick
+Clean
+Heat
+Cool
+Exam. Place
+Avg
+ReAct
+71.2
+58.9
+61.4
+71.0
+67.5
+65.7
+66.4
+ExpeL
+73.0
+61.2
+64.7
+69.1
+70.4
+66.7
+67.9
+GraSP
+84.6
+76.7
+80.1
+80.8
+83.4
+76.1
+80.6
+∆vs. ExpeL +11.6 +15.5 +15.4 +11.7 +13.0
++9.4 +12.7
+Table 5: ALFWorld per-task-type SR (%), seen split,
+DeepSeek V3.2. The two largest gains fall on the task types
+with the deepest dependency chains.
+comes: 35–58% of episodes resolve on the first compiled
+graph, local repair recovers a further 12–25%, global re-
+plan and ReAct fallback catch another 5–8% and 8–17%
+respectively, leaving only 13–18% unresolved. The ordering
+matters because the layers differ by an order of magnitude
+in cost—a local patch touches ≤Lmax nodes, a global re-
+plan re-compiles the whole graph, and the ReAct fallback
+abandons structure entirely. Because the cheap layer absorbs
+the majority of recoverable failures, GraSP keeps the step
+reductions of Finding 2 while still terminating gracefully on
+tasks its retrieval cannot cover.
+3.6
+Production Deployment
+GraSP is not only evaluated offline: it runs in a live pro-
+duction agent system serving more than 10,000 daily active
+users. We report two representative production workflows
+from that system. Data Query turns a natural-language re-
+quest into coordinated interpretation, retrieval, transforma-
+tion, and validation over structured sources. Content Mod-
+eration runs multiple policy checks over user content and ag-
+gregates their verdicts. Neither is a synthetic single-tool task:
+both involve heterogeneous skill calls and long or branching
+dependency chains, making them direct industrial instances
+of the orchestration problem studied here.
+Evaluation protocol.
+We sample 231 Data Query and
+156 Content Moderation cases (387 total) from real online
+workloads, stratified by request category so the mix matches
+production traffic rather than over-weighting easy cases. Ev-
+ery case is held out from the skill library and experience
+memory. Success is adjudicated against the acceptance cri-
+teria already in operational use—for Data Query, whether
+the returned records satisfy the request’s filters and aggre-
+gation; for Content Moderation, whether the aggregated ver-
+dict matches the human moderator label—so the numbers
+are comparable to the system’s production quality bar. All
+methods share one skill library, one backbone (DeepSeek V4
+Pro), and the same budget (Appendix F).
+Finding 12: The gains are larger in production than on
+benchmarks.
+Table 7 shows GraSP improving success by
++14.9 on Data Query (94.7 vs. 79.8) and +10.2 on Content
+Moderation (75.3 vs. 65.1) over the strongest baseline—both
+larger than the 3–6 point margins of Table 3. The reason is
+that these workflows sit further along the complexity axis of
+Finding 7 than any academic split: dependency chains are
+longer, branchier, and unforgiving, because one mis-ordered
+Failure mode
+ReAct+Skills
+GraSP
+Mis-ordered dependent steps
+8.7
+1.8
+Unverified intermediate
+7.0
+2.2
+Transient tool/API error
+4.4
+3.6
+Wrong skill selected
+3.9
+3.4
+Irrecoverable request
+2.1
+2.1
+Total failure rate
+26.1
+13.1
+Table 6: Production failure modes on the 387 sampled live
+cases, as a percentage of all cases rather than of failures.
+Structure removes the two dependency-related modes; it does
+not help with genuinely ambiguous requests.
+Method
+Data Query
+Content Moderation
+ReAct
+66.8
+53.9
+Reflexion
+71.2
+57.4
+ExpeL
+74.5
+60.6
+ReAct + Skills
+79.8
+65.1
+GraSP
+94.7
+75.3
+∆vs. ReAct + Skills
++14.9
++10.2
+Table 7: Results on two production workflows (task success
+rate %, ↑) using DeepSeek V4 Pro, over 231 Data Query and
+156 Content Moderation live cases. Best in bold, second-best
+underlined.
+or unverified step voids the whole pipeline rather than merely
+costing a retry.
+Finding 13: Structure removes exactly the dependency
+failures it targets.
+Table 6 attributes failures to causes as a
+share of all 387 cases, against overall failure rates of 26.1%
+and 13.1%. The improvement is not diffuse: mis-ordered
+dependent steps fall from 8.7% to 1.8% and unverified in-
+termediate results from 7.0% to 2.2%, together 11.7 of the
+13.0-point reduction, or 90% of the gain. Transient tool and
+API errors fall more modestly (4.4 →3.6) because local
+repair retries a failed node instead of discarding the episode.
+Two modes barely move: wrong skill selection (3.9 →3.4)
+is a retrieval problem compilation cannot fix, and irrecover-
+able requests are unchanged at 2.1%, being properties of the
+request rather than the orchestrator. That GraSP does not im-
+prove these is what we would expect if the mechanism works
+as claimed rather than acting as a generic quality boost.
+Operational lessons.
+Three points mattered more in de-
+ployment than on benchmarks. The confidence router is what
+made rollout acceptable: because low-confidence traffic de-
+grades to the existing ReAct path (§2.5), the regression floor
+during a staged ramp is the incumbent system’s behavior.
+Explicit execution graphs proved valuable independently of
+accuracy—a failed episode names the node, the unsatisfied
+predicate, and the repair attempted, which localizes an on-
+call investigation to a subgraph. And cost was a precondi-
+tion, not a bonus: flat skill execution’s 1.58× would not have
+cleared approval at this traffic volume regardless of its accu-
+racy (Appendix F).
+4
+Related Work
+Skill-based agents and skill ecosystems.
+Reusable skill li-
+braries are increasingly central to long-horizon LLM agents:
+Voyager (Wang et al. 2023a), Code as Policies (Liang et al.
+2023), SayCan (Ahn et al. 2022), and ProgPrompt (Singh
+et al. 2023) build or ground executable skills in embodied
+domains. Experience-driven methods (ExpeL (Zhao et al.
+2024), Reflexion (Shinn et al. 2023)) extract episodic in-
+sights, SkillRL (Xia et al. 2026a) co-evolves a library with
+RL, and reinforced retrieval is studied in agentic RAG (Xia
+et al. 2026b; Li et al. 2026b). Programmatic skill induc-
+tion (Zheng et al. 2025; Wang et al. 2025; Chen et al. 2026)
+and large-scale skill repositories (Xu and Yan 2026; Li et al.
+2026a) have emerged, and SkillsBench (Li et al. 2026c; Hu
+et al. 2026) shows focused skill sets (2–3 modules) outper-
+form comprehensive documentation; as tool inventories scale
+to thousands of APIs (Patil et al. 2023; Qin et al. 2024; Li
+et al. 2023), retrieval itself becomes hard (Shi et al. 2025;
+Schick et al. 2023; Mialon et al. 2023). Thus skill avail-
+ability is no longer the bottleneck—yet existing methods run
+skills as flat sequences without dependency tracking, which
+GraSP addresses by compiling them into typed DAGs with
+composition, verification, and repair.
+Graph-structured
+reasoning
+and
+execution.
+Chain/Tree/Graph-of-Thought
+(Wei
+et
+al.
+2022;
+Yao
+et al. 2023a; Besta et al. 2024) structure LLM reasoning as
+text, without environmental side effects; graph structure also
+appears in document retrieval (Edge et al. 2024), associative
+memory (Jiménez Gutiérrez et al. 2024), knowledge-graph
+reasoning (Xia et al. 2025), and tool ecosystems (Liu et al.
+2024, 2023). Classical planning offers task networks (Erol,
+Hendler, and Nau 1994), behavior trees (Colledanchise and
+Ögren 2018), and plan repair (Fox et al. 2006), but not
+for LLM skill invocation with natural-language conditions,
+and recent agents (Sun et al. 2024; Huang et al. 2023;
+Wang et al. 2023b; Park et al. 2023; Zhou et al. 2024)
+replan over text without typed structure. GraSP adds typed
+precondition–effect edges, a five-operator repair algebra
+with bounded scope, calibrated routing, and minimal-plan
+compilation. Appendix M gives an extended discussion.
+5
+Conclusion
+We presented GraSP, the first executable skill graph archi-
+tecture for LLM agents: a compilation layer that turns flat
+skill sets into typed DAGs with precondition–effect depen-
+dencies, verifies them node-by-node, and repairs failures via
+five locally bounded operators. GraSP attains the highest
+mean in every benchmark configuration, is significant on five
+of six splits under a paired hierarchical bootstrap, costs less
+end-to-end than ReAct once every compilation and verifica-
+tion call is charged to it, and holds up in a production system
+serving over 10,000 daily active users—where it eliminates
+precisely the dependency-ordering and verification failures
+it was designed to target. Throughout, the size of the gain
+tracks how much structure there is to compile: a compiler
+is worth reaching for not wherever skills are numerous, but
+wherever they are entangled. The bottleneck of §1 calls not
+for larger skill libraries, but for better compilers.
