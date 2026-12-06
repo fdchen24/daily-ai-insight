@@ -1,0 +1,4060 @@
+TENSORLEAN: Formal Verification of Production GPU Kernels
+Wei Qiang*
+Ganxiang Yang*
+Columbia University
+Columbia University
+Yi Rong
+Ronghui Gu
+Columbia University
+Columbia University and CertiK
+Abstract
+GPU kernels are the computational core of modern AI, yet a
+single correctness bug can silently corrupt frontier models and
+ML frameworks, putting training and inference at risk. Formal
+verification promises correctness across all inputs, launch con-
+figurations, and schedules, but it has never reached production
+GPU kernels. We present TENSORLEAN, the first framework
+to formally verify production GPU kernels. To reduce man-
+ual effort, TENSORLEAN verifies the kernel’s compiled PTX
+against tensor-level specifications that can be shared across
+kernels and their thousands of instances. Given the kernel’s
+PTX, TENSORLEAN builds a symbolic happens-before graph
+over formalized PTX semantics to capture all valid inputs,
+launch configurations, and concurrent schedules in a single
+run. On this graph, it first verifies data-race freedom and ter-
+mination, thereby reducing concurrent executions to finite,
+sequential ones. It then uses a push/pull model to compute
+PTX memory updates and proves their functional correctness
+against the specification over reals with SMT solvers. Finally,
+TENSORLEAN extends the correctness guarantee to the ker-
+nel’s actual floating-point PTX via inductive round-off bound
+inference. For scalability, TENSORLEAN further automati-
+cally infers tile-loop invariants and decomposes proof goals
+via user-provided assertion hints. We mechanize the PTX
+semantics and soundness proofs in Lean 4 and evaluate TEN-
+SORLEAN on 2,078 kernel instances covering all 143 kernels
+in FlashAttention-2, -3, and -4, DeepSeek DeepGEMM, and
+LinkedIn Liger Kernel. It proves 1,180 instances correct and
+uncovers 66 unique, previously unknown correctness bugs in
+888 of the remaining instances, all reported to developers.
+1
+Introduction
+GPU kernels serve as the computational core of modern
+AI. These programs implement a model’s tensor operators,
+such as matrix multiplication [84] and attention [17,89], and
+*Equal contribution.
+perform nearly all the computation for both training and in-
+ference. For performance, production kernels apply numer-
+ous hardware-aware optimizations, such as dynamic schedul-
+ing [70, 74], warp specialization [8, 9], software pipelin-
+ing [2], floating-point quantization [56,73], and their combi-
+nations [74,78,104]. However, this complexity exposes ker-
+nels to a variety of deep correctness bugs, such as data races,
+deadlocks, and algorithmic, memory, or floating-point errors.
+Such bugs have already hit both frontier models, disrupting
+thousand-GPU training and live serving [4,30,69,112], and
+foundational operators in mainstream ML frameworks (e.g.,
+softmax in PyTorch [71]), silently degrading training stability
+and accuracy for years [7].
+Formal verification promises to guarantee correctness and
+eliminate such bugs, yet it remains unrealized for produc-
+tion kernels. The challenge is that optimizations that make
+kernels fast also make them hard to verify. First, verifica-
+tion requires specifying kernel correctness, but for perfor-
+mance, each production kernel instantiates into thousands of
+PTX programs with distinct instructions, data types, and mem-
+ory layouts. Specifying each instance from scratch demands
+heroic developer effort. Second, even with a specification,
+verification requires proving each instance correct under arbi-
+trary schedules, but asynchronous pipelining and warp spe-
+cialization create schedule-dependent synchronization. Third,
+under every schedule, verification requires reasoning about
+low-precision floating-point PTX, but rounding accumulates
+across thousands of instructions. Lastly, this correctness guar-
+antee must hold across arbitrary inputs, shapes, and launches,
+but dynamic scheduling and tiling create input- and shape-
+dependent loops that cause state explosion. Previous work
+focuses on concurrency alone [10,48,49,72,75,101], or exact
+real equivalence for a fixed shape and launch [23, 96], and
+thus leaves production-level verification beyond reach.
+We present TENSORLEAN, the first framework to verify
+production GPU kernels by addressing all of these challenges.
+TENSORLEAN accepts tensor-level specifications that decou-
+ple the generic tensor computation from PTX-specific mem-
+ory layouts and numerical tolerances, so the core specifica-
+1
+arXiv:2612.05654v1  [cs.PL]  3 Dec 2026
+User Program (PyTorch/...)
+for ...:
+out = flash_attn_with_kvcache(q, k, k_cache, rotary_cos, ...)
+FlashAttention-3 (CUDA)
+append_kv(k, k_cache, ...);
+1 template <int kHeadDim> void apply_K_contiguous(
+2
+half *k_smem, half *k_cache, ..., int r, int D) {
+3
+// k_smem[0...r]: RoPE to k_cache[head][0...r]
+4
+// k_smem[r...D]: Copy to k_cache[head][r...D]
+5
+int head = blockIdx.y;
+6
+for (int i = 0; i < kHeadDim/32; ++i) {
+7
+int col = 16*i + 8*(threadIdx.x%2); // col: 0...kHeadDim/2
+8
+if (col < D) { // FIX: col < D/2
+9
+bool rotate = col < r/2;
+10
+int left
+= rotate ? col
+: col+r/2;
+11
+int right = rotate ? col+r/2 : col+D/2;
+12
+// copy k_smem to rK
+13
+cute::copy(k_smem[left],
+rK_left);
+14
+cute::copy(k_smem[right], rK_right);
+15
+if (rotate)
+16
+apply_rotary_contiguous(rK_left, rK_right, ...);
+17
+// left ≥D: write to k_cache[(head+1)*D + 0]!
+18
+cute::copy(rK_left, k_cache[head*D + left]);// corruption
+19
+if (right < D) {
+20
+cute::copy(rK_right, k_cache[head*D + right]);
+21 }}}}
+Figure 1: A (simplified) correctness bug in FlashAttention-3 [25]
+on NVIDIA H100, found by TENSORLEAN. The yellow line marks
+the root cause. The red line marks the write that corrupts k_cache
+and the attention out of later calls.
+tion is reused across kernels and their thousands of instances.
+Given the compiled PTX, TENSORLEAN builds a symbolic
+happens-before graph over formalized PTX semantics that
+captures all valid inputs, shapes, launches, and schedules. On
+this graph, TENSORLEAN first verifies data-race freedom and
+termination with SMT solvers, and thereby reduces the ker-
+nel’s concurrent memory updates to finite, sequential ones.
+It then uses a push/pull model to compute these memory
+updates as symbolic terms and prove their functional correct-
+ness against the specification over exact reals through alge-
+braic rewriting and SMT solving. TENSORLEAN next extends
+this real-valued correctness guarantee to the kernel’s actual
+floating-point PTX by inductively inferring round-off error
+bounds for the kernel’s output terms and verifying that they
+lie within user-specified tolerances. Together, TENSORLEAN
+verifies the kernel’s data-race freedom, termination, and func-
+tional correctness within floating-point tolerances, with its
+PTX semantics and all soundness theorems formalized and
+mechanized in Lean 4 [19].
+To scale this sound reasoning to production kernels, TEN-
+SORLEAN supports automated invariant inference and user-
+provided assertion hints. First, for tile loops with symbolic
+bounds, TENSORLEAN models loop-carried state updates as
+recurrences over a semiring and automatically derives closed-
+form invariants. Second, TENSORLEAN allows developers to
+write source-level assertions as inductive invariants, lemma
+instances, or proof-goal splits, thereby scaling verification to
+production kernels with data-dependent loops and intractable
+SMT queries. In verification, TENSORLEAN first proves each
+assertion and then assumes it in subsequent proof goals.
+We evaluate TENSORLEAN on 2,078 kernel instances cov-
+$$\texttt{left}$$
+$$\mathtt{k_cache[head][D]}$$
+$$\texttt{right}$$
+$$\mathtt{r=D:80}$$
+$$\mathtt{kHeadDim:96}$$
+$$\mathtt{r/2:40}$$
+$$\texttt{left}$$
+$$\texttt{right}$$
+$$\mathtt{RoPE}$$
+$$\texttt{col+r/2}$$
+$$\mathtt{k_cache[head+1][D]}$$
+$$\texttt{Corruption!}$$
+$$\texttt{i=0: col=8}$$
+$$\mathtt{right: skipped}$$
+$$\texttt{col}$$
+$$\mathtt{k\_cache}$$
+$$\mathtt{k\_smem}$$
+i threadIdx.x%2 col (line 7) rotate (line 9) left (line 10) right (line 11)
+0
+0
+0
+true
+0
+40
+0
+1
+8
+true
+8
+48
+1
+0
+16
+true
+16
+56
+1
+1
+24
+true
+24
+64
+2
+0
+32
+true
+32
+72
+2
+1
+40
+false
+80
+80 (skipped)
+Figure 2: How Figure 1’s buggy apply_K_contiguous rotates and
+copies the (left,right) chunks from k_smem to k_cache, with
+r=D=80 and kHeadDim=96. Green marks a correctly rotated pair
+with col=8. Red marks the corrupting write into k_cache[head+1],
+with col=40 and left=right=80.
+ering all 143 kernels across three leading production kernel
+libraries: FlashAttention-2, -3, and -4 [16,74,104], DeepSeek
+DeepGEMM [106], and LinkedIn Liger Kernel [37]. These
+kernels are directly deployed in PyTorch, vLLM, SGLang,
+DeepSeek-V3.2, and DeepSeek-V4 [21, 22, 44, 71, 108]
+across NVIDIA Ampere, Hopper, and Blackwell architec-
+tures [61–63], totaling 80.8K lines of source code. TENSOR-
+LEAN supports 2,068 (99.5%) of instances and proves 1,180
+correct in a median of 40 seconds and at most 78 minutes
+per instance, with a 0.1:1–0.5:1 proof-to-code ratio. Across
+the remaining 888 supported instances, TENSORLEAN un-
+covers 66 unique, previously unknown bugs across all three
+libraries, including incorrect algorithm implementations, nu-
+merical bugs, uninitialized memory, memory access errors,
+data races, non-termination, and undefined behaviors. All 66
+bugs have been reported to developers. We open-source our
+formalized PTX semantics and machine-checkable proofs in
+Lean 4 at https://github.com/TensorLean/TensorLean. To
+our knowledge, TENSORLEAN is the first framework to for-
+mally verify production GPU kernels and the first to bring
+formal correctness guarantees to production kernel libraries.
+2
+Overview
+We illustrate the TENSORLEAN workflow with a real kernel’s
+correctness bug [25] shown in Figure 1: FlashAttention-3’s at-
+tention forward kernel, append_kv, writes to the wrong slot of
+the Key-Value (KV) cache on an NVIDIA H100 GPU. It lies
+on the critical path of FlashAttention’s multi-head attention
+module, running for every decoded token [27]. This correct-
+ness bug silently corrupts the keys of other heads, tokens, or
+sequences, and thus all later attention results.
+A KV-Cache Bug in FlashAttention-3. Figures 1–2 show
+the buggy FlashAttention-3 function that applies Rotary Po-
+sition Embedding (RoPE) [81] to the first r dimensions
+2
+User Programming
+Compilation
+Proof Goal Construction
+Tensor-Level
+Specification (§3)
+Kernel Source
+(CUDA C++/Triton/CuTe)
+Assert (Proof Hints)
+Kernel PTX Code
+PTX-Level
+Specification (§3)
+Theorem Prover (SMT/Lean 4)
+(§3)
+Tensor Library
+(§4.1)
+Before Graph
+Symbolic Happens-
+(§4.1)
+PTX Semantics
+(§4.1)
+Data-Race Freedom
+(§4.2)
+Termination
+(§4.3)
+Functional Correctness
+(§4.4)
+Floating-Point Bound
+(§4–5)
+Symbolic Engine
+(§4)
+Correctness Theorem
+User Inputs
+TENSORLEAN Components
+Automatically Generated
+Theorem Provers
+lowering
+name
+binding
+compile
+encode
+encode
+solve
+Figure 3: TENSORLEAN overview.
+of a token’s D-dimensional key k_smem (lines 9–16), copies
+the remaining dimensions k_smem[r...D] unrotated, and ap-
+pends both to the KV cache k_cache (lines 18–20). Fig-
+ure 2 shows how threads process k_smem in parallel across
+loop iterations (line 6): in each iteration i, every thread han-
+dles a pair of 8-element chunks, k_smem[left...left+8] and
+k_smem[right...right+8] (lines 13–14). To locate its pair, an
+even-indexed thread computes column offset col=16*i and an
+odd-indexed one computes col=16*i+8 (line 7): when col<r/2
+(line 9), it sets left=col and right=col+r/2 and rotates the
+pair with RoPE (lines 10–16); otherwise, it sets left=col+r/2
+and right=col+D/2 (lines 10–11) and copies the pair unro-
+tated to cover k_smem[r...D]. Because the developer assumes
+left<right, the code appends the left elements uncondition-
+ally (line 18) and bounds-checks only right<D (line 19).
+However, Figure 2 shows how this assumption breaks
+and the KV-cache corruption happens when r=D<kHeadDim,
+a real-world configuration of LLMs [87, 92]: the key’s
+k_smem[0...D] are all rotated, and dimension D is smaller
+than FlashAttention’s pre-defined head dimension kHeadDim.
+To keep the coefficients of RoPE in registers, the loop bounds
+col by kHeadDim/2 (lines 6–7), a compile-time constant, so
+that it can be fully unrolled, and checks col<D at runtime
+to append only k_smem[0...D] (line 8). However, col=40
+at i=2 still passes col<D and takes the copy branch with
+left=right=80 (lines 10–11). The check right<D (line 19)
+skips right, but left is unchecked, so the thread writes the
+zero padding k_smem[80...88] into the next head’s key at
+k_cache[head*D+80] (line 18), silently corrupting every later
+attention that reads it.
+We now show how TENSORLEAN verifies the GPU kernel
+against its functional specification and captures various cor-
+rectness bugs, including the above KV-cache corruption. As
+Figure 3 shows, TENSORLEAN takes the kernel’s compiled
+PTX, tensor-level specification, and optional source-level as-
+sertions as input (not needed for append_kv here). It then
+constructs a symbolic happens-before graph of the code, and
+proves it satisfies (1) data-race freedom, (2) termination, and
+(3) functional correctness within (4) floating-point tolerances.
+Tensor-Level Kernel Specification. With TENSORLEAN,
+developers write a kernel’s correctness specification at the
+tensor level in Lean. A GPU kernel reads input tensors, writes
+output tensors, and updates persistent state tensors in place,
+1
+import TensorLean
+-- the Tensor.* operator library
+2
+-- H: the number of heads, head < H
+(Figure 1, line 5)
+3
+-- D, r: the head and rotary dimensions (Figure 1, line 2)
+4
+abbrev Key
+:= Tensor R [1, H, D]
+5
+abbrev KCache := Tensor R [..., H, D]
+6
+7
+spec append_kv (H D r:N) (input: ... × Key × ...)
+8
+(state: KCache) where
+9
+requires : Prop :=
+-- ensured by host-side function
+10
+r ≤D ∧r % 16 = 0
+11
+spec_math ... := ...
+12
+spec_mut (input,state): KCache := -- apply_K_contiguous (Fig. 1)
+13
+let k_new
+:= Tensor.rotary(input.k, ...)
+14
+let state' := Tensor.cat(state, k_new)
+15
+state'
+16
+spec_layout : List Entry :=
+17
+[{ source := k_cache
+-- source variable k_cache
+18
+tensor := state[..., head, d] -- bound logical tensor
+19
+layout := ... + head * D + d }, ...]
+20
+spec_tol : List Entry :=
+-- FA-3 official configuration
+21
+[{ tensor := state'[...]
+22
+ε
+:= allclose(rtol=1e-3, atol=1e-3)}, ...]
+Figure 4: The tensor-level TENSORLEAN specification of the
+append_kv kernel in Figures 5–6 (simplified). The “...” omits
+details unrelated to the KV-cache update.
+such as a KV cache that persists across launches, and state’
+denotes their values after a launch. The specification con-
+sists of five parts: (1) requires, the precondition on state
+and input; (2) spec_math, the mathematical computation the
+kernel implements, as a tensor function from state and input
+to output tensors of real numbers; (3) spec_mut, the GPU
+memory update the kernel makes in place, as a function from
+state’s and input’s values to state’ values; (4) spec_layout,
+the memory layouts of the tensors, as a function from each
+tensor’s indices to GPU memory addresses; and (5) spec_tol,
+the tolerance ε of an output or state’ tensor, as a relation
+between its floating-point and expected real values.
+Figure 4 shows the specification for the append_kv kernel in
+TENSORLEAN. Parameterized by H heads of dimension D and
+rotary dimension r, it takes input (including the new key k)
+and the initial KV cache state (lines 4–8). The requires
+clause states the host-guaranteed bound and alignment con-
+dition on r (lines 9–10). The spec_mut function specifies
+the intended update of apply_K_contiguous (Figure 1): ro-
+tating the new key and appending it to state to produce the
+updated cache state’ (lines 12–15). The spec_layout field
+binds state to the source variable k_cache and maps each
+head’s D elements to contiguous offsets (lines 16–19). The
+spec_tol field sets the floating-point tolerance on state’ to
+3
+1 void append_kv(half *k, half *k_cache, ...) {
+2
+__shared__ half k_smem[2][kBlockN][kHeadDim];
+3
+__shared__ mbarrier mbar_full[2], mbar_empty[2];
+4
+if (threadIdx.x == 0) {
+// producer
+5
+for (np = 0; np < N; ++np) {
+6
+mbar_empty[np%2].wait((np/2+1)%2);
+7
+mbar_full[np%2].arrive_and_expect_tx(...);
+8
+TMA_LOAD(k_smem[np%2], k[np], mbar_full[np%2]);
+9
+}
+10
+bar_AppendKV.sync();
+11
+attention(k_cache);
+12
+} else if (threadIdx.x ≥128) {
+// consumers
+13
+for (nc = 0; nc < N; ++nc) {
+14
+mbar_full[nc%2].wait((nc/2)%2);
+15
+// calling Figure 1's buggy apply_K_contiguous
+16
+apply_K_contiguous(k_smem[nc%2], k_cache, ...);
+17
+mbar_empty[nc%2].arrive();
+18
+}
+19
+bar_AppendKV.arrive();
+20 }}
+Figure 5: The append_kv kernel in FlashAttention-3, calling Fig-
+ure 1’s buggy apply_K_contiguous (simplified).
+its official allclose configuration (lines 20–22). To support
+tensor-level specifications, TENSORLEAN provides a tensor
+operator library (line 1) on Lean’s Mathlib [85].
+For reference, Figure 5 shows the simplified append_kv ker-
+nel’s CUDA C++ source. For each tile of the new key tensor k,
+the kernel asynchronously loads the tile into k_smem in shared
+memory (line 8), then rotates and appends it to k_cache by
+applying apply_K_contiguous (line 16), the buggy function in
+Figure 1. For performance, it splits the threads of each thread
+block (CTA) into two roles: producer and consumers, known
+as warp specialization [8,9,74]. The producer thread 0 loads
+the next tile into one slot of the double-slotted buffer k_smem,
+while the consumer threads (threadIdx.x >= 128) run the
+buggy apply_K_contiguous on the current tile in another
+slot. It uses mbarriers [64] for synchronization between the
+two thread groups. append_kv initializes mbar_full[2] and
+mbar_empty[2] to signal whether each slot of the double-
+slotted buffer k_smem[2] has been filled with data or read by
+the consumers and can be overwritten by the next TMA_LOAD.
+These barriers naturally create a happens-before relation be-
+tween the two thread groups. Given the PTX, TENSORLEAN
+builds a symbolic happens-before graph to reason about its
+concurrent behavior, and verifies it against the specification
+on all inputs, launches, and schedules, as follows.
+Symbolic Happens-Before Graph. TENSORLEAN builds
+the kernel PTX’s happens-before relation [45], the order in
+which its operations take effect in all executions, as a directed
+graph. A node is one execution of an operation by one thread.
+An edge from one node to another is an ordering that the PTX
+ISA [68] guarantees, such as program order within a thread
+or a matching arrive and wait on an asynchronous mbarrier.
+Figure 6 shows append_kv’s happens-before graph for
+the first iterations (np<3, nc=0). A non-asynchronous node
+happens before every node of its thread that follows it in
+program order, such as mbar_full[0].wait(0) (line 14, Fig-
+ure 5) before mbar_empty[0].arrive() (line 17) in the con-
+sumer. An asynchronous node, such as the write of the
+blockIdx.y=head=0
+Producer, tid=0
+Consumer, tid=129
+np = 0
+arrive mbar_full[0].
+arrive_..._tx(...)
+write
+k_smem[0][i]
+np = 1
+...
+np = 2
+wait
+mbar_empty[0].wait(0)
+...
+loop (lines 5–8) end
+sync
+bar_AppendKV.sync()
+call
+attention(k_cache)
+nc = 0
+wait
+mbar_full[0].wait(0)
+read
+k_smem[0][80]
+write
+k_cache[0*80+80]
+arrive mbar_empty[0].arrive()
+apply_K_contiguous
+...
+loop (lines 13–17) end
+arrive bar_AppendKV.arrive()
+1
+1
+2
+3
+blockIdx.y=head=1
+Consumer, tid=128
+write
+k_cache[1*80+0]
+race
+Figure 6: The happens-before relation of Figure 5’s append_kv.
+Black arrows denote happens-before edges, labeled
+1 – 3 across
+threads. Blue boxes denote synchronizations and white denote mem-
+ory accesses. Red boxes mark the two racing writes.
+TMA_LOAD (line 8) to k_smem[0] at np=0, is executed as if by
+another thread [64] and takes effect only at its completion.
+Across threads, a wait on a barrier happens after the nodes
+it waits for ( 1 – 3 ), such as mbar_full[0].wait(0) after its
+arrive_and_expect_tx (line 7) and the write of the TMA_LOAD.
+TENSORLEAN automatically infers a symbolic happens-
+before graph, in which a node op@⟨cta,tid,iters⟩stands for
+thread tid of CTA cta running the PTX operation op at the
+iteration vector iters of its enclosing loops. A symbolic edge
+states, for all CTAs, threads and iterations of every launch,
+the condition under which an edge connects two such nodes.
+For the Figure 5 example, the symbolic edges
+1 order the
+producer’s arrive_and_expect_tx and TMA_LOAD of each tile
+before the consumers’ wait for it:
+def mbar_full_sync : Prop :=
+--
+1
+∀(cta : dim3) (tid np nc : N), 128 ≤tid ∧np < N ∧nc < N ∧
+np%2 = nc%2 ∧np/2 = nc/2 →
+hb_sync (mbar_full[np%2].arrive_..._tx @ ⟨cta,0,[np]⟩)
+-- line 7
+(mbar_full[nc%2].wait @ ⟨cta,tid,[nc]⟩) ∧
+-- line 14
+hb_sync (TMA_LOAD @ ⟨cta,0,[np]⟩)
+-- line 8
+(mbar_full[nc%2].wait @ ⟨cta,tid,[nc]⟩)
+-- line 14
+The edges
+2 order the mbar_empty[nc%2].arrive of each con-
+sumer thread in iteration nc before mbar_empty[np%2].wait in
+the iteration np that next loads a tile into the same slot:
+def mbar_empty_sync : Prop :=
+--
+2
+∀(cta : dim3) (tid nc np : N), 128 ≤tid ∧nc < N ∧np < N ∧
+nc%2 = np%2 ∧(nc/2+1) = np/2 →
+hb_sync (mbar_empty[nc%2].arrive @ ⟨cta,tid,[nc]⟩)
+-- line 17
+(mbar_empty[np%2].wait @ ⟨cta,0,[np]⟩)
+-- line 6
+The edges
+3 order each consumer’s bar_AppendKV.arrive be-
+fore the producer’s bar_AppendKV.sync, both after their loops:
+def bar_AppendKV_sync : Prop :=
+--
+3
+∀(cta : dim3) (tid : N), 128 ≤tid →
+hb_sync (bar_AppendKV.arrive @ ⟨cta,tid,[]⟩)
+-- line 19
+(bar_AppendKV.sync @ ⟨cta,0,[]⟩)
+-- line 10
+Given the happens-before graph, TENSORLEAN verifies that
+it satisfies (1) data-race freedom, (2) termination, and (3) func-
+tional correctness against the user-provided tensor-level spec-
+ifications (4) within a floating-point tolerance, as follows.
+Proving Data-Race Freedom. Given the happens-before
+4
+graph, TENSORLEAN first verifies data-race freedom. Two
+distinct memory operations race when they access the same
+address, at least one is a write, and the happens-before relation
+orders them in neither direction [1, 11]. Data-race freedom
+lets TENSORLEAN reason about the kernel on the happens-
+before graph alone: in a race-free kernel, every read returns
+the value of the last write to its address that happens before it.
+In the append_kv example (Figure 5), the bug introduces
+a cross-CTA write–write race on k_cache[(head+1)*80], the
+start of the next head’s key. The thread at col=40 in the CTA
+of head writes its zero padding there (line 18, Figure 1), and
+the thread at col=0 in the CTA of head+1 writes the rotated key
+there. In append_kv’s happens-before graph (Figure 6), every
+edge connects two nodes of the same CTA, so neither write
+happens before the other. TENSORLEAN therefore detects
+and reports the race between the two red nodes.
+Proving Termination. A kernel’s PTX terminates when,
+under every launch, every thread exits, every loop ends, and
+every barrier wait returns. A kernel that hangs never reaches a
+final memory, so it would satisfy any postcondition vacuously.
+On the happens-before graph, TENSORLEAN shows that each
+loop runs a bounded number of iterations by inferring a rank-
+ing function for each loop and proving that it strictly decreases
+and stays non-negative, and that each wait has edges from the
+arrivals of its phase with no cycle among the edges.
+In the append_kv example (Figure 5), both loops end af-
+ter N iterations (lines 5 and 13), and every wait receives the
+arrivals it waits for through the edges
+1 – 3 , which form no
+cycle. TENSORLEAN thus proves that append_kv terminates,
+so every execution reaches a final PTX memory mem’, which
+TENSORLEAN then checks for functional correctness below.
+Proving Functional Correctness. Finally, TENSORLEAN
+verifies the kernel’s functional correctness against the user-
+specified tensor-level specification. TENSORLEAN first low-
+ers the tensor-level specification automatically to a Hoare
+triple [36] over PTX memory, with mem and mem’ as the PTX
+memory before and after an execution of any launch of the
+kernel (for Figure 5’s append_kv here):
+def append_kv_correct : Prop :=
+∀(input: ... × Key × ...) (state: KCache),
+let state' := spec_mut(input, state)
+{ requires ∧mem[spec_layout(state)] = state ∧... }
+append_kv
+{ mem'[spec_layout(state)] ≈ε state' ∧
+∀addr /∈spec_layout(state), mem'[addr] = mem[addr] ∧... }
+It requires every execution that starts from a mem satisfying
+the precondition to end in a mem’ satisfying the postcondition.
+Here, mem[spec_layout(state)] is the tensor that mem holds
+at the addresses that spec_layout assigns to state.
+To prove that the correctness Hoare triple holds for ev-
+ery kernel launch and thread interleaving, TENSORLEAN tra-
+verses the symbolic happens-before graph to compute the
+memory mem’ as an expression over initial memory mem. It
+symbolically executes each thread group once and reasons
+about concurrent memory effects across groups with a novel
+push/pull model. At an arrive, or when an asynchronous copy
+completes, a group pushes the writes that happen before it,
+and at a wait, a group pulls in the writes that the matching ar-
+rives and copies push. Each read thus resolves to the last write
+before it, either of its own group in program order or pulled
+at a wait. For tile loops iterating over tensor dimensions or
+synchronizing with each other such as the producer and con-
+sumers, TENSORLEAN automatically infers loop invariants
+across synchronizations so that symbolic execution treats both
+loops as single nodes rather than unrolling iterations.
+In the append_kv example (Figure 5), the consumers call
+apply_K_contiguous to write to k_cache[head*D+d] (lines 18–
+20, Figure 1). Each of these writes has no write ordered after it
+in the happens-before graph, so mem’ can hold its value at that
+address. This value is the key k received from the producer’s
+TMA_LOAD through happens-before edge
+1 (line 8, Figure 5),
+rotated by RoPE below D and zero-padded past D:
+let kHeadDim := 96; let D := 80; let r := 80
+∀head (d: N), d < kHeadDim/2 + r/2 →
+-- = d: 0...88
+k_cache[head*D+d] 7→
+if d < D then rotary(k, ...)[head][d]
+else 0
+-- write corruption, line 18, Figure 1
+Given the symbolically computed mem’, TENSORLEAN de-
+composes append_kv_correct into four proof goals that to-
+gether imply correctness. The main goal, final_values, states
+that mem’ holds every element of state’, the expected k_cache,
+within the user-specified floating-point tolerance ε:
+def final_values : Prop :=
+-- mem' as computed above
+∀(input: ... × Key × ...) (state: KCache),
+let state' := spec_mut(input, state)
+requires ∧mem[spec_layout(state)] = state ∧... →
+mem'[spec_layout(state)] ≈ε state'
+Here, mem’ is the symbolic term that TENSORLEAN computes
+above, and state’ is specified as the old keys followed by
+the rotated k (lines 13–14, Figure 4). In the append_kv kernel,
+mem’[k_cache[(head+1)*80]] can equal 0 (the value written
+at d=80 above when CTA head writes last), but the expected
+value in state’ is the rotated key rotary[head+1][0] (line 13,
+Figure 4). TENSORLEAN thus reports that the kernel violates
+its tensor-level specification over spec_mut, and finds the silent
+data corruption in k_cache.
+Since the happens-before graph is symbolic over the CTAs,
+threads and iterations of every launch, TENSORLEAN verifies
+data-race freedom, termination and functional correctness
+once, for all possible kernel launches and thread interleavings.
+Proving Correctness within Tolerance. A kernel computes
+in floating point, so its results in PTX memory are rounded
+and cannot be exactly the same as the real values of its tensor-
+level specification, but are correct if they lie within a floating-
+point tolerance. TENSORLEAN verifies that each of them lies
+within the user-specified tolerance ε of its real value. Once
+the bug is fixed, it first proves that mem’R, the mem’ computed
+under a real-number PTX semantics, equals state’:
+5
+Table 1: Components of a TENSORLEAN kernel specification.
+Scope
+Specification
+Component
+Definition
+Per Tensor
+Operator
+Tensor.*
+Formalized tensor operator library, built
+on Lean’s Mathlib.
+Per Kernel
+Parameter tensors’
+types, shapes,
+names, etc.
+The tensors that the kernel only
+reads (input), writes without reading
+their old values (output), and reads and
+overwrites (state, in-out), with real
+elements and symbolic shapes.
+requires
+Precondition on input and state.
+spec_math
+Mathematical computation the kernel
+implements, as a function from input
+and state to output tensors.
+spec_mut
+In-place update of tensors, as a function
+from input and state to the
+after-execution state’.
+Per Kernel
+Instance
+spec_layout
+Memory layout of each tensor, as a
+function from its elements’ indices to
+their addresses in PTX memory.
+spec_tol
+Tolerance by which each element of
+output and state’ in memory may
+differ from its exact real value.
+def final_values_real : Prop := ...
+-- as in final_values
+mem'R[spec_layout(state)] = state'
+Then, TENSORLEAN bounds the round-off error of each value
+in mem’ by propagating the rounding of each operation that
+computes it, and proves the bound within ε:
+def final_values_fp : Prop := ...
+mem'[spec_layout(state)] ≈ε mem'R[spec_layout(state)]
+where ≈ε := allclose(_, _, rtol=1e-3, atol=1e-3)
+Verification Scope. TENSORLEAN verifies one kernel’s PTX
+at a time, for every launch of each of its instances. For synchro-
+nization, it models intra-CTA and intra-cluster mechanisms:
+mbarriers, named barriers, warp collectives, asynchronous
+copy and tensor-core wait groups, cluster-wide barriers [68],
+and two-CTA cluster tensor-core instructions [63]. Grid-wide
+synchronization across clusters [64] is outside the scope.
+3
+Kernel Specification in TENSORLEAN
+A GPU kernel program is correct if, on every legitimate input
+it accepts and in every execution, it writes the same1 value as
+the operation it implements. In TENSORLEAN, users specify
+this correctness as a tensor-level kernel specification.
+Motivation. Verifying a kernel’s functional correctness re-
+quires a PTX-level specification stated directly over PTX
+memory. However, such a PTX-level specification is hard to
+write and audit, because it entangles the kernel’s functional,
+1Due to floating-point rounding, “the same” in a GPU execution means equal
+within a bound, known as a tolerance.
+mathematical computation with the memory layouts of ten-
+sors, including their addresses and data types. For example,
+for Figure 1’s append_kv, which copies the key k_smem[r...D]
+to k_cache[head][r...D] (line 4), its correctness specification
+stated directly over PTX memory is:
+∀(head d : N), head < H ∧r ≤d ∧d < D →
+fp16(mem'[k_cache + 2*(head*D+d)]) = fp16(mem[k + 2*(head*D+d)])
+where mem and mem’ are the PTX memory before and af-
+ter execution (§2). Here, r, D, and head are those of Fig-
+ure 1 (lines 2, 5). Such a PTX-level specification does not
+scale to production kernels, in either the size of each specifi-
+cation or the number of specifications. First, within a kernel
+instance, it entangles the tensor computation with the mem-
+ory layouts and data types of tensors, so its size grows with
+both. Second, across kernel instances, the same computation
+is duplicated for every instance that a kernel library special-
+izes from one template. The same scalability problem holds
+for kernel equivalence checkers [23, 96], whose reference
+programs must match these layouts and data types for each
+instance. Instead, production kernels separate the tensor com-
+putation from the schedule and tensor layouts2 [14,84], so all
+instances of a template share one tensor computation.
+TENSORLEAN: Decouple Computation from Memory. To
+scale specifications to production kernels, TENSORLEAN al-
+lows developers to write a tensor-level specification, which
+it lowers into the PTX-level specification automatically. The
+key insight is that a kernel’s functional correctness is exten-
+sional3, i.e., it constrains only the memory before and after
+execution, as the PTX-level specification of append_kv above
+does. Therefore, a kernel’s correctness can be decoupled and
+specified as a computation over its tensors, which all instances
+of the kernel share, and the memory layouts of these tensors,
+which are specific to each instance.
+In TENSORLEAN, each tensor-level specification follows
+this decoupling. Table 1 defines all of its components, of
+which requires, spec_math, and spec_mut state the computa-
+tion over tensors, and spec_layout and spec_tol relate these
+tensors to PTX memory. For example, Figure 7 shows how
+the specification of Figure 1’s append_kv decouples the tensor
+computation on k_cache from its PTX memory. Figure 8 illus-
+trates how, with this decoupling, tensor-level specifications
+share their components hierarchically across instances and
+kernels, and significantly reduce the effort to write and audit
+them. Across instances of the same kernel, one specification
+defines the tensor computation once, and specifies the memory
+layouts and tolerances of each instance as cases on the ker-
+nel’s parameters. For append_kv, spec_layout and spec_tol
+contain one case for each of its paged, variable-length, and
+2Tensor layouts map tensors to hardware [111]. Memory layouts map elements
+to memory addresses, and distributed layouts to threads and registers.
+3A property P of kernels is extensional if (∀m. f(m) = g(m)) ⇒(P(f) ⇔
+P(g)) for any two kernels f and g, where f(m) is the set of final memories
+of kernel f’s executions from memory m.
+6
+requires := r ≤D ∧r % 16 = 0
+input.k : Tensor R [1, H, D]
+output := ...
+state : Tensor R [..., H, D]
+state' := Tensor.cat(state,
+Tensor.rotary(input.k, ...))
+spec_math
+spec_mut
+k
+k_cache
+out
+k
+k_cache
+out
+append_kv
+spec_layout
+spec_layout
+PTX-level Specification
+mem (before)
+mem' (after)
+{ mem[spec_layout(state)(i)]
+= state[i] }
+append_kv
+{ mem'[spec_layout(state)(i)]
+≈ε state'[i] }
+Figure 7: Components of the tensor-level specification, for Fig-
+ure 1’s append_kv example. A tensor and the PTX memory that
+holds it share a color; ε represents the tolerance spec_tol.
+contiguous instances (Figure 8, right). This sharing signifi-
+cantly reduces the specification effort for production kernels,
+because each kernel template is specialized into hundreds of
+instances. FlashAttention-3, for example, specializes its for-
+ward kernel into 220 instances for 8 head-dimension settings,
+3 data types, and 10 combinations of optional features, such as
+paged KV caches and split-KV. However, these 220 instances
+share the same attention computation, which TENSORLEAN
+specifies in only 113 lines, including its tensor definitions,
+with its core simplified as follows:
+spec_mut
+:= (Tensor.cat(k_cache, Tensor.rotary(k_new, ...)),
+Tensor.cat(v_cache, v_new))
+spec_math := Tensor.softmax(scale * q @ k_cache'⊤) @ v_cache'
+...
+Across kernels, specifications share the tensor operators of
+TENSORLEAN’s library (Figure 8, left). The library defines
+each operator once on top of Lean’s Mathlib, and developers
+audit it once for all the kernels that use it.
+Lowering Tensor-Level Specification to PTX. Given such
+a tensor-level specification, TENSORLEAN automatically low-
+ers it into the PTX-level specification, a Hoare triple [36] over
+PTX memory that states the kernel’s correctness:
+1
+def Correctness_PTX (kernel : PTX) : Prop :=
+2
+∀(input : In) (state : State),
+3
+let output := spec_math(input, state)
+4
+let state' := spec_mut(input, state)
+5
+{ requires(input, state) ∧
+6
+(∀i, mem[spec_layout(input)(i)] = input[i]) ∧
+7
+(∀i, mem[spec_layout(state)(i)] = state[i]) }
+8
+kernel
+9
+{ (∀i, mem'[spec_layout(output)(i)] ≈ε output[i]) ∧
+10
+(∀i, mem'[spec_layout(state)(i)] ≈ε state'[i]) ∧
+11
+(∀addr /∈spec_layout(output) ∪spec_layout(state),
+12
+mem'[addr] = mem[addr]) }
+The precondition (lines 5–7) assumes that requires holds and
+that the memory before execution, mem, holds input and state
+at the addresses that spec_layout assigns to them; it also
+requires valid launch dimensions, 64-bit address bounds, and
+non-aliasing across tensor buffers, omitted above for brevity.
+The postcondition (lines 9–12) requires the memory after
+every execution, mem’, to hold output and state’ (lines 3–4)
+within spec_tol, and every other address unchanged. The
+Library
+Tensor-Level Specifications
+Tensor.*
+def Tensor
+def cat
+def rotary
+def softmax
+...
+Mathlib
+spec append_kv (H D r L : N) (Paged Varlen : Bool) where
+input, state : ...
+requires
+:= ...
+spec_math := ...
+spec_mut
+:=
+Tensor.cat(state,
+Tensor.rotary(
+input.k, ...))
+if Paged then
+-- instance 1
+spec_layout := ...
+spec_tol
+:= ...
+else if Varlen then -- instance 2
+spec_layout := ...
+spec_tol
+:= ...
+...
+else
+-- instance n (Figure 1)
+spec_layout := ... + head*D + d
+spec_tol
+:= ...
+spec ... where
+-- other kernels, e.g., GEMM
+Figure 8: Tensor-level specification of Figure 1’s append_kv across
+its instances, on the Tensor.* library (simplified).
+lower half of Figure 7 shows these conditions on append_kv’s
+state. For example, TENSORLEAN lowers the verification
+condition on append_kv’s state (line 7) to the PTX level as:
+mem[spec_layout(state)(i)]
+7→fp16(mem[k_cache + sizeof(half)*(... + head*D + d)])
+Here, the base address is the kernel source argument k_cache,
+whose declared type half determines the element size and
+the fp16 decoding. TENSORLEAN constructs such a triple for
+each kernel instance, and the triple is the top-level goal from
+which TENSORLEAN constructs its proof goals (§4).
+4
+Compositional Kernel Verification
+A production kernel runs thousands of threads. For efficiency,
+it combines asynchronous engines such as TMA copies and
+tensor core computations with warp-specialized designs that
+split a CTA into producer and consumer warps. All of these
+features involve intricate synchronization across threads,
+warps, and CTAs, so a single thread’s postcondition depends
+on interleavings with other threads. We introduce a compo-
+sitional concurrency reasoning approach that first builds a
+happens-before graph capturing all synchronizations that or-
+der events across threads, and then reasons about each thread
+group locally and composes their behaviors across synchro-
+nization edges using a push/pull model. We first reason about
+functional correctness over the reals R, then inductively an-
+alyze the error bound for each PTX instruction, and finally
+prove that the errors are within the tolerance bound.
+4.1
+Building Symbolic Happens-Before Graph
+A launch runs thousands of threads that synchronize for re-
+ductions and warp specialization, creating an enormous num-
+ber of interleavings where threads depend on data computed
+by one another. Reasoning about every interleaving of their
+steps directly is intractable, as the interleavings grow with the
+threads and loop iterations. PTX synchronization primitives
+7
+global
+shared
+inflight
+mbar
+···
+mem0
+k[0] = tile
+—
+[]
+phase: 0
+pending: 1
+expected: 1
+tx: 0
+···
+mem1
+k[0] = tile
+—
+[]
+phase: 0
+pending: 0
+expected: 1
+tx: size
+···
+mem2
+k[0] = tile
+—
+[TMA(ℓ)]
+phase: 0
+pending: 0
+expected: 1
+tx: size
+···
+mem3
+k[0] = tile
+k_smem[0] = tile
+[]
+phase: 1
+pending: 1
+expected: 1
+tx: 0
+···
+mem’
+t0:
+arrive_tx
+t0:
+TMA(ℓ)
+tma_done
+(ℓ)
+t128:
+wait✓
+···
+t128: try_wait(0) ×
+Thread step
+Async issue
+Async complete
+Figure 9: Operational PTX semantics as a state machine on append_kv: each transition highlights the updated fields.
+restrict arbitrary interleavings and impose ordering through
+release and acquire barriers, inducing a happens-before re-
+lation [1, 11]. TENSORLEAN builds this relation once, as a
+symbolic graph that covers every launch.
+Formalizing PTX Semantics.
+To verify compiled PTX
+code, we formalize a small-step operational PTX semantics in
+Lean 4 following the PTX ISA manual 9.5 [68], covering 108
+instruction families across Ampere, Hopper, and Blackwell.
+TENSORLEAN reconstructs structured if and loop statements
+from flat branch instructions, and models integer, bit-level, and
+floating-point arithmetic, warp collectives, and asynchronous
+engines including cp.async, TMA, wgmma, and tcgen05. A ma-
+chine state mem holds per-thread registers, global and parame-
+ter memory, shared and tensor memory, barrier states, and an
+inflight queue of pending asynchronous operations. Execu-
+tion advances by interleaved small steps mem →mem′, where
+either a thread or warp executes its next instruction in pro-
+gram order or an asynchronous engine completes a ready
+operation from inflight. The Hoare triple of §3 holds when
+every terminating execution from a precondition-satisfying
+mem reaches a postcondition-satisfying mem’.
+For example, Figure 9 shows this operational state ma-
+chine on append_kv’s TMA–mbarrier pipeline. Starting from
+mem0, the producer thread t0 first executes arrive_tx to decre-
+ment pending to zero and record tx = size (mem1), then is-
+sues an asynchronous TMA load that enqueues TMA(ℓ) into
+inflight (mem2). While the load remains in flight, phase
+stays at 0, so the consumer’s try_wait(0) polls phase % 2 and
+fails (the self-loop on mem2). Once the TMA engine completes
+TMA(ℓ), it writes the tile to k_smem[0], drains inflight, and
+clears tx; with both pending and tx at zero, the mbarrier ad-
+vances phase to 1 and resets pending (mem3), allowing t128’s
+wait to unblock and execution to proceed toward mem’.
+On real GPU hardware, however, memory accesses do not
+follow one global sequential order: a thread’s stores may re-
+main invisible to other threads until a release–acquire barrier,
+and because threads and asynchronous engines such as TMA
+and wgmma use separate memory paths, a thread store also
+requires fence.proxy.async before an engine can observe
+it [68]. TENSORLEAN captures this ordering by building a
+symbolic happens-before graph from the kernel’s synchro-
+nization operations and proving data-race freedom on it.
+Happens-Before Relation. TENSORLEAN splits a CTA’s
+threads into groups that take the same control-flow path, such
+as the producer and the consumers of Figure 5. In a given
+launch, each instruction execution is a node op@⟨cta,tid,n⟩,
+parameterized symbolically by cta, tid, and loop iteration n;
+for an asynchronous instruction, only its issue node sits in
+program order po, while its engine access is a separate node.
+Within a group, po joins each thread node to the next, con-
+tinuing from iteration n to n + 1 across a loop’s back edge.
+Across groups and engines, synchronization edges hb_sync
+link each issue node to its engine node and each barrier arrival
+or engine node to the waits for its completion, leaving any
+access concurrent with an in-flight engine unordered with it.
+Each hb_sync edge carries PTX’s hardware ordering guaran-
+tee: barrier arrivals and TMA completions release prior memory
+writes to the acquiring waits, and engine waits ensure that
+prior asynchronous accesses have finished.
+Building Happens-Before Edges. Each hb_sync edge pairs
+a releasing contribution or asynchronous completion with a
+matching acquiring wait on the same per-CTA (or cluster) syn-
+chronization object. Because kernels reuse the same barrier
+or engine queue repeatedly across prologues and loops whose
+groups may run at different pipeline offsets or rates, we index
+each reuse sequentially as 0,1,2,... and call this index an
+operation’s occurrence: a release and an acquire on the same
+object synchronize at runtime when their occurrences match.
+PTX instructions name only the synchronization object, not
+this occurrence index. Within each thread group, however,
+each thread executes its operations in program order, so an
+operation’s occurrence is determined by the thread’s prior
+operations on that object. TENSORLEAN therefore computes
+each instance’s occurrence by statically counting prior oper-
+ations along po on the synchronization object, with one rule
+for each synchronization mechanism.
+Mbarrier arrivals. Modern GPU kernels use mbarriers to
+synchronize warp-specialized producer and consumer groups
+across pipeline stages. Each mbarrier b progresses through
+sequential phases 0,1,2,... while exposing only its current
+phase’s parity (phase mod 2), which starts at 0 and flips be-
+tween 0 and 1 once all expected arrivals and expect_tx bytes
+for the phase are delivered. A wait(q) blocks while b’s cur-
+rent parity equals q and returns once it differs: at initial-
+ization (parity 0), wait(0) blocks until phase 0 completes,
+whereas wait(1) sees parity 0̸ = 1 and returns immediately.
+When each thread in a group contributes ab arrivals per phase,
+TENSORLEAN computes an arrival’s phase from prior ar-
+8
+rivals in program order; on b, a thread’s first wait w1 targets
+phase 0 when q(w1) = 0 (or returns immediately at −1 when
+q(w1) = 1, matching no arrival), and each later wait advances
+one phase whenever its parity q flips from the previous wait:
+occarrive
+b
+(e) = ⌊∑e′≺poe 1[e′ arrives on b]/ab⌋,
+occwait
+b
+(w) = −q(w1)+∑w1 ≺po w′ ⪯po w 1[w′ flips parity on b].
+Under PTX, only non-relaxed mbarrier operations order mem-
+ory: each releasing arrival happens before every acquiring
+wait for its phase:
+def mbar_arrive_sync : Prop := ∀(b : Barrier) (e w : Node),
+e.op = .arrive b ∧w.op = .wait b ∧
+occ_arrive b e = occ_wait b w →hb_sync e w
+TMA loads. An asynchronous TMA load tracks its com-
+pletion on an mbarrier b, which advances a phase only after
+receiving all xb transaction bytes declared by expect_tx for
+that thread. TENSORLEAN therefore computes the phase in
+which a TMA load e completes by summing the delivered
+bytes bytesb(e′) of prior TMA loads on b:
+occtma
+b (e) = ⌊∑e′≺poe bytesb(e′)/xb⌋.
+Intuitively, occtma
+b (e) counts how many xb-byte phases the
+thread’s prior TMA loads fill, identifying the phase in which
+e completes. Once it completes, e releases the loaded tile to
+every acquiring wait for that phase:
+def mbar_tma_sync : Prop := ∀(b : Barrier) (e w : Node),
+e.op = .tma b ∧w.op = .wait b ∧
+occ_tma b e = occ_wait b w →hb_sync e w
+Warpgroup MMAs. Asynchronous Tensor Core operations
+(wgmma) synchronize through a per-warpgroup commit queue
+rather than a barrier: wgmma.commit_group (.commitGroup g)
+seals prior uncommitted wgmma instructions into the next 0-
+indexed group, and wgmma.wait_group N blocks until at most
+the N newest committed groups remain pending. TENSOR-
+LEAN therefore tracks each committed wgmma e by the commit
+nodes preceding it and each wait w by the oldest group al-
+lowed to remain pending:
+occmma
+g
+(e) = ∑e′≺poe 1[e′.op = .commitGroup g],
+occwg
+g (w) = ∑e′≺pow 1[e′.op = .commitGroup g]−N.
+Intuitively, a wgmma must finish before a wait_group N when-
+ever more than N commits separate them, placing its group in-
+dex strictly below the wait’s cutoff. Completing a committed
+wgmma thus releases its results to every acquiring wait_group
+whose cutoff exceeds its group:
+def wgmma_sync : Prop := ∀(g : Warpgroup) (e w : Node),
+e.op = .mma g ∧w.op = .waitGroup g ∧
+occ_mma g e < occ_wg g w →hb_sync e w
+TENSORLEAN models named barriers (bar.arrive/sync),
+cluster barriers, and tcgen05 queues analogously; the happens-
+before relation hb is the transitive closure of program order
+and these edges:
+inductive hb : Node →Node →Prop
+| po
+{src dst : Node} : po src dst →hb src dst
+| sync
+{src dst : Node} : hb_sync src dst →hb src dst
+| trans {src mid dst : Node} :
+hb src mid →hb mid dst →hb src dst
+Because threads and engines use separate memory paths, a
+thread store also requires fence.proxy.async along its hb path
+to an engine access:
+def hb_fence (w e : Node) : Prop :=
+w.thread_write ∧e.async →
+∃f, f.op = .fence_proxy_async ∧hb w f ∧hb f e
+Inferring Occurrence Closed Forms. Inside a loop with a
+symbolic trip count, TENSORLEAN cannot count prior op-
+erations by unrolling. Because synchronization guards and
+barrier indices depend only on local control registers, TEN-
+SORLEAN uses the loop invariants of §5.1 to express the count
+accumulated before iteration n as a closed form in n: when a
+p-stage pipeline cycles through barriers b[i%p] every p itera-
+tions, the n prior iterations complete ⌊n/p⌋full cycles across
+all p barriers plus one extra pass over the first n mod p bar-
+riers. An instruction’s total occurrence then sums the counts
+along program order up to it: sequential regions add their
+counts, branches select the taken side under their guard, com-
+pleted loops plug in their trip count, and an operation inside
+iteration n adds the count before iteration n plus any opera-
+tions before it in the body. Equating a release’s closed-form
+occurrence in iteration k′ with a wait’s in iteration k solves
+the releasing iteration k′ = f(k) in terms of k.
+In Figure 5, the producer cycles through mbar_full[np%2]
+with period p = 2, so before iteration np, slot np%2 has ⌊np/2⌋
+arrivals; with ab = 1 and no prior arrivals in the body, iter-
+ation np’s arrival and TMA completion have phase ⌊np/2⌋.
+The consumers’ wait in iteration nc targets phase ⌊nc/2⌋of
+slot nc%2, so matching slots and phases gives np = nc at
+1 .
+Likewise, the producer’s first wait on each mbar_empty[np%2]
+passes parity 1, so its waits target phase ⌊np/2⌋−1, matching
+the consumers’ arrival in phase ⌊nc/2⌋at nc = np−2 for
+2 .
+Soundness of Happens-Before Relation. The soundness
+of the happens-before relation depends on every execution
+using barriers and completing phases as expected. To ensure
+this, TENSORLEAN checks seven well-formedness conditions
+that fix each group’s arrivals and expected bytes per phase
+or round (supporting multiple arrivals per thread) and order
+phases across groups. Four conditions concern per-group
+counts and are checked statically before building the edges:
+1. UNIFORM: within each thread group, every synchroniza-
+tion instruction’s guards, arguments, and enclosing loops’
+trip counts are CTA-uniform, depending only on CTA-wide
+values so every thread in the group takes the same value.
+2. PARITY: each wait tests its phase’s parity, at most one
+phase past its group’s previous wait on the mbarrier.
+3. EXACT-ARRIVALS: in every phase or round, each thread in
+a contributing group arrives ab times, and all participating
+9
+threads’ arrivals sum to the barrier’s expected count.
+4. EXACT-BYTES: in every phase, each contributing group
+announces its expected bytes xb no later than its arrivals,
+and the groups’ TMA loads deliver the announced bytes.
+The remaining three are cross-group ordering conditions
+that rely on synchronization edges, such as bar.sync after
+mbarrier.init or mbar_empty ordering a wait on mbar_full
+before its next phase, and are proved on the built graph:
+5. IN-ORDER: every contribution to phase (or round) J hap-
+pens before every contribution to J +1.
+6. NOTLAPPED: every wait for phase (or round) J happens
+before some contribution to J +1, if J +1 completes.
+7. INIT: each mbarrier lifetime is initialized once, by one
+thread, before every use, and any re-initialization follows
+an mbarrier.inval ordered after every prior use.
+Condition (1) gives each group one count of occurrences: if
+its threads evaluated a guard or a trip count differently, they
+would execute different numbers of synchronizations, and
+counting them in program order would no longer pair them.
+When a loop’s trip count depends on runtime values such as
+a dynamic tile scheduler, developer assertions in §5.2 prove
+that all participating groups still execute the same sequence of
+iterations, preserving UNIFORM. Conditions (2)–(7) ensure
+that barriers are not misused and follow the PTX manual
+and CUDA Programming Guide [64, 68]: in particular, IN-
+ORDER keeps an early arrival for phase (or round) J +1 from
+completing J, and NOTLAPPED keeps J +1 from completing
+before a wait for J completes. We prove in Lean by induction
+on execution steps that these conditions make the symbolic
+happens-before graph sound:
+Theorem 1 (Happens-Before Graph Soundness) Assume
+that a kernel K satisfies conditions (1)–(7). Then every
+execution of K respects the static happens-before graph
+hb: each barrier wait tests its counted phase without being
+lapped, and no operation executes until all operations
+preceding it in hb have completed.
+The graph is also complete: every releasing contribution and
+acquiring wait in the same phase or round are connected.
+Proving Data-Race Freedom.
+With the sound happens-
+before graph hb, TENSORLEAN proves data-race freedom to
+complete the weak-memory reduction. Two distinct memory
+operations conflict when they access the same byte and at
+least one is a write; they race when neither precedes the other
+under hb and hb_fence:
+def race (node1 node2 : Node) : Prop := node1̸ = node2 ∧
+(node1.write ∨node2.write) ∧node1.addr = node2.addr ∧
+¬ (hb node1 node2 ∧hb_fence node1 node2) ∧
+¬ (hb node2 node1 ∧hb_fence node2 node1)
+For every unordered write–read or write–write pair, TENSOR-
+LEAN queries an SMT solver to prove their addresses disjoint
+across all CTAs, threads, and loop iterations.
+To prove soundness on hardware, we formalize the PTX
+weak memory model in Lean 4, extending Lustig et al. [53]
+with cluster scope, mbarriers, and asynchronous engine mem-
+ory paths per PTX 9.5 [68]. Given the memory accesses and
+synchronizations of an execution, the model captures out-
+of-order execution and non-coherent caches across threads,
+CTAs, and engines by defining which store each load may
+legally read and how stores overwrite each byte. Without syn-
+chronization, stores may become visible in different orders
+and a load can read any concurrent store; along paths syn-
+chronized by scoped barriers, release–acquire operations, or
+fence.proxy.async, later stores must overwrite earlier ones
+and no load reads an overwritten store or one ordered after it.
+Over this model, we prove:
+Theorem 2 (Weak-Memory Reduction) Assume that the
+happens-before graph hb of a kernel K is sound and acyclic,
+and K is data-race free. Then for every execution of K on
+the PTX weak memory model, there exists a sequentially con-
+sistent execution of K in our operational PTX semantics that
+reaches the same final memory.
+We prove Theorem 2 by constructing an equivalent sequen-
+tially consistent (SC) trace L from any weak-memory exe-
+cution. When hb is sound (Theorem 1) and acyclic (§4.2),
+runtime synchronizations follow hb; together with data-race
+freedom, every conflicting pair of accesses to the same byte
+is synchronized along hb, so stores to that byte take effect
+strictly in hb order and every load r must read the unique lat-
+est store preceding r in hb. Topologically sorting all threads’
+and engines’ operations along hb then yields a single global
+step sequence L in our operational semantics: in L, earlier hb
+stores to that byte precede that latest store, later ones follow r,
+and accesses to different bytes commute. Replaying L from
+initial memory therefore gives every load the same value and
+reaches the same final memory, so any postcondition proved
+in our operational semantics holds on GPU hardware.
+4.2
+Verifying Termination
+Checking final memory values only shows correctness once a
+kernel finishes: if a kernel hangs on the GPU, it never reaches
+a final state or produces its output. TENSORLEAN therefore
+proves that every thread eventually finishes. Termination is a
+liveness property that must rule out infinite executions. TEN-
+SORLEAN reduces reasoning over infinite executions to a
+safety property using a ranking function: a map from states
+to natural numbers, rank(s) ≥0, that strictly decreases on
+each progress step, rank(s′) < rank(s) [15,102]. Since natu-
+ral numbers cannot decrease forever, an execution can take
+only finitely many such steps.
+Even so, directly defining and proving one ranking function
+across thousands of interleaved threads and asynchronous
+operations is difficult. TENSORLEAN therefore splits non-
+termination along the two ways a thread can run forever:
+inside a loop that never exits, or at a synchronization wait that
+10
+never returns. TENSORLEAN first bounds each loop with a
+loop ranking function to construct a ranking function for the
+whole kernel, and then proves on the happens-before graph hb
+that no wait blocks forever.
+Loop and Kernel Ranking Functions. For most tile loops,
+TENSORLEAN automatically infers the closed-form counter
+in = i0 + n · s at iteration n and the bound B via the loop-
+invariant analysis of §5.1, giving the loop’s ranking function
+as the iterations remaining:
+rankloop(n,args) = max
+ 0, ⌈(B−in)/s⌉
+
+.
+For non-tile loops such as binary search or dynamic schedul-
+ing, TENSORLEAN uses user-provided ranking functions.
+TENSORLEAN then queries the SMT solver to verify
+across all valid launches that rankloop(n,args) ≥0 and
+rankloop(n+1,args) < rankloop(n,args) whenever the loop
+condition holds.
+From rankloop, TENSORLEAN defines the remaining work
+of the whole kernel in state mem across all threads t and pend-
+ing asynchronous operations in mem.inflight:
+rankkernel(mem) = 2∑t remaint(mem)+|mem.inflight|,
+where remaint(mem) counts the instructions thread t still has
+to run, using rankloop for remaining loop iterations and count-
+ing each wait as one instruction; weighting thread steps by 2
+ensures that issuing an operation into inflight still lowers the
+sum. Every thread step and every completion from inflight
+strictly lowers rankkernel, except a try_wait that finds its phase
+incomplete and leaves mem unchanged. Within a CTA, co-
+resident warps and independent thread scheduling [68] pro-
+vide fair progress across enabled threads and inflight, so the
+kernel can run forever only if every unfinished thread is stuck
+at a wait whose occurrence never completes.
+Deadlock Freedom. A thread waits on other threads or en-
+gines at an mbarrier wait, a named-barrier bar.sync, a warp-
+level sync, or a wgmma.wait_group. Under UNIFORM, threads
+in a group take the same path and engines eventually complete
+committed wgmma groups, so only mbarrier wait, bar.sync, and
+warp-level sync across split warps can block across groups.
+Such a wait can fail to return in two ways. First, a contributing
+group may finish early and never reach the phase or round
+the wait needs. Suppose the producer loop in Figure 5 ran
+while np < N-1 instead of np < N (line 5), one iteration fewer
+than the consumers. Every phase the producer enters still gets
+its expected arrivals and bytes, satisfying EXACT-ARRIVALS
+and EXACT-BYTES, yet at nc = N-1 the consumers’ wait on
+mbar_full[(N-1)%2] (line 14) targets a phase the producer
+never enters.
+Second, threads may wait on each other in a cycle: a group
+that should contribute to a wait is itself blocked at an earlier
+wait that depends, through other threads, on the first wait re-
+turning; this is known as deadlock. On the happens-before
+graph hb, TENSORLEAN rules out both cases with two condi-
+tions, FED and NOCYCLE:
+def Fed : Prop := ∀(b : Barrier) (w : Node) (g : Group),
+w.op = .wait b ∧0 ≤occ b w ∧
+contributes g b →∃(e : Node), e ∈g ∧hb_sync e w
+def NoCycle : Prop := ∀(n : Node), ¬ hb n n
+FED requires every group g that contributes to b through
+arrivals, TMA loads, or named or warp barriers to have an
+hb_sync edge into each wait w with occb(w) ≥0, because
+occb(w) = −1 is an initial wait(1) that returns immediately
+and needs no contribution; by EXACT-ARRIVALS and EXACT-
+BYTES, once g contributes to that phase at all, it supplies all
+of its arrivals and bytes for that phase. NOCYCLE requires
+hb to be acyclic, so no wait blocks on itself through other
+threads.
+Together, these conditions ensure that some thread can
+always lower rankkernel. Once pending operations in inflight
+complete, each unfinished thread stands at its next node; by
+NOCYCLE, at least one of these finitely many nodes i is not
+preceded in hb by any other unfinished thread’s node. If i is
+a wait, FED, EXACT-ARRIVALS, and EXACT-BYTES ensure
+that all contributions to its phase or round have hb_sync edges
+into i and have already completed, while Theorem 1 ensures
+the phase has not been lapped, so i can return. We prove this
+termination theorem in Lean against the semantics of §4.1:
+Theorem 3 (Termination) Assume that the happens-before
+graph of a kernel K is sound and each loop of K has a valid
+ranking function rankloop. If FED and NOCYCLE hold, then
+every execution of K under a fair scheduler terminates with
+all threads finished.
+Together, Theorems 1 and 3 establish well-synchronization as
+defined by WEFT [75], generalized to symbolic launches and
+loop bounds. Theorem 1 ensures that in every execution, each
+barrier arrival, asynchronous transfer, and wait belongs to the
+same phase or round and reuses physical barriers without be-
+ing overwritten early. FED and NOCYCLE further ensure that
+every waited phase receives all its contributions and returns
+without deadlock.
+Checking FED and NOCYCLE. Using the closed forms
+of §4.1, TENSORLEAN checks FED directly via the SMT
+solver. For a wait operation w on barrier b (possibly in-
+dexed by n) inside a loop of N = rankloop(0,args) iterations,
+its instance w@⟨cta,tid,n⟩in iteration n needs occurrence
+occb
+ w@⟨cta,tid,n⟩
+
+, while each contributing group g sup-
+plies total_occb(g) phases or rounds over its whole run, com-
+puted by summing §4.1’s counts and plugging each loop’s
+trip count into its closed form. Group g feeds w@⟨cta,tid,n⟩
+whenever occb
+ w@⟨cta,tid,n⟩
+
+< total_occb(g), so TEN-
+SORLEAN proves:
+∀args,cta,tid,n. 0 ≤n < N ∧0 ≤occb
+ w@⟨cta,tid,n⟩
+
+⇒occb
+ w@⟨cta,tid,n⟩
+
+< total_occb(g).
+11
+Producer (for np < N):
+mbar_empty[np%2].wait(...)
++4
+mbar_full[np%2].arrive_tx(...)
++3
+TMA_LOAD(k_smem[np%2], ...)
++2
+Consumer (for nc < N):
+mbar_full[nc%2].wait(...)
++1
+mbar_empty[nc%2].arrive()
++0
+ranknode(op@n) = M ·rankloop(n)+offset(op) (M = 5+1 = 6)
+iter n
+iter n+1
+iter n+2
+Producer
+Consumer
+wait(empty)
+M(N−n)+4
+arrive_tx(full)
+M(N−n)+3
+TMA_LOAD
+M(N−n)+2
+wait(full)
+M(N−n)+1
+arrive(empty)
+M(N−n)+0
+wait(empty)
+M(N−n−1)+4
+arrive_tx(full)
+M(N−n−1)+3
+TMA_LOAD
+M(N−n−1)+2
+wait(full)
+M(N−n−1)+1
+arrive(empty)
+M(N−n−1)+0
+wait(empty)
+M(N−n−2)+4
+arrive_tx(full)
+M(N−n−2)+3
+TMA_LOAD
+M(N−n−2)+2
+wait(full)
+M(N−n−2)+1
+arrive(empty)
+M(N−n−2)+0
+po (−1)
+po (−1)
+po (−1)
+1 (−1)
+1
+1
+1
+(−2)
+−(M−1)
+−(M−1)
+2 −(2M−4)
+Figure 10: Proving NOCYCLE on append_kv: each loop-body op-
+eration receives a fixed offset offset(op) (top); combining it with
+rankloop yields a node ranking function ranknode ≥0 (bottom) that
+strictly decreases along every po and hb_sync edge across arbitrary
+symbolic N.
+This ensures that a wait node’s occurrence is always be-
+tween 0 and total_occb(g) −1, meaning it receives a con-
+tribution from g in every iteration n. In Figure 5, when the
+producer runs all N iterations, every consumer iteration nc < N
+is fed; if the producer instead stops after N −1 iterations,
+the barrier slot at nc = N −1 is one phase short, violating
+occb
+ w@⟨cta,tid,nc⟩
+
+< total_occb(p).
+Second, to check NOCYCLE without unrolling, TEN-
+SORLEAN extends rankloop to a node ranking function
+ranknode(u) ≥0 over nodes u = op@⟨cta,tid,n⟩, and checks
+that every po and hb_sync edge strictly lowers it (Figure 10):
+∀args,u,v. po(u,v)∨hb_sync(u,v) ⇒ranknode(v) < ranknode(u).
+Because ranknode strictly decreases along every edge, no path
+in hb can return to the same node u, proving NOCYCLE for
+all symbolic trip counts. Concretely, TENSORLEAN orders
+code outside loops in program order, and inside synchronizing
+loops defines:
+ranknode
+ op@⟨cta,tid,n⟩
+
+= M ·rankloop(n,args)+offset(op),
+where offset(op) ≥0 is a fixed integer ordering synchroniza-
+tion operations within an iteration, M equals the number of
+such operations plus 1, and coupled loops advancing at dif-
+ferent rates scale rankloop by their per-iteration rate. Each
+symbolic edge from iteration n to n′ then reduces to a linear
+difference constraint on the finite set of offsets offset(op): in
+append_kv (Figure 10), where rankloop(n,args) = N −n and
+M = 5 + 1 = 6, same-iteration po edges and
+1 (n′ = n) re-
+quire offset(v) < offset(u), while loop back-edges (n′ = n+1)
+and
+2 (n′ = n + 2) lower rankloop by 1 and 2, lowering
+ranknode by M−1 and 2M−4. Solving this finite system of
+difference constraints proves NOCYCLE across every launch;
+if none exists, the conflicting edges pinpoint a deadlock cycle.
+4.3
+Verifying Functional Correctness
+To prove the kernel’s functional correctness in floating point,
+TENSORLEAN first verifies over exact reals R that from any
+initial memory satisfying requires, the kernel reads only valid
+input tensors, writes the exact output tensors defined by the
+tensor specification under spec_layout, and leaves all other
+memory unchanged. We then discuss floating-point error
+bound analysis in §4.4.
+TENSORLEAN verifies functional correctness in two stages.
+First, it computes the symbolic final memory compositionally
+across thread groups and loops, exchanging writes at synchro-
+nization edges through a push/pull model and summarizing
+synchronizing loops with contextual invariants. Second, it
+resolves these byte-level memory accesses back to tensor
+coordinates via spec_layout and proves that the computed
+values equal the specification through e-graph anti-unification,
+algebraic rewriting, and SMT solving.
+Symbolic Execution with the Push/Pull Model. Data-race
+freedom and the release–acquire ordering in hb follow a
+memory-ownership discipline: between synchronizations, no
+other thread can modify any cell a thread accesses, so each
+thread holds exclusive ownership of the shared memory cells
+it writes and sees stable values on the cells it reads, with own-
+ership transferring only across hb_sync edges. Inspired by
+push/pull semantics [31,32], TENSORLEAN gives each sym-
+bolic thread group a separate local memory view and executes
+it sequentially between synchronizations, logging its local
+events while pulling events from other groups across syn-
+chronization edges. At each hb_sync edge, a releasing source
+performs a push, transferring ownership of its modified cells
+by publishing the writes accumulated in its view, and a later
+acquiring destination performs a pull, importing the writes
+published by matching pushes before execution continues. In
+append_kv, the producer’s releasing arrive and TMA comple-
+tion push the loaded tile writes to k_smem, and the consumers’
+acquiring wait pulls them before reading k_smem. Because
+bar.sync is both release and acquire, it acts as a push fol-
+lowed by a pull: each thread pushes the tile slice it loaded
+into shared memory and pulls the full tile written by the CTA.
+Symbolic Execution on a Thread Group. TENSORLEAN
+starts with all threads in one symbolic group and splits a
+group whenever a branch condition depends on cta or tid,
+such as separating producer thread tid == 0 from consumer
+threads tid >= 128 in append_kv. TENSORLEAN then sym-
+bolically executes each group once, keeping cta and tid sym-
+bolic and summarizing each loop with a closed-form loop
+invariant (§5.1). Each run maintains a symbolic state that
+keeps track of the kernel’s fixed parameters, the group’s guard
+(e.g., tid >= 128) and regular path conditions, and the sym-
+12
+happens-before graph hb
+cta, tid, n symbolic
+write smem[...] @⟨cta,tid,[n]⟩
+pull
+bar.sync @⟨cta,tid,[n]⟩
+write C[...] @⟨cta,tid,[n]⟩
+w
+···
+...
+push
+...
+Tensor Space
+r
+c
+=
+×
+k
+k
+C
+A
+B
+spec_math:
+C = A @ B
+PTX
+memory
+a
+1 symbolic execution
+f_sym(hb, tid<128, ...) = mem[a′ 7→v′][a 7→v]
+2 spec_layout(C)(r,c) = a
+3 w is the last write to address a in hb
+4 v = C[r][c] = ∑k A[r][k]·B[k][c] over R ?
+Figure 11: Proving functional correctness against specification
+C = A @ B:
+1 symbolic execution (f_sym) runs each thread group
+over hb to collect memory writes [a 7→v];
+2 spec_layout maps
+address a to tensor coordinates (r,c);
+3 selects the last write w to a
+in hb; and
+4 proves v = C[r][c] over R.
+bolic memory expression mem.
+To represent each group’s view of mem, the symbolic exe-
+cution first records an event log in program order: starting
+from the initial mem, each store appends a write w with its exe-
+cution guard, symbolic address w.addr, and symbolic value
+w.val depending on θ = ⟨cta,tid,n⟩. Each load appends a
+read event. As shown in Figure 11
+1 , we model symbolic
+execution as a function f_sym that executes the event log
+symbolically. Executing a thread group such as tid < 128
+produces mem[a′ 7→v′][a 7→v] with its writes applied in order,
+where a and v denote the address and value of w. Cross-group
+synchronizations along hb_sync become push and pull events:
+a push publishes the group’s prior events, and a pull queries
+an oracle for external events that happen before it.
+Composition with Contextual Events. At a cross-group
+synchronization node, symbolic execution pulls updates from
+other thread groups that happen before it. Suppose the threads
+are partitioned into disjoint groups D = g1 ⊎··· ⊎gm de-
+fined by thread guards, such as tid == 0 and tid >= 128
+in append_kv. We write g for any group gi, and write x ∈g
+when event x runs on g. At each pull p ∈g, we model an
+oracle that collects all external writes that happen before p:
+Oracleg(p) := {w /∈g | w ≺hb p}.
+These writes come from external pushes e /∈g with e ≺hb p.
+When two groups do not wait on each other in loops, synchro-
+nization between groups has no cycle. TENSORLEAN can
+then run the groups one after another in hb order: at each pull
+p ∈g, it queries Oracleg(p) and replays those external writes
+onto the symbolic mem expression at p. In a race-free kernel,
+hb orders all writes to the same address, so each address takes
+its latest write in hb and every valid replay order gives the
+same symbolic memory.
+Composition with Contextual Invariants. Direct event re-
+play does not work when two groups wait on each other inside
+loops. For example, in append_kv shown in Figure 12, con-
+Per-iteration events
+Producer (np)
+global view
+Consumers (nc)
+All iterations
+write k_smem[np%2]
+7→k[np]
+arrive/tma mbar_full[np%2]
+np + 2
+wait mbar_empty[(np+2)%2]
+wait mbar_full[nc%2]
+v←read k_smem[nc%2]
+write k_cache[nc]
+7→rope(v)
+arrive mbar_empty[nc%2]
+write k_smem[np%2]
+7→k[np]
+v←read k_smem[nc%2]
+write k_cache[nc]
+7→rope(v)
+1
+2
+×
+loop np Invp(N) :
+∀j∈[max(0,N−2),N),
+k_smem[j%2]=k[j]
+bar_AppendKV.sync
+call attention(k_cache)
+loop nc Invc(N) :
+∀j<N, k_cache[j]
+=rope(k[j])
+bar_AppendKV.arrive
+Invc(N)
+3
+push
+pull
+×
+pull (drop)
+Figure 12: Composing synchronization loops in append_kv: per-
+iteration events (top) and folded loop invariants (bottom). The
+push arrows publish a group’s events or invariant into the global
+view,
+pull arrows import preceding external writes or invariants
+into a waiting group, and the
+×
+pull (drop) arrow drops writes
+to disjoint memory regions unused by the pulling loop (keeping
+k_cache in the global view until
+3 ).
+sumers wait on the producer at
+1 while the producer waits on
+consumers at
+2 across N symbolic iterations, so neither group
+can finish first and TENSORLEAN cannot unroll N. TENSOR-
+LEAN therefore composes synchronizing loops in two steps:
+first exchanging per-iteration events on one symbolic iteration
+to decouple each loop body, and then folding all N iterations
+into a closed-form contextual invariant.
+Figure 12 illustrates both steps on append_kv. In the
+top half, producer iteration np writes k_smem[np%2] via TMA_
+LOAD and pushes k_smem[np%2] 7→k[np] into the global
+view at
+1 ; where np = nc, consumer iteration nc pulls
+that write at mbar_full[nc%2].wait, reads v ←k_smem[nc%2],
+writes k_cache[nc] 7→rope(v), and pushes both events into
+the global view at mbar_empty[nc%2].arrive
+2 , ordering
+the write to k_smem, its read v = k[nc], and the write to
+k_cache. At
+2 , producer iteration np + 2 waits on mbar_
+empty[(np+2)%2]: ordering after the read returns ownership
+of k_smem[np%2] for the producer to overwrite, while the
+producer’s pull safely drops k_cache[nc] because its loop
+never reads k_cache, leaving those writes in the global
+view until
+3 . In this way, each thread group executes lo-
+cally over the memory it owns, reducing each loop itera-
+tion to a single-group update without entangled conditions
+from other threads: memnp+1 = memnp[k_smem[np%2] 7→k[np]]
+and memnc+1 = memnc[k_cache[nc] 7→rope(k[nc])], from which
+TENSORLEAN infers both invariants:
+def Inv_p(np) : Prop :=
+∀j ∈[max(0, np-2), np), k_smem[j%2] = k[j]
+def Inv_c(nc) : Prop := ∀j < nc, k_cache[j] = rope(k[j])
+13
+In the bottom half of Figure 12, TENSORLEAN folds the
+producer and consumer loops into single nodes summarized
+by their invariants Inv_p(N) and Inv_c(N): after the loops,
+the consumers push Inv_c(N) at bar_AppendKV.arrive, and
+the producer pulls Inv_c(N) at bar_AppendKV.sync
+3 before
+calling attention(k_cache).
+To unify pulling and pushing both events and invariants,
+TENSORLEAN captures push/pull synchronization as a rely–
+guarantee interface Ig = (Rg,Gg) over the hb-ordered event
+log without user annotations: each push e ∈g establishes
+a guarantee Gg(e) specifying the write events or folded in-
+variant Invg(N) in §5.1 that g appends up to e, and each pull
+p ∈g assumes a rely Rg(p) on the external events preceding p.
+Because each pull acquires ownership of a shared memory
+region, Rg(p) restricts those preceding events to the region g
+accesses in this round, safely dropping disjoint regions that
+do not interfere with g in this round.
+We then formalize the correctness of the push/pull model
+and show that composing the thread groups ensures that all
+cells written by all threads match the specification. We define
+[[K ]]g for the local symbolic runs of group g on kernel K : at
+each pull p, g reconstructs memp by symbolically executing
+its own event log together with the external events pulled
+at p in hb order, and then executes g’s instructions up to the
+next push e. Group g satisfies Ig, written [[K ]]g |= Ig, when
+on every run in [[K ]]g, assuming the relies at all preceding
+pulls implies the guarantee at each push:
+∀e ∈g.
+V
+p∈g, p≺hbe Rg(p)
+
+⇒Gg(e).
+With symbolic cta and tid, TENSORLEAN’s symbolic exe-
+cution and loop folding on each group g directly establish
+[[K ]]g |= Ig. Across the partition D = g1 ⊎···⊎gm, interfaces
+Ig1,...,Igm are compatible when at every pull p ∈gi, its rely
+follows from the preceding guarantees of other groups:
+∀i, ∀p ∈gi,
+V
+j̸=i,e∈gj,e≺hbp Ggj(e)
+
+⇒Rgi(p)
+compat(Ig1,...,Igm)
+Because TENSORLEAN obtains Rgi(p) from those preceding
+external guarantees by dropping disjoint regions that gi never
+reads after the pull and before the next push or the end, com-
+patibility holds by construction. Together, local satisfaction
+and compatibility compose across all groups of the kernel:
+Theorem 4 (Composition) Assume that kernel K is data-
+race free, terminates (Theorem 3), and has a sound, acyclic
+happens-before graph hb. With ID = (true,GD), where the full
+kernel D has no external pulls and GD(e) = Ggi(e) for e ∈gi,
+[[K ]]g1 |= Ig1 ··· [[K ]]gm |= Igm
+compat(Ig1,...,Igm)
+[[K ]]D |= ID
+Because hb is acyclic across runtime instances, Theorem 4
+follows by induction along ≺hb: at each pull p ∈gi, every
+preceding push e ≺hb p has already established Gg j(e) on the
+append-only event log, compatibility gives Rgi(p), and since
+K is race-free, replaying p’s pulled events along hb recon-
+structs memp on gi’s accessed region. The theorem ensures
+that each thread group soundly executes locally while pulling
+events from other threads and that their final postconditions
+can be soundly composed together.
+Resolving Events to Tensor Space. Once symbolic execution
+produces the final memory updates, TENSORLEAN checks
+them against the tensor specification (Figure 11):
+2 For each
+write w at instance θ, TENSORLEAN finds the output ele-
+ment (r,c) of C it targets by solving spec_layout(C)(r,c) =
+w.addr θ. The equation is directly formulated as a fact in the
+SMT query.
+3 TENSORLEAN simplifies the final symbolic
+expression for mem by keeping only the last write to each ad-
+dress in hb.
+4 For each last write with value val (a term over
+initial memory cells, mapped by the precondition to elements
+of A and B), TENSORLEAN proves val = C[r][c] over R.
+Checking values at written cells alone is not enough: a
+kernel might write outside the output tensor, miss some out-
+put elements, or read out-of-bounds inputs. TENSORLEAN
+therefore also proves memory safety conditions:
+lemma writes_in_outputs : Prop :=
+∀(w : Write) (θ : Instance), w.guard θ →
+∃(T : Tensor) (i : Index), T ∈outputs ∧
+i ∈T.shape ∧spec_layout T i = w.addr θ
+lemma outputs_covered : Prop :=
+∀(T : Tensor) (i : Index), T ∈outputs ∧
+i ∈T.shape →∃(w : Write) (θ : Instance),
+w.guard θ ∧spec_layout T i = w.addr θ
+lemma reads_from_inputs : Prop :=
+∀(x : Read) (θ : Instance), x.guard θ →
+∃(T : Tensor) (i : Index), T ∈inputs ∧
+i ∈T.shape ∧spec_layout T i = x.addr θ
+writes_in_outputs: every executed global write lands on an
+element of an output; the kernel writes nowhere else. outputs_
+covered: every element of an output is written (for an in-place
+state tensor, any unwritten element keeps its initial value
+and requires state′[i] = state[i]). reads_from_inputs: every
+executed global read lands on an element of an input, whose
+value the precondition gives. Together with value equiva-
+lence ( 4 ), these three conditions ensure both memory safety
+and functional correctness: the kernel reads only valid inputs
+and leaves every output or state element with its specified
+value, writing nowhere else.
+Proving Equivalence of PTX and Specification. Even af-
+ter mapping initial memory cells to input tensor elements,
+val = C[r][c] cannot be handed directly to an SMT solver. For
+example, in a tiled GEMM where four warp lanes t ∈[0,4) re-
+duce each 4-element tile via butterfly shuffles at bitwise-XOR
+lane offsets t⊕m, C[r][c] and lane t’s result val are:
+C[r][c] = ∑k<K A[r,k]·B[k,c],
+val = ∑a<⌈K/4⌉
+ f(4a+t)+ f(4a+(t⊕1))
++ f(4a+(t⊕2))+ f(4a+(3⊕t))
+
+,
+where f(j) =
+ j < K ?A[r, j]·B[j,c] : 0
+
+, and attention kernels
+further rescale running exp sums across tiles. SMT solvers
+cannot unroll reductions over symbolic bounds such as K
+14
+1 Eqsat
+t=t⊕0, c⊕t=t⊕c
+×
+A[r,·]
+B[·,c]
+t
+t⊕0
++···+
+×
+A[r,·]
+B[·,c]
+3⊕t
+t⊕3
+2 Anti-unification
+×
+A[r,·]
+B[·,c]
+t⊕□
+□←[0, 1, 2, 3]
+3 λ-fold and permutation reindexing
+fold+
+ λi. A[r,t⊕i]·B[t⊕i,c], [0,1,2,3]
+
+=⇒∑k<4 A[r,k]·B[k,c]
+Figure 13: Folding optimized unrolled symbolic terms via e-graph
+anti-unification.
+or decide nonlinear functions such as exp, nor do val’s un-
+rolled, masked tile terms match C[r][c] syntactically. TEN-
+SORLEAN instead folds unrolled terms in val via e-graph
+anti-unification (Figure 13) and simplifies it with algebraic
+rewrite rules (Figure 14) before comparing it with C[r][c].
+First, TENSORLEAN folds flat trees of unrolled oper-
+ations in val into symbolic reductions via e-graph anti-
+unification (Figure 13). Loop unrolling, wgmma accumulations,
+and shfl.sync.bfly warp reductions expand a tile’s reduction
+into n near-identical leaves, but compiler optimizations break
+syntactic alignment across them: in Figure 13’s 4-lane butter-
+fly tile with t < 4, constant folding optimizes leaf 0’s t⊕0
+to t, while leaf 3’s 3 ⊕t is a commutative variant of t ⊕3.
+TENSORLEAN loads all n leaves into an e-graph [93,105]—
+a graph that compactly groups equivalent expressions into
+equivalence classes (e-classes)—and runs equality satura-
+tion
+1 with identity rules (t = t⊕0, x = x+0), commutativ-
+ity (c⊕t = t⊕c), and rules R1–R3 (Figure 14), populating
+each e-class with rewrite-equivalent forms so the leaves align.
+Anti-unifying across e-classes
+2 generalizes only at per-leaf
+constants, extracting the common template with t ⊕□and
+□←[0,1,2,3]; binding □as i yields a λ-fold:
+fold+
+ λi. A[r,t⊕i]·B[t⊕i,c], [0,1,2,3]
+
+.
+In general, when an index expression g(i) over constants
+[c0,...,cn−1] permutes [0,n)—as for sequential unrolled off-
+sets or butterfly indices t⊕i with t < 2b—commutativity and
+associativity of the reduction operator op ∈{+,max,min}
+reindex foldop(λi.T(g(i)),[c0,...,cn−1]) into L
+k<n T(k)
+3 ,
+yielding ∑k<4 A[r,k]·B[k,c].
+Second, TENSORLEAN repeatedly applies algebraic rewrite
+rules formally verified in Lean (Figure 14) until val reaches a
+fixed point. R4 merges nested reductions into one range, while
+R5–R6 trim out-of-bounds guards (0 for +, −∞for max) to
+min(hi,D) and simplify rounded-up tile bounds ⌈D/B⌉· B
+back to D. Over reals, R7 pulls index-independent multipliers
+and divisors out of ∑and R8 splits exp(a−b) into quotients
+and cancels positive factors across fractions; over integers,
+R9 combines quotients and remainders back into flat indices.
+Finally, TENSORLEAN compares the simplified val against
+C[r][c] top-down (modulo operand order in sums, products,
+PTX Lane and Branch Lifting
+R1
+lo(x⊙f16x2 y) =⇒lo(x)⊙lo(y)
+R2
+(c?u1 : u2)⊙(c?v1 : v2) =⇒c?(u1 ⊙v1) : (u2 ⊙v2)
+R3
+(x ≤y?y : x) =⇒max(x,y)
+max(x,−∞) =⇒x
+Tiled and Masked Reductions
+⊕∈{+,max,min}
+R4
+L
+a<m
+L
+b<B f(B·a+b) =⇒L
+k<m·B f(k)
+R5
+L
+j<hi
+ j < D? f(j) : 0⊕
+
+=⇒L
+j<min(hi,D) f(j)
+R6
+min
+ ⌈D/B⌉·B, D
+
+=⇒D
+Real and Index Algebra
+R7
+∑k<n c· f(k) =⇒c·∑k<n f(k)
+∑k<n f(k)/c =⇒(∑k<n f(k))/c
+R8
+exp(a−b) =⇒expa/ expb
+(p·expx)/(q·expx) =⇒p/q
+R9
+(y mod B)+B·⌊y/B⌋=⇒y
+Figure 14: Representative rewrite rules for simplification.
+and max/min, and bound-variable names in reductions) and
+sends remaining index or bound equalities to the SMT solver.
+Reasoning over Racy Kernels. Theorems 2 and 4 assume the
+whole kernel is data-race free, yet production kernels are not
+always strictly race-free: while most buffers are synchronized
+by hb, threads sometimes update specific cells without order-
+ing to avoid branch guards or cross-CTA barriers (Figure 15).
+TENSORLEAN generalizes its verification to such kernels
+by separating memory into hb-ordered cells and unordered
+cells, checking during race analysis that their addresses never
+overlap. On unordered cells, TENSORLEAN checks that con-
+flicting accesses fall into three patterns that match sequen-
+tially consistent execution on PTX weak-memory hardware:
+(1) Same-value stores: multiple threads write to a cell a with-
+out concurrent reads, such as all lanes of a warp storing a
+shared row maximum without a lane-0 branch. TENSOR-
+LEAN checks that all writers have the same access width
+and store the same value v, so every write order on SC and
+PTX weak-memory hardware leaves mem[a] = v. (2) Commu-
+tative atomic reductions: multiple groups or CTAs accumu-
+late partial values into a via atomic or TMA reductions on
+add, max, min, and, or, or xor whose old values are unused, or-
+dered by hb after plain writes and before plain reads. Because
+hardware executes each atomic update indivisibly and the op-
+erator is associative and commutative over R and bit-vectors,
+every execution order under the real-value PTX semantics
+yields the same folded result v0 ⊕L
+i δi (with floating-point
+rounding across arrival orders bounded in §4.4). (3) Atomic
+read-modify-writes: multiple groups or CTAs access a via
+same-width, scoped atomic operations and read the returned
+old values. Because hardware executes each scoped atomic
+update indivisibly, PTX weak-memory hardware serializes
+them into some sequential order, matching SC [68]. Since
+which thread receives which old value varies across orders
+and becomes nondeterministic, TENSORLEAN models each
+returned old value as an unconstrained variable vθ. When
+atomic read-modify-writes coordinate dynamic work claim-
+ing (such as the dynamic tile scheduler in §5.2), developers
+specify inductive invariants, and TENSORLEAN proves that
+every step preserves them for all vθ, so every execution or-
+15
+(1) Same-Value Stores
+e.g., all warp lanes store shared row max
+t0:st.shared[a],v0 ∥t1:st.shared[a],v1
+=⇒mem[a] = v0 (v0 = v1)
+(2) Commutative Atomic Reductions
+e.g., CTAs atomically add partial sums
+g0:atom.add[a],δ0 ∥g1:atom.add[a],δ1
+=⇒mem[a] = v0 +δ0 +δ1
+Figure 15: Resolving intentional unordered updates on cell a into
+deterministic symbolic terms.
+der satisfies the invariants by induction. All other unordered
+conflicts fail race checking and are reported as data races.
+Because these unordered cells are address-disjoint from
+hb-ordered buffers and match SC on PTX weak-memory hard-
+ware, the whole kernel still has the same behavior on PTX
+weak memory and SC, extending Theorem 2. Furthermore,
+resolving a to one representative store mem[a] = v in (1), the
+folded reduction v0 ⊕L
+i δi in (2), or unconstrained return val-
+ues vθ in (3) reduces the kernel to an equivalent data-race-free
+program to which Theorem 4 applies directly.
+4.4
+Verifying Floating-Point Tolerance
+Motivation. A kernel’s PTX computes in floating point, so its
+results in PTX memory are rounded and cannot be exactly the
+same as the real values of its tensor-level specification, but are
+correct if they lie within a floating-point tolerance. Further-
+more, low-precision floating-point formats, such as BF16 and
+FP8, significantly increase throughput, as in mixed-precision
+training [20], but their rounding errors can accumulate and
+silently corrupt training or inference. TENSORLEAN verifies
+that each kernel’s floating-point results meet its tensor-level
+specification over the reals within a user-specified tolerance ε.
+As noted in Section 3, to specify a tolerance, the user binds
+each output or updated tensor (spec_tol.tensor) to a floating-
+point tolerance ε (spec_tol.ε, Figure 4) that defines how far
+its elements in memory may differ from their exact real values.
+For example, PyTorch’s allclose(rtol, atol) [71] bounds
+each element’s error by an absolute tolerance atol plus a
+relative tolerance rtol times its exact magnitude:
+def (≈ε) (tensorFP : Tensor FP shape)
+(tensorR : Tensor R shape) : Prop :=
+if ε = allclose(rtol, atol) then
+∀i, |tensorFP[i] - tensorR[i]| ≤atol + rtol*|tensorR[i]|
+else if ε = equal then ...
+...
+TENSORLEAN proves functional correctness within ε in two
+steps. Recall that in Section 4.3, TENSORLEAN proves func-
+tional correctness on the real-valued PTX semantics, i.e., the
+symbolic value (mem’R) of each element of the output tensors
+(output) and the in-out tensor (state) equals its value in the
+tensor-level specification over the reals:
+def final_values_real : Prop := ...
+let output := spec_math(input, state)
+let state' := spec_mut(input, state)
+mem'R[spec_layout(output)] = output ∧
+mem'R[spec_layout(state)] = state'
+To prove that its floating-point value (mem’) is also correct,
+TENSORLEAN is required to prove the bound within the tol-
+erance ε (spec_tol, §3), i.e.,
+def final_values_fp : Prop := ...
+mem'[spec_layout(output)] ≈ε mem'R[spec_layout(output)] ∧
+mem'[spec_layout(state)]
+≈ε mem'R[spec_layout(state)]
+Challenge. However, directly reasoning over floating-point
+PTX semantics to prove correctness is intractable. First, for
+IEEE 754 [38] instructions, rounding breaks algebraic simpli-
+fication (§4.3), and SMT bit-blasting [12] times out over thou-
+sands of instructions. Second, for .approx instructions, sym-
+bolic execution cannot even compute mem’, because the PTX
+ISA [68] specifies only an error bound rather than a closed-
+form expression. For example, the softmax of FlashAttention-
+3 [74] uses ex2.approx.ftz.f32, whose result is within 2 ulp4
+of the correctly rounded one:
+axiom ex2_approx (x : FP32) :
+let expected := FP32.round(2^x)
+let approx := ex2.approx.ftz.f32(x)
+|approx - expected| ≤2 * FP32.ulp(expected)
+TENSORLEAN: Inferring Round-off Errors. Instead of
+directly computing mem’, TENSORLEAN infers a bound on
+the round-off error |mem’[addr] −mem’R[addr]| at each ad-
+dress addr of output and state’, to prove the floating-point
+correctness goal final_values_fp. Given mem’R[addr], the
+symbolic value of the after-execution PTX memory at addr,
+computed as a symbolic expression on the real-valued PTX
+semantics (§4.3), TENSORLEAN directly computes the round-
+off error’s upper bound as a relation:
+|mem’[addr]−mem’R[addr]|
+≤atoladdr +rtoladdr · |mem’R[addr]|,
+(1)
+with atoladdr and rtoladdr as the absolute and relative toler-
+ances that TENSORLEAN infers inductively from the mem’R
+symbolic expression. Given such a canonical-form bound,
+TENSORLEAN directly compares the inferred tolerances
+against the user-specified tolerance ε (spec_tol) to prove
+final_values_fp. For example, if ε=allclose(rtol, atol),
+this reduces to comparing
+atoladdr ≤atol
+∧
+rtoladdr ≤rtol.
+We discuss how TENSORLEAN proves such a round-off bound
+against a tolerance ε carrying a format other than allclose
+at the end of this section. Next, we discuss how TENSOR-
+LEAN inductively infers the absolute and relative tolerances,
+atoladdr and rtoladdr, for the round-off error at each addr.
+Inferring Round-off Bounds by Induction. Figure 16 il-
+lustrates how TENSORLEAN infers atoladdr and rtoladdr by
+induction, for the RoPE of append_kv (line 16, Figure 1). To
+compute the tolerances, TENSORLEAN tracks four numbers
+4The ulp (unit in the last place) of a value is the gap between adjacent floating-
+point numbers at its magnitude, e.g., 2−23 for an FP32 value in [1,2).
+16
+Symbolic Expression of mem’R[addr]
+rK_left
+cos
+rK_right
+sin
+×
+×
+−
+cvt
+X
+Y
+Z
+PTX (Simplified)
+mul.f32 %x, %rK_left, %cos;
+mul.f32 %y, %rK_right, %sin;
+sub.f32 %z, %x, %y;
+cvt.rn.f16.f32 %out, %z;
+Subtraction (−) in Floating Point
+···
+···
+−R
+FP32.round
+···
+XFP
+(loX, hiX, atolX, rtolX)
+YFP
+(loY, hiY, atolY, rtolY)
+Zinter
+ZFP
+(loZ, hiZ, atolZ, rtolZ)
+Propagated Error by −R Operator:
+|Zinter −ZR|
+Rounding Error by FP32:
+|FP32.round(Zinter)−Zinter|
+Figure 16: Inferring the round-off bounds of the RoPE function
+(apply_rotary_contiguous in Figure 1, line 16) by induction. An
+operation and its PTX instruction share a color.
+for each term of the symbolic expression mem’R[addr] and
+propagates them from the input elements to mem’R[addr];
+they are (1) lo and (2) hi, the lower and upper bounds of its
+real value, and (3) atol and (4) rtol, the absolute and relative
+tolerances of its round-off error, as in Equation 1.
+In Figure 16’s example, the subtraction (−) operation takes
+operands X and Y and computes Z. Following IEEE 754 [38],
+sub.f32 computes the exact difference of its floating-point
+operands and rounds it once to FP32 (Figure 16). We show
+how to analyze the round-off error between the real and
+floating-point values over this operation, and finally derive
+the ranges and the absolute/relative tolerances of its output Z.
+Inferring Real-Value Ranges. Given the real-value ranges
+of X as [loX,hiX] and Y as [loY,hiY] (below XFP and YFP, Fig-
+ure 16), TENSORLEAN first infers the range of Z by interval
+arithmetic [60], as the real value of Z is ZR = XR −YR:
+[loZ,hiZ] = [loX −hiY, hiX −loY].
+(2)
+For general PTX operators, TENSORLEAN infers the range of
+every other operation’s result likewise, propagating the ranges
+from the input elements, whose ranges come from requires,
+to mem’R[addr] along the symbolic expression.
+Inferring the Absolute and Relative Tolerances. Given the
+tolerances of X and Y, TENSORLEAN bounds the round-off
+error of Z by the sum of two errors, the propagated error and
+the rounding error (Figure 16). With Zinter = XFP −R YFP (on
+the dashed line), the exact intermediate result that sub.f32
+rounds into ZFP, the triangle inequality gives
+|ZFP −ZR| = |Zinter −ZR +FP32.round(Zinter)−Zinter|
+≤|Zinter −ZR|
+|
+{z
+}
+Propagated Error (bounded in Table 2)
++|FP32.round(Zinter)−Zinter|
+|
+{z
+}
+Rounding Error
+(3)
+For the propagated error, TENSORLEAN bounds the round-off
+errors of X and Y by their tolerances, and |XR| and |YR| by their
+ranges, SX = max(|loX|,|hiX|) and SY likewise:
+|Zinter −ZR| = |(XFP −XR)−(YFP −YR)|
+≤(atolX +rtolX ·|XR|)+(atolY +rtolY ·|YR|)
+≤atolX +rtolX ·SX +atolY +rtolY ·SY.
+(4)
+For the rounding error, FP32.round changes Zinter by at most
+u·|Zinter|, where u = 2−24 is the unit roundoff of FP32 [35]5:
+|FP32.round(Zinter)−Zinter| ≤u·|Zinter|
+≤u·(|ZR|+|Zinter −ZR|).
+(5)
+Together with Equations 4 and 5, Equation 3 gives the toler-
+ances of Z (below ZFP in Figure 16):
+|ZFP −ZR|
+≤(1+u)·|Zinter −ZR|
+|
+{z
+}
+Propagated Error (bounded in Table 2)
++u·|ZR|
+≤(1+u)·(atolX +rtolX ·SX +atolY +rtolY ·SY)
+|
+{z
+}
+atolZ
++ u
+|{z}
+rtolZ
+·|ZR|.
+(6)
+TENSORLEAN computes the bounds on the propagated and
+rounding errors of every other PTX instruction as in Equa-
+tion 6, and Table 2 lists these bounds for a subset of instruc-
+tions. As with the ranges, TENSORLEAN propagates the tol-
+erances from the input elements, which have zero tolerances,
+to mem’R[addr] along the symbolic expression, and obtains
+atoladdr and rtoladdr there.
+Permutation-Invariant Round-off Bounds. TENSORLEAN
+ensures that every operation’s propagated and rounding er-
+ror bounds (examples in Table 2) are permutation-invariant,
+i.e., each operator’s bounds always hold under any permuta-
+tion of thread execution orders. Consequently, the tolerances
+(atoladdr,rtoladdr) inferred on the symbolic happens-before
+graph bound every valid execution path, even when paths that
+are equivalent over R (§4.3) accumulate different floating-
+point errors on hardware.
+TENSORLEAN achieves this by over-approximating the
+worst-case propagated and rounding errors across execution
+orders. For hb-ordered operations, data-race freedom fixes a
+unique write for every read (Theorem 2), so all thread sched-
+ules evaluate the exact same instruction tree, and commu-
+tative instructions in Table 2, such as add and mul, bound
+their operands symmetrically. For unordered atomic reduc-
+tions (e.g., m concurrent atom.add updates in Figure 15),
+where earlier arrivals undergo up to m roundings and later
+ones fewer, TENSORLEAN conservatively counts all m round-
+ings for every operand, yielding identical (atol,rtol) under
+any arrival order. TENSORLEAN proves every instruction
+and reduction bound sound in Lean 4; therefore, propagating
+these bounds soundly extends functional correctness on the
+real-valued PTX semantics to the kernel’s floating-point PTX.
+Proving Round-off Bounds are within Tolerance. By in-
+ductively computing the round-off bound (atoladdr, rtoladdr)
+5When |Zinter| is below FP32’s smallest normal value 2−126, the rounding error
+is an absolute error below 2−124, which TENSORLEAN includes in atolZ.
+17
+Table 2: Reference parameters of the propagated and rounding errors
+(Equation 3) of a subset of PTX instructions on FP32.
+Propagated Error
+Rounding Error
+Instruction
+rtol
+atol
+u
+sub
+0
+atolX +rtolX ·SX
++atolY +rtolY ·SY
+2−24
+mul
+rtolX +rtolY
++rtolX ·rtolY
+atolX ·SY ·(1+rtolY)
++atolY ·SX ·(1+rtolX)
++atolX ·atolY
+2−24
+cvt.rn.f16
+rtolX
+atolX
+2−11
+ex2.approx
+atolX +rtolX ·SX
+0
+2 ulp
+Table 3: Conditions on the inferred atoladdr and rtoladdr that prove
+the second bound of Equation 7 for each tolerance format ε, with
+a = mem’[addr] and b = mem’R[addr].
+Example Format ε
+Definition of a ≈ε b
+Verification Condition
+equal
+a = b
+atoladdr = rtoladdr = 0
+allclose [71]
+|a−b| ≤atol+rtol·|b|
+atoladdr ≤atol,
+rtoladdr ≤rtol
+scaled [35]
+|a−b| ≤tol·s+floor,
+s the inputs’ magnitude
+atoladdr ≤floor,
+rtoladdr ≤tol, relative to s
+at every address addr of each output and state’ tensor,
+TENSORLEAN proves the kernel’s floating-point correct-
+ness (final_values_fp) within the user-specified tolerance ε
+(spec_tol). At each address, TENSORLEAN proves that the
+kernel’s after-execution value mem’[addr] is within ε of its
+real value mem’R[addr]:
+|mem’[addr]−mem’R[addr]|
+≤atoladdr +rtoladdr ·|mem’R[addr]|
+(Equation 1)
+≤spec_tol.ε
+(Table 3)
+(7)
+The first bound is guaranteed by inductively computing
+the correct atoladdr and rtoladdr; the second is guaran-
+teed by proving that they satisfy the condition for the for-
+mat of ε, which Table 3 lists for the formats that produc-
+tion kernels adopt. For example, the condition for append_
+kv’s allclose(rtol=1e-3,atol=1e-3) (line 22, Figure 4) is
+atoladdr ≤10−3 and rtoladdr ≤10−3.
+5
+Kernel Verification at Production Scale
+The compositional reasoning in §4 relies on summarizing
+loops with symbolic trip counts without unrolling: count-
+ing barrier occurrences (§4.1), bounding remaining itera-
+tions (§4.2), and folding per-iteration updates into contex-
+tual invariants (§4.3). This section presents two mechanisms
+that make this reasoning practical at production scale: TEN-
+SORLEAN automatically infers closed-form invariants for
+common tile loops over a semiring (§5.1), and lets developers
+write source assertions as proof hints when a property exceeds
+automatic inference or fast SMT solving (§5.2).
+(a) Tile-wise streaming (softmax normalize)
+for (start = 0; start < n; start += B) {
+x = X[row, start : start+B];
+Y[row, start : start+B] = exp(x - m) / d; }
+(b) Pipelined staging (append_kv producer, Figure 5)
+for (np = 0; np < N; ++np) {
+mbar_empty[np%2].wait((np/2+1)%2);
+mbar_full[np%2].arrive_and_expect_tx(...);
+TMA_LOAD(k_smem[np%2], k[np], mbar_full[np%2]); }
+(c) Tiled reduction (online softmax)
+for (start = 0; start < n; start += B) {
+x = X[row, start : start+B];
+m_new = max(m, max(x));
+d = d * exp(m - m_new) + sum(exp(x - m_new));
+m = m_new; }
+State f
+Semiring (⊕,⊗)
+a(k)
+b(k) (iter k)
+(a) start
+(+, ×)
+1
+B
+(a) mem (Y)
+(overwrite, _)
+–
+[Y[row,kB:(k+1)B] 7→ex−m/d]
+(b) occfull(s)
+(+, ×)
+1
+1[k%2 = s]
+(b) mem (k_smem) (overwrite, _)
+–
+[k_smem[k%2] 7→k[k]]
+(c) m
+(max, +)
+0
+max(x)
+(c) d
+(+, ×)
+em(k)−m(k+1)
+∑ex−m(k+1)
+Figure 17: Representative tile-loop patterns in production GPU
+kernels and the recurrence f(k+1) = (a(k)⊗f(k))⊕b(k) extracted
+for each loop-carried state f, highlighting rescaling a(k) and per-
+tile contribution b(k) (in (c), m_new is the updated m(k+1), solved
+before d).
+5.1
+Tile Loop Invariants Over Semirings
+Motivation. In compiled PTX, fixed-bound loops are typi-
+cally unrolled by the compiler; the loops that remain are tile
+loops whose trip counts depend on runtime tensor shapes
+and tiling or launch parameters, such as the N key tiles of
+append_kv, the ⌈n/B⌉row tiles of softmax, or the ⌈K/BK⌉re-
+duction tiles of a GEMM. Because these parameters are sym-
+bolic, TENSORLEAN cannot unroll tile loops either; instead,
+it automatically infers symbolic loop invariants character-
+izing every loop-carried state at an arbitrary iteration k by
+formulating tile-loop updates as recurrences over a semiring.
+Unlike general CPU loops that chase pointers or branch
+on arbitrary mutable state, a GPU kernel already maps fine-
+grained parallelism onto threads and CTAs. As illustrated in
+Figure 17, a tile loop performs a regular per-tile step across
+a dynamic tensor dimension: streaming disjoint tiles into an
+output tensor (a), staging input tiles through shared-memory
+ring slots across barriers (b), or reducing tiles into register
+accumulators (c). Because each iteration k simply folds the
+current tile’s contribution into the prefix computed so far,
+most loop-carried states f in production GPU kernels evolve
+from iteration k to k+1—over exact integers Z and extended
+reals R∪{±∞}—by one recurrence over a semiring (⊕,⊗):
+f(k+1) =
+ a(k)⊗f(k)
+
+⊕b(k),
+where f(k) is the value of f at the start of iteration k, a(k)
+rescales earlier iterations, and b(k) is iteration k’s contribu-
+tion. TENSORLEAN infers closed-form invariants for a loop
+under two conditions: (1) its exit condition (§4.2) and syn-
+chronization guards are CTA-uniform (UNIFORM) with a
+closed-form trip count; and (2) each loop-carried state up-
+18
+dates in this form, with a(k) and b(k) depending only on k,
+loop-invariant inputs (such as launch parameters and input
+tensors), and loop-carried states already solved earlier (no
+cyclic dependencies).
+From One Iteration to the Closed Form. In this recur-
+rence, ⊕combines contributions across iterations with iden-
+tity 0, and ⊗rescales prior results with identity 1; both op-
+erations are associative, x⊗0 = 0, and ⊗distributes over ⊕
+from the left (x⊗(y⊕z) = (x⊗y)⊕(x⊗z)), without requir-
+ing commutativity of ⊕or ⊗(without rescaling, (⊕, _), any
+monoid (⊕,0) such as overwrite suffices). TENSORLEAN
+reads each state’s initial value f(0) before the loop and sym-
+bolically executes one iteration k from f(k) to extract a(k)
+and b(k) in dependency order. Unrolling from f(0) and prov-
+ing by induction on k in Lean yields the closed form:
+f(1) =
+ a(0)⊗f(0)
+
+⊕b(0),
+f(2) =
+ (a(1)⊗a(0))⊗f(0)
+
+⊕
+ a(1)⊗b(0)
+
+⊕b(1),
+f(k) =
+O
+i<k
+a(i)
+
+⊗f(0) ⊕
+M
+j<k
+ O
+j<i<k
+a(i)
+
+⊗b(j),
+where L runs from 0 to k−1 (empty sums equal 0) and
+each N runs in descending order from k−1 down to 0 or j+1
+(empty products equal 1). TENSORLEAN then simplifies this
+closed form with its verified algebraic rewrite rules (§4.3) into
+the compact invariants below.
+Inferring Occurrence Closed Forms for Synchronizations.
+When building the happens-before graph (§4.1), TENSOR-
+LEAN infers the occurrence of each synchronization primitive
+in a loop as a closed form. In append_kv (Figure 5), one itera-
+tion of the producer (np) and consumers (nc) synchronizes on
+mbar_empty and mbar_full:
+mbar_empty[np%2].wait((np/2+1)%2);
+// producer (np)
+mbar_full[np%2].arrive_and_expect_tx(...);
+TMA_LOAD(k_smem[np%2], k[np], mbar_full[np%2]);
+mbar_full[nc%2].wait((nc/2)%2);
+// consumers (nc)
+apply_K_contiguous(k_smem[nc%2], k_cache, ...);
+mbar_empty[nc%2].arrive();
+Semiring
+(⊕,⊗) = (+,×),
+(0,1) = (0,1)
+Recurrence
+occ(s,k+1) = occ(s,k)+1[k%2 = s]
+init: occwait
+empty(s,0) = −1, others occ(s,0) = 0
+Invariant
+occ(s,k) = occ(s,0)+⌊k/2⌋+1[s < k%2]
+occarrive
+full (np%2,np) = ⌊np/2⌋
+occwait
+empty(np%2,np) = ⌊np/2⌋−1
+occwait
+full(nc%2,nc) = ⌊nc/2⌋
+occarrive
+empty(nc%2,nc) = ⌊nc/2⌋
+For each slot s ∈{0,1}, the rules of §4.1 set occ(s,0) = 0
+for arrivals (ab = 1) and xb-byte TMA_LOADs, and occ(s,0) =
+−q(w1) from the first wait w1 on slot s, where np = s passes
+q(w1) = 1 on mbar_empty and nc = s passes q(w1) = 0 on
+mbar_full. Iteration k visits only slot k%2, contributing one
+arrival or xb-byte load and flipping the wait parity on its
+next visit at k+2, so all five operations update occ(s,k) with
+a(k) = 1 and b(k) = 1[k%2 = s]. Unrolling over (+,×) yields
+occ(s,0) + ∑j<k 1[j%2 = s], which simplifies to the closed
+form occ(s,k) above; substituting the accessed slot s = k%2
+(where 1[s < k%2] = 0) recovers the per-iteration occurrences
+in §4.1, with occtma
+full matching occarrive
+full .
+Inferring Loop Ranking Functions. Consider a grid-
+stride tile loop in CUTLASS [84], Liger [37], and Deep-
+GEMM [106], where CTA bx = blockIdx.x of gx = gridDim.x
+CTAs sweeps M rows in tiles of B:
+for (row = bx * B; row < M; row += gx * B)
+Y[row : row+B] = rms_norm(X[row : row+B], W);
+Semiring
+row:(+,×), (0,1);
+mem (Y):(overwrite, _), ([], _)
+Recurrence
+row(k+1) = 1·row(k)+gx·B
+(rk := row(k))
+mem(k+1) = mem(k)⊕[Y[rk:rk+B] 7→rms_norm(X[rk:rk+B],W)]
+init: row(0) = bx·B, mem(0) = mem0
+Invariant
+row(k) = (bx+k ·gx)B
+∀j < k, mem(k)[Y[rj:rj+B]] = rms_norm(X[rj:rj+B],W)
+Starting from CTA bx’s initial tile offset, each iteration ad-
+vances row by one grid stride, giving its closed-form invariant
+row(k) and indexing CTA bx’s disjoint tile writes to Y across
+prior iterations j < k. Dividing the remaining rows by this
+stride and rounding up gives the loop ranking function (§4.2):
+rankloop(k,args) = max
+ 0, ⌈(M−row(k))/(gx·B)⌉
+
+,
+whose value at loop entry (k = 0) is the CTA’s symbolic trip
+count, with countdown loops handled symmetrically.
+Inferring Loop Invariants.
+For functional correctness
+(§4.3), exchanging per-iteration writes across
+1 and
+2 in
+append_kv (Figure 12) yields single-group per-iteration mem-
+ory recurrences that fold over the overwrite monoid (mem⊕
+[a 7→v] = mem[a 7→v]):
+Semiring
+(⊕,⊗) = (overwrite, _),
+(0,1) = ([], _)
+Recurrence
+memc(nc+1) = memc(nc)⊕[k_cache[nc] 7→rope(k[nc])]
+memp(np+1) = memp(np)⊕[k_smem[np%2] 7→k[np]]
+init: memc(0) = memp(0) = mem0
+Invariant
+Invc(nc) := ∀j < nc, memc(nc)[k_cache[j]] = rope(k[ j])
+Invp(np) := ∀j ∈[max(0,np−2),np),
+memp(np)[k_smem[j%2]] = k[j]
+Because map overwrite is associative with empty update []
+as identity, folding from mem0 across iterations 0,...,k−1 re-
+tains the most recent write to each written address. Consumer
+iterations write to distinct cells of k_cache, so no write is over-
+written and every j ∈[0,nc) survives. For k_smem, iteration j’s
+write to slot j%2 is overwritten two iterations later at j+2
+(once j+2 < np); hence only prior iterations with 0 ≤j < np
+and j+2 ≥np—i.e., j ∈[max(0,np−2),np)—remain live.
+Tile reductions that rescale earlier tiles use both semiring
+operations, as in online softmax (Figure 17c) [17,37]:
+19
+1 ghost int tiles[] = {blockIdx.x};
+2 // producer
+3 ghost int pk = 0;
+4 for (int ptile = blockIdx.x;
+5
+ptile < total_blocks;) {
+6
+assert(ptile == tiles[pk]);
+7
+...
+// load Q, K, V
+8
+int next = atomicAdd(
+9
+tile_count_semaphore, 1)
+10
++ gridDim.x;
+11
+ghost tiles[pk+1] = next;
+12
+bar_empty.sync();
+13
+*tile_count_smem = next;
+14
+bar_full.arrive();
+15
+ghost pk = pk+1;
+16
+ptile = next; }
+17 // consumers
+18 ghost int ck = 0;
+19 bar_empty.arrive();
+20 for (int ctile = blockIdx.x;
+21
+ctile < total_blocks;) {
+22
+assert(ctile == tiles[ck]);
+23
+...
+// attention
+24
+bar_full.sync();
+25
+ctile = *tile_count_smem;
+26
+bar_empty.arrive();
+27
+ghost ck = ck+1;
+28
+... }
+// epilogue
+Figure 18: Asserting and proving a relational loop invariant with
+TENSORLEAN for FlashAttention-3’s dynamic scheduler (simpli-
+fied). The ghost statements and assertions are in green.
+Semiring
+m:(max,+), (−∞,0);
+d:(+,×), (0,1)
+Recurrence
+m(k+1) = max
+ 0+m(k), maxc∈[uk,uk+1) X[row,c]
+
+d(k+1) = em(k)−m(k+1)·d(k)+∑c∈[uk,uk+1) eX[row,c]−m(k+1)
+init: m(0) = −∞, d(0) = 0
+Invariant
+m(k) = maxc<uk X[row,c]
+(uk = min(kB,n))
+d(k) = ∑c<uk eX[row,c]−m(k)
+TENSORLEAN solves start, m, and d in dependency order.
+First, addition and multiplication give the tile offset start,
+and out-of-bounds masking (R5) fixes each tile’s in-bounds
+column range [uk,uk+1) with uk = min(kB,n). Second, over
+(max,+) on R ∪{−∞} (with identity −∞and rescaling
+a(k) = 0), m accumulates the running maximum across the
+tiles seen so far. Third, substituting the solved m (m_new
+= m(k+1)) into d’s update gives a recurrence over (+,×)
+(with e−∞= 0 at k = 0) whose exponential rescaling fac-
+tors cancel adjacent maxima across later iterations (R7–R8),
+shifting every earlier tile’s sum to the current maximum and
+merging the tiled ranges into the full-row result at loop exit
+(R4,R6).
+5.2
+Assertions as Proof Hints
+Motivation. As illustrated in §4–5.1, TENSORLEAN infers
+the kernel PTX’s happens-before graph, constructs its proof
+goals for data-race freedom, termination and functional cor-
+rectness, derives its tile loops’ invariants, and discharges the
+proof goals to an SMT solver. Neither the derived loop in-
+variants nor the SMT solver is complete in general. Without
+any proof hints, kernel verification is limited by decidability,
+scalability, and expressiveness.
+TENSORLEAN: Assertions as Proof Hints. To overcome
+these limits, TENSORLEAN provides a library that allows de-
+velopers to write TENSORLEAN_ASSERT (written assert below)
+in the kernel’s source code, such as CUDA or CuTe. An asser-
+tion states that a first-order formula over the kernel’s source
+variables holds whenever a thread reaches its line. Assertions
+emit no instructions in the compiled PTX. TENSORLEAN
+lowers each assertion to the PTX operations of its line, which
+are nodes of the happens-before graph.
+TENSORLEAN first proves the assertion at these nodes, and
+then assumes it in the proof goals after them. To prevent cir-
+cular reasoning, an assertion’s verification condition assumes
+only assertions that precede it in the happens-before graph.
+An incorrect assertion fails its own verification condition and
+introduces no unverified assumptions. Each assertion thus
+serves as a proof hint, as in other semi-automated program
+verifiers such as Dafny [47] and Verus [46].
+We next show how assertions serve as lemmas, verification-
+condition (VC) splits, and loop invariants to scale TENSOR-
+LEAN to production kernels with three representative cases.
+Case 1: Assertions as Lemma Instances. With assertions as
+lemmas, TENSORLEAN can prove facts that SMT solvers do
+not decide. For example, FlashAttention-3’s split-KV com-
+bine kernel finds the head of an index idx as idx / seqlen
+with CUTLASS’s FastDivmod, which precomputes a multi-
+plier fd.m and a shift fd.s from seqlen:
+FastDivmod fd(seqlen);
+// fd.m, fd.s
+int bidh = __umulhi(idx, fd.m) >> fd.s; // idx / seqlen
+assert(bidh == idx / seqlen) by lemma_fastdiv(idx, seqlen);
+To prove that bidh indexes the correct head, TENSORLEAN
+needs bidh = idx/seqlen, a nonlinear equality SMT solvers
+do not decide in general. After by, the assertion names
+lemma_fastdiv, proved once in Lean: this FastDivmod com-
+putes the exact quotient for every positive divisor [29]. TEN-
+SORLEAN instantiates it with idx and seqlen, checks its
+premises on fd.m and fd.s, and substitutes idx/seqlen for
+bidh at subsequent nodes. This lemma is reused across every
+kernel that uses CUTLASS’s FastDivmod.
+Case 2: Assertions as VC Splits. With assertions, TENSOR-
+LEAN can split large verification conditions into small ones
+by cutting the term of a value at a node in the happens-before
+graph. For example, with a paged KV cache of P key blocks
+per page, FlashAttention-3 loads every K/V block n at its page
+and its offset off = n % P, both computed by FastDivmod:
+page = page_table[n / P];
+off = n % P;
+// FastDivmod
+assert(0 <= off && off < P);
+TMA_LOAD(k_smem, K[page][off]);
+// every K, V load
+Without the assertion, the verification condition of every load
+carries the symbolic value of off, a nonlinear term over n
+and FastDivmod’s multiplier and shift, and the solver does
+not decide one of them within minutes. With the assertion,
+TENSORLEAN cuts this term at the assertion’s node: it proves
+0 ≤off < P once, as the assertion’s verification condition, and
+replaces off in subsequent memory-safety and data-race proof
+goals by a fresh variable x with 0 ≤x < P. The verification
+condition of each load then contains no nonlinear term, and
+the one undecided before is proved in seconds.
+Case 3: Assertions as Inductive Loop Invariants. With as-
+sertions, TENSORLEAN can express and prove the invariants
+of data-dependent loops in production kernels, such as the
+20
+dynamic tile schedulers of FlashAttention-3 and -4.
+We use Figure 18 to show how the dynamic tile sched-
+uler of FlashAttention-3 is proved by TENSORLEAN with
+proof hints. Its producer loop takes the index of each next
+tile from a global counter with atomicAdd (line 8) and passes
+it to the consumer loop through tile_count_smem (lines 13,
+25). Recall that, before building the happens-before graph,
+TENSORLEAN checks with a dependency analysis that the
+guards and trip counts of the synchronizations depend only on
+CTA-uniform values (UNIFORM, §4.1). Here, whether the pro-
+ducer’s arrive on bar_full (line 14) executes depends on its
+loop variable ptile, which is set to next (line 16), the value
+that atomicAdd returns (line 8) and that only the producer
+holds at runtime. Without any proof hints, the dependency
+analysis cannot prove that the kernel satisfies UNIFORM. How-
+ever, the scheduler of FlashAttention-3 ensures a relational
+loop invariant between the two loops,
+Inv := ∀k. ptile(k) = ctile(k)
+where ptile(k) and ctile(k) are the tiles at the start of the k-
+th iteration of each loop. In TENSORLEAN, developers write
+such invariants as ghost statements and assertions in the ker-
+nel’s source, as shown in Figure 18. Here, the ghost array
+tiles records the producer’s tiles in order (lines 1, 11), the
+ghost counters pk and ck count the iterations of the two loops,
+and the two assertions (lines 6, 22), the invariants of the two
+loops, state that each loop’s tile at its k-th iteration is tiles[k].
+TENSORLEAN proves these invariants by induction on k. At
+the first iteration both tiles are blockIdx.x (lines 4, 20), and
+if the two loops hold the same tiles up to iteration k, the con-
+sumers’ read at iteration k (line 25) returns the next that the
+producer wrote (line 13), through its arrive and their sync on
+bar_full (lines 14, 24). This induction on k is well-founded
+and does not depend on the full happens-before graph. The
+inductive hypothesis up to iteration k guarantees matching
+arrivals on bar_full in iteration k, establishing the happens-
+before edge for iteration k + 1. With the invariants proved
+separately and assumed in the dependency analysis, the anal-
+ysis finds that the producer’s loop condition on ptile always
+equals the consumers’ on ctile (lines 5, 21), a CTA-uniform
+value, and thus proves the kernel satisfies UNIFORM.
+TENSORLEAN assertions are written in the kernel source,
+so one assertion applies to all compiled kernel instances. We
+report the effort to verify production kernels in §6.4.
+6
+Evaluation
+We answer the following questions: (1) Does TENSORLEAN
+scale to verify production GPU kernels? (§6.1); (2) Can TEN-
+SORLEAN uncover real bugs in production kernels, and how
+do they affect kernels and instances? (§6.2); (3) How does
+TENSORLEAN compare to other state-of-the-art GPU kernel
+verifiers and bug detectors? (§6.3); (4) How much manual
+verification effort does TENSORLEAN require? (§6.4); (5)
+What is the verification runtime breakdown of TENSORLEAN
+across properties and proof components? (§6.5).
+Prototype Implementation. We implement TENSORLEAN
+in Lean 4 [19] with 80.7K lines of code (LoC). It includes a
+PTX parser that translates PTX instructions into structured
+statements (2.5K LoC), a tensor library and specification
+lowerer (7.3K LoC, §3), and a symbolic engine (Figure 3).
+The symbolic engine supports happens-before graph con-
+struction and data-race and termination checking (§4.1–4.2)
+with 16.8K LoC, functional correctness verification (§4.3)
+with 34.9K LoC, and floating-point round-off bound infer-
+ence (§4.4) with 9.0K LoC. It supports tile-loop invariant
+inference (§5.1) with 6.0K LoC and assertion-based verifi-
+cation (§5.2) with 4.2K LoC. It also uses a 0.6K-LoC script
+to call egglog [105] for e-graph simplification, and queries
+cvc5 [6] and Z3 [18] in parallel to discharge proof goals.
+Trusted Computing Base. We assume TENSORLEAN’s PTX
+semantics is consistent with NVIDIA’s PTX ISA [68], and
+trust ptxas [67] and the GPU hardware to implement the PTX
+ISA. For each kernel, we trust its tensor-level specification and
+assume the host satisfies requires at launch. In verification,
+we trust TENSORLEAN’s implementation, Lean 4 [19], and
+the cvc5 [6] and Z3 [18] SMT solvers.
+Experimental Setup. We evaluate upstream snapshots of
+FlashAttention (94e22c9), DeepGEMM (057ca59), and Liger
+Kernel (488acbd), covering every kernel in each repository
+at those commits. All verification experiments were run on
+a workstation with a 16-core AMD Ryzen 9 9950X CPU,
+128 GB of RAM, and an NVIDIA RTX 5070 Ti GPU, run-
+ning Ubuntu 24.04 with Linux kernel 6.18. Bugs in Hopper
+and Blackwell kernels were reproduced and confirmed on an
+NVIDIA H100 and an NVIDIA B200 GPU, respectively. We
+set a 5-second timeout per SMT query, as queries that exceed
+it typically require assertion hints rather than longer runtimes.
+6.1
+Verifying Production GPU Kernels
+We evaluate TENSORLEAN on all 143 kernels in three widely
+deployed, production kernel libraries: 35 in FlashAttention-2, -
+3, and -4 [16,74,104], 20 in DeepSeek DeepGEMM [106], and
+88 in LinkedIn Liger Kernel [37]. These kernels are directly
+integrated into production training and serving frameworks,
+including PyTorch [71], vLLM [44], and SGLang [108],
+and run in frontier models such as DeepSeek-V4 [22] and
+DeepSeek-V3.2 [21]. These kernels cover both founda-
+tional operators, such as attention, low-precision GEMM,
+Mixture-of-Experts [76], normalization, and loss functions,
+and model-specific modules such as Manifold-Constrained
+Hyper-Connections (mHC) [98]. To our knowledge, TENSOR-
+LEAN is the first to formally verify these production kernels.
+Table 4 reports all 143 evaluated kernels, totaling 80.8K
+source lines (LoC), and the verification results. By veri-
+fying compiled PTX directly, TENSORLEAN supports ker-
+21
+Table 4:
+Production kernels evaluated with TENSORLEAN.
+✓: # instances verified; q: # instances with bugs (violating at least
+one property); p: # instances outside TENSORLEAN’s verification
+scope. Time is max per instance.
+# Kernel Instances
+Library
+Kernel Type (#)
+LoC Total
+✓/ q / p
+Unique Bugs
+Time
+FlashAttention
+(35)
+FlashAttention-2 (6)
+3.7K
+91
+20 / 71 / 0
+19 Bugs Found 48m44s
+FlashAttention-3 (6)
+10.1K
+131
+36 / 95 / 0
+14 Bugs Found 53m59s
+FlashAttention-4 (23)
+43.8K
+24
+11 / 13 / 0
+10 Bugs Found 74m13s
+DeepGEMM
+(20)
+GEMM (7)
+4.6K
+24
+15 / 5 / 4
+2 Bugs Found 77m31s
+Attention (6)
+4.0K
+6
+0 / 4 / 2
+3 Bugs Found 13m44s
+Hyper-Connections (3)
+3.1K
+35
+25 / 8 / 2
+1 Bug Found
+9m48s
+Quantization (3)
+0.9K
+3
+0 / 3 / 0
+2 Bugs Found
+0m09s
+MoE (1)
+2.3K
+2
+0 / 0 / 2
+–
+–
+Liger Kernel
+(88)
+Normalization (16)
+2.1K
+363
+323 / 40 / 0
+1 Bug Found
+4m53s
+Loss (16)
+2.5K
+442
+63 / 379 / 0
+3 Bugs Found 12m08s
+Activation (14)
+1.1K
+140
+136 / 4 / 0
+1 Bug Found
+2m25s
+Attention (11)
+1.5K
+98
+0 / 98 / 0
+3 Bugs Found 17m59s
+MoE (10)
+0.6K
+458
+451 / 7 / 0
+1 Bug Found
+8m55s
+Hyper-Connections (9)
+1.5K
+27
+20 / 7 / 0
+1 Bug Found 12m06s
+Softmax (6)
+0.4K
+119
+80 / 39 / 0
+1 Bug Found
+3m11s
+RoPE (3)
+0.5K
+90
+0 / 90 / 0
+2 Bugs Found
+1m12s
+Embedding (2)
+0.2K
+10
+0 / 10 / 0
+1 Bug Found
+0m22s
+GEMM (1)
+0.3K
+15
+0 / 15 / 0
+1 Bug Found
+1m40s
+Total (143 kernels)
+80.8K 2,078
+1,180 / 888 / 10 66 Bugs Found
+nels written in multiple source languages, including CUDA
+C++ with CUTLASS/CuTe [84], the CuTe DSL, and Triton
+across Ampere sm_80 [61], Hopper sm_90a [62], and Black-
+well sm_100a/sm_120 [63]. TENSORLEAN verifies every in-
+stance separately because distinct combinations of compile-
+time parameters, such as target architecture, data type, and
+tile size, generate distinct PTX code. Across all 143 kernels,
+we evaluate 2,078 instances compiled from each library’s
+build, test, and autotuning configurations. We verify every
+compiled instance by default, and sample across data types
+and feature options only when compile-time combinations
+reach hundreds or thousands. Within each instance, parame-
+ters such as batch sizes, sequence lengths, and tensor strides
+remain symbolic, so a single run verifies all valid launches.
+Target 1: FlashAttention is the de facto exact attention im-
+plementation for LLM training and serving, powering frame-
+works such as PyTorch [71], Hugging Face Transformers [94],
+Megatron-LM [77], vLLM [44], and SGLang [108]. We eval-
+uate all 35 kernels across 246 instances in FlashAttention-2,
+-3, and -46, covering every kernel therein, including forward,
+backward, KV-cache, pre/postprocessing, and more. Across
+these three generations, the kernels evolve from single-CTA
+synchronization to warp specialization and multi-CTA clus-
+ter execution. FlashAttention-2 [16] targets Ampere with
+bank-conflict-free shared-memory swizzling, bar.sync, and
+mma.sync. FlashAttention-3 [74] targets Hopper with warp-
+specialized TMA, mbarrier, and wgmma pipelines (simplified
+example in Figure 5), FP8 support, and dynamic persistent
+tile schedulers. FlashAttention-4 [104], written in the CuTe
+6We omit FlashAttention-1 [17], as it has been unmaintained since 2023.
+DSL, targets Hopper and Blackwell with tcgen05.mma, tensor
+memory (TMEM), 2-CTA clusters, block-sparse attention,
+and Multi-Head Latent Attention (MLA).
+Target 2: DeepGEMM is DeepSeek’s CUDA C++ library for
+low-precision matrix multiplication and model-specific opera-
+tors in frontier MoE models, including DeepSeek-V4 [22] and
+DeepSeek-V3.2 [21]. We evaluate all 20 kernels across 70
+instances targeting Hopper and Blackwell, covering dense and
+grouped MoE GEMMs, the MQA logits of DeepSeek-V3.2’s
+lightning indexer, mHC [98], and FP8/UE8M0 scale-layout
+conversions. To achieve high throughput in low precision, the
+kernels integrate fine-grained 1D and 2D block scaling with
+contiguous and masked expert-group scheduling across FP8,
+FP4, and BF16 inputs.
+Target 3: Liger Kernel is LinkedIn’s Triton library for LLM
+pre-training and post-training, serving production training
+frameworks such as Hugging Face TRL [90], Axolotl [5],
+LLaMA-Factory [110], and torchtune [88]. We evaluate all
+88 kernels across 1,762 instances targeting Hopper and Black-
+well, spanning ten operator categories across both forward and
+backward passes. Its Triton-compiled PTX kernels cover com-
+mon training patterns such as row reductions, online softmax,
+and atomic gradient accumulation.
+Across all 2,078 kernel instances in Table 4, TENSORLEAN
+verifies data-race freedom, termination, functional correctness,
+and floating-point tolerance independently. Overall, TENSOR-
+LEAN supports 2,068 (99.5%) of these instances: it verifies
+1,180 end to end across all four properties (✓column in Ta-
+ble 4) and uncovers 66 previously unknown correctness bugs
+across 888 instances in the three libraries (q column in Ta-
+ble 4), all reported to upstream developers. Per-instance ver-
+ification time ranges from 2 seconds for Liger’s _swiglu_
+forward_kernel to 78 minutes for DeepGEMM’s sm90_bf16_
+gemm_impl, with a median of 40 seconds. We report the break-
+down of the end-to-end verification time in §6.5.
+The remaining 10 DeepGEMM instances of the 2,078 (p
+column in Table 4) are currently not supported by TENSOR-
+LEAN. This is because TENSORLEAN builds the happens-
+before graph from PTX only for kernels with (1) CTA-uniform
+synchronization guards and loop bounds (UNIFORM) and
+(2) statically addressed barriers for closed-form occurrence
+counting (§4.1). In DeepGEMM, two hyper-connection in-
+stances violate UNIFORM by scheduling warps via atomic
+shared-memory ticket queues. The other eight use dynami-
+cally addressed mbarriers, computed either from a runtime
+stage count or from memory-dependent inner-loop counts.
+We discuss limitations of TENSORLEAN in §8.
+Next, we discuss the kernel bugs found by TENSORLEAN.
+6.2
+Finding Bugs via Verification
+Bug Classification. With end-to-end formal verification, TEN-
+SORLEAN captures a wide range of bugs in kernels:
+22
+0
+10
+20
+30
+40
+Undef. Behavior
+Non-Termination
+Data Race
+Mem. Access Err.
+Uninit. Mem.
+Numerical
+Algorithm
+8
+22
+10
+42
+8
+4
+13
+Number of bugs found by TENSORLEAN
+FA-2
+FA-3
+FA-4
+DeepGEMM
+Liger Kernel
+Figure 19: Bugs found by TENSORLEAN, classified by type and
+library. Bugs with multiple types are counted in each.
+1. Incorrect Algorithm Implementation caused by kernel
+code that departs from its intended algorithm, such as an
+incorrect formula or condition, or an unhandled case. The
+kernel is incorrect even without any of the bugs below.
+2. Numerical Bugs caused by insufficient precision or range,
+or by numerical instability, leading to rounding error be-
+yond the tolerance, overflow, NaN, or integer wraparound.
+3. Uninitialized Memory, where the kernel reads memory
+before initializing it, or leaves outputs unwritten. These
+lead to incorrect results or nondeterministic control flow.
+4. Memory Access Errors caused by an incorrect memory
+or distributed layout, or a missing bounds check, leading
+to out-of-bounds accesses and memory corruption.
+5. Data Races between two accesses to the same memory ad-
+dress, at least one of them a write, when no barrier or fence
+orders them. Data races silently corrupt tensor values.
+6. Non-Termination, where a loop never exits, or a wait
+never returns due to cyclic waiting or missing arrivals.
+Either hangs the kernel.
+7. Undefined Behaviors, where a kernel violates the PTX
+ISA, such as integer division by zero or re-initializing an
+active mbarrier. They introduce unpredictable computation
+results or cause unexpected hardware faults.
+8. Miscompilations, where a kernel compiler such as NVCC,
+Triton, or CuTe DSL compiles a correct source into incor-
+rect PTX. It can introduce any of the bugs above.
+Figure 19 reports the breakdown of the 66 bugs by type and
+library. These bugs span the first seven categories across the li-
+braries, with memory access errors and numerical bugs being
+the most common. Many arise under practical configurations,
+including tensor dimensions not divisible by tile sizes (e.g.,
+D = 80 in Figures 1–2), long (128K+) contexts, and combi-
+nations of optional features such as paged KV caches with
+GQA. At runtime, most silently write wrong values to outputs
+or KV caches, leave outputs unwritten, or overwrite adjacent
+memory with no error, and the remainder cause crashes or
+latent synchronization hazards. Specifically, 57 of the 66 bugs
+directly corrupt outputs or crash in real-world kernel execu-
+tion, while the remaining 9 are latent races, deadlocks, or PTX
+undefined behaviors untriggered under the current PTX-to-
+SASS compiler (NVIDIA’s ptxas) or hardware scheduling.
+Bug Effects Across Kernels and Instances. Table 4 shows
+that the 66 bugs affect a total of 86 kernels (of 143) and 888
+Shared Library
+def cdiv(n, blk: int32) := ( n+blk-1 )/blk
+q Type 1
+GPU Kernels
+def loss_fwd_kernel(BLK)
+off = bid*stride
+q Type 2
+d *= exp( m-m_new )
+q Type 3
+if (BLK == 64) // instance 1
+tile = load<64>(X+off)
+else
+// instance 2
+tile = load<128>(X+off)
+def attn_fwd_kernel(Paged, ...)
+off = bid*stride
+q Type 2
+tiles = cdiv(N, 64) q Type 1
+if (Paged)
+// instance 3
+kv = page*stride
+q Type 4
+else
+// instance 4
+kv = row*D
+q Type 1: Cross-Kernel, Shared Library
+(12/66)
+1 bug 7→2–4 kernels, 2–57 instances
+q Type 2: Cross-Kernel, Duplicated Code
+(18/66)
+1 bug 7→2–11 kernels, 2–367 instances
+q Type 3: Intra-Kernel, Shared Body
+(18/66)
+1 bug 7→
+1
+kernel, 1–54 instances (all)
+q Type 4: Intra-Kernel, Compile-Time Branch (18/66)
+1 bug 7→
+1
+kernel, 1–45
+instances (subset)
+Figure 20: How the 66 kernel bugs found by TENSORLEAN affect
+kernels and their compiled instances.
+instances (of 2,078), i.e., a single bug corrupts one or multiple
+kernels, and multiple compiled instances of a kernel across
+architectures, data types, tile sizes, optional features, etc.
+Figure 20 shows how this happens through the code struc-
+ture of kernel libraries. In production libraries, multiple ker-
+nels call functions from a shared library, and each kernel
+combines a shared body with compile-time branches that spe-
+cialize into distinct instances. Depending on where a bug oc-
+curs, the 66 bugs fall into four types, Types 1–4 in Figure 20,
+each affecting a distinct range of kernels and instances.
+In our verification, 30 of the 66 found bugs occur in a shared
+library (Type 1) or in duplicated code across kernels (Type 2),
+and thus affect multiple kernels in a library. First, when a bug
+lies in a shared function (Type 1), it affects every kernel that
+calls it, such as cdiv in Figure 20. In Table 4, we find 12 such
+bugs, and each affects 2 to 4 kernels and 2 to 57 instances. The
+second case comes from duplicated code, because developers
+inline the same code across related kernels for operator fusion
+and performance. Therefore, when a bug lies in this duplicated
+code (Type 2), this bug repeats across every kernel with that
+code, such as the off=bid*stride indexing shared across both
+kernels in Figure 20. We find 18 such bugs, and each affects
+2 to 11 kernels and 2 to 367 instances.
+The remaining 36 of the 66 found bugs occur within a single
+kernel, either in its shared body (Type 3) or in a compile-time
+branch (Type 4), and thus affect all or a subset of its instances.
+First, when a bug lies in the kernel’s shared body (Type 3), it
+compiles into every instance of that kernel, such as m-m_new
+in loss_fwd_kernel in Figure 20. In Table 4, we find 18 such
+bugs, and each affects all instances (1–54) of the kernel. The
+second case comes from compile-time branches, because de-
+velopers specialize a kernel template for optional features
+and tile sizes with compile-time conditions, and each instance
+compiles only its matching branch. Therefore, when a bug
+lies in a compile-time branch (Type 4), such as page*stride
+under if (Paged) in Figure 20, it affects only instance 3 and
+leaves instance 4 unaffected. We find 18 such bugs, and each
+affects a subset of 1 to 45 instances of the kernel across other
+23
+parameters such as data types and tile sizes. Consequently,
+checking a single instance of a kernel misses bugs in other
+compile-time branches; by verifying every compiled PTX
+instance, TENSORLEAN catches bugs across all four types.
+Beyond the KV-cache corruption in §2 (Figures 1–2), we
+examine three representative bugs across DeepGEMM, Liger
+Kernel, and FlashAttention to show how these bugs arise and
+how TENSORLEAN catches them. Together, they span mem-
+ory corruption, data races, numerical NaNs, and deadlocks.
+Bug 1: Output Corruption and Race in DeepGEMM. In
+DeepGEMM, the masked-grouped instances of sm90_bf16_
+gemm_impl and sm90_fp8_gemm_1d2d_impl compute G MoE ex-
+perts’ outputs into a global tensor out[G][M][N], with M rows
+per expert. Whenever M is not a multiple of 128, a CTA’s last
+tile overwrites the next expert’s output and causes a data race:
+1 half out[G][M][N];
+// G experts, M rows each
+2 __shared__ half smem[128][N]; // 128-row tile per CTA
+3 tma = make_tma_2d(out, G * M); // BUG: 2D; FIX: 3D GxMxN
+4 TMA_STORE(tma, smem, blockIdx.y*M + blockIdx.x*128);
+5 // With G=2, M=200:
+6 // CTA(y=0,x=1) writes 128..255 = out[0][128..199]+out[1][0..55]
+7 // CTA(y=1,x=0) writes 200..327 = out[1][0..127]
+After make_tma_2d (line 3), tma views out[G][M][N] as G*M
+contiguous rows, and TMA_STORE (line 4) writes each ex-
+pert blockIdx.y’s M rows in full 128-row smem tiles. With
+G=2 and M=200, CTA(y=0,x=1) writes rows 128..255 and
+CTA(y=1,x=0) concurrently writes rows 200..327; the two
+CTAs race on out[1]’s first 56 rows (200..255) and leave
+them wrong and nondeterministic. Because requires allows
+any M>0, TENSORLEAN finds no hb path between the two
+stores and reports race. DeepGEMM duplicates this 2D
+TMA store across four Hopper and Blackwell GEMM ker-
+nels (Type 2 in Figure 20), so the bug affects each kernel’s
+masked-grouped instance across any unaligned M. Upstream
+tests miss it because they test only M=4096, a multiple of 128.
+Bug 2: Online-Softmax NaN in Liger Kernel. Four loss and
+log-softmax kernels in Liger Kernel return NaN when the first
+block of a row’s logits is all -inf:
+1 m, d = -inf, 0.0
+# init max & sumexp
+2 for X_blk in ...:
+# 1st block: X_blk = -inf
+3
+m_new = max(m, max(X_blk))
+# max(-inf, -inf) = -inf
+4
+#
+BUG: m - m_new = -inf - (-inf) = NaN!
+5
+d = d * exp(m - m_new) + ...
+# d = NaN!
+6
+m = m_new
+The kernels keep a running maximum m over blocks, so af-
+ter a first block of all -inf, line 5 computes -inf - (-inf),
+which is NaN. The NaN stays in the running sum d, so the row’s
+loss, log-probabilities, and gradients, as well as the batch’s
+mean loss, all become NaN. When inferring the round-off
+bound of this subtraction (§4.4), TENSORLEAN finds that
+both operands can be -inf under requires and reports a vio-
+lation of spec_tol. Because developers inline this loop across
+the four kernels’ shared bodies (Type 2 in Figure 20), the bug
+affects all 282 autotuned instances of these kernels in Table 4.
+Masking invalid tokens with -inf is standard in PyTorch, but
+upstream tests use only unmasked random logits.
+1 void FlashAttnFwdSm90(...) {
+2
+__shared__ mbarrier bar_V, bar_O; // init: phase = 0
+3
+if (tid < 32) {
+// producer
+4
+for (int w = 0; w < W; ++w) {
+5
+bool el = elect_one_sync();
+// sync; tid 0: true
+6
+bar_O.wait((w+1)%2);
+// w=0: pass if phase==0
+7
+// BUG: no __syncwarp();
+// FIX: __syncwarp()
+8
+if (el) TMA_LOAD(V, ..., bar_V);
+9
+}
+10
+} else if (tid ≥128) {
+// consumers
+11
+for (int w = 0; w < W; ++w) {
+12
+bar_V.wait(w%2);
+...;
+13
+bar_O.arrive();
+// w=0: phase 0 -> 1
+14 }}}
+Producer
+tid=0
+Producer
+tid=1..31
+Consumers
+tid>=128
+w = 0
+w = 0
+w = 0
+elect_one_sync()
+wait bar_O (phase=0)
+TMA_LOAD(V, bar_V)
+elect_one_sync()
+wait bar_O (phase=1)
+wait bar_V
+arrive bar_O (phase 0→1)
+w = 1
+elect_one_sync()
+waits
+deadlock
+1
+Step 1
+Step 1
+Step 2
+Step 2
+Step 3
+Step 3
+Step 4
+Step 4
+Figure 21: (Bug 3) A latent deadlock in FlashAttention-3’s Flash-
+AttnFwdSm90 (simplified) and its happens-before graph, with execu-
+tion order Steps 1–4. The yellow line marks the missing warp sync;
+red marks the deadlocked operations.
+Bug 3: Deadlock in FlashAttention-3. Figure 21 shows
+a latent deadlock in FlashAttention-3’s FlashAttnFwdSm90,
+triggered whenever a CTA runs W>=2 tiles. Here, a producer
+warp (lines 3–9) loads tiles for consumers (lines 10–13). In
+tile w=0, all 32 producer threads synchronize at line 5 to elect
+tid=0 (Step 1), and must pass line 6’s wait while bar_O is
+at phase=0. Without __syncwarp() (line 7), tid=0 passes the
+wait alone and loads V (Step 2), so consumers finish w=0
+and advance bar_O to phase=1 (Step 3) before tid=1..31
+reach line 6. Then tid=1..31 block at line 6 on phase=1,
+and tid=0 advances to w=1 and blocks at line 5 waiting for
+them (Step 4), which hangs the kernel. In PTX, threads in
+a warp progress independently between warp synchroniza-
+tions [68]. When checking happens-before soundness for
+termination (§4.1–4.2), TENSORLEAN finds no hb path from
+tid=1..31’s wait (line 6) to the consumers’ arrive (line 13) at
+w=0, and reports a violation of NOTLAPPED under the PTX
+ISA [64,68]. Because this code lies in the single-producer-
+warp branch (Type 4 in Figure 20), the bug affects three
+instances on any multi-tile launch (W>=2). Upstream tests miss
+it because ptxas reconverges all 32 threads before the wait.
+Summary. Across all three libraries, upstream tests miss all
+66 bugs because they run selected instances under a single
+compiler and hardware schedule, fixed small shapes, and ran-
+dom inputs. In contrast, TENSORLEAN catches all of them by
+verifying every compiled PTX instance end to end. First, TEN-
+SORLEAN models PTX concurrency and synchronization over
+the symbolic happens-before graph (§4.1–4.2) across all valid
+thread interleavings, catching data races, deadlocks, and unde-
+fined behaviors masked by ptxas or hardware scheduling. Sec-
+24
+Table 5: Comparing verification capabilities across GPU kernel verifiers. †: models no architecture-specific operations. ∗: mathematical
+equivalence on real-value results with a reference program (PyTorch or a reference kernel).
+TENSORLEAN
+TENSORRACE [101] SentryWard [96] VOLTA [23] FaialAA [49]
+GPUVerify [10]
+WEFT [75]
+Kernel Model
+Target Program
+PTX
+TVM TIR
+PTX
+PTX
+CUDA C++
+CUDA C++, OpenCL
+PTX
+GPU Architecture
+sm_80/90a/100a/120
+sm_90a/120
+sm_100a
+sm_80
+N/A†
+N/A†
+sm_30
+Arithmetic
+Floating-Point
+N/A
+Real
+Real
+N/A
+N/A
+N/A
+Shapes & Launches
+Symbolic
+Symbolic
+Concrete
+Concrete
+Symbolic
+Symbolic
+Concrete
+Formally Verified
+Properties
+Data-Race Freedom
+✓
+✓
+✓
+✓
+✓
+✓
+✓
+Termination
+✓
+–
+✓
+✓
+–
+–
+✓
+Functional Correctness
+✓
+–
+–∗
+–∗
+–
+–
+–
+Floating-Point Tolerance
+✓
+–
+–
+–
+–
+–
+–
+10−1
+100
+101
+102
+103
+104
+0
+20
+40
+60
+80
+91
+Execution time (s)
+Bugs found (of 91)
+Found / Missed / Timeout / Unsupported
+TENSORLEAN
+89/ 0 / 0 /2
+CUDA San.†
+52/ 39 / 0 /0
+SentryWard†
+19/ 4 / 15 /53
+SentryWard
+17/ 13 / 4 /57
+cuFuzz
+14/ 25 / 8 /44
+M2K
+9/ 3 / 21 /58
+CUDA San.
+6/ 85 / 0 /0
+FaialAA
+5/ 0 / 0 /86
+VOLTA†
+4/ 0 / 0 /87
+GPUVerify
+2/ 2 / 1 /86
+VOLTA
+1/ 3 / 0 /87
+Figure 22: Time-to-detection across 91 bugs from 16 kernel libraries.
+Right-hand counts show bugs that the tools Found / Missed / Timeout
+/ Unsupported. †: provided with bug setting.
+ond, TENSORLEAN infers closed-form loop invariants (§5.1)
+to reason about loops with symbolic bounds across all valid
+tensor shapes and launches, catching unaligned-tile errors and
+32-bit index overflows. Third, TENSORLEAN proves floating-
+point functional correctness (§4.3–4.4) against the tensor spec-
+ification (§3) across all valid inputs, catching silent output
+corruption, unwritten outputs, and NaNs.
+6.3
+Comparing with the State-of-the-Art GPU
+Kernel Verifiers and Bug Detectors
+Next, we evaluate TENSORLEAN against state-of-the-art tools
+on both kernel verification (§6.1) and bug finding (§6.2). We
+compare verification capabilities across GPU kernel veri-
+fiers (Table 5), and measure bug-finding effectiveness against
+both formal verifiers and bug detectors (Figure 22).
+Verification Capabilities. Table 5 compares TENSORLEAN
+with six GPU kernel verifiers across their kernel models
+and formally verified properties. FaialAA [49] and GPUVer-
+ify [10] verify synchronous CUDA C++ or OpenCL source
+code, WEFT [75] verifies legacy sm_30 PTX, and TENSOR-
+RACE [101] verifies TILELANG [91]’s TVM TIR; all four
+check only data-race freedom or termination without model-
+ing real or floating-point arithmetic. VOLTA [23] and Sentry-
+Ward [96] additionally check equivalence to a reference pro-
+gram on Ampere sm_80 and Blackwell sm_100a PTX, respec-
+tively. However, they require concrete shapes and launches
+and fix all tensor dimensions, strides, and grid sizes to con-
+stants in each run to unroll loops and resolve branches stati-
+cally, so each proof covers only one launch and leaves other
+runtime batch sizes and sequence lengths unverified. More-
+over, they treat floating-point instructions as exact real arith-
+metic, so they cannot bound rounding errors or catch finite-
+precision overflows and NaNs. In contrast, TENSORLEAN mod-
+els floating-point PTX across Ampere, Hopper, and Blackwell,
+and verifies all four properties in Table 5 across symbolic
+shapes and launches.
+Real-World Kernel Bug Suite. We evaluate bug-finding
+effectiveness on a suite of 91 unique GPU kernel bugs
+across 16 open-source libraries. The suite comprises the
+66 bugs found by TENSORLEAN (Table 4), 11 from Sen-
+tryWard [96], nine from M2K [33], and five shared by Fa-
+ialAA [49] and VOLTA [23]. We deduplicate overlapping
+bugs across prior works and exclude those from synthetic
+microbenchmarks [10,23,33,49,83,96].
+Evaluating Bug-Finding Effectiveness. Figure 22 evaluates
+TENSORLEAN and seven publicly available baselines, namely
+SentryWard, VOLTA, FaialAA, GPUVerify, NVIDIA’s CUDA
+Sanitizer [66], cuFuzz [83], and M2K [33], on the 91 buggy
+kernels. Each tool runs independently on every buggy kernel:
+the curves plot the bugs detected over per-kernel execution
+time, and the right-hand side reports how many of the 91
+bugs are Found, Missed, Timeout, and Unsupported. Because
+SentryWard, VOLTA, and CUDA Sanitizer require concrete
+inputs or tensor shapes to run, we evaluate each under two
+settings. First, to reflect practical usage, the default setting
+runs them on the inputs and shapes from each kernel’s up-
+stream tests. Second, to measure the maximum number of
+bugs they can detect, the bug setting (†) provides them with
+exact bug-triggering inputs and tensor shapes. We omit WEFT
+because it supports only legacy sm_30 PTX.
+As shown in Figure 22, all baselines detect at most 17
+bugs by default and at most 52 even in the bug setting (†). In
+contrast, TENSORLEAN detects 89 of the 91 bugs in a single
+verification run per kernel, with zero missed bugs and zero
+25
+Table 6: Line-of-code breakdown of soundness proofs.
+Type
+Components
+Lean LoC
+Definition
+PTX Operational Semantics (§4.1)
+4.1K
+PTX Weak Memory Model (§4.1)
+0.2K
+Well-Formedness Conditions (§4.1–4.2)
+0.1K
+Proof
+Soundness of Happens-Before Graph (Theorem 1)
+4.5K
+Soundness of Weak-Memory Reduction (Theorem 2)
+1.1K
+Soundness of Termination (Theorem 3)
+0.9K
+Soundness of Composition (Theorem 4)
+6.5K
+Per-Instruction Round-off Bounds (Table 2, §4.4)
+13.4K
+Total
+30.8K
+timeouts. TENSORLEAN finds more bugs than every default
+baseline within 10 seconds, overtakes every baseline even
+in the bug setting within 60 seconds, and finds 89 of the 91
+bugs within 30 minutes. TENSORLEAN fails to detect only
+two bugs: one places barrier synchronizations inside runtime-
+dependent branches (violating UNIFORM, §4.1), and the other
+relies on unordered shared-memory atomic histograms (§8).
+From Figure 22, we first observe that every baseline except
+CUDA Sanitizer fails to support nearly half or more (44 to
+87) of the 91 kernels. This is because they either model only
+a single GPU architecture or target source code instead of
+compiled PTX (Table 5). First, SentryWard models Black-
+well sm_100a PTX, rejecting 57 kernels by default and 53 in
+the bug setting when they include Ampere sm_80 kernels, Hop-
+per sm_90a wgmma, data-dependent branches, or unsupported
+CuTe and Triton layouts. Similarly, VOLTA models only syn-
+chronous Ampere sm_80 PTX and rejects 87 kernels. Second,
+FaialAA and GPUVerify take only synchronous CUDA C++
+as their input, so they reject 86 kernels implemented in Python
+DSLs, CUTLASS templates, or inline PTX. Likewise, cu-
+Fuzz instruments CUDA C++ and fails on 44 kernels that
+use Python DSLs or PTX intrinsics, while M2K compiles
+CUDA C++ to LLVM IR and rejects 58 kernels using Python
+DSLs or Hopper/Blackwell features. In contrast, TENSOR-
+LEAN and CUDA Sanitizer directly operate on compiled PTX
+and GPU binaries across Ampere, Hopper, and Blackwell, so
+both support over 97% of the 91 kernels.
+Furthermore, even on supported kernels, the baselines of-
+ten miss bugs or time out (Figure 22). This is because they
+rely on fixed test inputs and shapes, use unsound models or
+narrow runtime checks, or unroll, fuzz, and symbolically ex-
+plore concrete launches (Table 5). First, SentryWard, VOLTA,
+and CUDA Sanitizer use upstream test inputs and shapes
+that do not trigger input- or shape-dependent bugs, so they
+miss 13, 3, and 85 bugs. Second, SentryWard† uses real arith-
+metic and an incomplete PTX model, and GPUVerify models
+shared-memory pointers unsoundly [49], so they miss 4 and
+2 bugs. Likewise, CUDA Sanitizer† checks only invalid mem-
+ory accesses, shared-memory races, and barrier errors, cu-
+Fuzz uses CUDA Sanitizer as its oracle with incomplete input
+fuzzing, and M2K omits read-side race tracking, so they miss
+39, 25, and 3 bugs. Third, SentryWard and SentryWard† un-
+roll concrete launches and cuFuzz repeatedly executes fuzzed
+launches, so they time out on 4, 15, and 8 large-grid kernels,
+while M2K’s symbolic execution hits path explosion on 21
+complex kernels. In contrast, TENSORLEAN soundly verifies
+all four properties across symbolic shapes and launches, and
+detects all 89 supported bugs without timeouts.
+6.4
+Verification Effort
+Tables 6–7 summarize the manual proof efforts required for
+soundness and each verification target.
+Soundness Proofs. Table 6 breaks TENSORLEAN’s sound-
+ness proofs, mechanized in Lean [19] with 30.8K lines of
+code, into three definitions and five proofs. First, we define
+the operational PTX semantics over machine states that hold
+registers, memories, barrier states, and pending asynchronous
+operations (§4.1). Second, we formalize the PTX weak mem-
+ory model extending Lustig et al. [53] to PTX 9.5 [68] (§4.1).
+Third, we define the well-formedness conditions of §4.1–4.2
+over a launch’s synchronization operations and the occurrence
+of each operation. On these definitions, we prove five results.
+Theorem 1 guarantees that the order of the symbolic happens-
+before graph holds in every PTX execution. Theorem 2 guar-
+antees that every weak-memory execution of a data-race-free
+kernel reaches the same final memory as a sequentially consis-
+tent execution. Once TENSORLEAN proves a kernel data-race
+free, its proofs over the operational semantics hold on the
+PTX weak memory model. Theorem 3 guarantees that a ker-
+nel terminates in every fair execution once TENSORLEAN
+proves FED and NOCYCLE on the happens-before graph and
+a ranking function for each loop. Theorem 4 guarantees that
+what TENSORLEAN proves by symbolically executing each
+thread group in isolation holds when all thread groups run
+concurrently. Lastly, we derive a round-off bound for each
+floating-point PTX instruction (Table 2, §4.4) and prove each
+bound sound, which takes 13.4K lines. Therefore, once TEN-
+SORLEAN verifies a kernel, the kernel satisfies its tensor-level
+specification in every execution on the PTX weak memory
+model. The soundness proofs are a one-time effort.
+Tensor-Level Specifications. Table 7 reports the manual ef-
+fort required to specify and verify the kernels in each library.
+All specifications are written with TENSORLEAN’s Tensor.*
+library, which defines PyTorch-style tensor operators such as
+Tensor.softmax and Tensor.cat in 0.4K lines (§3). Within
+each kernel library, the primary manual cost is spec_layout,
+which specifies the memory layout of every tensor for each
+kernel instance and takes 51–76% of the specification. The
+tensor-computation specifications (requires, spec_math, and
+spec_mut) take at most 0.9K lines, and are shared and reused
+across all instances of a kernel in their verification.
+Assertions as Proof Hints. As shown in Table 7, assertions
+take at most 1.3K lines per kernel library, and the math lem-
+26
+Table 7: Line-of-code breakdown of kernel verification effort.
+Components
+FA-2
+FA-3
+FA-4 DeepGEMM Liger Kernel
+Tensor Library
+0.4K
+Tensor Definitions
+0.2K
+0.2K
+0.6K
+0.4K
+1.5K
+requires
+0.1K
+0.1K
+0.2K
+0.2K
+0.1K
+spec_math
+0.1K
+0†
+0.3K
+0.1K
+0.7K
+spec_mut
+<0.1K
+0.2K
+0.1K
+0.2K
+0.1K
+spec_layout
+0.9K
+1.6K
+1.9K
+2.5K
+2.7K
+spec_tol
+<0.1K <0.1K <0.1K
+<0.1K
+0.1K
+Total Specification
+1.2K
+2.1K
+3.1K
+3.5K
+5.3K
+Math Lemmas
+0.9K
+Loop Invariants
+N/A <0.1K <0.1K
+0.1K
+N/A
+VC Splits
+0.3K
+1.2K
+0.5K
+1.2K
+<0.1K
+Total Proof Hints
+0.3K
+1.3K
+0.5K
+1.3K
+<0.1K
+Total Manual Efforts
+1.5K
+3.4K
+3.6K
+4.8K
+5.3K
+Total Source Impl.
+3.7K
+10.1K
+43.8K
+14.9K
+10.7K
+Proof:Code Ratio
+0.4:1
+0.3:1
+0.1:1
+0.3:1
+0.5:1
+† FA-3 reuses FA-2’s spec_math.
+mas that they instantiate take 0.9K lines shared across kernel
+libraries. TENSORLEAN infers the invariants of tile loops
+automatically (§5.1). The invariants left for developers are
+those of data-dependent loops, such as dynamic tile sched-
+ulers (e.g., Figure 18 in §5.2). They take at most 0.1K lines per
+kernel library. The remaining assertions are used as VC splits
+for decomposing large verification conditions into smaller
+SMT queries. An incorrect assertion fails its own verification
+condition, so assertions are out of the trusted computing base.
+Most importantly, by decoupling tensor computations from
+memory layouts (Figure 8), TENSORLEAN eliminates dupli-
+cated proof effort across kernel libraries, hardware genera-
+tions, and instances. Across libraries, all kernels share the
+1.3K-line Tensor.* library and math lemmas. Across genera-
+tions, rewritten kernels reuse the same tensor operators: from
+FlashAttention-2 to -4, source code grows 12× from 3.7K
+to 43.8K lines while manual effort grows only from 1.5K to
+3.6K lines, lowering the proof-to-code ratio from 0.4:1 to
+0.1:1. Within each kernel, all instances share one tensor com-
+putation and one set of assertions, adding only 2–80 lines per
+instance on average for memory layout and tolerance. Over-
+all, combining specification reuse with automated invariant
+inference enables TENSORLEAN to verify an entire kernel
+library in 1.5K–5.3K lines of manual effort for 3.7K–43.8K
+lines of source, achieving a 0.1:1–0.5:1 proof-to-code ratio.
+6.5
+Verification Performance
+Table 8 breaks down TENSORLEAN’s verification time per
+instance: overall, TENSORLEAN verifies an instance in under
+19 minutes on average, with a median of 40 seconds and a
+maximum of 78 minutes across all 2,068 supported instances.
+Across properties, functional correctness and floating-point
+Table 8: Per-instance verification time breakdown.
+Verification Component
+FA-2
+FA-3
+FA-4 DeepGEMM Liger Kernel
+Data-Race Freedom
+0m09s
+1m17s
+3m43s
+3m01s
+0m33s
+Termination
+0m05s
+0m30s
+5m04s
+0m27s
+0m07s
+Functional Correctness
+8m32s
+8m17s
+7m31s
+7m07s
+1m05s
+Floating-Point Tolerance
+3m15s
+4m36s
+1m55s
+1m13s
+0m32s
+Loop-Invariant Inference
+0m02s
+0m04s
+0m05s
+0m06s
+0m01s
+Assertion Verification
+0m08s
+0m28s
+0m11s
+0m16s
+0m01s
+Arithmetic Mean
+12m11s 15m12s 18m29s
+12m10s
+2m19s
+Median
+3m04s 10m38s
+8m38s
+4m22s
+0m29s
+Max
+48m44s 53m59s 74m13s
+77m31s
+17m59s
+tolerance dominate TENSORLEAN’s runtime cost, taking over
+70% of the end-to-end verification time. This is because ver-
+ifying them across thousands of PTX instructions requires
+computing symbolic memory updates against the specifica-
+tion (§4.3) and inductively bounding round-off errors across
+floating-point operations (§4.4). In contrast, data-race free-
+dom and termination constrain only memory addresses and
+synchronization, most of which7 are independent of values
+in memory. Thus, most of their proof goals reduce to integer
+arithmetic queries over launch, thread, and loop indices with-
+out symbolic memory states, so TENSORLEAN verifies both
+properties in under 10 minutes per instance.
+Across the libraries, the average end-to-end verification
+time per kernel instance is 2 minutes on Liger Kernel, 12 min-
+utes on DeepGEMM, and 12, 15, and 18 minutes on FA-2, FA-
+3, and FA-4. Recall that TENSORLEAN reasons symbolically
+over the happens-before graph (§4) and loop invariants (§5),
+so its verification time is independent of input shapes, launch
+sizes, loop bounds, and thread interleavings. However, verifi-
+cation time grows with a kernel’s thread groups and synchro-
+nizations, which generate more proof goals, and with its un-
+rolled PTX instructions, which produce larger symbolic terms.
+As kernels integrate optimizations across the GPU hierarchy,
+from single-CTA bar.sync to warp-specialized mbarriers and
+two-CTA cluster barriers, they introduce more thread groups
+and synchronizations in the happens-before graph. Therefore,
+the average time to verify data-race freedom and termination
+rises from 14 seconds on FA-2 to under 2 minutes on FA-3
+and about 9 minutes on FA-4. The average time to verify
+functional correctness and floating-point tolerance is about
+10 minutes across FA-2, FA-3, FA-4, and DeepGEMM, com-
+pared to under 2 minutes on Liger Kernel.
+Finally, Table 8 also reports the detailed time for inferring
+tile-loop invariants (§5.1) and proving assertion hints (§5.2),
+which together take under 4% of end-to-end verification time.
+Invariant inference takes at most 6 seconds because TENSOR-
+LEAN derives closed forms directly in Lean without querying
+SMT solvers. Proving assertions takes under 30 seconds.
+7When they depend on values in memory (e.g., paged-KV tables or Figure 18’s
+scheduler), TENSORLEAN reasons about those values using requires (§3)
+for inputs and assertions (§5.2) for runtime updates.
+27
+7
+Related Work
+GPU Kernel Verification. Production GPU kernels owe their
+performance to (1) dynamic scheduling over runtime shapes
+to balance work across SMs, (2) asynchronous operations
+on modern fixed-function units to overlap memory latency
+with computation, and (3) low-precision floating-point arith-
+metic for high throughput. Existing GPU kernel verifiers
+each assume at least one of these features away, requiring
+static shapes, synchronous memory operations, or exact real
+arithmetic. GPUVerify [10], PUG [48], FaialAA [49], and
+WEFT [75] require synchronous memory operations and ver-
+ify only data-race or deadlock freedom. TENSORRACE [101]
+models asynchronous operations over symbolic shapes on
+TVM TIR, but verifies only data-race freedom. VOLTA [23]
+and SentryWard [96] check equivalence to a reference kernel
+or PyTorch program only in exact real arithmetic and under
+a concrete shape and launch configuration, fixing every loop
+bound; VOLTA further requires synchronous memory opera-
+tions. TxVerify [58] formalizes PTX semantics and verifies
+kernel instances in interactive proofs in Lean 4, yet it treats
+floating-point instructions as exact real-value functions. It
+requires 99K–532K lines of Lean per kernel instance, and
+1.44 million lines in total to verify 13 kernels. Moreover,
+its theorems rely on unverified per-kernel assumptions be-
+yond the PTX ISA, such as treating tcgen05.ld reads as com-
+plete without tcgen05.wait::ld [59]. Such assumptions can
+be unsound and hide real bugs: in FlashAttention-4, TENSOR-
+LEAN detects unawaited tcgen05.ld data races on TMEM
+in both dKGemmKernel [28] and the forward kernel [26], yet
+TxVerify wrongly proves that forward kernel race-free under
+its tcgen05.ld assumption [57]. Compared to existing work,
+TENSORLEAN is the first framework to verify the correctness
+of production kernels, covering arbitrary symbolic shapes and
+launches, modeling asynchronous instructions, and proving
+correctness within floating-point tolerances.
+Another line of work ensures the kernel’s correctness by
+construction with domain-specific languages (DSLs). Accel-
+erate [13], Futhark [34], and LIFT [80] use functional data-
+parallel languages that cannot express conflicting memory
+accesses. Descend [43] and cuTile-rs [24] leverage Rust-style
+ownership types to prevent data races. Cypress [100] del-
+egates synchronization to the DSL compiler, which can it-
+self introduce races. These DSLs address concurrency or
+memory safety, but do not guarantee functional correctness.
+KUIPER [55] and Exo-GPU [3] ensure functional correctness
+or schedule equivalence, but assume exact real arithmetic and
+still trust unverified backend compilers to emit PTX. In con-
+trast, TENSORLEAN verifies kernels’ PTX directly without
+porting them to a new language, so it checks kernels written
+in CUDA C++, CuTe DSL [84], and Triton [86] alike and
+captures bugs introduced by both source code and compilers.
+Dynamic Kernel Bug Detection. Dynamic tools detect mem-
+ory and concurrency bugs by monitoring kernel executions
+on concrete inputs. CUDA Sanitizer [66] instruments binaries
+to detect out-of-bounds accesses, uninitialized reads, shared-
+memory races, and barrier divergence. GPUArmor [82] and
+CuSafe [51] reduce bounds-checking overhead with hardware
+support or pointer metadata. iGUARD [42], HiRace [39], and
+SuperCollider [79] extend dynamic race detection to scoped
+synchronization, global memory, and TMEM. Simulee [97]
+and cuFuzz [83] use evolutionary search or coverage-guided
+fuzzing to generate inputs that trigger these bugs. However,
+without a kernel specification, these tools check only generic
+runtime invariants and cannot express or check functional
+correctness or floating-point tolerances. They also inspect
+only concrete runs under actual hardware and ptxas sched-
+ules, so they miss bugs under untested shapes or PTX inter-
+leavings (§6.3) and cannot prove bug freedom. In contrast,
+TENSORLEAN verifies compiled PTX against tensor-level
+specifications and proves memory safety, race freedom, ter-
+mination, and functional correctness within floating-point
+tolerances across all valid inputs and schedules.
+Correctness of ML Systems. Beyond GPU kernels, recent
+work checks correctness across the machine learning (ML)
+system stack, from ML frameworks, to ML compilers, to
+GPU hardware. In ML frameworks, TrainVerify [52] proves
+that distributed training matches single-device execution.
+TrainCheck [41] checks learned invariants to catch silent
+training errors, and OpGuard [112] aligns operator outputs
+bitwise against a reference run to pinpoint the first diver-
+gence. Between frameworks and kernels, M2K [33] extracts
+model shape constraints and symbolically executes CUDA
+source to detect memory bugs. In ML compilers, TASO [40]
+and Mirage [95] check that tensor-graph rewrites preserve
+algebraic equivalence, and NNSmith [50] uses differential
+fuzzing to find miscompilations. On GPU hardware, Super-
+Bench [99] runs validation benchmarks and SDCHunter [109]
+replays workloads deterministically to identify faulty GPUs
+that silently corrupt data [54]. TENSORLEAN complements
+these systems by proving GPU kernels’ race freedom, ter-
+mination, and functional correctness within floating-point
+tolerances. It verifies the operator kernels that higher-level
+verifiers trust and eliminates kernel bugs before deployment.
+8
+Limitations and Future Work
+Limitations. First, TENSORLEAN verifies single-GPU ker-
+nels that compute deterministic mathematical functions. Thus,
+multi-GPU communication kernels, such as NCCL [65] and
+DeepEP [107], and randomized kernels, such as top-p sam-
+pling [103], are out of scope. Second, TENSORLEAN veri-
+fies PTX with uniform group control flow (UNIFORM) and
+static barrier indices (§4.1). Therefore, it does not support ker-
+nels with data-dependent intra-group divergence or runtime-
+dependent barrier indices. Third, TENSORLEAN is sound but
+incomplete. Its rules for benign unordered accesses (§4.3)
+28
+leave returned atomic old values unconstrained across threads,
+so properties requiring distinct threads to receive distinct
+counter values cannot be proved, and do not model lock-free
+handshakes or benign different-value plain races. The worst-
+case round-off bounds (§4.4) are conservative, so smaller
+actual rounding errors can still fail verification. Moreover,
+non-semiring loops (§5.1) and timed-out SMT queries require
+developer assertions (§5.2).
+Future Work. First, TENSORLEAN currently requires devel-
+opers to write spec_layout manually (§3). However, compil-
+ers for DSLs such as Triton and the CuTe DSL already track
+tensor layouts during compilation. Extending TENSORLEAN
+to generate spec_layout from this layout configuration can
+eliminate over 50% of the manual specification effort (§6.4).
+Second, TENSORLEAN assumes that host code satisfies each
+kernel’s precondition requires (§3). In the future, TENSOR-
+LEAN can support compiling requires into host-side checks
+before each launch, thereby catching invalid inputs and host
+dispatch errors (§6.2) at runtime. Third, TENSORLEAN ver-
+ifies one kernel at a time (§2). Composing per-kernel speci-
+fications (§3) across sequential launches can extend verifica-
+tion to multi-kernel pipelines. Finally, TENSORLEAN models
+only NVIDIA’s PTX ISA on a single GPU. Extending TEN-
+SORLEAN to other GPU architectures, such as AMD, and to
+multi-GPU kernels remains future work.
