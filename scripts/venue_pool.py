@@ -257,7 +257,10 @@ def release(batch: date, *, per_day: int | None = None,
         return existing
 
     pool = load_pool()
-    entries = [e for e in pool["items"] if e.get("id")]
+    # 池子里可能留着配置调整前的条目（比如 IJCAI 不再是 CCF-A 之后的旧记录）：
+    # 投放时再按当前配置筛一遍，配置一改就立即生效，不用等下次 harvest
+    entries = [e for e in pool["items"]
+               if e.get("id") and column_eligible(e.get("venue"))]
     if not entries:
         log.warning("会议池为空，本期不投放（先跑 scripts.venue_pool --harvest）")
         return None
