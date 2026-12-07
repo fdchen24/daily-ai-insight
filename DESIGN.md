@@ -404,7 +404,7 @@ v1.0 把"深度评分"和"生成解读"设计为两步，各自读一遍全文�
 
 判定规则：取正文里**最靠前的会议名**为主会（避免 "ICLR 2025 Oral, NeurIPS 2024 Workshop" 误判），再取离会议名**最近**的状态关键词；同一起点命中多个头衔时取更长的（`best paper runner-up` 归 `runner_up` 而非 `best_paper`），只写 "nominated for best paper" 的是入围不是获奖，退回其报告形式。头衔出现在 workshop 语境里（`CVPRW`、`AI4CC@CVPR`、workshop 名跟在会议名后、或多处 workshop 字样）一律归 `workshop`，不计入。只写会议名不带报告形式的，若出现 "under review / submitted to" 等否定词则不算录用。`rank` 与 HF 点赞、引用数、仓库星标一起取最大值进 impact，不叠加。
 
-**专栏**（`scripts/venue_pool.py`、`config/venue.yaml` 的 `column`）：只收**CCF 目录「人工智能」类 A 会**（AAAI、NeurIPS、ACL、CVPR、ICCV、ICML、IJCAI）的 best paper / oral / spotlight。数据分三层更新：
+**专栏**（`scripts/venue_pool.py`、`config/venue.yaml` 的 `column`）：只收**CCF 目录「人工智能」类 A 会**（AAAI、NeurIPS、ACL、CVPR、ICCV、ICML）的 best paper / oral / spotlight。数据分三层更新：
 
 1. **周更检索**：按会议 × 年份查 arXiv Search API 的 `co:` 字段（如 `(co:"NeurIPS 2024") AND (co:oral OR co:spotlight OR co:"best paper")`），把历年结果收进 `data/venue/pool.json`。单独 workflow（[venue.yml](.github/workflows/venue.yml)），约百次请求、七八分钟。
 2. **日更吸收**：每日采集的候选里命中上述状态的顺手进池，新论文不必等一周。
@@ -412,7 +412,7 @@ v1.0 把"深度评分"和"生成解读"设计为两步，各自读一遍全文�
 
 覆盖率有意不追求全：不在 arXiv 的论文、comment 里没写报告形式的论文收不到（best paper 尤其如此，很多获奖在会后公布）。专栏不做 L2 解读，卡片直链 arXiv，不增加 token 成本。
 
-**会议总览**（`scripts/venue_catalog.py`、`config/venue.yaml` 的 `catalog`）：给"某个会某一年到底收了多少、都有哪些"一个可查的底账。同一套 comment 解析，口径放宽到主会全部录用（accepted 也算），范围限定近年（`catalog.recent_years`，默认最近 5 年，随日历滑动）与上述 AI 类 CCF-A 中的 6 个，workshop 不计入。IJCAI 不纳入：comment 里每年只有一两百条，放进统计表反而误导，`catalog: false` 排除；专栏仍识别它的 best paper / oral。
+**会议总览**（`scripts/venue_catalog.py`、`config/venue.yaml` 的 `catalog`）：给"某个会某一年到底收了多少、都有哪些"一个可查的底账。同一套 comment 解析，口径放宽到主会全部录用（accepted 也算），范围限定近年（`catalog.recent_years`，默认最近 5 年，随日历滑动）与上述 6 个 AI 类 CCF-A，workshop 不计入。IJCAI 已不在 CCF-A（人工智能）目录，`harvest`/`catalog` 均为 false，只保留识别信号。
 
 - **口径**：查的是"arXiv comment 里写了该会录用"的论文，不是官方接收名单。实测 2024 年 NeurIPS 2,259、ICML 1,167、CVPR 1,305、AAAI 739——ICML/CVPR 官方接收数约为其两倍，AAAI 约三倍。分片同时记 `arxiv_total`（查询命中）与 `count`（解析保留），两个数都展示，不做补齐。
 - **存储**：每个会议-年份一个分片 `data/venue/catalog/<conf>-<year>.json`，单行紧凑 JSON，只留标题、作者、arXiv 链接与录用状态，不带摘要（2024 NeurIPS 约 1,900 条 ≈ 0.9 MB）；聚合写 `data/venue/stats.json`。页面只拉当前选中的分片。

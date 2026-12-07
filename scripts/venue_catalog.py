@@ -12,11 +12,10 @@
   目录年份在 config/venue.yaml 的 catalog.recent_years（默认最近 5 年，随日历滑动）。
 
 口径与局限：查到的是「arXiv comment 里写了该会录用」的论文，不是官方接收
-名单——ICML/CVPR 约一半、AAAI 约三分之一，官方数可在官网核对。IJCAI 的
-comment 量太少（近五届每年一两百条），放进统计表会误导，`catalog: false`
-不纳入。分片里同时存 arXiv 查询命中总数（`arxiv_total`）与解析后保留数
-（`count`），差额来自 workshop、他会提及与解析器判不出的写法；不做补齐，
-宁可少收也不猜。
+名单——ICML/CVPR 约一半、AAAI 约三分之一，官方数可在官网核对。IJCAI 已
+不在 CCF-A（人工智能）目录，不进目录（`catalog: false`）。分片里同时存
+arXiv 查询命中总数（`arxiv_total`）与解析后保留数（`count`），差额来自
+workshop、他会提及与解析器判不出的写法；不做补齐，宁可少收也不猜。
 """
 
 from __future__ import annotations
@@ -184,10 +183,10 @@ def _drop_stale(conference: str, year: int) -> None:
 
 
 def prune(cfg: dict | None = None) -> None:
-    """删掉已从目录剔除的会议的历史分片（目前是 IJCAI，见 venue.yaml）。"""
+    """删掉不在目录里的会议的历史分片（IJCAI 已不是 CCF-A，见 venue.yaml）。"""
     cfg = cfg or load_config("venue")
     for entry in cfg["conferences"]:
-        if entry.get("catalog", True) or not entry.get("harvest"):
+        if entry.get("catalog", True):
             continue
         slug = re.sub(r"[^a-z0-9]+", "-", entry["name"].lower()).strip("-")
         for path in sorted(catalog_dir().glob(f"{slug}-*.json")):
