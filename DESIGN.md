@@ -412,7 +412,7 @@ v1.0 把"深度评分"和"生成解读"设计为两步，各自读一遍全文�
 
 覆盖率有意不追求全：不在 arXiv 的论文、comment 里没写报告形式的论文收不到（best paper 尤其如此，很多获奖在会后公布）。专栏不做 L2 解读，卡片直链 arXiv，不增加 token 成本。
 
-**会议总览**（`scripts/venue_catalog.py`、`config/venue.yaml` 的 `catalog`）：给"某个会某一年到底收了多少、都有哪些"一个可查的底账。同一套 comment 解析，口径放宽到主会全部录用（accepted 也算），范围限定近年（`catalog.recent_years`，默认最近 5 年，随日历滑动）与上述 6 个 AI 类 CCF-A，workshop 不计入。IJCAI 已不在 CCF-A（人工智能）目录，`harvest`/`catalog` 均为 false，只保留识别信号。
+**会议总览**（`scripts/venue_catalog.py`、`config/venue.yaml` 的 `catalog`）：给"某个会某一年到底收了多少、都有哪些"一个可查的底账。同一套 comment 解析，口径放宽到主会全部录用（accepted 也算），范围限定近年（`catalog.recent_years`，默认最近 5 年，随日历滑动）与上述 6 个 AI 类 CCF-A，workshop 不计入。IJCAI 已不在 CCF-A（人工智能）目录，已从会议表移除——评论里提到也不识别、不计分；旧数据里残留的条目在专栏投放时被过滤。
 
 - **口径**：查的是"arXiv comment 里写了该会录用"的论文，不是官方接收名单。实测 2024 年 NeurIPS 2,259、ICML 1,167、CVPR 1,305、AAAI 739——ICML/CVPR 官方接收数约为其两倍，AAAI 约三倍。分片同时记 `arxiv_total`（查询命中）与 `count`（解析保留），两个数都展示，不做补齐。
 - **存储**：每个会议-年份一个分片 `data/venue/catalog/<conf>-<year>.json`，单行紧凑 JSON，只留标题、作者、arXiv 链接与录用状态，不带摘要（2024 NeurIPS 约 1,900 条 ≈ 0.9 MB）；聚合写 `data/venue/stats.json`。页面只拉当前选中的分片。
