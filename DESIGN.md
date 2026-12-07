@@ -348,7 +348,7 @@ L1 排序结果转为分数后，与客观信号加权：
 | 研究价值与重要性 | 30% | L1/L2 判定 |
 | 创新性 | 25% | L1/L2 判定 |
 | 技术深度与证据质量 | 20% | L2 判定（仅深度分析过的条目） |
-| 学术/社区影响力 | 15% | OpenAlex 引用 + HF upvotes + GitHub 增量（客观） |
+| 学术/社区影响力 | 15% | OpenAlex 引用 + HF upvotes + GitHub 增量 + 会议录用（客观，见 4.7） |
 | 内容完整度与可读性 | 10% | 规则（摘要长度、是否有代码、是否有项目页） |
 
 ### 4.5 阶段五：配额与多样性重排
@@ -386,6 +386,37 @@ v1.0 把"深度评分"和"生成解读"设计为两步，各自读一遍全文�
 - 解读与排序同用 flash：flash 的上下文与最大输出和 pro 相同，全文取材放得下，单价低一个档位
 - 依赖 DeepSeek 的自动 prefix cache：把固定的 system prompt + 模板放在消息最前，可变的论文正文放后面，使 `prompt_cache_hit_tokens` 最大化
 - 每条目记录 `model_used`、`tokens_in`、`tokens_out`、`cache_hit_tokens`
+
+### 4.7 会议录用信号与「会议」专栏
+
+**先有信号，再有专栏。** 同一天公告的论文，摘要质量相近时，"已过 NeurIPS oral"与"挂了三周的预印本"不该同分。arXiv 的 `comment` 与 `journal_ref` 是作者自己写的录用说明，比 OpenAlex 等第三方库及时（当天公告的论文常常还没入库），因此作为客观信号使用。
+
+**识别与分档**（`scripts/venue.py`、`config/venue.yaml`）：
+
+| 状态 | 识别依据 | rank（进 impact 的折算分） |
+|---|---|---:|
+| `best_paper` | 主会 Best/Outstanding Paper | 100 |
+| `runner_up` | Best Paper Runner-up / Honorable Mention | 96（不进专栏） |
+| `oral` | 主会 Oral | 92 |
+| `spotlight` | 主会 Spotlight / Highlight（CVPR） | 82 |
+| `accepted` | 只写录用/期刊，无报告形式 | 45 |
+| `workshop` | 仅 Workshop | 0（不计入） |
+
+判定规则：取正文里**最靠前的会议名**为主会（避免 "ICLR 2025 Oral, NeurIPS 2024 Workshop" 误判），再取离会议名**最近**的状态关键词；同一起点命中多个头衔时取更长的（`best paper runner-up` 归 `runner_up` 而非 `best_paper`），只写 "nominated for best paper" 的是入围不是获奖，退回其报告形式。头衔出现在 workshop 语境里（`CVPRW`、`AI4CC@CVPR`、workshop 名跟在会议名后、或多处 workshop 字样）一律归 `workshop`，不计入。只写会议名不带报告形式的，若出现 "under review / submitted to" 等否定词则不算录用。`rank` 与 HF 点赞、引用数、仓库星标一起取最大值进 impact，不叠加。
+
+**专栏**（`scripts/venue_pool.py`、`config/venue.yaml` 的 `column`）：只收**CCF 目录「人工智能」类 A 会**（AAAI、NeurIPS、ACL、CVPR、ICCV、ICML、IJCAI）的 best paper / oral / spotlight。数据分三层更新：
+
+1. **周更检索**：按会议 × 年份查 arXiv Search API 的 `co:` 字段（如 `(co:"NeurIPS 2024") AND (co:oral OR co:spotlight OR co:"best paper")`），把历年结果收进 `data/venue/pool.json`。单独 workflow（[venue.yml](.github/workflows/venue.yml)），约百次请求、七八分钟。
+2. **日更吸收**：每日采集的候选里命中上述状态的顺手进池，新论文不必等一周。
+3. **日更上线**：`run_daily` 每天从池子取 3 条写成一期（`data/venue/daily/<date>.json` 与 `latest.json`），同一篇 180 天内不重复，池子放完一轮后从最久未推荐的回收。
+
+覆盖率有意不追求全：不在 arXiv 的论文、comment 里没写报告形式的论文收不到（best paper 尤其如此，很多获奖在会后公布）。专栏不做 L2 解读，卡片直链 arXiv，不增加 token 成本。
+
+**会议总览**（`scripts/venue_catalog.py`、`config/venue.yaml` 的 `catalog`）：给"某个会某一年到底收了多少、都有哪些"一个可查的底账。同一套 comment 解析，口径放宽到主会全部录用（accepted 也算），范围限定近年（`catalog.recent_years`，默认最近 5 年，随日历滑动）与上述 AI 类 CCF-A 中的 6 个，workshop 不计入。IJCAI 不纳入：comment 里每年只有一两百条，放进统计表反而误导，`catalog: false` 排除；专栏仍识别它的 best paper / oral。
+
+- **口径**：查的是"arXiv comment 里写了该会录用"的论文，不是官方接收名单。实测 2024 年 NeurIPS 2,259、ICML 1,167、CVPR 1,305、AAAI 739——ICML/CVPR 官方接收数约为其两倍，AAAI 约三倍。分片同时记 `arxiv_total`（查询命中）与 `count`（解析保留），两个数都展示，不做补齐。
+- **存储**：每个会议-年份一个分片 `data/venue/catalog/<conf>-<year>.json`，单行紧凑 JSON，只留标题、作者、arXiv 链接与录用状态，不带摘要（2024 NeurIPS 约 1,900 条 ≈ 0.9 MB）；聚合写 `data/venue/stats.json`。页面只拉当前选中的分片。
+- **更新**：月更 workflow（[catalog.yml](.github/workflows/catalog.yml)，每月 1 日 03:41 UTC）。量与专栏差一个数量级，作者回填录用信息也是以月为尺度；与 venue/daily 共用 `daily-pipeline` concurrency 组，避免并发改写 `data/venue/`。
 
 ---
 
@@ -491,6 +522,10 @@ v1.0 写了"关键数值校验""AI 幻觉检查"但没有可执行定义。用�
 
 **历史归档**：按日期浏览、按领域筛选、搜索历史条目。
 
+**会议精选**：历年 CCF-A（人工智能类）会议的 Best Paper / Oral / Spotlight，每天上线 3 篇，按报告形式筛选，卡片直链 arXiv（不做 L2 解读，见 4.7）。
+
+**会议总览**：会议 × 年份的录用数量表（点击即选），下面按状态筛选、按标题搜索该会议-年份的全部录用论文；分片按需拉取，列表先显示 120 条、可继续加载（见 4.7）。
+
 **收藏与阅读记录**：收藏、已读标记、最近阅读、**导出与导入**（见 7.3，P0 而非 P1）。
 
 ### 7.2 GitHub Pages 工程坑（v1.0 未提）
@@ -566,6 +601,10 @@ v1.0 的 `seen-items.json` 和 `github-star-history.json` 每天全量重写，g
 | `data/state/citations/YYYY-MM.json` | **按论文年月分片**的 OpenAlex 信号缓存 | 只读写请求涉及的分片；条目去空值，`counts_by_year` 只留 2 年 |
 | `data/classics.json` | 经典池（含推荐历史） | 随池子线性增长，可接受 |
 | `data/metrics/YYYY-MM.json` | token、成本、成功率、各源状态 | 按月分片 |
+| `data/venue/pool.json` | 会议专栏的候选池（历年 oral/spotlight/best paper），含推荐记录 | 单文件，按 `max_items` 封顶 600 条 |
+| `data/venue/latest.json`、`data/venue/daily/YYYY-MM-DD.json` | 会议专栏当期与往期 | 一切按天分片，与 `daily/` 同构 |
+| `data/venue/catalog/<conf>-<year>.json` | 会议总览的目录分片（主会全部录用，不含摘要） | **按会议-年份分片**，单行紧凑 JSON，页面按需拉取 |
+| `data/venue/stats.json` | 会议 × 年份的聚合统计 | 由分片重建，几十行 |
 | `data/raw/YYYY-MM-DD/<source>.json` | 各源原始响应（调试用） | **不进 git**（`data/.gitignore`），可由 `collect_all` 重算 |
 | `data/candidates/YYYY-MM-DD.json` | 阶段一候选池（约 2000 条含全文摘要，单批次 ~8MB） | **不进 git**，同上 |
 
@@ -579,11 +618,16 @@ v1.0 的 `seen-items.json` 和 `github-star-history.json` 每天全量重写，g
 
 ```text
 daily-ai-insight/
-├── .github/workflows/daily.yml
+├── .github/workflows/
+│   ├── daily.yml              # 每日采集 + 解读
+│   ├── venue.yml              # 会议专栏的周更检索
+│   ├── catalog.yml            # 会议总览的月更目录
+│   └── pages.yml              # 前端发布
 ├── config/
 │   ├── sources.yaml          # 各源的分类、限速、开关
 │   ├── topics.yaml           # 二级主题关键词规则
 │   ├── scoring.yaml          # 权重、阈值、多样性约束
+│   ├── venue.yaml            # 会议表、报告形式分档、专栏配额与目录年份
 │   ├── classics.yaml         # 经典论文池
 │   └── prompts/
 │       ├── rank_frontier.md  ├── rank_survey.md  ├── rank_classic.md
@@ -595,6 +639,9 @@ daily-ai-insight/
 │   ├── normalize.py          ├── deduplicate.py   ├── filter.py
 │   ├── rank.py               ├── rerank.py        ├── summarize.py
 │   ├── validate.py           ├── archive.py       ├── run_daily.py
+│   ├── venue.py              # 从 comment / journal_ref 识别会议录用
+│   ├── venue_pool.py         # 会议专栏：历年检索、池子与日更上线
+│   ├── venue_catalog.py      # 会议总览：历年录用目录分片与统计
 │   └── reread.py             # 用当前 prompt 重解读已发布批次（只换解读）
 ├── data/                     # 见 8.3；提交到 data 分支，不进 main
 ├── web/

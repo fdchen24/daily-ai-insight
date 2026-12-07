@@ -1,0 +1,76 @@
+# 会议专栏的历年检索（scripts/venue_pool.py --harvest）
+#
+# 按 config/venue.yaml 的会议表（默认 CCF 目录"人工智能"类的 A 会：AAAI、
+# NeurIPS、ACL、CVPR、ICCV、ICML、IJCAI），逐会议逐年查 arXiv Search API 的
+# comment 字段，把作者自己写着 "NeurIPS 2024 (Oral)" 这类录用说明的论文收进
+# 池子。日更上线由 daily 流水线负责：run_daily 每天从池子里取 3 条写成一期。
+#
+# 单独一个 workflow 的理由：一百来次外部请求、按 arXiv 要求每次间隔 3 秒，
+# 整轮七八分钟。塞进每日 collect 会和 60 分钟超时抢时间，而检索结果一周更新
+# 一次就够——新论文的录用信息还会被每日采集顺手吸收（collect_all 里的
+# venue_pool.merge_items）。
+#
+# 与 daily 共用同一个 concurrency 组：两边都会读改写 data/venue/pool.json，
+# 并发跑会丢更新。
+name: venue
+
+on:
+  schedule:
+    # 周一 02:23 UTC（北京 10:23）。错开每日 10:37 UTC，也错开整点/半点的
+    # 调度高峰。arXiv API 本身不挑时段，这里只为了避免和 daily 抢同一个组。
+    - cron: "23 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "检索年份范围，如 2018 2026（留空用配置）"
+        required: false
+        type: string
+      conferences:
+        description: "只检索指定会议，空格分隔，如 NeurIPS ICML（留空为全部）"
+        required: false
+        type: string
+
+concurrency:
+  group: daily-pipeline
+  cancel-in-progress: false
+
+jobs:
+  harvest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      DAI_DATA_DIR: ${{ github.workspace }}/.data-branch/data
+      DAI_LOG_LEVEL: ${{ vars.DAI_LOG_LEVEL }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 准备 data 分支工作区
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/data-branch.sh prepare
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 检索历年会议
+        id: harvest
+        # 显式声明才会带上 pipefail，否则 `| tee` 会吞掉 python 的非零退出码
+        shell: bash
+        run: |
+          python -m scripts.venue_pool --harvest \
+            ${{ inputs.years && format('--years {0}', inputs.years) || '' }} \
+            ${{ inputs.conferences && format('--conferences {0}', inputs.conferences) || '' }} \
+            2>&1 | tee run.log
+
+      # 与 daily 一样：即使检索失败也 push，公共仓库 60 天无 push 会被停用 schedule
+      - name: 写回数据与日志
+        if: always()
+        run: |
+          bash .github/scripts/data-branch.sh push 会议检索 run.log \
+            "${{ steps.harvest.outcome != 'success' && '（检索未成功，见 logs/）' || '' }}"

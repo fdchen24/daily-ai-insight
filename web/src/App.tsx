@@ -10,10 +10,13 @@ import Today from './pages/Today'
 import Detail from './pages/Detail'
 import Discover from './pages/Discover'
 import Archive from './pages/Archive'
+import Conference from './pages/Conference'
+import ConferenceCatalog from './pages/ConferenceCatalog'
 import Saved from './pages/Saved'
 
 const NAV = [
   { to: '/', label: '今日', icon: '◉' },
+  { to: '/conference', label: '会议', icon: '◎' },
   { to: '/discover', label: '发现', icon: '⌕' },
   { to: '/archive', label: '归档', icon: '▤' },
   { to: '/saved', label: '收藏', icon: '★' },
@@ -54,6 +57,8 @@ export default function App() {
         <Routes>
           <Route path="/" element={<Today />} />
           <Route path="/p/:date/:id" element={<Detail />} />
+          <Route path="/conference" element={<Conference />} />
+          <Route path="/conference/catalog" element={<ConferenceCatalog />} />
           <Route path="/discover" element={<Discover />} />
           <Route path="/archive" element={<Archive />} />
           <Route path="/archive/:date" element={<Archive />} />

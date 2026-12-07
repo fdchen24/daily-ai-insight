@@ -1,0 +1,245 @@
+# 会议录用识别与「会议」专栏
+#
+# 两个用途：
+#   1. 识别：从 arXiv 的 comment / journal_ref 读出会议与报告形式（scripts/venue.py），
+#      作为客观信号进初筛 impact 与 L1 提示词；
+#   2. 专栏：检索历年 CCF-A（人工智能类）会议的 best paper / oral / spotlight（scripts/venue_pool.py），
+#      每天从池子里放几条上线。
+#
+# 为什么用 arXiv 的 comment 而不是 OpenReview / 会议官网：
+#   - comment 是作者自己写的录用说明，当天公告的论文立刻可读，不依赖第三方库
+#     入库（OpenAlex 对当天的论文常常还没记录）；
+#   - arXiv Search API 支持按 comment 检索（`co:"NeurIPS 2024"`），历年数据能
+#     一次性回捞，不必抓几十个会议官网——官网结构各异、反爬与改版都会让抓取
+#     隔年失效。
+# 代价是覆盖不全：不在 arXiv 的论文、没在 comment 里写报告形式的论文收不到，
+# best paper 尤其如此（获奖常在会后公布，作者不一定回填）。这是有意的取舍——
+# 宁可少收，不要为了覆盖率去猜。
+
+# 状态分档与权重。rank 是 0–100 的折算值，和 HF 点赞、引用数、仓库星标一起
+# 取最大值进 impact——同一篇论文不该因为三个信号都强而重复计分。
+#
+# 分档的两个判断：
+#   - best paper > runner-up > oral > spotlight：best paper 每年个位数，oral 约
+#     5–10%，spotlight 约 10–15%，越稀少说明越好。runner-up / honorable
+#     mention 是获奖但不是最高奖，单列一档，免得"Best Paper Runner-up"被展示
+#     成 Best Paper；它进信号与会议总览，不进每日专栏。
+#   - workshop 文章一律不计入：workshop 的 oral/best paper 门槛远低于主会，
+#     实测候选池里 "AutoMLR Workshop (oral)" 这类比主会 oral 还多，混进来
+#     会稀释专栏。workshop 的 rank 为 0，不进 impact，也不进专栏。
+status_ranks:
+  best_paper: 100
+  runner_up: 96      # Best Paper Runner-up / Honorable Mention：获奖但不是最高奖
+  oral: 92
+  spotlight: 82
+  accepted: 45
+  workshop: 0
+
+# 进「会议」专栏的状态。accepted 不进——每期 arXiv 有上百条 "accepted at X"，
+# 全收会变成第二个 arXiv 列表。runner_up 也不进专栏（见 status_ranks 的注释），
+# 只参与信号与会议总览。
+column_statuses: [best_paper, oral, spotlight]
+
+# 状态关键词，小写匹配。判定不是按列表顺序，而是看哪个关键词离会议名最近：
+# "NeurIPS 2024 (Oral), and at the X Workshop" 算主会 oral；"NeurIPS 2024
+# Workshops: ... (Best Paper)"、"Best paper of CVPRW" 算 workshop（不计入）。
+status_keywords:
+  best_paper:
+    - best paper
+    - best student paper
+    - best paper award
+    - outstanding paper
+  # 同一位置命中多个关键词时取更长的（见 _match_status）："best paper runner-up"
+  # 与 "best paper" 起点相同，前者更具体，归 runner_up 而不是 best_paper
+  runner_up:
+    - best paper runner-up
+    - best paper runner up
+    - best paper runnerup
+    - best paper honorable mention
+    - best paper honourable mention
+    - honorable mention
+    - honourable mention
+  spotlight:
+    - spotlight
+    - highlight          # CVPR 的报告形式叫 highlight，约 10%，等同于 spotlight
+  oral:
+    - oral
+  workshop:
+    - workshop
+    - workshops
+  accepted:
+    - accepted
+    - camera-ready
+    - camera ready
+    - to appear
+    - proceedings of
+    - published in
+    - accepted for publication
+
+# 否定词：只写了会议名但其实是"在投"的，不能算录用
+negative_keywords:
+  - under review
+  - under submission
+  - submitted to
+  - submitted for
+  - rejected
+  - withdrawn
+
+# 会议表。
+#   name    标准展示名
+#   ccf     CCF 目录等级；期刊与 ICLR 等未入目录的写 "-"
+#   queries arXiv comment 检索词（`co:"<query> <year>"`），可多个
+#   since   从哪一年开始检索（该会开始区分 oral/spotlight 的年份）
+#   biennial 两年一届（ICCV），跳过偶数年
+#   harvest 是否进「会议」专栏。默认只收 CCF 目录"人工智能"类的 A 会：
+#           AAAI / NeurIPS / ACL / CVPR / ICCV / ICML / IJCAI。KDD、SIGIR、
+#           WWW 虽也是 CCF-A，但归在数据挖掘/检索类，默认不收。改完重跑
+#           `python -m scripts.venue_pool --harvest`。
+#   catalog 是否进「会议总览」目录（默认 true）。IJCAI 设为 false：它挂在
+#           comment 里的录用信息太少（近五届每年 130–260 条，约为官方数
+#           三分之一），放进统计表会误导；专栏仍识别它的 best paper/oral。
+#   aliases 识别用的别名，按词边界匹配
+#
+# 不在表里的会议（EMNLP、ECCV、NeurIPS Workshop 等）仍会被识别出 accepted/
+# workshop，只是进不了专栏、拿不到 oral/spotlight 的分。
+conferences:
+  - name: NeurIPS
+    ccf: A
+    queries: [NeurIPS, NIPS]
+    since: 2018
+    harvest: true
+    aliases: [neurips, nips, neural information processing systems]
+
+  - name: ICML
+    ccf: A
+    queries: [ICML]
+    since: 2018
+    harvest: true
+    aliases: [icml, international conference on machine learning]
+
+  - name: CVPR
+    ccf: A
+    queries: [CVPR]
+    since: 2018
+    harvest: true
+    aliases: [cvpr, computer vision and pattern recognition]
+
+  - name: ICCV
+    ccf: A
+    queries: [ICCV]
+    since: 2019
+    harvest: true
+    biennial: true          # 偶数年不开会，省掉空检索
+    aliases: [iccv, international conference on computer vision]
+
+  - name: AAAI
+    ccf: A
+    queries: [AAAI]
+    since: 2019
+    harvest: true
+    aliases: [aaai]
+
+  - name: IJCAI
+    ccf: A
+    queries: [IJCAI]
+    since: 2019
+    harvest: true
+    catalog: false
+    aliases: [ijcai]
+
+  - name: ACL
+    ccf: A
+    queries: [ACL]
+    since: 2018
+    harvest: true
+    aliases: [acl, association for computational linguistics]
+
+  # 以下三个是 CCF-A，但归在"数据库/数据挖掘/内容检索"类，不是"人工智能"
+  # 类；本专栏只收 AI 领域的 CCF-A，所以默认只参与信号识别。
+  - name: KDD
+    ccf: A
+    queries: [KDD]
+    since: 2018
+    harvest: false
+    aliases: [kdd, knowledge discovery and data mining]
+
+  - name: SIGIR
+    ccf: A
+    queries: [SIGIR]
+    since: 2018
+    harvest: false
+    aliases: [sigir]
+
+  - name: The Web Conference
+    ccf: A
+    queries: [WWW, The Web Conference]
+    since: 2018
+    harvest: false
+    aliases: [the web conference, web conference, world wide web conference]
+
+  # 以下只用于识别信号，不进专栏（harvest: false）。
+  - name: ICLR
+    ccf: "-"
+    queries: [ICLR]
+    since: 2018
+    harvest: false
+    aliases: [iclr, international conference on learning representations]
+
+  - name: ECCV
+    ccf: B
+    queries: [ECCV]
+    since: 2018
+    harvest: false
+    aliases: [eccv, european conference on computer vision]
+
+  - name: EMNLP
+    ccf: B
+    queries: [EMNLP]
+    since: 2018
+    harvest: false
+    aliases: [emnlp, empirical methods in natural language processing]
+
+  - name: NAACL
+    ccf: C
+    queries: [NAACL]
+    since: 2019
+    harvest: false
+    aliases: [naacl]
+
+  - name: TPAMI
+    ccf: A
+    harvest: false
+    aliases: [tpami, transactions on pattern analysis and machine intelligence]
+
+  - name: JMLR
+    ccf: A
+    harvest: false
+    aliases: [jmlr, journal of machine learning research]
+
+  - name: TMLR
+    ccf: "-"
+    harvest: false
+    aliases: [tmlr, transactions on machine learning research]
+
+# 历年检索（scripts/venue_pool.py --harvest）
+harvest:
+  years: [2018, 2026]   # 含两端
+  page_size: 200        # arXiv API 单页上限 2000，取 200 便于分页与重试
+  max_pages: 5          # 单个检索最多翻几页，防止某年异常多
+  request_interval_seconds: 3.0   # arXiv API 要求请求间隔 ≥3 秒
+  per_conference_cap: 150         # 每个会议最多留多少条，按 rank 与年份截断
+
+# 栏目日更（scripts/venue_pool.py --release）
+column:
+  per_day: 3          # 每天上线几条
+  recycle_days: 180   # 同一篇推荐过多少天内不再出现；池子放完一轮后从这里回收
+  max_items: 600      # 池子上限，超出按 rank 与年份截断
+  abstract_chars: 600 # 卡片上只放摘要开头，详情回 arXiv 看
+
+# 会议总览（scripts/venue_catalog.py）：历年录用论文的统计与标题级目录。
+# 与「专栏」分开：专栏只要 best/oral/spotlight，每天 3 条；总览把主会录用
+# 全量记下来，供统计与检索，不带摘要。
+catalog:
+  recent_years: 5       # 只做近年：更早的年份作者很少在 comment 里写录用；含今年，随日历滑动
+  page_size: 2000       # arXiv 单次请求上限，按 2000 拉满以减少分页
+  max_pages: 3          # 单会单年最多 6000 条（2024 年 NeurIPS 约 2.3 千命中）

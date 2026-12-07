@@ -25,6 +25,7 @@ from typing import Any
 
 from . import deduplicate as dedup_mod
 from . import normalize as norm_mod
+from . import venue_pool
 from .collect import arxiv, github, huggingface, openalex, semanticscholar
 from .common import (
     DATA_DIR,
@@ -136,6 +137,12 @@ def run(batch: date, args: argparse.Namespace, started: float) -> int:
         citation_signals=citation_signals,
     )
     deduped = dedup_mod.deduplicate(normalized["items"])
+    # 会议专栏的池子：把本期候选里 best/oral/spotlight 顺手并进去。放在去重后，
+    # 同一篇只进一次；写失败不挡候选池——栏目是旁路。
+    try:
+        venue_pool.merge_items(deduped["items"])
+    except Exception as exc:  # noqa: BLE001
+        log.warning("会议池吸收失败（不影响本期候选池）：%s", exc)
 
     payload = {
         "arxiv_announce_date": batch.isoformat(),

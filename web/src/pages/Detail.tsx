@@ -20,7 +20,7 @@ import { markRead, setProgress, setRead, toggleFavorite } from '../lib/store'
 import { ValidationNote } from '../components/Validation'
 import { RichText } from '../components/Math'
 import { Reading } from '../components/Reading'
-import { ErrorBox, Loading, ReadButton, StarButton, Tag, TypeBadge } from '../components/ui'
+import { ErrorBox, Loading, ReadButton, StarButton, Tag, TypeBadge, VenueBadge } from '../components/ui'
 import type { Item } from '../types'
 
 // 自动记已读的两个门槛：停留时长与滚动深度，任一满足即算读过
@@ -129,6 +129,7 @@ export default function Detail() {
         )}
         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
           <TypeBadge type={item.recommendation_type} />
+          <VenueBadge venue={item.venue} />
           {(item.topics || []).map((topic) => (
             <Tag key={topic}>{topic}</Tag>
           ))}

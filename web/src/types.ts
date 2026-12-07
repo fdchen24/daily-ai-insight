@@ -6,6 +6,97 @@
 
 export type RecommendationType = 'frontier' | 'survey' | 'classic' | 'github'
 export type EvidenceLevel = 'abstract' | 'intro_conclusion' | 'fulltext'
+export type VenueStatus =
+  | 'best_paper'
+  | 'runner_up'
+  | 'oral'
+  | 'spotlight'
+  | 'accepted'
+  | 'workshop'
+
+/** 从 arXiv 的 comment / journal_ref 识别出的录用信息（scripts/venue.py）。 */
+export interface Venue {
+  name: string | null
+  year?: number | null
+  status: VenueStatus
+  rank?: number
+  ccf?: string | null
+  raw?: string
+}
+
+/** 「会议」专栏的条目（scripts/venue_pool.py 的池子与期次）。 */
+export interface ConferenceEntry {
+  id: string
+  arxiv_id?: string | null
+  title: string
+  authors: string[]
+  abstract?: string
+  published_at?: string | null
+  comment?: string | null
+  journal_ref?: string | null
+  categories?: string[]
+  links: Item['links']
+  venue: Venue
+  ccf?: string | null
+  source?: string
+}
+
+export interface ConferenceEdition {
+  batch: string
+  released_at: string
+  count: number
+  per_day?: number
+  items: ConferenceEntry[]
+}
+
+export interface ConferenceIndex {
+  updated_at: string
+  editions: { date: string; count: number; statuses: Record<string, number> }[]
+}
+
+/** 「会议总览」目录条目（scripts/venue_catalog.py）：不带摘要，回 arXiv 看。 */
+export interface CatalogItem {
+  id: string
+  arxiv_id?: string | null
+  title: string
+  authors: string[]
+  published_at?: string | null
+  comment?: string | null
+  primary_category?: string | null
+  venue: Venue
+  links: Item['links']
+}
+
+/** 一个会议-年份的分片，页面按需拉取。 */
+export interface CatalogShard {
+  conference: string
+  ccf?: string | null
+  year: number
+  updated_at: string
+  /** arXiv 查询命中的原始条数（含 workshop、他会提及） */
+  arxiv_total?: number | null
+  /** 解析后保留的主会录用条数 */
+  count: number
+  by_status: Partial<Record<VenueStatus, number>>
+  items: CatalogItem[]
+}
+
+/** 会议 × 年份的聚合，来自 data/venue/stats.json。 */
+export interface VenueStatsRow {
+  conference: string
+  ccf?: string | null
+  year: number
+  arxiv_total?: number | null
+  count: number
+  by_status: Partial<Record<VenueStatus, number>>
+  updated_at?: string
+}
+
+export interface VenueStats {
+  updated_at: string
+  count: number
+  rows: VenueStatsRow[]
+}
 
 export interface Claim {
   claim: string
@@ -68,6 +159,8 @@ export interface Item {
   categories?: string[]
   comment?: string | null
   doi?: string | null
+  /** 会议录用信号；workshop 与 accepted 也会带上，前端只在注意事项时显示 */
+  venue?: Venue | null
   links: { paper?: string | null; pdf?: string | null; code?: string | null; project?: string | null }
   signals?: Signals
   channel?: string

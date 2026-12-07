@@ -10,7 +10,7 @@ import { EVIDENCE_LABEL, leadText } from '../lib/fields'
 import { toggleFavorite } from '../lib/store'
 import type { Item } from '../types'
 import { stripMath } from './Math'
-import { StarButton, Tag, TypeBadge } from './ui'
+import { StarButton, Tag, TypeBadge, VenueBadge } from './ui'
 
 const dateOnly = (iso?: string) => (iso ? iso.slice(0, 10) : '')
 
@@ -27,6 +27,7 @@ export function ItemCard({ item, date, favorite, read }:
         <div className="min-w-0 flex-1">
           <div className="mb-1.5 flex flex-wrap items-center gap-1.5">
             <TypeBadge type={item.recommendation_type} />
+            <VenueBadge venue={item.venue} />
             {(item.topics || []).slice(0, 2).map((topic) => (
               <Tag key={topic}>{topic}</Tag>
             ))}

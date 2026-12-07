@@ -1,0 +1,76 @@
+# 会议总览的历年目录检索（scripts/venue_catalog.py）
+#
+# 与 venue.yml 的区别：venue.yml 每周只收 best paper / oral / spotlight，
+# 供每天 3 条的「会议精选」；这里按会议 × 年份把主会录用论文全量收进目录，
+# 供「会议总览」统计与检索，accepted 也要。
+#
+# 为什么单列一个 workflow、且每月一次：
+#   - 量比专栏大一个数量级（2024 年 NeurIPS 一项就 2 千多条），全量重拉要
+#     几十次分页请求；塞进周更会拖长那个 job，而目录的变化（作者回填录用
+#     信息）以月为尺度就够。
+#   - 与 venue/daily 共用 concurrency 组：都读改写 data 分支的 venue/ 目录。
+#
+# 口径：arXiv comment 命中数 ≠ 官方接收数。ICML/CVPR 约一半、AAAI/IJCAI 约
+# 三分之一会在 comment 里写录用信息；分片里同时存 `arxiv_total` 与解析后
+# 的 `count`，前端两个数都显示，不做补齐。
+name: catalog
+
+on:
+  schedule:
+    # 每月 1 日 03:41 UTC（北京 11:41）。避开整点与每日 10:37 的采集。
+    - cron: "41 3 1 * *"
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "检索年份范围，如 2022 2026（留空用配置）"
+        required: false
+        type: string
+      conferences:
+        description: "只检索指定会议，空格分隔，如 NeurIPS ICML（留空为全部）"
+        required: false
+        type: string
+
+concurrency:
+  group: daily-pipeline
+  cancel-in-progress: false
+
+jobs:
+  catalog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: write
+    env:
+      DAI_DATA_DIR: ${{ github.workspace }}/.data-branch/data
+      DAI_LOG_LEVEL: ${{ vars.DAI_LOG_LEVEL }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: 准备 data 分支工作区
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: bash .github/scripts/data-branch.sh prepare
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - run: pip install -r requirements.txt
+
+      - name: 检索历年目录
+        id: catalog
+        # 显式声明才会带上 pipefail，否则 `| tee` 会吞掉 python 的非零退出码
+        shell: bash
+        run: |
+          python -m scripts.venue_catalog \
+            ${{ inputs.years && format('--years {0}', inputs.years) || '' }} \
+            ${{ inputs.conferences && format('--conferences {0}', inputs.conferences) || '' }} \
+            2>&1 | tee run.log
+
+      # 与 daily 一样：即使检索失败也 push，公共仓库 60 天无 push 会被停用 schedule
+      - name: 写回数据与日志
+        if: always()
+        run: |
+          bash .github/scripts/data-branch.sh push 会议目录 run.log \
+            "${{ steps.catalog.outcome != 'success' && '（检索未成功，见 logs/）' || '' }}"

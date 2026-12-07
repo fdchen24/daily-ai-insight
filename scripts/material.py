@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .common import DATA_DIR, HttpClient, SourceError, load_config, log
+from .venue import status_label
 
 _PDF_DIR = DATA_DIR / "state" / "pdf"
 # PDF 文本缓存随 data 分支长期保留，按文件数封顶：12 条/天 × 60KB 一年是
@@ -95,6 +96,11 @@ def _head(item: dict) -> str:
                        ("发布", "published_at"), ("版本", "arxiv_version")):
         if item.get(key):
             rows.append(f"{label}：{item[key]}")
+    venue = item.get("venue") or {}
+    if venue.get("name"):
+        year = f" {venue['year']}" if venue.get("year") else ""
+        rows.append(f"会议录用：{venue['name']}{year} "
+                    f"{status_label(venue.get('status'))}")
     if item.get("journal_ref"):
         rows.append(f"期刊/会议：{item['journal_ref']}")
     if item.get("comment"):

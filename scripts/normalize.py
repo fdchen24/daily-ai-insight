@@ -21,6 +21,7 @@ from .common import (
     parse_dt,
     utcnow,
 )
+from .venue import parse_venue
 
 PRIMARY_DAYS = 7
 CATCHUP_DAYS = 30
@@ -99,6 +100,9 @@ def normalize(
         topics, source = _assign_topics(item)
         item["topics"] = topics
         item["topics_source"] = source
+        # 会议录用只依赖 comment / journal_ref，是作者自己写的客观信息；
+        # 识别结果进 impact 与 L1 提示词，够格的还进「会议」专栏
+        item["venue"] = parse_venue(item.get("comment"), item.get("journal_ref"))
         topic_sources[source] = topic_sources.get(source, 0) + 1
         item["content_hash"] = content_hash(
             item.get("title"), item.get("abstract"), item.get("arxiv_version")

@@ -21,6 +21,7 @@ from typing import Any
 
 from .common import load_config, load_prompt, log
 from .llm import LLM, BudgetExceeded, LLMError
+from .venue import status_label
 
 _POOL_PROMPTS = {"frontier": "rank_frontier",
                  "survey": "rank_survey",
@@ -140,6 +141,13 @@ def _render_batch(pool: str, batch: list[dict]) -> str:
         if item.get("topics"):
             # 用顿号而不是斜杠：主题名本身含 "/"（如 架构/训练/推理加速）
             meta.append("topics=" + "、".join(item["topics"]))
+        venue = item.get("venue")
+        if venue:
+            # 只给客观事实，判断交给提示词里的规则（主会 oral/spotlight/
+            # best paper 加分，workshop 不加分）
+            year = f" {venue['year']}" if venue.get("year") else ""
+            meta.append(f"venue={venue.get('name') or '未注明会议'}{year} "
+                        f"{status_label(venue.get('status'))}")
         lines.append(f"[{no}] " + " ".join(meta))
         lines.append(f"title: {item.get('title') or ''}")
         lines.append(f"signals: {_render_signals(pool, signals)}")

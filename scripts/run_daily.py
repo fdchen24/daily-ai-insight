@@ -46,6 +46,7 @@ from .rank import rank_pools
 from .select import commit_week_budget, select_daily
 from .summarize import summarize_selected
 from .validate import validate_items
+from . import venue_pool
 
 
 def main() -> int:
@@ -63,6 +64,15 @@ def main() -> int:
     batch = announce_date(args.date)
     started = time.monotonic()
     log.info("=== 批次 %s 开始每日流水线 ===", batch)
+
+    # 会议专栏是旁路：与 arXiv 批次无关，候选池为空、采集失败也照常上线。
+    # 栏目写失败不能拖垮主流水线，所以单独兜住。
+    if not args.dry_run:
+        try:
+            venue_pool.release(batch)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("会议专栏上线失败（不影响本期）：%s", exc)
+
     return run(batch, args, started)
 
 

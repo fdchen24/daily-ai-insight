@@ -39,6 +39,21 @@ GitHub Pages。全程跑在 GitHub Actions 上，不需要服务器，也不需�
 阶段二至七由 [scripts/run_daily.py](scripts/run_daily.py) 串起来；采集单独一个入口，
 因为它受网络与配额影响最大，重跑它不该连带重算 LLM。
 
+另有一条与当期内容无关的侧线：**会议专栏**。每周按会议 × 年份检索 arXiv 的
+`comment` 字段，把作者自己写下的 `NeurIPS 2024 (Oral)` 这类录用信息收进池子
+（只收 CCF 目录「人工智能」类 A 会的 best paper / oral / spotlight，workshop
+不计入），`run_daily` 每天从池子里取 3 条上线一期（随每日流水线，北京时间
+18:37 左右；条数见 `config/venue.yaml` 的 `column.per_day`）。实现见
+[scripts/venue_pool.py](scripts/venue_pool.py)，设计见 [DESIGN.md](DESIGN.md) 4.7。
+
+同一套解析还支撑 **会议总览**：每月按会议 × 年份把主会全部录用论文收进目录
+（accepted 也算，workshop 不计入，默认近 5 年），页面给出数量表，可按会议、
+年份、状态筛选与标题搜索。目录只留标题/作者/链接，不带摘要——2024 年 NeurIPS
+一项约 1,900 条、一个分片 0.9 MB，页面按需拉取。查到的是 arXiv 上写了录用信息
+的论文，不等于官方接收名单（ICML/CVPR 约一半、AAAI 约三分之一），页面
+两个数都显示。入口 `python -m scripts.venue_catalog`，实现见
+[scripts/venue_catalog.py](scripts/venue_catalog.py)。
+
 CI 里这两个入口也是两个 job（`collect` → `daily`，候选池用 artifact 传递），各自独立
 计时：首次实测采集 59 分钟、解读 20 分钟，放在同一个 job 里一旦超时，已付的 token
 就全作废。
@@ -102,6 +117,8 @@ React 19 + Vite + Tailwind 4 + vite-plugin-pwa，没有后端：页面直接 fet
 | 页面 | 内容 |
 |---|---|
 | 今日 `/` | 当期条目卡片，按综合得分排序 |
+| 会议 `/conference` | 历年 CCF-A（AI 类）会议的 best paper / oral / spotlight，每天 3 条，直链 arXiv |
+| 会议总览 `/conference/catalog` | 会议 × 年份的录用数量表，可筛选、搜索该会议-年份的全部录用论文 |
 | 发现 `/discover` | 按推荐类型与主题筛选最近若干期 |
 | 归档 `/archive` | 按年索引翻历史批次 |
 | 收藏 `/saved` | 收藏与已读台账，可导出/导入 JSON 备份 |
@@ -205,9 +222,10 @@ scripts/
   deduplicate.py  # DOI → 标题 → 项目三轮去重
   filter.py rank.py select.py summarize.py validate.py archive.py
   material.py     # 分层取材与 PDF 文本缓存
+  venue.py venue_pool.py venue_catalog.py  # 录用识别、专栏日更、总览目录
   llm.py          # DeepSeek 客户端、token 账本、预算硬闸门
   common.py       # 配置加载、HTTP 客户端、路径与时间工具
-data/             # 运行产物（gitignore）：raw/ candidates/ daily/ archive/ state/ metrics/
+data/             # 运行产物（gitignore）：raw/ candidates/ daily/ archive/ venue/ state/ metrics/
 web/
   src/
     pages/        # 今日 / 发现 / 归档 / 收藏 / 详情

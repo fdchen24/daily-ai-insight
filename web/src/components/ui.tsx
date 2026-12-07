@@ -1,7 +1,7 @@
 /** 公用小组件：标签、加载、错误与空态。颜色一律走语义色板（见 index.css）。 */
 import type { ReactNode } from 'react'
 import { TYPE_LABEL } from '../lib/fields'
-import type { RecommendationType } from '../types'
+import type { RecommendationType, Venue } from '../types'
 
 // 类型色块用实色而非浅底：第一版的 bg-sky-100 在深色下几乎看不见
 const TYPE_STYLE: Record<RecommendationType, string> = {
@@ -15,6 +15,30 @@ export function TypeBadge({ type }: { type: RecommendationType }) {
   return (
     <span className={`rounded px-1.5 py-0.5 text-xs font-semibold ${TYPE_STYLE[type] ?? TYPE_STYLE.frontier}`}>
       {TYPE_LABEL[type] ?? type}
+    </span>
+  )
+}
+
+// 只有主会荣誉才显示徽章：accepted / workshop 也会写出 venue，但日常卡片上
+// 不值得占位，会议专栏另有自己的列表
+const VENUE_STYLE: Record<string, { label: string; cls: string }> = {
+  best_paper: { label: 'Best Paper', cls: 'bg-amber-500 text-white' },
+  runner_up: { label: 'Runner-up', cls: 'bg-teal-600 text-white' },
+  oral: { label: 'Oral', cls: 'bg-accent text-white' },
+  spotlight: { label: 'Spotlight', cls: 'bg-violet-600 text-white' },
+}
+
+export function VenueBadge({ venue }: { venue?: Venue | null }) {
+  const style = venue ? VENUE_STYLE[venue.status] : undefined
+  if (!venue?.name || !style) return null
+  const year = venue.year ? ` ${venue.year}` : ''
+  return (
+    <span
+      title={venue.raw || `${venue.name}${year} ${style.label}`}
+      className={`rounded px-1.5 py-0.5 text-xs font-semibold ${style.cls}`}
+    >
+      {venue.name}
+      {year} · {style.label}
     </span>
   )
 }
@@ -62,6 +86,24 @@ export function SectionTitle({ children, count }: { children: ReactNode; count?:
       <span className="text-base font-bold text-body">{children}</span>
       {count != null && <span className="text-sm font-normal text-faint">{count}</span>}
     </h2>
+  )
+}
+
+/** 单选芯片：会议页的期次/状态筛选与总览页的会议/年份选择共用。 */
+export function Chip({ on, onClick, children }:
+  { on: boolean; onClick: () => void; children: ReactNode }) {
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={`rounded-full px-2.5 py-1 ${
+        on
+          ? 'bg-accent text-white'
+          : 'bg-surface text-muted ring-1 ring-line hover:text-body'
+      }`}
+    >
+      {children}
+    </button>
   )
 }
 

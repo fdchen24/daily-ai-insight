@@ -192,8 +192,9 @@ def completeness_score(item: dict) -> float:
 def impact_score(item: dict) -> float:
     """学术/社区影响力 0–100（DESIGN 4.4 的 15% 维度）。
 
-    三项信号各自 log 归一化后取最大值：任一维度爆发都算有影响力，求和会让
-    三项都平庸的条目反超单项突出的。
+    三项客观信号各自 log 归一化后取最大值：任一维度爆发都算有影响力，求和
+    会让三项都平庸的条目反超单项突出的。会议录用（venue rank）作为第四项
+    直接取分，理由同上。
     """
     cfg = load_config("scoring")["impact_signals"]
     signals = item.get("signals") or {}
@@ -208,6 +209,12 @@ def impact_score(item: dict) -> float:
             continue
         ratio = math.log1p(max(float(raw), 0.0)) / math.log1p(float(full))
         best = max(best, min(ratio, 1.0) * 100.0)
+    # 会议录用是第四项信号：作者自己写的 best paper/oral/spotlight，说明已过
+    # 同行评审。同样取最大值，不与点赞、引用、星标叠加。accepted 只加半个档，
+    # workshop 的权重在 venue.yaml 里压到 10，等于不加。
+    venue = item.get("venue") or {}
+    if venue.get("rank"):
+        best = max(best, min(float(venue["rank"]), 100.0))
     return best
 
 

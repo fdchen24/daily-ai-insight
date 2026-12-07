@@ -314,13 +314,18 @@ def read_json(path: Path, default: Any = None) -> Any:
         return default
 
 
-def write_json(path: Path, payload: Any, *, indent: int = 2) -> None:
-    """原子写入：先写临时文件再 rename，避免任务中断留下半截 JSON。"""
+def write_json(path: Path, payload: Any, *, indent: int | None = 2) -> None:
+    """原子写入：先写临时文件再 rename，避免任务中断留下半截 JSON。
+
+    `indent=None` 写单行紧凑 JSON，给条目多、只供前端拉取的目录分片用——
+    同样的内容缩进排版要大一倍，而这些文件不进代码历史，压缩比更重要。
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=str(path.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(payload, fh, ensure_ascii=False, indent=indent,
+                      separators=(",", ":") if indent is None else None,
                       sort_keys=False)
             fh.write("\n")
         os.replace(tmp, path)
