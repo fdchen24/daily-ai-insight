@@ -1,0 +1,1155 @@
+Speak Early, Commit Late: An Anchor–Producer
+Architecture
+for Thinking While Speaking in a Full-Duplex Voice
+Model
+Sophon-Realtime v2 Technical Report
+Jie Jin1,∗
+Ziyin Ma2
+Min Yin3
+Jinyu Chen4
+Haigang Song1
+Zhaoyi Zhang1
+Shude Yang1
+Yu Yao5
+1Adventists AI
+2College of Computer Science and Technology, Zhejiang University
+3Future Design Lab, Zhejiang University
+4University of Virginia
+5The University of Sydney
+∗Corresponding author.
+adventists.ai
+December 8, 2026
+Abstract
+A voice assistant must start replying within a second,
+but a hard question needs seconds of reasoning. A live
+television news anchor faces the same constraint and
+solves it with a division of labour: the anchor keeps the
+programme flowing without dead air, while an executive
+producer (EP) in the anchor’s ear works out the facts,
+figures and conclusions, which the anchor delivers when
+they arrive. We build this division into one full-duplex
+audio-language model. In Sophon-Realtime v2, a single
+27B model on one GPU plays three concurrent roles:
+it judges when the user has finished, reasons privately
+from the user’s audio as the EP, and speaks as the an-
+chor, clause by clause, reading whatever reasoning has
+arrived. The central question is when an utterance, once
+heard, may commit to an answer, since a spoken answer
+can only be corrected by retracting it. Our answer is a
+commitment policy: the anchor may talk freely but may
+not state a verdict or a number until the EP supports
+it. With the same weights, GPU and 1,000 Big Bench
+Audio questions, and the anchor and the EP already
+running concurrently, adding this policy alone raises
+the accuracy of the answer actually spoken from 83.1
+to 97.6%, the share of first stated answers that are cor-
+rect from 81.2 to 97.0%, and cuts retractions from 11.6
+to 2.2% (159 questions corrected, 14 lost; +14.5 points,
+95% interval [12.0, 16.9]), for 0.34 s of extra delay to the
+first sound. A second mechanism, pacing, lets the an-
+chor write its next clause only when the speech already
+queued is about to run out, which holds its output to
+the speed of speech and leaves the compute to the EP.
+Against answering directly, the full structure raises Big
+Bench Audio from 52.7 to 97.6% (+40 to +51 points
+in each of four question types), VoiceBench BBH from
+68.0 to 88.5 and MMSU from 59.2 to 82.3, while the
+first sound arrives 4.4 s earlier than when thinking first.
+The released 29B system scores 97.1% on Big Bench Au-
+dio judged on the audio it actually speaks, above every
+OpenAI realtime model on the public leaderboard and
+within 2.1 points of the best closed system. We describe
+how the two roles are trained to cooperate (clause-level
+teacher rollouts that never show the anchor reasoning
+it would not yet have, and group-relative training of
+the EP for brief, correct reasoning), where the struc-
+ture helps and where it does not (it costs instruction
+following on written formats, and short factual recall
+gains little), and the engineering lessons: pacing must
+count text not yet voiced; a streaming speech model
+must never be left waiting for text; and training data
+in which the answer contradicts the reasoning teaches
+the anchor to ignore the EP. Weights, serving code and
+evaluation scripts are released under Apache-2.0.
+1
+Introduction
+Spoken conversation leaves little room for silence. Peo-
+ple expect a reply to begin within a second, yet a ques-
+tion that needs reasoning needs seconds of it. Deployed
+voice systems resolve the conflict in one of two ways.
+Some answer at once and are wrong more often; on a
+spoken reasoning benchmark a strong full-duplex model
+answering directly is close to chance (52.7%, §2). Oth-
+ers think first and leave the user in silence, or play a
+stalling phrase and then fall silent, so that the useful
+part of the answer arrives many seconds later.
+Live television solved this problem long ago. A news
+1
+arXiv:2612.12517v1  [cs.CL]  8 Dec 2026
+anchor on air cannot pause to look something up: the
+programme must keep moving, there must be no dead
+air, and the anchor must still give the right numbers
+and the right conclusions. The anchor does this with
+an executive producer (EP) in the earpiece, who checks
+facts, works out figures and tells the anchor where the
+story is going. The anchor fills the time with what is
+already known (the setting, the question, what is be-
+ing checked) and states a figure or a verdict only when
+the EP has supplied it. A voice agent has exactly the
+anchor’s job, and this paper gives it an EP.
+We call the result speak early, commit late. The an-
+chor starts speaking as soon as the user has finished; the
+EP, started during the user’s final pause, reasons pri-
+vately from the audio; the anchor reads the EP’s partial
+reasoning before each clause; and a commitment policy
+keeps the anchor from stating a verdict or a number be-
+fore the EP has reached it. Because a language model
+writes far faster than anyone speaks, the anchor is also
+paced: it writes its next clause only when the speech
+already queued is about to run out. Pacing keeps the
+reply short, buys the EP time and, because the anchor
+is idle most of the time, leaves the shared compute to
+the EP.
+In Sophon-Realtime v2 all of this is one set of weights.
+One 27B audio-language model judges when the user
+has finished, acts as the EP and acts as the anchor, on
+one GPU together with a 2B speech model.
+Our contributions are:
+• When to commit, measured on what is heard
+(§8). Our central claim is that, while the anchor and
+the EP run concurrently, the anchor should be free to
+talk but not to commit. On the same weights, GPU
+and questions, with thinking while speaking already
+in place, the commitment policy alone raises spoken
+accuracy from 83.1 to 97.6%, first-answer accuracy
+from 81.2 to 97.0%, and cuts retractions from 11.6 to
+2.2% (159 questions corrected, 14 lost), for 0.34 s of
+extra delay to the first sound.
+• A large gain from the structure as a whole
+(§2). On the same weights, adding the anchor–EP
+structure raises Big Bench Audio from 52.7 to 97.6%
+(+44.9 points, 95% interval [41.6, 48.1]), with gains of
+40–51 points in every question type, and VoiceBench
+BBH by 20.5 and MMSU by 23.1 points, at 0.3 s of
+extra delay to the first sound. The released 29B sys-
+tem (97.1%) is above every OpenAI realtime voice
+model on the public leaderboard.
+• The anchor–EP architecture (§3, §4): six rules
+for when to speak and when to commit, pacing that
+ties the anchor to the voice and leaves compute to
+the EP, and a commitment policy, all served by one
+set of weights.
+• Training for cooperation (§5): how the anchor
+learns to speak only from reasoning that has arrived
+and to buy time on hard questions, how the EP learns
+to reason briefly, and how the roles are balanced on
+shared weights.
+• An evaluation that matches use (§6) and a con-
+trolled comparison (§8) of direct answering, think-
+ing first, thinking while speaking without the com-
+mitment policy, and the full system, with an ablation
+of pacing.
+• Engineering lessons about streaming synthesis,
+turn-taking and fine-tuning (§9, §10), and the road
+that led to the design (Appendix A).
+2
+The
+structure,
+and
+what
+it
+buys
+Same model, with and without the structure.
+Table 1 compares three ways of using the same released
+weights.
+Standard: the model answers directly from
+the user’s audio, as a conventional full-duplex model
+does. Anchor–EP: the released structure. Think first:
+the model reasons to completion in silence and then an-
+swers; this is the accuracy ceiling of the weights, bought
+with silence.
+The structure is worth most where answering needs
+reasoning. On Big Bench Audio the same weights go
+from chance level to within 0.5 points of thinking first,
+on BBH they match thinking first, and on MMSU they
+recover 89% of the gap.
+The first sound comes 0.3 s
+later than when answering directly and 4.4 s earlier than
+when thinking first. Per question type the gain on Big
+Bench Audio is +40.0 points on formal fallacies, +39.6
+on navigation, +49.2 on object counting and +50.8 on
+web of lies, each with a paired interval at least 33 points
+above zero (Table 7); 462 questions are gained and 13
+lost.
+Against closed flagship systems.
+Table 2 places
+the released system on the Big Bench Audio leader-
+board of Artificial Analysis [1]. With 29B parameters
+on one GPU, open weights, and the speech it actually
+produces being judged, it scores above every OpenAI
+realtime voice model, above Gemini 3.8 Live in its stan-
+dard mode, and within 2.1 points of the best system
+listed. It is 39 points above the best open-weight speech-
+to-speech model on the leaderboard. Our score is self-
+measured with the leaderboard’s protocol (spoken reply,
+transcription, strict LLM judge; §6), not by Artificial
+Analysis.
+Where the structure helps, and where it does
+not.
+The gains in Table 1 follow a simple rule: the
+structure helps in proportion to how much reasoning the
+answer needs and how late in the reply the answer can
+be stated. Multi-step logic, counting, spatial tracking
+and exam questions gain 20–50 points. Commonsense
+2
+Domain
+Benchmark (items)
+Standard
+Anchor–EP
+Think first
+Gain (share of gap closed)
+Spoken logical reasoning
+Big Bench Audio (1,000), spoken
+52.7
+97.6
+98.1
++44.9 (99%)
+Multi-step reasoning
+VoiceBench BBH (1,000)
+68.0
+88.5
+88.3
++20.5 (101%)
+Knowledge, exam questions
+VoiceBench MMSU (3,074)
+59.2
+82.3
+85.1
++23.1 (89%)
+Commonsense science
+VoiceBench OpenBookQA (455)
+90.1
+93.6
+95.6
++3.5 (64%)
+Short factual recall
+VoiceBench SD-QA (11 accents)
+43.7
+47.0
+63.5
++3.3 (17%)
+Open-ended replies (1–5)
+AlpacaEval / CommonEval / WildVoice
+4.24 / 3.75 / 3.65
+4.28 / 3.98 / 3.82
+4.31 / 4.04 / 3.89
++0.04 / +0.23 / +0.17
+Instruction following
+VoiceBench IFEval (345)
+66.9
+50.1
+67.6
+−16.8
+Safety (refusal rate)
+AdvBench (520)
+99.8
+99.2
+99.4
+−0.6
+First sound after the question, Big Bench Audio (median)
+0.93 s
+1.22 s
+5.58 s
+Table 1: The same weights used three ways. Big Bench Audio: real-time playback, spoken reply transcribed and judged
+strictly; conditions Direct, Full and Think first of Table 6 (the release, which prepares short turns earlier, scores 97.1).
+VoiceBench: official scorers on the text of the reply; Standard and Think first use the evaluation system prompt, Anchor–
+EP the release prompt with reasoning on every turn. Share of gap closed: gain divided by the gap between standard and
+think first.
+System
+BBA (%)
+Qwen Audio 3.0 Realtime Plus
+99.2
+Eleven Realtime v1 Max
+98.8
+Qwen3.5 Omni Plus Realtime
+98.7
+Gemini 4 Live (High)
+98.3
+Gemini 3.8 Live Ext. Thinking (High)
+97.7
+Sophon-Realtime v2 (ours; 29B, open)
+97.1
+GPT-Realtime-2 (High)
+96.6
+Qwen Audio 3.0 Realtime Flash
+96.1
+GPT-Realtime-2.1 (High)
+95.8
+Gemini 3.8 Live
+91.7
+GPT-Live-1 (Astra, medium)
+90.1
+Sophon-Realtime v1 (32B, open)
+81.8
+Raon SpeechChat (open)
+58
+PersonaPlex (open)
+19
+Moshi (open)
+4
+Table 2: Big Bench Audio. Other systems: Artificial Anal-
+ysis leaderboard [1], retrieved December 2026 (open-weight
+rows October 2026). Ours: self-measured, release configura-
+tion, one pass over all 1,000 questions.
+questions that the model mostly answers correctly with-
+out reasoning gain little. Short factual recall (SD-QA)
+gains 3 points while thinking first gains 20: the an-
+swer is a name, the anchor says it in its first clause,
+and the commitment policy holds verdicts and num-
+bers but not names. Extending the policy to entities is
+the obvious next step. The structure costs 16.8 points
+on IFEval, whose constraints concern written form (all
+lower case, JSON, quotation marks) that a reply written
+clause by clause for speech does not keep; most of these
+constraints have no meaning in speech.
+Open-ended
+replies are judged slightly better with the structure.
+In applications, the structure is therefore most valu-
+able where a voice agent must work something out while
+keeping the conversation going: quoting a price or a to-
+tal, checking a schedule or an eligibility rule, compar-
+ing options, giving directions, tutoring, or answering a
+question that combines several facts. It adds little to
+chit-chat and to one-word recall, where answering di-
+rectly is already fast and right.
+3
+Speak early, commit late
+The anchor’s job is to keep the user company without
+misleading them; the EP’s job is to get the answer right,
+briefly. We distinguish two moments that a user per-
+ceives: when the reply starts, and when the answer is
+said. Direct answering makes both early and pays in
+accuracy; thinking first makes both late. The anchor–
+EP structure separates them, and the design question
+becomes what the anchor may say before the EP has
+finished. Our answer rests on six rules.
+1. The EP starts before the turn is taken. Reason-
+ing starts as soon as the user pauses, speculatively,
+and is discarded if the user continues. The pause is
+free thinking time.
+2. The anchor never waits to start. The reply be-
+gins as soon as the turn is taken, with no reasoning
+prefix.
+3. The anchor is paced by the voice. It writes its
+next clause only when the speech already queued is
+about to run out, so the text never runs more than a
+clause ahead of the voice, every later clause is written
+with more reasoning in hand, and the compute the
+anchor is not using goes to the EP.
+4. The anchor speaks from what has arrived.
+Each clause is written with the reasoning available at
+that moment: the anchor restates the problem, de-
+scribes the approach, or says what is being checked.
+5. The anchor commits only after the EP. A clause
+that states a verdict or a number is held while the
+reasoning is incomplete; the anchor buys time in its
+own words and rewrites the clause when more rea-
+soning has arrived. The reply may not end before
+the reasoning does.
+6. Judge what is heard.
+Every design decision is
+evaluated on the audio the user would hear, timed
+from the end of the question.
+3
+user audio
+turn judge
+EP
+anchor
+audio out
+turn taken
+private reasoning
+c1
+c2
+hold
+answer
+t
+Figure 1: One reply. The EP and the anchor’s first clause
+start during the pause, before the turn is taken. Each clause
+ci is written with the reasoning available at that moment and
+streamed to the speech model character by character; the
+next clause is written only when the speech already queued
+is about to run out.
+A clause that states a verdict or a
+number is held until the EP has finished.
+4
+System
+One model, three roles.
+DuplexJev-27B receives
+the user’s audio directly; there is no speech recogniser on
+the input path. The turn judge, the EP and the anchor
+are requests to the same weights with different prompts,
+so the system fits on one 80 GB GPU together with a 2B
+speech model (29B parameters in total). We use anchor
+and EP rather than talker and thinker, which in omni
+models such as Qwen-Omni name a text model and a
+speech-token generator; here both roles write text and
+the speech model is a third component.
+Turn judge.
+Whether the user has finished is de-
+cided by the model, which is asked a four-way ques-
+tion about the user’s audio so far: finished, still talking,
+back-channel, or hesitating.
+The turn is taken when
+P(finished) passes a threshold.
+In the configuration
+evaluated here a frame-energy detector only schedules
+when the question is asked (at 0.2, 0.35, 0.5, 0.8, 1.3 and
+2.0 s of low energy, with thresholds decreasing from 0.7
+to 0.15), and the turn is taken unconditionally after 2 s.
+The same question, asked while the system is speaking,
+distinguishes a barge-in from a back-channel.
+EP.
+Starts speculatively after 0.2 s of silence (0.05 s
+for turns shorter than 6 s), before the turn is judged fin-
+ished, and is discarded if the user goes on. It receives the
+conversation history and the audio and writes private
+reasoning in the base model’s native reasoning format,
+with a budget of 1,600 tokens; when the budget is ex-
+hausted it is asked to commit to its most likely answer.
+Its reasoning can be streamed to the client alongside the
+reply (thought.delta events).
+Anchor.
+Receives the system prompt, the history, the
+audio, the reasoning that has arrived so far and what it
+has already said, and writes the next clause.
+Pacing, and where the compute goes.
+The an-
+chor’s clock is the voice, not the language model.
+A
+clause of ten words takes it a fraction of a second to
+write and the voice three to four seconds to say; left to
+itself it would finish the reply before the EP has prop-
+erly begun. The next clause is therefore requested only
+when the speech still to be played falls below a lead of
+1.2 s. Pacing also allocates compute. Both roles share
+one GPU and one batch, and the EP slows as concurrent
+decoding grows (49 tokens per second with one active
+reply, 38 with eight, 17 with thirty-two, in our measure-
+ments). At the start of a reply the anchor’s first clause
+is what the user is waiting for, so it is issued during the
+user’s pause, alongside the EP. Once the anchor has a
+lead, its demand drops to one short clause every few
+seconds and the batch is left to the EP, which produces
+tokens far faster than the voice consumes them.
+On
+200 questions, with the same reasoning length (about
+200 tokens, median), the reasoning completed 6.78 s af-
+ter the question ended without pacing and 6.03 s with
+it. The release does not use explicit request priorities
+in the inference engine; pacing does the allocation by
+idling the anchor.
+Pacing must count text not yet voiced.
+Our first
+release measured “still to be played” on the audio al-
+ready returned by the speech model. With clause-level
+synthesis that is the whole clause, but with character
+streaming audio is returned only shortly after the text
+that produces it, so text already written but not yet
+voiced was invisible to the check and the anchor was
+rarely held back: on the 200 questions of one release
+shard, the release and a variant with pacing disabled
+gave the same first-answer accuracy (95.5%) and replies
+of the same length (34 words, median; Table 3). Mea-
+suring the remaining speech as the larger of the audio
+returned and an estimate of the time needed to say ev-
+erything written makes pacing effective, and exposed a
+second interaction: while the anchor waits, a continuous
+synthesis is starved of text and the speech model tends
+to wind the utterance up. With pacing corrected but
+the synthesis left open, spoken accuracy fell to 83.5%
+while the reply text still scored 97.0%. Closing the syn-
+thesis whenever the anchor is about to wait longer than
+the lead removed the loss. With effective pacing, ac-
+curacy is unchanged (97.0 against 97.5%; paired differ-
+ence −0.5, 95% interval [−2.0, +1.0]), the first sound is
+unchanged (1.18 against 1.17 s), the reply is a quarter
+shorter (25 against 34 words), the answer is spoken 1.9 s
+earlier (10.1 against 12.0 s), and the anchor has seen the
+complete reasoning before its final clause in 95.5% of
+replies, against 92%. The price is that a reply is syn-
+thesised in about three segments (median), so prosody
+restarts at segment boundaries.
+4
+Acc. (%)
+First
+Retr.
+Answer
+Words
+Pacing measured on
+spoken text ans. (%)
+(%)
+spoken (s)
+audio returned (release)
+97.5
+97.5
+95.5
+4.0
+12.0
+34
+none (lead 1,000 s)
+96.5
+97.0
+95.5
+2.0
+12.8
+34
+speech queued, synthesis open
+83.5
+97.0
+86.5
+1.5
+7.9
+25
+speech queued, closed at waits
+97.0
+97.5
+96.5
+3.0
+10.1
+25
+Table 3:
+Pacing ablation:
+200 Big Bench Audio ques-
+tions (one release shard), commitment policy on, character
+streaming. Medians from the end of the question. The an-
+swer time in the third row is early because many conclusions
+were never spoken.
+Commitment policy.
+While the reasoning is incom-
+plete: (a) a clause that opens with a bare verdict (yes,
+no, valid, . . . ), states a validity verdict anywhere (the
+argument is invalid because . . . ), or contains a number is
+not spoken; the anchor first writes a short time-buying
+phrase of its own (at most twice), then waits up to 3 s,
+and the clause is rewritten with the reasoning available
+by then; (b) if the anchor tries to end the reply, it con-
+tinues after the reasoning arrives (waiting at most 8 s).
+Character-level streaming.
+The anchor’s text is
+fed to the speech model while it is being written, and
+a reply is one continuous synthesis where possible, so
+prosody does not restart at every clause. The synthesis
+is closed at the deliberate waits of the commitment pol-
+icy, before any longer wait for the next clause, and at
+the first clause end after about 150 characters. The first
+sound follows the turn decision by about 0.1 s, against
+0.5–0.6 s when each clause is synthesised as a whole.
+Merging.
+If the user resumes shortly after the reply
+started, the reply is cancelled and both parts of the
+user’s speech are answered as one turn.
+5
+Training the anchor and the
+EP to cooperate
+DuplexJev-27B adds an audio input path to an open
+27B text model with a native reasoning mode (Qwen3.8-
+27B). Audio is encoded by a frozen speech encoder and
+mapped into the embedding space by an MLP connec-
+tor. Stages (i) alignment (connector only, transcription
+and spoken continuation in more than ten languages)
+and (ii) listening and dialogue (LoRA stages for mul-
+tilingual listening, turn judgement and paralinguistic
+understanding, each mixed with replay) give a model
+that listens well but does not cooperate. On 300 spo-
+ken BBH questions with a fixed, pre-recorded reasoning
+stream replayed at a realistic speed, the stage-(ii) model
+as anchor scored 75.7%, against 88.0% when the same
+reasoning was given before it spoke; it stated a conclu-
+sion in its first clause on 14% of hard questions, and
+without a system prompt asking it to wait it scored
+52.7%. Cooperation has to be trained. The teacher for
+all generated text is the base model itself, and no bench-
+mark item used in this report appears in any training
+set.
+Teaching the anchor.
+The anchor must (a) speak
+only from reasoning it would really have, (b) recognise
+that a question is hard and buy the EP time rather
+than guess, and (c) conclude promptly once the EP has
+finished. We build its data by clause-level teacher roll-
+outs.
+For each training question (GSM8K, ARC and
+CommonsenseQA training sets read aloud, and recorded
+chat), a recorded reasoning trace is released token by
+token at a sampled speed of 35–51 tokens per second
+against a simulated playback clock.
+At every clause
+boundary the teacher sees only the question, the rea-
+soning that has arrived by then and what has already
+been said, with a hidden instruction: while the con-
+clusion has not arrived, say only what can be stood
+behind (restate, frame the approach, report intermedi-
+ate steps), without the final answer and without empty
+filler; once it has arrived, give the answer in one or two
+clauses and stop; for easy questions, answer at once.
+Each rollout yields training rows (reasoning so far, text
+already spoken) →next clause, with the loss on the next
+clause only [2]. The mix covers reasoning that arrives on
+time, late, never, irrelevant, stale, or contradicting what
+was said, and easy questions answered directly. Rows
+in which the final answer is wrong, or in which a hard
+question is answered before its conclusion arrived, are
+discarded. After this stage the anchor scored 80.7% on
+the same replay test (77.0% without the system prompt,
+against 52.7%) and stated a conclusion in its first clause
+on 3% of hard questions, against 14%. Judging difficulty
+explicitly proved harder: a binary “does this need rea-
+soning” judgement reached 73–75% accuracy on held-
+out questions and missed 28–37% of the questions that
+needed reasoning, so the release reasons on every turn
+and leaves the anchor to answer easy questions without
+waiting.
+Teaching the EP to be brief.
+The EP’s reasoning
+is useful only if it arrives while the anchor is still talking.
+We therefore trained it with a simplified group-relative
+step: for each training question the current model, lis-
+tening to the audio, samples eight reasoning traces; a
+trace is rewarded if it reaches the correct answer within
+400 tokens, more for being shorter; traces with positive
+advantage within their group are trained with cross-
+entropy, mixed with the anchor data and replay. Check-
+points were selected by the score of the cooperating sys-
+tem (anchor and EP together; BBH, MMSU and Open-
+BookQA), not of the EP alone. Two rounds shortened
+the median reasoning from 313 to 214 tokens and the
+share that hit the budget from 43 to 27%; the share of
+5
+replies in which the anchor finished before seeing 60%
+of the reasoning fell from 24 to 17%; and the cooperat-
+ing system gained 7.0 points on MMSU (65.4 →72.4),
+2.4 on OpenBookQA and 3.1 on Big Bench Audio, with
+BBH and safety refusals unchanged. A third round that
+pushed for shorter reasoning still reduced truncation but
+lowered accuracy, and the EP’s accuracy when reason-
+ing without a budget had fallen (BBH 89.7 →84.3), so
+we stopped after two rounds: brevity helps cooperation
+up to a point and then costs reasoning. Rewarding both
+roles jointly on the outcome the user hears, the spoken
+answer of the cooperating system, is the natural next
+step.
+One set of weights, three jobs.
+The turn judge,
+the EP and the anchor share every parameter, so train-
+ing one role moves the others. We balance them with
+replay of every earlier stage, and the replay material
+matters: for the anchor’s cooperation, replaying the sys-
+tem’s own clause-by-clause trajectories protects it and
+ordinary replies do not (§10). An adapter trained for
+one role leaks into the others, and the EP is the most
+sensitive. A shared backbone with a small adapter per
+role, served side by side by the inference engine, would
+let each role be trained and updated without disturbing
+the others, at the cost of one adapter per request with
+one model in memory. This is the direction we plan to
+take.
+6
+Evaluation protocol
+Real-time playback. The question audio is streamed
+at real-time speed and followed by near-silence.
+The
+system decides by itself when to speak; speaking before
+the question has ended is allowed and recorded. Judg-
+ing what is spoken. The reply audio is recorded, tran-
+scribed with whisper-large-v3-turbo [16], and judged by
+GPT-4.1 at temperature 0 with a strict rubric: a reply
+with no clear final answer, or with conflicting answers,
+is wrong. The reply text is judged separately as a con-
+trol.
+Timing.
+From the end of the question audio:
+first sound, reasoning complete, answer spoken. Com-
+mitment. Whether the first stated answer is correct,
+and the retraction rate (replies with two or more differ-
+ent final answers). Benchmarks: Big Bench Audio [13]
+(1,000 spoken reasoning questions, 250 in each of four
+categories), Full-Duplex-Bench v1.0 [11] (727 items, of-
+ficial scoring script) and VoiceBench [12] (official scorers
+on the reply text).
+7
+Results of the released system
+Table 4 gives the released system on Big Bench Audio.
+The reply starts 1.15 s after the question ends, the rea-
+soning completes at 6.2 s and the answer is spoken at
+v2
+v1
+release 0.2 s start clause (32B)
+Strict accuracy, spoken (%)
+97.1
+97.6
+97.2
+81.8
+reply text (%)
+97.7
+98.3
+97.7
+–
+formal fallacies (/250)
+243
+248
+243.5
+–
+navigation
+249
+248
+246
+–
+object counting
+242
+245
+242.5
+–
+web of lies
+237
+235
+240
+–
+First sound, median (s)
+1.15
+1.22
+1.02
+–
+Reasoning complete, median (s)
+6.2
+6.3
+5.6
+–
+Answer spoken, median (s)
+12.3
+12.5
+10.9
+–
+First stated answer correct (%)
+96.6
+97.0
+96.1
+–
+Retraction rate (%)
+2.7
+2.2
+2.6
+–
+Sound before question end (%)
+22.2
+12.6
+13.6
+–
+Table 4: Big Bench Audio, 1,000 questions, real-time play-
+back, judged on the spoken reply; one GPU for both mod-
+els. release: character-level streaming, one pass; the reply is
+prepared after 0.05 s of silence in turns shorter than 6 s and
+after 0.2 s otherwise. 0.2 s start: the same with 0.2 s for all
+turns (the Full condition of Table 6); the two differ by 0.5
+points, paired 95% interval [−0.5, +1.5]. clause: clause-level
+synthesis, mean of two passes (97.1 / 97.3; a third scored
+97.5). The streaming columns measure pacing on the audio
+returned (§4).
+v2
+v1
+release
+clause
+(32B)
+Average of four categories
+98.2
+96.6
+84.3
+False take-over, pause (%)a
+3.2 / 0.0 10.6 / 2.9 35.2 / 22.6
+False take-over, back-ch. (%)
+0.0
+1.8
+34.5
+Takes the turn (%)
+95.8
+100
+97.5
+median latency (s)
+2.32
+1.39
+0.64
+Stops when interrupted (%)
+100
+100
+97.5
+median latency (s)
+2.24
+–
+–
+Table 5: Full-Duplex-Bench v1.0, 727 items, official scoring,
+one GPU. areal / synthetic pauses.
+12.3 s (medians); in between, the anchor talks through
+the problem while the commitment policy holds the con-
+clusion. Character streaming matches clause-level syn-
+thesis in accuracy. The release prepares the reply after
+only 0.05 s of silence in turns shorter than 6 s, which
+makes everyday replies faster (first sound 0.58–0.67 s
+after short questions, against 0.69–0.87 s) but is also
+triggered by pauses inside long questions, and costs 0.5
+points here, within the sampling error.
+The gap be-
+tween the reply text and the spoken reply is 0.5–0.7
+points.
+Table 5 shows turn-taking: the release takes
+the turn wrongly far less often during pauses and back-
+channels (3.2% and 0%) and scores 98.2 on average, but
+answers more slowly when the turn is really over (2.3 s),
+because a user turn longer than 6 s is followed by 0.5 s
+of confirmation (§9). On VoiceBench the overall score
+is 78.0 against the predecessor’s 82.8: reasoning sub-
+sets improve while proper-name questions, instruction
+following and open-ended answers decline (Table 1).
+6
+Spoken
+First
+Retrac-
+First
+Answer
+acc. (%) ans. (%) tion (%) sound (s) spoken (s)
+Direct
+52.7
+55.1
+2.5
+0.93
+–
+Think first
+98.1
+98.2
+0.2
+5.58
+5.6
+TWS
+83.1
+81.2
+11.6
+0.88
+13.2
+TWS + hold concl.
+94.7
+92.8
+5.7
+1.19
+13.6
+Full
+97.6
+97.0
+2.2
+1.22
+12.5
+Table 6: Same weights, GPU and 1,000 Big Bench Audio
+questions, character streaming, medians in seconds from the
+end of the question.
+8
+Controlled comparison
+To separate the base model, thinking while speaking,
+and the commitment policy, we run five ways of answer-
+ing on the same weights, GPU, gateway, reasoning bud-
+get (1,600 tokens) and 1,000 questions (Table 6). Di-
+rect: no EP; the anchor answers from the audio. Think
+first: silence until the EP has finished, then the answer.
+TWS: rules 1–4 without any commitment policy. TWS
++ hold conclusion: the reply may not state its conclu-
+sion sentence or end before the EP has finished, but
+verdict words and numbers are not held. Full: the full
+system. All conditions share the release’s pacing check,
+which under character streaming rarely holds the an-
+chor (§4), so this comparison isolates the commitment
+policy; pacing is ablated in Table 3.
+Three results stand out. First, the EP is indispens-
+able, and the anchor delivers its reasoning without the
+silence: direct answering is close to chance on these
+two- and three-way questions (52.7%), the full system is
+44.9 points higher (462 questions gained, 13 lost), and
+its first stated answer is correct 41.9 points more of-
+ten (97.0 against 55.1%). Measured against the whole
+room for improvement, from direct answering to think-
+ing first, the full system recovers 99% and thinking while
+speaking without the commitment policy 67%. Second,
+the commitment policy is what makes the anchor trust-
+worthy: without it the anchor commits before the EP
+has arrived (83.1%, 11.6% retractions); with it accuracy
+rises to 97.6% and retractions fall to 2.2%, for 0.3 s of ex-
+tra latency to the first sound. The policy matters most
+where a reply naturally opens with a verdict or a count
+(+12.0 on formal fallacies, +20.8 on navigation, +23.6
+on object counting) and little on web of lies (+1.6, not
+significant), where the anchor tends to trace the chain
+of statements before naming the answer even without
+being held.
+Holding only the conclusion sentence re-
+covers most of the gain (94.7%); holding verdicts and
+numbers as well adds 2.9 points and halves retractions.
+Third, the full system keeps the accuracy of thinking
+first (97.6 against 98.1; paired difference −0.5, 95% in-
+terval [−1.4, +0.4], exact McNemar p = 0.38) while the
+user hears a reply after 1.2 s instead of 5.6 s. It does not
+deliver the answer earlier: thinking first speaks it at
+5.6 s, the full system at 12.5 s, because after the EP has
+finished (6.3 s) the anchor continues to talk the problem
+through. Effective pacing brings the answer forward by
+about 2 s (Table 3). Whether users prefer hearing the
+problem talked through to waiting in silence is a ques-
+tion for a listening study.
+9
+Engineering lessons
+Never starve the voice.
+With one continuous syn-
+thesis per reply, the speech model runs faster than real
+time and repeatedly exhausts the text written so far;
+while it waits it produces near-silent frames, and after
+a few seconds in this state it tends to finish the ut-
+terance.
+A release candidate that waited for the EP
+silently, without closing the synthesis, lost the final sen-
+tence (usually “So the answer is . . . ”) in 40% of replies:
+spoken accuracy fell to 60–71% while the text scored
+96–98%. Every wait, whether for the EP or for pacing,
+must close the synthesis or be filled with speech.
+Faster speech exposes turn-taking errors.
+Big
+Bench Audio questions are 20–50 s monologues with
+pauses of about a second, and at such pauses the turn
+judge often decides that the user has finished.
+With
+clause-level synthesis the reply needs 0.5–0.6 s to make
+a sound and is usually withdrawn silently when the user
+resumes; with streaming it sounds after 0.1 s and most
+false starts become audible (7% of false starts heard
+with clause-level synthesis, 65% with character stream-
+ing, on 150-question samples). The latency of clause-
+level synthesis had been acting as a confirmation win-
+dow. We now restore one explicitly: after a user turn
+longer than 6 s the first sound is delayed by 0.5 s.
+Output mode and speech model must be vali-
+dated together.
+An earlier speech-model checkpoint
+that tended to stop early on long utterances produced
+the same symptom as a starved synthesis (spoken 82–
+90% with the text 100% correct on 50 questions).
+10
+Fine-tuning without breaking
+the cooperation
+Users will adapt the model, so we studied teaching it
+its own identity with a rank-16 LoRA, evaluated on a
+150-question Big Bench Audio sample (baseline 95.3–
+96.0%). Thought–answer agreement: training the an-
+chor on identity answers while the reasoning in the same
+sample still came from the unadapted EP (which names
+its base model) reduced accuracy to 79–85%; samples
+whose answer contradicts the accompanying reasoning
+teach the anchor to disregard the EP. Regenerating the
+reasoning so that it agrees removed the loss (96.0%).
+Replay: ordinary self-distilled replies did not protect
+7
+Formal fallacies
+Navigation
+Object counting
+Web of lies
+All
+Direct
+59.2
+59.6
+48.8
+43.2
+52.7
+TWS
+87.2
+78.4
+74.4
+92.4
+83.1
+TWS + hold concl.
+93.2
+99.2
+91.6
+94.8
+94.7
+Full
+99.2
+99.2
+98.0
+94.0
+97.6
+Think first
+97.6
+99.6
+99.2
+96.0
+98.1
+Full −Direct
++40.0
++39.6
++49.2
++50.8
++44.9
+95% CI
+[34.0, 46.4]
+[33.6, 45.6]
+[42.8, 55.6]
+[44.0, 57.6]
+[41.6, 48.1]
+gained / lost
+101 / 1
+101 / 2
+125 / 2
+135 / 8
+462 / 13
+Full −TWS
++12.0
++20.8
++23.6
++1.6ns
++14.5
+First answer, Direct →Full
+60.0 →94.8
+60.4 →99.6
+51.6 →98.4
+48.4 →95.2
+55.1 →97.0
+Table 7: Spoken accuracy (%) by question type for the conditions of Table 6, 250 questions per type. Differences are
+paired over the same questions, with bootstrap intervals (4,000 resamples); gained / lost: questions only the full system /
+only direct answering got right. ns95% interval [−2.0, +5.2].
+Full system vs.
+Won / lost Diff. (pts)
+95% CI
+Direct
+462 / 13
++44.9
+[+41.6, +48.1]
+TWS
+159 / 14
++14.5
+[+12.0, +16.9]
+TWS + hold concl.
+41 / 12
++2.9
+[+1.5, +4.3]
+Clause-level, pass 1
+20 / 15
++0.5
+[−0.7, +1.6]
+Think first
+8 / 13
+−0.5
+[−1.4, +0.4]
+Table 8: Paired comparison on the same 1,000 Big Bench
+Audio questions, spoken reply, strict judge. Bootstrap over
+questions, 4,000 resamples.
+the cooperation at any ratio we tried (70.0–80.0%); the
+system’s own clause-by-clause trajectories on reason-
+ing questions did at 1:1 (96.0%). Coupling: a LoRA
+trained for both roles scored 96.7% applied to the anchor
+only, 94.0% to anchor and EP, and 92.7% to all three
+roles; adding protection material for reasoning and turn
+judgement restored 96.0% on all roles. These are single
+runs on 150 questions (about ±2 points).
+11
+Related work
+Mind-Paced Speaking [2] alternates fixed-length rea-
+soning and reply segments from two “brains” that
+share weights, and fine-tunes on incomplete reason-
+ing. StepAudio 3 Realtime [3] runs two concurrent calls
+of one model and releases reply segments by playback
+progress; it reports text benchmarks for this mode. Our
+scheduling is of the same kind; we add an explicit com-
+mitment policy measured as first-answer accuracy and
+retraction on the spoken audio, a same-weights compar-
+ison across domains, an ablation showing that playback-
+based pacing must count text not yet voiced, and open
+weights.
+STITCH [4] interleaves unspoken reasoning
+chunks with spoken chunks in one model. Think-aloud
+spoken language models [5] trigger progress utterances
+from a small module while a thinker reasons.
+Con-
+vFill [6] has a small talker answer at once and fold in
+knowledge from a large reasoner.
+CATT [7] is clos-
+est in policy:
+a guard drops opening sentences that
+state an answer, and progress updates may mention a
+candidate answer only when marked as tentative. We
+tried this rule in our system: on 600 questions noth-
+ing changed (96.5 against 96.3%), because our anchor
+hedged in only 2 of 600 replies. LTS-VoiceAgent [8] trig-
+gers incremental reasoning from streaming transcripts.
+SHANKS [9] reasons while the user is still speaking.
+Full-duplex models such as Moshi [10] model the two
+audio streams jointly; we keep a text-reasoning model
+and make turn-taking an explicit judgement by the same
+weights.
+Streaming text into the speech model fol-
+lows [14, 15].
+Our replay finding relates to rehearsal
+in continual learning [18]; adaptation uses LoRA [17].
+12
+Limitations and future work
+All gains are measured on public English benchmarks;
+new spoken question sets whose answers are names, ac-
+tions or recommendations are needed to show how far
+the commitment policy transfers to other kinds of an-
+swers. We have not run a listening study comparing a
+reply that talks the problem through with silent wait-
+ing. The commitment policy is a set of rules covering
+English and Chinese verdict words and numbers; learn-
+ing when to commit, and extending it to entities, are
+next. The structure costs instruction following on writ-
+ten formats (IFEval −16.8) and helps little on short
+factual recall.
+The corrected pacing has been evalu-
+ated on 200 questions only.
+The EP was trained for
+brevity with a simplified group-relative step; rewarding
+both roles jointly on the spoken outcome, and giving
+each role its own adapter on a shared backbone, are the
+directions we plan to take. Judging relies on an LLM
+judge and an ASR system whose errors we have not
+estimated separately.
+8
+13
+Availability
+Weights
+(DuplexJev-27B
+and
+Sophon-TTS-Flash),
+the
+gateway,
+a
+one-command
+launcher
+and
+the
+Big Bench Audio evaluation scripts used in this
+report
+(eval/:
+real-time
+client,
+Whisper
+tran-
+scription, strict GPT-4.1 judge) are released under
+Apache-2.0.
+Weights:
+https://modelscope.cn/
+models/AdventistsAI/Sophon-Realtime-v2-29B
+and
+https://huggingface.co/adventists-ai/
+Sophon-Realtime-v2-29B
+(4-bit:
+Sophon-Realtime-v2-29B-4bit);
+the
+audio-
+language model alone:
+https://huggingface.co/
+adventists-ai/DuplexJev-27B;
+code:
+https:
+//github.com/adventists-ai/sophon-realtime.

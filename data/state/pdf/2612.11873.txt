@@ -1,0 +1,2612 @@
+Under review as submission to TMLR
+A Survey of Expectation-Maximization Methods
+for Policy Optimization in Deep Reinforcement Learning
+Adrian Mircea Nenu1
+adrian.nenu@postgrad.manchester.ac.uk
+Satya Prakash Dash1∗
+satyaprakash.dash@manchester.ac.uk
+Victor M. Yeom-Song2∗
+victor.yeomsong@aalto.fi
+Yingxiao Huo1
+yingxiao.huo@postgrad.manchester.ac.uk
+Beining Zhang1
+beining.zhang@postgrad.manchester.ac.uk
+Yihe Zhou1
+yihe.zhou@postgrad.manchester.ac.uk
+Hossein Abdi1
+hossein.abdi@manchester.ac.uk
+Brendan Bennett1
+brendan.bennett@postgrad.manchester.ac.uk
+Samuel Kaski1,2
+samuel.kaski@manchester.ac.uk
+Mingfei Sun1†
+mingfei.sun@manchester.ac.uk
+1The University of Manchester
+2Aalto University
+Abstract
+Policy optimization is a central problem in reinforcement learning (RL) for which many
+approaches have been developed to address convergence, stability, and sample efficiency.
+Expectation-Maximization (EM) brings a probabilistic perspective on policy optimization,
+viewing it as maximum-likelihood estimation in a latent-variable model, spanning continu-
+ous control and robotics, offline RL, preference-based alignment of large language models,
+self-training with verifiable rewards, learning in world models, diffusion and flow-matching
+models. In this view, optimality is introduced as observed evidence. Policy optimization is
+accomplished by inferring which actions are most likely conditioned on achieving future re-
+turns. We survey and unify EM-based methods for policy optimization in deep RL through a
+framework that we term materialize-then-project. In the canonical E-step, a non-parametric
+target policy is materialized by reweighting an anchor policy by exponentiated advantages.
+In the M-step, a parametric policy is projected onto that target through weighted maximum-
+likelihood estimation. We organize the surveyed literature according to modifications that
+methods make to the canonical EM loop’s E-step or M-step. In addition, we consolidate the
+practical implementation techniques, including temperature adaptation, advantage estima-
+tion and filtering, and trust-region constraints. Finally, we empirically examine a subset of
+these techniques and provide diagnostics, code-level optimizations, and reproducible imple-
+mentations.
+1
+Introduction
+Expectation-Maximization (EM) is a general framework for maximum-likelihood estimation in latent-variable
+models (Dempster et al., 1977). It alternates between inferring the latent variables under the current model
+parameters (the E-step) and updating the model parameters given the inferred latent-variable distribution
+(the M-step). Both steps improve, or leave unchanged, the evidence lower bound (ELBO), thereby ensuring
+∗Equal contribution
+†Corresponding author
+1
+arXiv:2612.11873v2  [cs.LG]  9 Dec 2026
+Under review as submission to TMLR
+that the marginal likelihood is non-decreasing. Owing to its flexibility in defining the latent variables and
+notions of optimality, as well as in implementing the E-step and M-step (Neal & Hinton, 1998), EM admits
+a broad range of algorithmic instantiations.
+Interest in applying EM to policy optimization in reinforcement learning (RL) has steadily grown, with
+EM-inspired methods having emerged across continuous-control RL (Peters & Schaal, 2007; Peters et al.,
+2010; Abdolmaleki et al., 2018b; Song et al., 2020), offline and self-training RL (Peng et al., 2019; Wang
+et al., 2020; Gulcehre et al., 2023), Large Language Model (LLM) alignment (Ji et al., 2024; He et al.,
+2025), LLM reasoning with verifiable rewards (Zelikman et al., 2022; Phan et al., 2023; Singh et al., 2024),
+learning in world models (Abdolmaleki et al., 2025; Hafner et al., 2025), and expressive generative policies
+parameterized by diffusion and flow matching (Ding et al., 2024; Ren et al., 2025; Zhang et al., 2024). The
+upward trend demonstrates the versatility of EM in policy optimization, as well as the need for a unifying
+perspective to understand the commonalities and differences across these methods.
+When EM is applied to policy optimization, the action is treated as a latent variable and optimality as
+observed evidence. The policy is then updated by maximizing the likelihood of the actions that are most
+probable given optimality, which inverts the fundamental question of reinforcement learning – Which actions
+maximize future reward? – into
+Assuming future reward is maximized, which actions were most likely to have been taken?
+In canonical form, the E-step materializes a non-parametric target distribution over actions that improves a
+regularized value objective and the M-step projects a parametric policy onto the target distribution, a loop
+which we call materialize-then-project. The two-step alternation is coordinate ascent on the evidence lower
+bound of the likelihood of optimality. If the likelihood is fixed across iterations and both steps are exact,
+EM never decreases it (Dempster et al., 1977). Most of the methods we survey re-estimate the likelihood
+from the current policy, so we use materialize-then-project to name the structure of an algorithm, which is
+broader than generalized EM (Dempster et al., 1977), and state separately what every family is guaranteed
+(Table 15). The alterations to the canonical loop, which we categorize in this survey, are motivated by the
+need to solve more complex tasks and use more complex model architectures such as those of transformer-
+based large language models.
+Our contributions are as follows.
+• We split the EM-based policy optimization literature into five buckets, starting with the
+canonical EM loop and following up with four families which modify the E-step, the M-step, or both,
+and we provide a taxonomy of the surveyed methods by their modifications. Section 5 states which
+methods we include and where we place them, and Table 4 summarizes the five families.
+• We expand our literature review to include a broader range of applications and techniques than
+previous surveys, in order to bridge multiple domains and communities, spanning robotics,
+natural language processing, language models, and computer vision.
+• We state which guarantees apply to which families with results that come from generalized EM
+and policy mirror descent literature. When the signal is fixed across iterations, the evidence does
+not decrease, as in classical EM. When the signal is re-estimated from the current policy, we bound
+the improvement of the expected return. Most methods that replace the projection by weighted
+maximum-likelihood estimation (MLE) have no guarantee.
+• We collect the code-level optimizations and implementation detail that make the EM setting
+practical. These cover how to control the temperature and tilt, build and stabilize the advantage
+signal, shape the support by filtering, keep the target tractable in large action spaces, and anchor
+the reference policy through a target network for the E-step, and how to set the projection direction
+and impose the trust region for the M-step.
+2
+Under review as submission to TMLR
+• We isolate a subset of these optimizations in sweeps and ablations on our reference implementa-
+tions, which we provide for reproducibility1.
+Related Work
+Several surveys address related but orthogonal dimensions of the reinforcement-learning
+landscape. Deisenroth et al. (2013) give one of the earliest systematic accounts of the EM-based policy
+update, surveying policy search for robotics and classifying model-free methods by their policy evaluation,
+policy update, and exploration strategies, with RWR and PoWER (Section 4) forming the EM branch. EM
+is one branch of their taxonomy, focused on episodic robot motor skill with low-dimensional movement prim-
+itives. We make the materialize-then-project loop our central framing and push into the deep and generative
+policy classes, language-model alignment and reasoning settings that postdate their review. Closest to our
+framing but with a focus on control tasks, Levine (2018) reviews the control-as-inference perspective, deriv-
+ing maximum-entropy RL as exact (deterministic-dynamics) or variational (stochastic-dynamics) inference
+in the optimality graphical model. It predates modern uses of EM (transformers, language models) and does
+not discuss code-level optimizations that enable practical implementation. The E-step with a KL penalty
+to the previous iterate is also one step of policy mirror descent. Geist et al. (2019), Vieillard et al. (2020),
+Xiao (2022) and Lan (2023) analyze this step as an optimization method. In Appendix D we leverage their
+improvement and convergence results. Moerland et al. (2022) unify planning and reinforcement learning
+as a search-and-backup process that fixes root states, runs trials, and backs up the resulting returns into
+value estimates to solve an MDP, illustrated on algorithms such as Q-learning (Watkins & Dayan, 1992),
+MCTS (Coulom, 2007; Kocsis & Szepesvári, 2006), and AlphaZero (Silver et al., 2018).
+They focus on
+search and backup while we focus on task-agnostic policy-optimization EM. None of the methods we survey
+is among those they cover, REPS appearing there as a citation for entropy regularization, and their MCTS
+and AlphaZero enter our survey as the E-step search in MCTS-RPO (Section 5.1). Prudencio et al. (2024)
+survey offline RL, and although they derive the exponentiated-advantage weighted-MLE update, they focus
+strictly on the offline policy family for control tasks and do not explore language models or the more recent
+literature. Kaufmann et al. (2025) review RL from human feedback across control, robotics, and language
+models, but organize methods by the type of feedback and do not cover the offline RL or the verifiable-reward
+reasoning methods which we include. Wang et al. (2024) organize LLM post-training methods by policy gra-
+dients, a framing that excludes continuous control, robotics, and classical offline RL and does not recover the
+weighted-MLE projection. Cao et al. (2024) examine scalable automated alignment techniques, classifying
+them by the source of the alignment signal. Xiao et al. (2026) focus on Direct Preference Optimization and
+its variants, a reward-model-free slice of alignment that removes the explicit policy-optimization step we
+study. Table 1 positions this survey against related works.
+2
+Preliminaries
+We collect the main notations used in this work in Appendix A (Table 2).
+Reinforcement learning is a
+general formulation for the problem of sequential decision making under uncertainty, where an agent learns
+to maximize cumulative rewards through interactions with an environment (Sutton & Barto, 2018). We
+consider the discounted RL setting, where we seek to optimize a policy π for a Markov decision process
+(MDP). The MDP is formulated as the tuple (S, A, P, r, γ, ρ0) of state and action spaces, transition kernel
+P(s′ | s, a), reward r(s, a), discount γ ∈[0, 1] (with γ < 1 in the infinite-horizon case and γ = 1 admitted
+under a finite or episodic horizon), and initial-state distribution ρ0. A stationary policy π(a | s) defines how
+the agent interacts with the MDP, inducing a trajectory distribution pπ over τ = (s0, a0, s1, . . . , at−1, st)
+with discounted trajectory return R(τ),
+pπ(τ) = ρ0(s0)
+∏︂
+t
+π(at | st) P(st+1 | st, at),
+R(τ) =
+∑︂
+t≥0
+γtr(st, at).
+Using the return we can define the state-value V π, the action-value Qπ, and the advantage Aπ,
+V π(s) = Epπ[R(τ) | s0=s],
+Qπ(s, a) = Epπ[R(τ) | s0=s, a0=a],
+Aπ(s, a) = Qπ(s, a) −V π(s).
+1Code: https://github.com/agent-lab/em-policy-optimization-survey.
+3
+Under review as submission to TMLR
+Table 1: Prior surveys positioned along the axes used above. A dash in the last column marks a survey in
+which EM is not used in their taxonomy.
+Survey
+Domain coverage
+Organizing principle
+EM
+Deisenroth et al.
+(2013)
+Robotics; episodic motor
+skills
+Policy evaluation, policy
+update, exploration strategy
+One branch of the
+policy-update axis
+Levine (2018)
+Control
+Inference in the optimality
+model
+Yes, for control
+Moerland et al.
+(2022)
+Planning and RL
+Search and backup
+—
+Prudencio et al.
+(2024)
+Offline RL; control
+Offline policy families
+Derived for the offline
+family
+Cao et al. (2024)
+LLM alignment
+Source of the alignment signal
+—
+Xiao et al. (2026)
+LLM alignment; DPO
+variants
+Reward-model-free preference
+optimization
+Step removed
+Wang et al. (2024)
+LLM post-training
+Policy gradients
+Not recovered
+Kaufmann et al.
+(2025)
+Control, robotics, LLMs
+Type of human feedback
+—
+Our survey
+Control, robotics, offline RL,
+LLM alignment,
+verifiable-reward reasoning,
+generative policies
+Position relative to the
+materialize-then-project loop
+Central axis
+The advantage can be estimated without a learned V π by centering the sampled returns on the average
+return of the actions for a given state.
+The policy optimization objective is J(π) = Eτ∼pπ[R(τ)], the expected return under the policy’s own tra-
+jectory distribution. Because pπ depends on the policy, the gradient cannot be moved inside the expectation
+over pπ. The policy-gradient theorem (Sutton et al., 2000; Williams, 1992) follows from the log-derivative
+identity, expressing the gradient of J(πθ) for a parametric policy πθ(a | s) as a score-function expectation
+under the current policy and its discounted state-visitation distribution. For the infinite-horizon discounted
+setting, this formulation requires 0 ≤γ < 1, with
+dπθ(s) = (1 −γ)
+∑︂
+t≥0
+γt Pr
+pπθ
+(st = s).
+Using the advantage function in place of the action-value function gives
+∇θJ(πθ) =
+1
+1 −γ E s∼dπθ ,
+a∼πθ(·|s)
+[∇θ log πθ(a | s)Aπθ(s, a)] ,
+where Aπθ(s, a) is the advantage function.
+Subtracting the state-value baseline preserves the expected
+gradient while typically reducing variance. This expression scales the score ∇θ log πθ by the advantage at
+every policy update. For a finite-horizon undiscounted objective with γ = 1, the corresponding trajectory-
+based form is
+∇θJ(πθ) = Eτ∼pπθ
+[︄T −1
+∑︂
+t=0
+∇θ log πθ(at | st)Aπθ
+t (st, at)
+]︄
+,
+where T is the finite horizon and Aπθ
+t
+denotes the time-dependent advantage function.
+Conservative policy iteration (CPI) (Kakade & Langford, 2002) establishes a framework for conservative
+policy updates with monotonic-improvement guarantees. Trust region policy optimization (TRPO) (Schul-
+man et al., 2015) develops this principle by optimizing a surrogate objective subject to a KL-divergence
+constraint, using an approximate natural-policy-gradient step (Kakade, 2001). Proximal policy optimization
+4
+Under review as submission to TMLR
+(PPO) (Schulman et al., 2017) provides a simpler alternative that uses a clipped surrogate objective to
+discourage excessively large changes in action probabilities. PPO reuses samples collected under an older
+policy πold over several epochs, and since the policy-gradient theorem is on-policy, it corrects the action
+probabilities using the importance ratio
+wθ(a | s) = πθ(a | s)
+πold(a | s).
+This ratio corrects the action distribution conditional on the sampled state, but the states remain distributed
+according to dπold, not dπθ. PPO’s clipped surrogate objective is
+LPPO(θ) = E s∼dπold,
+a∼πold(·|s)
+[min (wθ(a | s)Aπold(s, a), clip (wθ(a | s), 1 −εclip, 1 + εclip) Aπold(s, a))] ,
+where εclip > 0 controls the clipping interval. Unlike TRPO’s explicit KL-divergence constraint, this clipping
+mechanism does not impose a hard bound on the policy update.
+Autoregressive language generation can be formulated as a contextual MDP with deterministic state
+transitions.
+A prompt x from a data distribution D initializes the state, actions are tokens yt from a
+vocabulary V, the state at step t is the prefix (x, y<t), transitions append yt to the prefix, the full completion
+is y = (y1, . . . , yT ), and reward is either dense at the token level or sparse r(x, y) at the terminal step
+T (outcome reward). The policy factorizes as πθ(y | x) = ∏︁T
+t=1 πθ(yt | x, y<t), and because generation
+terminates at step T, the episode is finite-horizon. With γ = 1 the undiscounted trajectory return is the
+sum of per-step rewards, which for outcome reward (at terminal step T) is the sequence-level sparse reward
+r(x, y). The reward reduces to a binary correctness signal when using a verifier that checks the final answer,
+as in the rule-based accuracy rewards of DeepSeek-R1 (Guo et al., 2025).
+In RL from Human Feedback (RLHF) for LLM alignment (Christiano et al., 2017; Ziegler et al., 2019;
+Stiennon et al., 2020; Ouyang et al., 2022), the reward is typically a learned preference model rϕ with
+parameters ϕ and a KL penalty ties the updated policy to a pretrained reference πref
+max
+πθ
+JRLHF(πθ; πref) := max
+πθ
+Ex∼D, y∼πθ(y|x)[rϕ(x, y)]
+⏞
+⏟⏟
+⏞
+maximize reward
+−α Ex∼D
+[︁
+DKL
+(︁
+πθ(y | x) ∥πref(y | x)
+)︁]︁
+⏞
+⏟⏟
+⏞
+stay close to πref
+,
+with α > 0 the strength of the penalty. The objective is maximized by the reward-tilted reference policy
+π⋆(y | x) ∝πref(y | x) exp(rϕ(x, y)/α) (Peters et al., 2010). When no scalar reward is available, the signal
+can be learned from preference pairs. A preference dataset Dpref = {(xi, y+
+i , y−
+i )} pairs, for every prompt
+xi, a preferred response y+
+i
+with a dis-preferred one y−
+i , labeled by a human or a stronger model. The
+Bradley–Terry model (Bradley & Terry, 1952) posits that the probability a response is preferred is logistic
+in a latent reward difference,
+p(y+ ≻y−| x) = σ
+(︁
+rϕ(x, y+) −rϕ(x, y−)
+)︁
+,
+σ(u) =
+1
+1+e−u ,
+and the reward model rϕ is estimated by minimizing the negative log-likelihood of the observed comparisons,
+L(ϕ) = −E(x,y+,y−)∼Dpref
+[︁
+log σ
+(︁
+rϕ(x, y+) −rϕ(x, y−)
+)︁]︁
+,
+the cross-entropy of the preference labels. Inverting the reward-tilted optimum π⋆above reads the reward
+as the policy log-ratio r(x, y) = α log
+(︁
+πθ(y | x)/πref(y | x)
+)︁
+up to a prompt-dependent constant, and
+substituting this into the Bradley–Terry likelihood turns reward modeling and RL into a single supervised
+loss on the policy log-ratios (Rafailov et al., 2023).
+3
+Basics: Policy Optimization as EM
+Given observation x and latent variable z with joint pθ(x, z) = p(x | z) pθ(z), the marginal log-likelihood
+log pθ(x) = log ∑︁
+z pθ(x, z) is generally intractable. EM sidesteps this by introducing an auxiliary distribution
+q(z) over the latent and turning the marginal log-likelihood into a tractable evidence lower bound (ELBO)
+log pθ(x) = Eq(z)[log pθ(x, z)] + H(q)
+⏞
+⏟⏟
+⏞
+J = ELBO(q,θ)
++ DKL
+(︁
+q(z)⃦⃦
+pθ(z | x)
+)︁
+.
+(1)
+5
+Under review as submission to TMLR
+Here H(q) is the entropy of q, and DKL is the KL divergence from q to the true posterior pθ(z | x). Because
+that KL term is non-negative, the ELBO is a lower bound on log pθ(x), tight when q equals the posterior. EM
+alternates two ascents on ELBO(q, θ). The E-step maximizes over q with θk held fixed. Because log pθk(x)
+is independent of q, this is equivalent to minimizing the KL term in Equation (1), which vanishes at the
+posterior qk+1(z) = pθk(z | x) and makes the bound tight, ELBO(qk+1, θk) = log pθk(x). The M-step then
+maximizes over θ with qk+1 held fixed, θk+1 = arg maxθ Eqk+1[log pθ(x, z)]. Both steps raise (or preserve)
+the ELBO, and the marginal likelihood is thus non-decreasing,
+log pθk+1(x) ≥log pθk(x).
+(2)
+Generalized EM (Dempster et al., 1977) loosens the M-step, which no longer needs to maximize, since an
+ascent step on Eq[log pθ(x, z)] that increases it already preserves monotonicity Equation (2).
+Policy optimization as EM dates back to Dayan & Hinton (1997), with a variational inference perspective
+on RL that views reward maximization as maximum likelihood in a latent-variable model and solves it by
+EM. For a deep-dive into variational inference we recommend the work of Blei et al. (2017). In the policy
+setting the latent z is an action a, the model is the parametric policy πθ(a | s), and the observed evidence x
+is optimality, with the state s entering as conditioning context, as illustrated by Figure 1. Taking optimality
+to have the one-step likelihood p(O=1 | s, a) ∝exp(Qπk(s, a)/α), the E-step’s posterior pθk(z | x) is the
+solution of a regularized advantage-maximization at the current policy πk,
+qk+1 = arg max
+q
+(︂
+Ea∼q
+[︁
+Aπk(s, a)
+]︁
+⏞
+⏟⏟
+⏞
+maximize advantage
+−α DKL
+(︁
+q(· | s) ∥πk(· | s)
+)︁
+⏞
+⏟⏟
+⏞
+stay close to πk
+)︂
+,
+(3)
+which is solved in closed form by a reward-tilted reweighting of πk with temperature α,
+qk+1(a | s) =
+1
+Z(s) πk(a | s)
+⏞
+⏟⏟
+⏞
+reference
+exp
+(︂
+Aπk(s, a)/α
+)︂
+⏞
+⏟⏟
+⏞
+advantage tilt
+.
+(4)
+Here Z(s) is the per-state normalizer that makes qk+1(· | s) a proper distribution. Mostly, we keep the ∝
+shorthand and restore Z(s) where a method uses it explicitly.
+The likelihood exp(Qπk(s, a)/α) is a one-step relaxation, in which the action at s is latent, πk acts afterwards,
+and the future enters through the expected return Qπk. In the trajectory-level model of Equation (14), where
+every action is latent, the exact posterior scores actions by soft-optimal future values instead, and exact
+inference there is also optimistic under stochastic dynamics (Rawlik et al., 2012; Levine, 2018). Constraining
+q to the true dynamics removes the optimism but not the soft values. Equation (4) is therefore the exact
+posterior under the one-step relaxation but not in the trajectory-level model. Since V πk(s) does not depend
+on a, the factor exp(V πk(s)/α) cancels on normalization, so tilting πk by Qπk or by Aπk gives the same
+target.
+The methods we surveyed specialize this approach and vary in what the exponent scores, which anchor is
+tilted, or the limit in which the tilt is taken.
+In the M-step the expected log-likelihood Eqk+1[log pθ(x, z)] reduces to Eqk+1[log πθ(a | s)], so the M-step
+projects the target qk+1 onto the parametric family, often with a trust-region term on DKL(πk∥πθ). This
+forward projection is the weighted maximum-likelihood update
+θk+1 = arg max
+θ
+Ea∼qk+1
+[︁
+log πθ(a | s)
+]︁
+.
+(5)
+Drawn as samples from πk, this is the weighted regression maxθ Ea∼πk
+[︁
+exp(Aπk(s, a)/α) log πθ(a | s)
+]︁
+, in
+which the weight is formed at πk and detached from θ. Throughout, πk denotes the loop’s current anchor
+policy and πθ the M-step’s optimization variable. When the anchor is the parametric iterate we identify
+πk = πθk, while offline methods anchor instead on a behavior policy µ and alignment methods on a frozen
+reference πref.
+Because the one-step likelihood exp(Qπk/α) is rebuilt from the current policy at every
+iteration, Equation (2) holds within an iteration but does not chain across iterations. Appendix D states
+6
+Under review as submission to TMLR
+what does hold, and this depends on whether the signal S in the exponent changes between iterations. When
+S is fixed, as with a frozen verifier or reward model, every iteration ascends the same free energy. The loop
+is then generalized EM, and the evidence log Eπθ[exp(S/α)] does not decrease (Theorem D.2). This also
+needs a projection that ascends Eq[log πθ], which a loss such as the reverse KL of soft actor-critic need not
+do. For a binary verifier this evidence is the log-probability of acceptance. For a graded signal it is a soft
+maximum of S, not the expected return. When S is an advantage re-estimated at πk, for example by a critic
+refit to every new policy, the objective changes at every iteration, and Proposition D.18 bounds the return
+one step at a time instead. Every step raises the return by at least the advantage that the E-step target
+gains over πk, minus the advantage-estimation error and the gap between the fitted policy and its target.
+This gain is nonnegative whenever the target reweights πk by a nondecreasing function of the advantage,
+from the exponential tilt to best-of-K selection and accept-if-correct gates.
+Example 1 —
+Materialize-then-project in a two-action bandit
+Take two actions with a fixed signal A = (A1, A2) = (+1, −1) and temperature α = 1, so a single logit θ
+parameterizes the policy, πθ = (σ(θ), 1−σ(θ)). The likelihood of optimality is log pπ(O=1) = log Ea∼πθ[eA(a)/α],
+and the bound of Equation (1) is ELBO(q, θ) = Eq[A/α] −DKL(q ∥πθ), concave in θ with a closed-form
+maximizer. We hold A fixed across iterations, as a frozen reward would be, so this is the fixed-signal case of
+Theorem D.2, in which Equation (2) chains across iterations. The advantage of the current policy, A−Eπθk [A],
+differs from A by a constant, so it gives the same targets and iterates, but it shifts the likelihood curve by that
+constant at every iteration.
+θ
+−1
+0
+1
+E-step qk+1 →qk+2
+˜θ
+M-step on qk+1
+M-step on qk+2
+ELBO(qk+1, θ)
+ELBO(qk+2, θ)
+gap = DKL
+θk
+θk+1
+θk+2
+log pπ(O=1), likelihood
+ELBO(q, θ), a bound at one q
+exact M-step iterate
+partial ascent
+Start at θk = −1.5, where πθk = (0.18, 0.82) puts most of its mass on the worse action.
+The E-step of
+Equation (4) tilts it to qk+1 ∝πθkeA/α = (0.62, 0.38), which by the Gibbs variational principle makes the
+bound touch the likelihood at θk. Freezing qk+1 and running the M-step of Equation (5) slides along that fixed
+bound to its maximizer, where πθk+1 = qk+1. Every exact M-step thus moves the logit by (A1 −A2)/α = 2,
+here to θk+1 = 0.5, log pπ(O=1)⃓⃓θk+1 = +0.6048
+≥
+ELBO(qk+1, θk+1) = +0.2449
+≥
+ELBO(qk+1, θk)
+=
+log pπ(O=1)⃓⃓θk = −0.2273. The bound lies below the likelihood at all θ and touches it at θk, so raising the
+bound also raises the likelihood.
+The hollow marker at ˜θ = −0.4 reaches ELBO = +0.1458, short of the
+attainable +0.2449, yet its dotted guide meets the likelihood at +0.2709, above the −0.2273 it set out from.
+At θk+1 the E-step rebuilds the target as qk+2, which raises the bound vertically at fixed θ, from +0.2449 to
++0.6048, and the second M-step then slides to θk+2.
+The loop of Figure 1 has early roots in model-based planning and control. Toussaint & Storkey (2006)
+carried the formulation of Dayan & Hinton (1997) from immediate reward to MDPs, with an EM algorithm
+that maximizes the discounted expected return without fixing a horizon and admits any inference method
+in the E-step, and Toussaint (2009) applied approximate inference to robot trajectory optimization. Rawlik
+et al. (2012) then showed that repeatedly projecting the KL-regularized posterior onto policies under the
+true dynamics, with the prior reset to the previous policy as in Figure 1, drives the expected cost to the
+optimum, whereas iterating the exact posterior yields risk-seeking control.
+These works belong to the broader control-as-inference line, in which Kappen et al. (2012) reduce KL-
+regularized control to inference in a graphical model. The maximum-entropy branch of this line runs from
+7
+Under review as submission to TMLR
+E-step
+target
+q⋆∝πk eA/α
+M-step
+projection
+fit πθ to q⋆
+q⋆
+πθ →πk
+RWR to REPS
+MPO branch
+off-policy and offline
+RWR
+immediate reward
+πk er(s,a)/αk
+LAWER
+learned Q, FQI
+π ∝e ¯
+A/α′, ¯
+A standardized
+PoWER
+parameter noise
+pθ(τ) R(τ), episodic return
+REPS
+Bellman error, linear V
+µ(s, a) eAV /α
+AC-REPS
+preference reward
+eA/α, A from a learned critic
+MPO
+Retrace critic
+πk eQπk /α, α from a KL dual
+Decoupled MPO
+non-Gaussian
+πk eQπk /α
+RHPO
+per task i
+πk(a | s, i) e ˆ
+Q(s,a,i)/α
+V-MPO
+top half of batch
+πk eA/α, n-step A
+MO-MPO/MO-V-MPO
+πk eQj/αj per objective j
+MoG-MPO
+distributional critic
+πk eQ/α, Q a MoG mean
+MARWIL
+normalized A
+µ eAµ/α
+AWR
+return minus learned V
+µk eAµk /α
+AWAC
+TD critic, fixed α
+µ eAπk /α
+QWR
+counterfactual ˆV
+µ e(Qµ−ˆV µ)/α
+IQL
+expectile Vψ
+µ e(Q−Vψ)/α
+ICQ
+in-sample, multi-agent
+µ eQ/α/Z(s)
+anchors and advantages
+anchor
+tilt
+Figure 1: The materialize-then-project EM Policy Optimization (EM-PO) loop. The E-step builds the target
+q⋆from πk via Equation (4).
+The M-step projects it onto πθ via Equation (5) and the updated policy
+becomes the next E-step’s anchor.
+Ziebart (2010) to soft actor-critic (Haarnoja et al., 2018a), as reviewed by Levine (2018). Within that line,
+the loop of Figure 1 anchors the KL on the previous policy, scores actions by the one-step values Qπk, and
+projects by the forward KL. Soft actor-critic makes all three choices the other way. With the KL anchored
+on the previous iterate, the non-parametric update is KL-regularized policy iteration, which is policy mirror
+descent with step size 1/α (Geist et al., 2019; Vieillard et al., 2020). Xiao (2022) and Lan (2023) prove its
+improvement and convergence rates under exact and inexact evaluation. O’Donoghue et al. (2020) show that
+the framing ignores the agent’s uncertainty about the environment and can explore poorly even in simple
+problems.
+4
+The Canonical EM Loop
+In this section we present mainly methods for control and robotic tasks, which are the earliest and most
+canonical materialize-then-project (Figure 1) methods. We will see the transition of EM into the policy
+optimization reinforcement learning setting and its application to simple policies and to more general classes
+such as mixtures of Gaussians and transformers.
+The EM view of reward maximization traces to the relative payoff procedure of Hinton (1989), which Dayan
+& Hinton (1997) proved is a form of the EM algorithm (Dempster et al., 1977). Peters & Schaal (2007)
+cast immediate-reward policy search as an EM problem in their Reward-weighted regression (RWR)
+method. The transformed objective inserts a strictly monotonic reward map Uα so the weighted reward is
+an (improper) likelihood,
+JU(θ) = Ep(s) Eπθ(a|s)
+[︁
+Uα(r(s, a))
+]︁
+,
+Uα(r) = α−1er/α,
+r(s, a) ≤0.
+(6)
+8
+Under review as submission to TMLR
+Their transformation is the adaptive exponential density Uα(r) = α−1er/α of the cost −r, with the scale α
+re-estimated at every iteration. A variational weight q and Jensen’s inequality yield the lower bound without
+explicitly invoking a KL divergence. A Lagrange multiplier ν enforces the normalization
+∫︁
+q = 1,
+log JU(θ) ≥Eq
+[︁
+log πθ(a | s) + log Uα(r) −log q
+]︁
+⏞
+⏟⏟
+⏞
+E-step, maximize over q ⇒q⋆∝πθUα
+= J (q, θ, α).
+(7)
+Maximizing J over q tilts the current policy πk, from which the actions are sampled. The leading factor
+1/αk is constant across actions and drops from the per-state normalization,
+q⋆(a | s) ∝πk(a | s) α−1
+k er(s,a)/αk ∝πk(a | s) exp
+(︁
+r(s, a)/αk
+)︁
+.
+(8)
+In the M-step both the policy and the temperature α are updated. The policy maximizes the q⋆-weighted
+log-likelihood, equivalently the projection arg minθ DKL(q⋆∥πθ),
+(policy update)
+θk+1 = arg max
+θ
+Es∼dπk , a∼πk
+[︁
+er/αk log πθ(a | s)
+]︁
+,
+(9)
+(temperature update)
+αk+1 = arg max
+α
+Eq⋆[︁
+log Uα(r)
+]︁
+= Eq⋆[−r].
+(10)
+The temperature is re-solved every iteration as the reweighted mean cost. For a Gaussian linear policy
+πθ(a | s) = N
+(︁
+a | φ(s)⊤θ, σ2I
+)︁
+, Equation (9) has a closed-form reward-weighted least-squares solution.
+Here φ(s) is a fixed basis-function (feature) map of the state, so the policy mean φ(s)⊤θ is linear in the
+parameters θ while remaining nonlinear in s. Neumann & Peters (2008) take the weighted-regression idea
+into value-based RL with Locally-Advantage-WEighted Regression (LAWER), reducing the costly
+greedy improvement step of fitted Q-iteration (FQI) to a soft-greedy advantage-weighted regression against
+a learned Q. In the E-step, the soft-greedy policy is a Boltzmann distribution over the standardized learned
+critic advantage
+π(a | s) ∝exp
+(︁¯A(s, a)/α′)︁
+,
+¯A(s, a) = A(s, a) −mA(s)
+σA(s)
+,
+(11)
+with mA(s) and σA(s) the local mean and standard deviation of the advantage and α′ the temperature, with
+1/α′ the greediness. The exponentiated reward r(s, a)/α of Equation (8) thus becomes the standardized
+advantage of a learned Q. The value ˆV gets fit by the advantage-weighted regression in the M-step, and
+replaces the greedy improvement of FQI that was intractable in high-dimensional continuous action spaces.
+Policy learning by weighting exploration with the returns (PoWER) (Kober & Peters, 2008) extends
+the materialize-then-project loop from RWR’s immediate-reward case to episodic returns, casting policy
+improvement as EM with the trajectory as the latent and the return as the evidence. The E-step weights
+every rollout by the return R(τ), forming the reward-weighted distribution pθ(τ)R(τ) that is positive but
+improper (Dayan & Hinton, 1997). The M-step matches a new policy to it by minimizing a KL, the episodic
+generalization of reward-weighted regression. Because a motor primitive is a deterministic controller, PoWER
+perturbs the primitive’s parameters to induce stochasticity. A rollout executes the perturbed parameters θ+ξt
+at every step with ξt a zero-mean Gaussian, placing exploration in parameter space, not in action space. On
+a physical robot this is the natural choice because parameter perturbation deforms the trajectory smoothly
+where action perturbation would produce high-frequency jitter. The update reduces to a Q-weighted average
+of the per-step parameter perturbations
+θk+1 = θk + 1
+Z
+⟨︁
+T
+∑︂
+t=1
+ξt Qπ(st, at, t)
+⟩︁
+w(τ),
+(12)
+with Qπ(st, at, t) = ∑︁
+˜t≥t r˜t the return to go, ⟨·⟩w(τ) an importance-weighted average that reuses past rollouts
+and discards those of small weight.
+Relative entropy policy search (REPS) (Peters et al., 2010) notes that increasing returns by directly
+optimizing a policy might throw away information that later could prove useful. To deal with this problem,
+it adds an explicit step constraint that limits how far the update moves from the data. Scoring actions
+by observed return favors biased solutions that drop the states where poor actions were sampled. Taking
+9
+Under review as submission to TMLR
+the best observed action collapses exploration into premature convergence, which Kakade (2001) traced to
+regularizing the Euclidean size of the parameter step. REPS instead limits the information lost per update
+and controls the full state-action distribution. It bounds the relative entropy of the new joint distribution
+q(s, a) = d(s)π(a | s) to the previous data distribution µ while maximizing reward, and it adds a stationarity
+constraint that preserves the implied state marginal consistent with the dynamics. The stationarity condition
+is imposed on a small basis of state features φ(s) (hand-crafted from positions and velocities in the original
+robotics setting), so it contributes dim φ equalities in place of |S|. With a multiplier α for the KL bound
+and a feature-linear value V (s) = ω⊤φ(s) for the stationarity constraint, Lagrangian stationarity gives the
+E-step form
+q⋆(s, a) ∝µ(s, a)
+⏞⏟⏟⏞
+data
+exp
+(︁
+AV (s, a)/α
+)︁
+⏞
+⏟⏟
+⏞
+Bellman-error tilt
+,
+AV (s, a) = r(s, a) + Es′[V (s′)] −V (s),
+(13)
+the data distribution tilted by the Bellman error AV . α and ω are obtained jointly by minimizing the convex
+dual Lα(α, ω) = αεE + α log ∑︁
+s,a µ(s, a) exp(AV (s, a)/α).
+Because the policy is non-parametric, REPS
+collapses the E-step and M-step and the E-step tilt is the policy. The update is thus exact given (α, V ),
+though not analytic, since (α, V ) follow from a numerical convex program.
+Its model-free successor, actor-critic relative entropy policy search (AC-REPS) (Wirth et al., 2016),
+repurposes REPS for the common robotics situation where no numeric reward is available and a reward
+must be hand-tuned. It learns the reward instead from pairwise trajectory comparisons, through a Bayesian
+estimate of the expert’s utility. While earlier preference-based methods for continuous control needed a
+known or estimated dynamics model, AC-REPS stays model-free. The E-step replaces the feature-linear
+Bellman error with a per-state advantage from a learned critic under the relative-entropy bound.
+Maximum a posteriori policy optimization (MPO) (Abdolmaleki et al., 2018b) adapts the materialize-
+then-project loop for deep off-policy continuous control learning. Their desiderata were to achieve the scal-
+ability, robustness and hyperparameter insensitivity of on-policy algorithms, without sacrificing the data-
+efficiency of value-based off-policy algorithms. On-policy trust-region policy gradient based methods such as
+TRPO and PPO are robust, scalable, and need modest hyperparameter tuning, but are sample-inefficient.
+Off-policy value-gradient methods, built on experience replay and a learned value function, are more data-
+efficient but harder to tune.
+MPO reuses off-policy transitions from a replay buffer through a learned
+action-value critic and achieves the robustness and hyperparameter insensitivity by bounding the policy
+change in the E-step and the M-step. It conditions on an optimality event O with trajectory likelihood
+p(O=1 | τ) ∝exp(∑︁
+t rt/α) and lower-bounds the log-likelihood of optimality by the evidence lower bound,
+log
+∫︂
+pπ(τ) p(O=1 | τ) dτ
+⏞
+⏟⏟
+⏞
+log pπ(O=1)
+≥
+∫︂
+q(τ)
+[︂
+log p(O=1 | τ) + log pπ(τ)
+q(τ)
+]︂
+dτ
+⏞
+⏟⏟
+⏞
+Eq
+[︁∑︁
+t rt/α
+]︁
+−DKL(q(τ) ∥pπ(τ)) = J (q,π)
+.
+(14)
+The E-step does not maximize J over whole trajectories, which would require soft-optimal values. It opti-
+mizes q at a single step against a learned off-policy critic Qπk, estimated with Retrace (Munos et al., 2016)
+and held fixed, giving q⋆(a | s) ∝πk(a | s) exp(Qπk(s, a)/α). MPO calls this a partial E-step. The target
+acts soft-optimally for one step and follows πk thereafter, so it improves J without maximizing it, which is
+the one-step relaxation of Section 3. MPO does not fix the temperature α of the optimality likelihood but
+solves for it every step as the dual variable of a KL budget εE, minimizing the convex dual function
+Lα(α) = αεE + α Es
+[︁
+log Ea∼πk exp(Qπk(s, a)/α)
+]︁
+.
+(15)
+The M-step maintains the weighted-MLE projection minθ DKL(q⋆∥πθ) but adds a KL trust region
+DKL(πk ∥πθ) < εM.
+The trust region corresponds to a Gaussian prior on θ centered at the previous
+policy, turning the M-step into a per-iteration maximum-a-posteriori estimate and bounding the paramet-
+ric step. The E-step target and the temperature dual are estimated over a finite set of actions sampled
+from πk per state. They make an empirical observation that better results are achieved by splitting the
+KL trust region into two constraints that bound the mean and covariance contributions separately, fol-
+lowing the decoupled trust regions of stochastic search (Abdolmaleki et al., 2017). For a Gaussian policy
+10
+Under review as submission to TMLR
+πθ(· | s) = N
+(︁
+mθ(s), Σθ(s)
+)︁
+with old policy πk(· | s) = N
+(︁
+mk(s), Σk(s)
+)︁
+, the two terms are KLs to the
+old policy with the other parameter group frozen at the old value, and both receive their own budget and
+multiplier in the Lagrangian of the weighted-MLE projection
+Dm
+KL(θ) = Es
+[︁
+DKL
+(︁
+πk(· | s)⃦⃦
+N(mθ(s), Σk(s))
+)︁]︁
+≤εm,
+DΣ
+KL(θ) = Es
+[︁
+DKL
+(︁
+πk(· | s)⃦⃦
+N(mk(s), Σθ(s))
+)︁]︁
+≤εΣ,
+max
+θ
+min
+βm>0, βΣ>0 Ea∼q⋆[︁
+log πθ(a | s)
+]︁
++ βm
+(︁
+εm −Dm
+KL(θ)
+)︁
++ βΣ
+(︁
+εΣ −DΣ
+KL(θ)
+)︁
+.
+(16)
+Relative-entropy regularized policy-iteration (Decoupled MPO), a follow-up by Abdolmaleki et al.
+(2018a), extends MPO to a policy iteration scheme, viewing it as a modular three-step scheme of policy eval-
+uation, a local non-parametric E-step improvement, and a parametric M-step regression. The improvement
+over MPO is stability in high-dimensional continuous action spaces, where deep policies are otherwise prone
+to collapse and it generalizes beyond Gaussians (categorical, mixed action spaces).
+Regularized Hierarchical Policy Optimization (RHPO) (Wulfmeier et al., 2020) adapts MPO for data-
+efficient multi-task robotics, where the binding cost is physical-robot time. It gives the policy a hierarchical
+mixture-of-experts form πθ(a | s) = ∑︁
+o πH(o | s) πL(a | s, o), with low-level components shared across tasks
+and a per-task high-level controller that composes them. Off-policy data is reused across tasks and skills
+without the robot having to relearn behaviors per goal, and easier tasks bootstrap harder ones. The E-step
+is the Q-value tilt qk+1(a | s, i) ∝πk(a | s, i) exp( ˆQ(s, a, i)/α) of a shared multi-task critic, applied per
+task i, and the M-step decouples the trust region by parameter type, with separate budgets on the high-level
+categorical (gating) distribution and on the low-level component means and covariances (the low-level bound
+applied to the KL averaged across components). These decoupled budgets enable cross-task skill reuse while
+limiting negative interference between tasks.
+V-MPO (Song et al., 2020) brings MPO’s target-distribution update into the multi-task on-policy setting.
+It drops the off-policy action-value critic of MPO in favor of advantages formed from n-step returns against
+a learned state-value baseline, with I the event that the update improves on πk and prior log p(θ) acting as
+the M-step trust region
+θ⋆= arg max
+θ
+[︁
+log pθ(I=1) + log p(θ)
+]︁
+.
+(17)
+The E-step takes the top half of the batch by advantage as the kept set
+˜D and forms q⋆
+∝
+πk exp(A/α) over it, with α adapted per batch by minimizing the empirical dual Lα(α) = αεE +
+α log
+[︁1
+| ˜
+D|
+∑︁
+(s,a)∈˜
+D exp
+(︁
+A(s, a)/α
+)︁]︁
+, evaluated on the same kept set as the weights. The support truncation
+caps the variance of the weights. The M-step writes the projection as a cross-entropy against self-normalized
+weights wi = exp(Ai/α)/ ∑︁
+j exp(Aj/α) over the kept set, and enforces the trust region DKL(πk ∥πθ) ≤εM
+through a stop-gradient split that detaches the multiplier from the policy update,
+Lβ(θ, β) = Ex
+[︂
+β
+(︁
+εM −sg[DKL(πk ∥πθ)]
+)︁
+⏞
+⏟⏟
+⏞
+adapt penalty β
++ sg[β] DKL(πk ∥πθ)
+⏞
+⏟⏟
+⏞
+pull θ to trust region
+]︂
+.
+(18)
+States the E-step filtered out still constrain the parametric move because the trust region is evaluated over
+the full batch. V-MPO’s single-task Atari results replace the LSTM core with a Transformer-XL (Dai et al.,
+2019), and the near-contemporaneous GTrXL (Parisotto et al., 2020), a gated Transformer-XL, in turn
+adopts V-MPO as its RL algorithm, both showing the effectiveness of EM on transformer architectures.
+Tasks in the real world require balancing multiple objectives and a generic approach to do that is to scalarize
+the reward vector into one weighted sum. The weights require hand-tuning through trial-and-error across
+objectives in incompatible units and scales (a sparse task reward, power in kWh, joint torque). Multi-
+objective MPO (MO-MPO) (Abdolmaleki et al., 2020) addresses this issue by combining objectives in
+distribution space. It treats N objectives in the E-step by building one target q(j) ∝πk exp(Qj/αj) per
+objective j = 1, . . . , N with an objective-level temperature αj and KL budget εj, then forming a policy
+from the combination of these distributions.
+Preferences are encoded as the relative magnitude of the
+budgets and made invariant to the objectives’ reward scales. An on-policy, state-value adaptation, MO-V-
+MPO (Abdolmaleki et al., 2020), is also proposed. MO-V-MPO forms every objective’s target from n-step
+11
+Under review as submission to TMLR
+advantages against a learned baseline with per-objective KL constraints. Its M-step is V-MPO’s forward-KL
+distillation applied to the per-objective targets.
+MoG-MPO (Shahriari et al., 2022) revisits Gaussian-mixture distributional critics and refines the value
+estimate that drives the target, with ablations attributing the gain to certainty-based reweighting of tran-
+sitions and to the representation learning induced by the distributional loss. It models the whole return
+distribution R(s, a) = ∑︁
+t≥0 γtr(st, at), the random return from (s0, a0)=(s, a) whose mean is the value
+Q(s, a) = E[R(s, a)], but passes no more than that mean to the E-step. Conventional distributional critics
+fit that return distribution as a categorical distribution over a fixed grid of atoms, whose support bounds
+and atom count must be set in advance. MoG-MPO replaces that categorical representation with a mixture
+of Gaussians, a continuous density with no fixed support that removes those hyperparameters.
+MARWIL (Wang et al., 2018) imitates batched data from an unknown behavior policy with the same
+weighted log-likelihood exp(A/α) log πθ, normalizing the advantage by a moving average of its magnitude, and
+proves that the tilted policy is uniformly as good as the behavior policy. Advantage-weighted regression
+(AWR) (Peng et al., 2019) aims to be simpler than MPO and sharpens RWR with a learned value baseline for
+lower-variance advantage. It uses model-free return and off-policy data in a simple constrained policy search
+procedure. The E-step tilts the replay distribution µk described below by exp(Aµk/α), with the advantage of
+µk, not of πk, because it is estimated from the returns of the stored trajectories against the learned baseline,
+and the M-step is the forward-KL weighted-MLE projection of Equation (5). An iteration reduces to two
+supervised regressions, one for the value baseline and one for the policy. Off-policy data enters through
+a First-In-First-Out replay buffer whose sampling distribution is a mixture µk(τ) = ∑︁
+i wi πi(τ) over the
+recent policy iterates that produced the stored trajectories.
+Advantage weighted actor critic (AWAC) (Nair et al., 2020) focuses on offline-to-online learning. It pre-
+trains on a large offline dataset that may be sub-optimal, then fine-tunes online. Learning from scratch wastes
+costly real-robot exploration, yet purely offline training cannot keep improving once interaction resumes.
+Pairing sample-efficient dynamic programming with the weighted-MLE update reuses that offline data while
+staying implicitly close to it, which means that no explicit behavior-policy constraint is needed and the
+loop pre-trains offline and fine-tunes online. It replaces the return with a learned off-policy critic trained
+by temporal-difference learning. The policy update weights by exp(Aπk/α) at a fixed temperature α, the
+advantage from this critic, and samples the buffer directly, without estimating a parametric behavior policy.
+Q-Value Weighted Regression (QWR) (Kozakowski et al., 2022) adopts AWR’s simple, convergent
+weighted-MLE losses, which are straightforward to tune, but aims to fix its poor sample efficiency and
+struggles in high-dimensional, visual observation spaces (extending it to discrete-action Atari).
+For the
+limited-data regime it instead forms the baseline by averaging a learned critic over several counterfactual
+actions per state, ˆV µ(s) = Ea∼µ(·|s)[Qµ(s, a)], and the weight becomes exp((Qµ(s, a) −ˆV µ(s))/α). The
+E-step is the AWR Boltzmann tilt with this counterfactual-baselined advantage, and the M-step projects by
+the forward-KL weighted MLE as in Equation (5). Sampling several actions per state lets the policy learn
+from actions the buffer has not seen, which addresses a failure mode of AWR shown by Kozakowski et al.
+(2022).
+Implicit Q-learning (IQL) (Kostrikov et al., 2022) inherits AWR’s exponentiated-advantage weighted-MLE
+projection, calling it advantage-weighted behavioral cloning, but removes the off-distribution query in the
+value learner that supplies the advantage. The state value Vψ(s) is fit to a state-conditional upper expectile
+of Qˆθ(s, a) over actions in the buffer,
+LV (ψ) = E(s,a)∼D
+[︂
+Lχ
+2
+(︁
+Qˆθ(s, a) −Vψ(s)
+)︁]︂
+,
+Lχ
+2 (u) =⃓⃓χ −1[u < 0]⃓⃓u2,
+(19)
+an asymmetric square loss that approximates the in-sample maxa Q(s, a) as χ →1, and the action-value
+critic fits the Bellman target r + γVψ(s′) on the next state. The fitted Q-iteration max over the policy’s
+actions is replaced by an in-sample target over the actions the dataset already contains, and neither the critic
+nor the policy update queries an action off-support. The advantage contributes to the exp(A/α) E-step tilt
+and weighted-MLE M-step projection as in AWR (Section 4).
+12
+Under review as submission to TMLR
+Implicit Constraint Q-learning (ICQ) (Yang et al., 2021) writes the next-state value as a Boltzmann-
+reweighted average over actions in the buffer, V (s′) ≈∑︁
+a′ ˜w(s′, a′) Q(s′, a′) with ˜w(s′, a′) ∝exp(Q(s′, a′)/α)
+normalized over the in-sample next-state actions.
+The policy step is the weighted-maximum-likelihood
+projection maxθ E(s,a)∼D[
+1
+Z(s) exp(Q(s, a)/α) log πθ(a | s)] at the shared temperature, with Z(s) the in-
+sample softmax partition. ICQ decomposes the joint policy for cooperative multi-agent offline RL, with
+a per-agent weighted-MLE M-step on joint actions in the buffer in which every agent’s Q is scaled inside
+the exponent by a per-agent value-decomposition weight from the critic’s learned Mixer Network, at a
+temperature shared across agents.
+Discussion
+The canonical loop presents policy optimization as a supervised fit. Its weak points are the critic that feeds
+the regression and the anchor that holds the trust region in place. We then report what our sweeps and
+ablations showed about tuning and cost in computation. We close with when we would recommend it and
+useful diagnostics.
+Materialize-then-project. The canonical loop turns the policy update into a weighted regression onto a
+target held fixed for the iteration. MPO adopted it to get the stability and hyperparameter insensitivity of
+trust-region policy gradients while keeping the data efficiency of a learned off-policy critic. MPO, V-MPO
+and REPS set the temperature from a KL budget instead of fixing it. Because the regression needs samples
+and their weights, AWR, AWAC, MARWIL, IQL and ICQ learn from a replay buffer or a fixed dataset. They
+differ mainly in how they learn the advantage that produces the tilt. The exponential weight of CRR gives
+the same update, but we place CRR among the exact-projection variants for the binary weight (Section 5.1).
+The tilt amplifies critic error. The weight is exp( ˆA/α), so an error δ in the estimated advantage of a
+sample multiplies the weight by eδ/α. At a low temperature a small number of overestimated actions can
+dominate the regression entirely. The temperature trades how sharply the target uses the advantage against
+how far it trusts the critic. The effective sample size of the normalized weights, (∑︁
+i wi)2/ ∑︁
+i w2
+i , shows us
+where we sit on the temperature trade, as it falls when a few samples hold most of the weight. In our V-MPO
+runs one-step temporal-difference (TD) targets fell behind generalized advantage estimation (GAE) on all
+three tasks. Monte Carlo returns reached under a third of the GAE return on Humanoid (Appendix C.4),
+so the estimator matters just as much as the temperature.
+The critic decides what the shared update guarantees. AWR, AWAC and IQL share their actor
+update, a weighted MLE onto a behavior policy µ tilted by exp( ˆA/α), but their critics estimate the advantages
+of different policies. Proposition D.18 needs the advantage that tilts the anchor to be the anchor’s own.
+AWR and MARWIL estimate the advantage from the returns of the data, so it is Aµ. The proposition then
+bounds a one-step improvement over µ, as Wang et al. (2018) prove directly. AWAC fits a TD critic to the
+current policy, so the advantage is Aπk while the anchor is still µ. The target q ∝µ exp(Aπk/α) satisfies
+Eq[Aπk] ≥Eµ[Aπk], a comparison with µ and not with πk, so at a state where every action of µ is worse than
+πk the target is worse than πk at any temperature. The proposition thus does not guarantee improvement
+over either policy. IQL fits the state value to an expectile χ of the in-sample Q. At χ = 1/2 the expectile is
+the mean, which makes the advantage Aµ, so IQL keeps the guarantee of AWR. As χ →1, the advantage
+becomes that of the best policy the data support, so IQL gives up the one-step guarantee for the multi-step
+improvement of in-sample Q-learning, which Proposition D.18 does not bound.
+Our implementations, sweeps and ablations. We provide our own single-file implementations of MPO
+and V-MPO in the supplementary material, together with the scripts and run logs behind Appendix C. PPO,
+following its 37 implementation details (Huang et al., 2022a), is the policy-gradient reference. With them, we
+sweep and ablate five of the code-level optimizations of Section 6 on HalfCheetah, Walker2d and Humanoid,
+one setting at a time from the methods’ defaults.
+For both methods, we sweep the E-step KL budget,
+fixed temperatures, the top-k advantage filter and the sync period of the anchor, and ablate advantage
+standardization. The filter acts on the batch for V-MPO and on the N samples per state for MPO. For
+V-MPO, we solve the temperature dual exactly by bisection in place of the default single gradient step, and
+sweep the λ of GAE from one-step TD to Monte Carlo returns. Section 6 describes these optimizations and
+the surveyed methods that use them.
+13
+Under review as submission to TMLR
+MPO’s default target was too flat in our runs. Every change that sharpened MPO’s target beat the
+default on all three tasks, by 22 to 96% (Appendices C.2 and C.5). These were a looser budget (εE = 0.5),
+a fixed α = 1 below the 3.7 to 17.2 at which the dual settles, and keeping the best quarter or half of the
+samples per state. The learned dual, MPO’s answer to tuning the temperature, settled where a hand-set
+temperature beat it. A sharper target also amplifies critic error, so on these tasks the critic was accurate
+enough for the default to leave return unused. A noisier critic could reverse the ranking. These sweeps cover
+three tasks with a single-process implementation, a narrower setting than the task suites on which MPO was
+reported to be insensitive to hyperparameters.
+In V-MPO the budget is an annealing schedule. At our default budget of εE = 0.05 (V-MPO used
+0.01 for state-based control) and dual step size, the single gradient step on the dual does not reach the dual’s
+optimum, so α decays almost linearly from the initial value, with the budget setting the rate of that decay
+instead of a divergence (Appendix C.2). Solving the dual exactly meets the budget on every batch, yet at
+the default budget its return stayed within one standard deviation (s.d.) of the default’s on every task. The
+KL constraint that defines V-MPO’s E-step was thus neither enforced by default nor decisive once enforced.
+The size of the budget mattered more, as the loosest budget, 0.5, scored lowest on all three tasks under the
+default update (within one s.d. on Walker2d) and on two under the exact dual. No single change in our
+sweeps beat our V-MPO defaults on all three tasks. Before attributing a result to the KL budget, compare
+the realized E-step KL with the budget during training.
+The anchor’s sync period can undo the trust region. The sync period reads as an implementation
+detail, yet in our MPO it decided between training and collapse. Periods of 5 to 20 updates collapsed 25
+of 27 runs, while periods of 1, 30 and the default 200 trained normally (Appendix C.6). The anchor sync
+caused the collapse, not the critic-target sync. We trace it to the anchor moving faster than the covariance
+multiplier adapts. The covariance KL then stayed far above its budget while the standard deviation of the
+policy ran to the upper bound. A trust region stated as a constraint thus depends on a hyperparameter
+outside its own budget. V-MPO degraded more gently, with the longest period lowest on all three tasks
+(within one s.d. on Humanoid). We recommend reporting the sync period beside the trust-region budgets.
+For Gaussian policies with a decoupled trust region, tracking the covariance KL and the standard deviation
+of the policy shows whether the trust region holds.
+Sample efficiency comes at the cost of computation. Every MPO update samples N actions per state
+from the anchor, evaluates the critic on all of them, and solves a dual for the temperature, with two more
+multipliers for the decoupled trust region. The usual plot of return against environment steps does not show
+this cost. Timed on one machine, our MPO needs 2h for 1M steps, while V-MPO completes 20M steps in
+35 min to 1.6h (Table 14). Per environment step MPO is well ahead of PPO on HalfCheetah and Humanoid,
+but after one hour it leads on HalfCheetah, with V-MPO ahead on Humanoid and PPO on Walker2d. With
+many distributed actors, as in the original MPO and V-MPO (Hoffman et al., 2020), the speeds change, yet
+the ranking still depends on which resource a comparison holds fixed. We recommend reporting both.
+When to choose the canonical loop. We would choose MPO, with its Q-critic, when interaction costs
+more than computation, as on the physical robots of RHPO and AWAC. With cheap, parallel simulation,
+V-MPO had the defaults that held up best in our sweeps and the highest return per hour on Humanoid.
+With a fixed dataset, IQL and ICQ avoid querying actions outside the data, while AWAC suits pre-training
+offline before fine-tuning online.
+AWR and MARWIL keep a guarantee relative to the behavior policy
+(Appendix D.6) because their advantage is that of the behavior policy, as is that of IQL at χ = 1/2. We
+would avoid a low temperature when the critic is unreliable, and MPO wherever computation per update,
+not interaction, is the binding cost.
+5
+Modifications to the Canonical Loop
+The materialize-then-project loop repeats two moves, an E-step that tilts the current policy into an advantage-
+weighted Boltzmann target and an M-step that projects that target back onto the policy by forward-KL
+weighted MLE (Section 4). The exact-projection variants (Section 5.1) keep the weighted-MLE projection
+and reshape the E-step target, what the exponent scores and what the reweighting multiplies, and we begin
+to cross from control into language-model alignment. The zero-temperature methods (Section 5.2) take the
+14
+Under review as submission to TMLR
+temperature to zero, collapsing the tilt into a hard accept-if-correct gate and the M-step into unweighted
+supervised fine-tuning (SFT) on the accepted set. The loop then samples responses from the policy, keeps
+those that pass the check, and fine-tunes the policy on the kept set, which is the form EM takes for reasoning
+with verifiable answers. The non-weighted-MLE methods (Section 5.3) keep the scalar Boltzmann E-step
+but project by something other than a detached-weight forward KL, a reverse-KL mode-seeking fit, a general
+f-divergence, or a forward-KL fit augmented by a term it cannot express, and the section closes with two
+boundary cases whose update is a clipped-ratio policy-gradient surrogate. The generative-policy methods
+(Section 5.4) change the policy class and keep the loop, taking πθ to be a diffusion or flow-matching model.
+The log-density log πθ is intractable, hence the exact weighted-MLE projection gives way to a weighted
+matching loss, the M-step for generative policies. Some methods modify both steps, and we place them by
+their most distinctive change.
+We include a method if it builds a target distribution over actions or responses and then fits the policy to
+it. The target can be a set of weighted samples, a closed-form weight or a density, and the fit is open in
+the divergence or regression loss, extra terms and gradient estimator. A policy-gradient step on the return,
+or a clipped-ratio surrogate of it, does not fit a target, even when a KL term in the objective implies one.
+A method whose variants differ in the structure of their update is placed by the variant that departs from
+the canonical loop, and the family label refers to that variant. Table 4 lists the members of every family,
+followed by the boundary cases, the methods we do not include, and those that appear only as contrasts.
+5.1
+Exact-Projection Variants
+These methods keep a forward-KL (weighted-MLE or distillation) projection but reshape the E-step target
+and as such are best characterized by what enters the exponent and what the reweighting multiplies, or by
+the function that replaces the exponential. We will observe the transition of EM from control into language-
+model alignment, including online learning and verifiable-reward training.
+Figure 2 maps the variants’
+reshaped targets onto the loop.
+E-step
+target reshaped
+from q⋆∝πk eA/α
+M-step
+projection kept
+fit πθ to q⋆
+reshaped q⋆
+πθ →πk
+RAML
+label-built, fixed target
+q(y | ygt) ∝er(y,ygt)/α
+MCTS-RPO
+visit-count αN
+¯q = πk · αN/(ν −Q)
+CRR
+sign-gate variant
+q⋆∝µ 1[A > 0]
+DAR
+α = αref + αiter
+q⋆∝παref/α
+ref
+παiter/α
+k
+eA/α
+LPO
+˜πk reweighted by πk/πb
+w⋆
+i ∝˜πk,i eRi/α on the K samples
+TPO
+group-standardized ui
+qi ∝πk(yi | x) eui/α on the K samples
+reshaped targets
+anchor
+tilt
+projection
+Figure 2: Modifications to the Canonical Loop: Exact-Projection Variants.
+Reward-augmented maximum likelihood (RAML) (Norouzi et al., 2016) comes from neural structured
+prediction, but performs a materialize-then-project pass on a supervised signal, since the target is built from
+the label, with no dependence on the current policy. For a ground-truth label ygt the E-step forms
+q(y | ygt; α) =
+1
+Z(ygt) exp
+(︂r(y, ygt)
+α
+)︂
+.
+(20)
+15
+Under review as submission to TMLR
+Here, r is a task reward scoring closeness to ygt (negative edit distance, a stand-in for the BLEU or error
+metric) and α is fixed. The model then trains by the forward minθ DKL(q ∥pθ), weighted MLE on payoff
+samples.
+As α →0 the payoff focuses on ygt and the M-step reduces to ordinary maximum likelihood
+on ygt. Norouzi et al. (2016) draw the forward-versus-reverse-KL contrast that separates this family from
+the reverse-KL methods of Section 5.3, since entropy-regularized RL minimizes the reverse mode-seeking
+DKL(pθ ∥q).
+Grill et al. (2020) (MCTS-RPO) propose that Monte Carlo Tree Search (MCTS) performs an approximate
+regularized-policy-optimization E-step, and they replace the approximation with a closed-form target that
+no longer waits on visit counts to accumulate and stays accurate at small simulation budgets. Particularly,
+MCTS applies the hand-crafted predictor upper-confidence bound for trees (PUCT) (Rosin, 2011) rule to
+select an action by its value estimate plus a bonus proportional to the network prior and decaying in
+the action’s visit count, then reads the improved policy off the visit counts, the recipe of AlphaZero and
+MuZero (Schrittwieser et al., 2020) that Grill et al. (2020) build on.
+Expert Iteration (Anthony et al., 2017) trains an apprentice network to imitate a tree-search expert that
+searches with the apprentice as the prior, and Dual Policy Iteration (Sun et al., 2018) analyzes such loops as
+approximate policy iteration over two policies, a slow planner improved with guidance from a fast reactive
+policy that is in turn fit to it by supervised learning. In our terms the planner’s output is the E-step target
+and the imitation is the M-step.
+Regularizing toward the network prior πk, the E-step reverses the argument order of the KL relative to the
+Boltzmann tilt,
+¯q = arg max
+y
+{︂∑︂
+a
+Q(s, a) y(a) −αN DKL
+(︁
+πk(· | s)⃦⃦
+y
+)︁}︂
+,
+(21)
+which by Lagrangian stationarity gives a reweighting of the prior by a rational function of Q,
+¯q(a | s) = αN
+πk(a | s)
+ν −Q(s, a),
+(22)
+with ν > maxa Q(s, a) the normalizer. The temperature follows a visit-count schedule, decreasing with the
+simulation budget, weakening the pull toward the prior as the tree accumulates evidence.
+¯q is the ¯π of
+Grill et al. (2020), used here as the E-step target. Their result is that PUCT’s smoothed visit distribution
+ˆπ(a | s) = (1 + N(s, a))/(|A| + ∑︁
+b N(s, b)) tracks ¯π, never exceeding it on the selected action and rising
+toward it by O(1/N) per simulation, and when the search Q-values are held fixed the gap is bounded by
+∥¯π −ˆπ∥∞≤(|A| −1)/(|A| + N), the best a distribution on the grid of multiples of 1/N can achieve. The
+M-step distills ¯q onto πθ by the forward KL minθ DKL(¯q ∥πθ), and Grill et al. (2020) report that distilling
+the target beats training on visit counts.
+Critic-regularized regression (CRR) (Wang et al., 2020) sets out to fix the failure of off-policy RL on
+a fixed dataset. The problem is that the critic’s Bellman target queries the policy for actions beyond the
+buffer, on which the critic was not trained and which it tends to overestimate, so the policy collapses onto
+those out-of-distribution actions. CRR’s policy update is a regression onto actions in the buffer, weighted
+by the critic. This keeps the policy, and with it the actions at which the critic’s target queries it, close to
+the dataset’s support. It is the offline counterpart of AWR (Section 4). The anchor is a fixed dataset D
+collected by a behavior policy µ that does not move, but the target is not static, because the advantage
+that tilts the anchor is re-estimated as the critic and the policy change.
+The advantage comes from a
+learned distributional critic against a sample baseline A(s, a) = Q(s, a) −1
+N
+∑︁
+j Q(s, aj), aj ∼πθ, so it
+is the advantage of the current policy, not of µ. The projection maxθ E(s,a)∼D[h(A) log πθ(a | s)] admits
+two weights. The exponential h = exp(A/α) gives the tilt q⋆(a | s) ∝µ(a | s) exp(A(s, a)/α) with the
+weighted-MLE projection, which is the canonical update of AWAC and IQL (Section 4), a behavior anchor
+tilted by a learned advantage. The binary h = 1[A > 0] instead replaces the exponential by a sign gate on
+the learned advantage, which keeps the actions of the data that the critic ranks above the current policy and
+discards the size of their advantage. This reduces the M-step to unweighted SFT on the positive-advantage
+subset. The gate resembles the accept-if-correct gate of Section 5.2, but it thresholds a learned advantage
+that is re-estimated at every iteration, not a fixed check, and it filters the actions of a fixed dataset rather
+16
+Under review as submission to TMLR
+than samples of the policy. We place CRR in this section by the binary weight, which reshapes the tilt,
+while the exponential weight belongs to the canonical loop (Section 5). On top of CRR the paper builds the
+Critic Weighted Policy (CWP), an acting-time step that draws several actions from the trained policy
+and resamples one in proportion to exp(Q/α).
+We now expand the application of EM from control into language-model alignment. Direct advantage
+regression (DAR) (He et al., 2025) is a weighted SFT loss that raises the log probability of sampled responses
+by a weight exponential in their advantage. It is an RL-free alternative to PPO-style online RLHF (Schulman
+et al., 2017). While the off-policy direct preference-optimization objectives such as DPO (Rafailov et al.,
+2023) fit a fixed offline preference set, DAR draws samples from the current policy, and optimizes a geometric
+mixture of the two anchors tilted by advantage,
+JDAR(πθ; πref, πk) = max
+πθ
+Ex∼D, y∼πθ(·|x)
+[︁
+A(x, y)
+]︁
+−αref DKL
+[︁
+πθ∥πref
+]︁
+−αiter DKL
+[︁
+πθ∥πk
+]︁
+.
+(23)
+The E-step regularizes against a fixed reference πref and the iterate πk at the combined temperature α =
+αref + αiter,
+q⋆(y | x) =
+1
+Z(x) πref(y | x)αref/α
+⏞
+⏟⏟
+⏞
+reference
+πk(y | x)αiter/α
+⏞
+⏟⏟
+⏞
+iterate
+exp
+(︂A(x, y)
+α
+)︂
+⏞
+⏟⏟
+⏞
+advantage tilt
+.
+(24)
+The advantage is group-mean-baselined and standardized. The M-step is the weighted-MLE projection with
+importance weight under samples from πk, where the fixed-reference KL holds the policy near πref to curb
+reward hacking and the anchor KL bounds every update for stable improvement.
+Listwise Policy Optimization (LPO) (Qu et al., 2026) brings the group-relative family of verifiable-reward
+language-model training into the loop by confining the E-step to the finite set of sampled responses. For a
+prompt x with K sampled responses it replaces the full response space with the empirical simplex ∆K−1
+and poses the per-prompt proximal objective maxw∈∆K−1 ∑︁
+i wiRi −αDKL(w ∥˜πk), anchored on ˜πk with
+˜πk,i ∝πk(yi | x)/πb(yi | x), the pre-update policy renormalized over the candidates by its likelihood ratio to
+the behavior policy πb. The solution is the listwise Boltzmann tilt
+w⋆
+i ∝˜πk,i exp(Ri/α),
+(25)
+which is the E-step target of Equation (4) with anchor and tilt both restricted to the candidate set, and with
+α an explicit trust-region temperature rather than a by-product of advantage normalization. The M-step
+projects the listwise policy onto w⋆under a chosen divergence, developed both in the forward-KL form of
+Equation (5) and in a reverse-KL form belonging to Section 5.3. At the on-policy point the group-relative
+policy gradient coincides with the gradient of that reverse-KL projection, so the group-relative weight and
+the materialized target are two views of one object. They further prove a performance bound on the listwise
+reward. The gain is the Jeffreys divergence between target and anchor, and the penalty is linear in the total-
+variation error of the projection. As K →∞the empirical simplex recovers the KL-regularized objective of
+Section 3.
+Target Policy Optimization (TPO) (Kaddour, 2026) builds the target from the group-standardized
+rewards ui of group relative policy optimization (GRPO) (Shao et al., 2024).
+The target qi ∝πk(yi |
+x) exp(ui/α) solves the proximal objective above with ui in place of Ri and with πk renormalized over the
+candidates in place of ˜πk, and at the default α = 1 the temperature on raw rewards is their within-group
+standard deviation, the by-product of normalization. The M-step is cross-entropy against πθ renormalized
+over those candidates, the forward-KL form of LPO’s projection, and the gradient vanishes once the policy
+matches the target.
+Discussion
+The choice of where the target comes from, regardless of the KL projection, decides what the variant can
+guarantee. The guarantees in this family are fragile to the implementation details practitioners add. For
+the sampled-response methods that carry the loop into verifiable-reward training, they stop at the sampled
+responses.
+17
+Under review as submission to TMLR
+The source of the target sets the ceiling. These variants keep the canonical projection and change
+what the target is built from. The source caps what the loop can reach. A target built from the label, as in
+RAML, can at best reproduce the label smoothed by the reward. A target over a fixed dataset, as in CRR,
+is bounded by the support of that dataset. A tree search, as in MCTS-RPO, can improve on the policy but
+spends a search on every target. A frozen reference mixed with the iterate, as in DAR, trades improvement
+against staying near the reference. The K sampled responses of LPO and TPO are the cheapest source and
+the most local, as the target reweights what the policy already produced and cannot add to it.
+Implementation choices break the fixed-signal result. Theorem D.2 covers two methods, RAML
+and DAR, both in a limited sense.
+RAML builds the target from the label and keeps it fixed, so the
+guarantee concerns fitting that one target, not improving on it. DAR meets the fixed-signal condition with a
+frozen reward model, except that batch standardization rescales the signal at every iteration, weight clipping
+replaces the exact E-step target, and the M-step takes a few stochastic gradient steps that need not ascend.
+These implementation choices thus remove DAR from the result that would otherwise describe it. This
+pattern recurs in the zero-temperature and generative families (Sections 5.2 and 5.4).
+Guarantees on ∆K−1 are guarantees on the sample. LPO and TPO restrict the target to the sampled
+responses. The bound that Qu et al. (2026) prove for LPO holds for the listwise objective on ∆K−1, reaching
+the full response space as K →∞, so the cost of a finite K is not quantified (Section 7). We see this as
+the central open problem of the family, since the target cannot place mass on a response the policy did not
+sample, however good that response would be.
+Standardization ties the temperature to the group. LPO’s formulation makes the temperature an
+explicit trust-region parameter on raw rewards, though its experiments set it to the temperatures implied by
+existing advantage normalizations, namely the within-group standard deviation of GRPO, the within-group
+mean reward or 1. TPO tilts group-standardized rewards at the default α = 1. The effective temperature of
+TPO on raw rewards is then the within-group standard deviation, which changes from prompt to prompt.
+With a binary verifier, the sharpness of the target then depends on the success rate of the group. With
+K = 8 and the anchor uniform over the group, a group with one correct response puts 75% of the target on
+it, 1.02 nats from the anchor, while an evenly split group sits 0.33 nats from the anchor and a group with
+one incorrect response 0.11 nats. The prompts the policy rarely solves thus receive the sharpest targets. In
+our control runs, the closest analogue of the choice of TPO is z-scoring the Q of MPO over the samples per
+state. At a fixed α = 1 it scored 2 to 9% below raw Q, within one s.d. on Humanoid. Both beat MPO’s
+learned dual at the default budget on all three tasks (Appendix C.3). For MPO, an explicit temperature
+thus has a slight edge over standardization, an edge that language-model training has yet to test.
+Check the support of the target. A useful check whether reshaped target is normalized over the intended
+support. A guarantee proved for the reshaped target holds on that support, such as the sampled candidates
+of LPO, not on the full space. The indicator weight 1[A > 0] of CRR keeps the sign of the advantage and
+discards its size. The spread of the advantage among the kept samples shows how much information the
+indicator discards. When the rewards are standardized, as in TPO, the within-group standard deviation of
+the raw rewards is the effective temperature and is worth logging.
+When to choose an exact-projection variant.
+We would choose a sampled-response method for
+verifiable-reward language-model training, where the target must come from the policy’s own samples. We
+would set the temperature explicitly, where LPO leaves it untuned and TPO sweeps it as a multiple of the
+within-group standard deviation. We would log the effective temperature if the rewards are standardized.
+CRR suits a fixed dataset whose support already contains good actions, with the indicator weight when
+the magnitudes of the critic’s advantages are not trusted. We would use MCTS-RPO for discrete actions
+with a model to search, where a search per target is affordable. RAML and DAR are appropriate where
+staying near a label or a reference matters more than improving past it, such as structured prediction and
+RLHF under the risk of reward hacking. We would not rely on the guarantees of this family wherever a
+standardization or a finite candidate set sits between the signal and the target.
+18
+Under review as submission to TMLR
+5.2
+Zero-Temperature EM
+The zero-temperature methods replace the exponential weight of the E-step with a hard gate and the M-
+step with unweighted SFT on the accepted set. For a binary reward such as the correctness of a verifiable
+answer, the gate is the α →0+ limit of the tilt. This gate is also the exact posterior under the likelihood
+p(O=1 | y) = 1[correct], with no limit taken. For a graded reward, the α →0+ limit keeps the single best
+response, which is the best-of-K selection of RAFT. A fixed threshold κ gives the gate of the binary reward
+1[r ≥κ]. Keeping the top k > 1 responses is not a limit of the tilt (Lemma D.11). Like the gate, it still
+reweights πk by a nondecreasing function of the reward. Proposition D.18 requires this property for the
+improvement bound.
+That SFT is the forward-KL weighted-MLE projection as in Equation (5) with the weight exp(Aπk/α)
+collapsed to the indicator 1[ correct ]. The target ˆq ∝πk1[correct] is πk renormalized on the accepted set,
+not uniform over it. Filtering samples of πk is rejection sampling, so the accepted responses are exact draws
+from ˆq, and equal weights on the sampled accepted responses are the Monte Carlo estimate of Eˆq[log πθ]
+for every prompt. Equal weights on a pooled batch of accepted responses give every prompt a total weight
+proportional to its acceptance rate.
+E-step
+hard gate
+ˆq∝πk 1[correct]
+M-step
+unweighted SFT
+on the accepted set
+ˆq
+πθ →πk
+STaR
+rationalizes unsolved
+ˆq ∝πk 1[answer(y) = agt]
+TRICE
+targets the posterior pθ(z | y, x) + control variate
+RAFT
+reward best-of-K per prompt, uniform SFT
+GVM-RAFT
+gradient-variance allocation
+keep correct under budgets Ni ∝∥gi∥/√pi
+ReSTEM
+fine-tunes the base afresh
+ˆq ∝πk 1[correct]
+REST-PG
+LLM-judge gate judge-reward-weighted SFT
+M-STaR
+multimodal
+PRM top-K rerank inside the gate
+FEM
+compares three proposals
+ˆq ≈p(z | x, agt), the rationale posterior
+EM-NeSy
+symbolic program, belief propagation
+q ∝pθk(z | x) p(agt | z)
+hard gates
+anchor
+tilt
+projection
+Figure 3: Modifications to the Canonical Loop: Zero-Temperature EM.
+Self-Taught Reasoner (STaR) (Zelikman et al., 2022) applies the loop to reasoning with verifiable answers.
+It greedily decodes traces, retains those reaching the correct answer (ˆq ∝πk1[answer(y) = agt]), and SFTs
+on them, restarting from the base pretrained model every round to limit overfitting. STaR does not present
+explicitly as EM. It derives this update as a policy gradient on the expected correctness,
+J(θ) = Ex Ey∼πθ(·|x)
+[︁
+1[answer(y)=agt]
+]︁
+,
+∇θJ = Ey∼πθ
+[︁
+1[answer(y)=agt] ∇θ log πθ(y | x)
+]︁
+,
+(26)
+where the indicator zeroes the score function on all traces that miss agt. That gradient ascends the marginal
+likelihood of a correct answer. If the traces are sampled from πk, the loop is the zero-temperature EM step.
+With equal total weight on the accepted samples of every prompt, it ascends the summed log-probability of
+acceptance. With the accepted samples pooled, as in STaR, it ascends the log of the expected acceptance
+rate (Appendix D.6). Keeping the correct traces is the accept-if-correct gate of the E-step, and SFT on them
+is the M-step forward-KL projection onto ˆq. For problems no trace solves, it generates a trace conditioned on
+19
+Under review as submission to TMLR
+the known answer, enriching the support and preventing it from narrowing onto already-solvable problems.
+Singh et al. (2024) likewise read STaR as an instance of EM, its greedy decoding the E-step specialized to a
+model-generated solution per problem and its rationalization a substitute for temperature sampling. Chang
+et al. (2025) make the loop’s guarantees more explicit in RL-STaR, analyzing a rationalization-free, Markov
+simplification of the loop through step-wise coverage parameters. Assuming at most one of the N reasoning
+steps sits exactly at chance (zero margin, the edge of the model) and the rest are strictly better, expected
+return is non-decreasing across iterations.
+TRICE (Phan et al., 2023) formalizes the loop as latent-variable EM with the rationale z latent, maximizing
+the marginal log-likelihood 1
+N
+∑︁
+i log ∑︁
+z pθ(z | xi) p(yi | z, xi) under a binary verifier p(y | z, x) ∈{0, 1}. The
+starting observation is that STaR’s update is the gradient of the marginal likelihood pθ(y | x)∇θ log pθ(y | x),
+with a multiplicative pθ(y | x) factor that down-weights examples the model cannot yet solve. The EM target
+is the log-likelihood, whose gradient is ∇θ log pθ(y | x), and the extra pθ(y | x) factor biases it. A constant
+would merely rescale the step, but this factor is near one on examples already solved and near zero on
+those unsolved. Solved examples dominate the update while unsolved ones barely move it. TRICE removes
+the bias in the E-step and controls the resulting variance in the M-step. The E-step targets the posterior
+pθ(z | y, x), keeping a persistent per-example chain, in the manner of memoized wake-sleep (Hewitt et al.,
+2020). TRICE proposes candidate rationales from the model prior pθ(z | x), so under the binary verifier the
+acceptance rule reduces to “accept iff the proposal is correct”. This is a form of hard filtering that recycles
+correct rationales across iterations and amortizes the cost of finding them on hard examples (warm-started
+from a hinted, answer-conditioned guide). The M-step adds a leave-one-out score-function control variate,
+with p(y | z′, x) the verifier correctness of trace z′,
+ˆg −b = p(y | z′, x) ∇θ log pθ(z′ | x) −λ ∇θ log pθ(˜z | x),
+unbiased by the score-function identity Epθ[∇θ log pθ(˜z | x)] = 0.
+Its variance scales as one minus the
+model’s per-example accuracy and vanishes as the filter-coverage diagnostic tightens. Because the chain bias
+is controlled across iterations, the convergence is Markovian score climbing (Naesseth et al., 2020) instead
+of ELBO ascent.
+Reward rAnked FineTuning (RAFT) (Dong et al., 2023) decouples sample generation from the supervised
+fine-tuning step, so it applies to generative models with a reward, including language models and text-to-
+image diffusion. RAFT forms the target by ranking, in three steps.
+1. Data collection draws K completions per prompt from the current policy at a sampling temperature
+that controls output diversity.
+2. Data ranking scores them with the reward and retains the highest-reward completion per prompt,
+a per-prompt best-of-K.
+3. Model fine-tuning then SFTs on the union with uniform within-set weights.
+RAFT does not invoke EM directly, presenting as reward-ranked fine-tuning that separates generation from
+the SFT step, but the loop it alternates is the materialize-then-project skeleton.
+Data collection is the
+proposal that feeds the E-step, data ranking is the E-step that materializes the hard target, and model
+fine-tuning is the M-step that projects onto it. Singh et al. (2024) also cast RAFT as alternating an E-step
+and an M-step over mini-batches, the E-step taking the maximum-reward sample per context, and note that
+under a binary reward RAFT reduces to iterative maximum likelihood and can be seen as an instantiation of
+their ReSTEM. Its E-step target is thus a two-stage approximation to the Boltzmann tilt, truncating support
+to the highest-reward sample per prompt, much as V-MPO’s filter keeps the top half of the batch, and then
+discarding within-set advantage by using uniform weights. Best-of-K selection on its own is an inference-time
+procedure with no M-step. Dong et al. (2023) bound its expected reward above by the mean reward plus a
+term scaled by the reward range, and the marginal benefit of a larger sampling budget diminishes quickly.
+Its variance-reduced successor GVM-RAFT (Yao et al., 2025) reuses RAFT’s E-step and M-step (SFT)
+and changes the sampling allocation. It replaces static uniform per-prompt budgets with a prompt-adaptive
+allocation that minimizes stochastic-gradient variance under a compute budget by monitoring per-prompt
+acceptance rates and gradient norms.
+20
+Under review as submission to TMLR
+Contemporaneous applications run the zero-temperature loop without necessarily posing a direct EM fram-
+ing. The rejection-sampling fine-tuning of Llama 2 (Touvron et al., 2023) samples K responses per prompt
+from the latest policy, keeps the one the reward model scores highest, and fine-tunes on it across successive
+RLHF rounds, RAFT’s per-prompt best-of-K step under a learned reward. RFT (Yuan et al., 2023) applies
+the accept-if-correct gate once, sampling reasoning paths from a supervised model, keeping those with correct
+answers and distinct equation lists, and fine-tuning the pretrained model on them alongside the supervised
+data, with gains growing with the number of distinct paths.
+Reinforced Self-Training EM (ReSTEM) (Singh et al., 2024) is the expectation-maximization adaptation
+of ReST (Gulcehre et al., 2023), which had depicted a Grow and Improve alternation as growing-batch offline
+RL. The original ReST grows a dataset by sampling from the policy and improves on it with offline-RL losses
+ranked by a learned reward and raises an acceptance threshold as the policy improves. ReSTEM recasts Grow
+and Improve as the E-step and M-step of EM, targeting problem-solving with verifiable answers in math and
+code under a binary correctness reward. With a binary optimality variable O and p(O=1 | x, y) ∝h(r(x, y))
+for a non-decreasing h, it maximizes the evidence lower bound of Section 3, whose E-step and M-step are
+qk+1(y | x) ∝πk(y | x) p(O=1 | x, y),
+θk+1 = arg max
+θ
+Ex Ey∼qk+1
+[︁
+log πθ(y | x)
+]︁
+.
+(27)
+Generate is the E-step that forms qk+1 and Improve the M-step SFT onto it. With h(r) = r (the identity),
+the M-step is the reward-weighted log-likelihood θk+1 = arg maxθ Ey∼πk[r(x, y) log πθ(y | x)] and the binary
+correctness reward collapses the loop further as p(O=1 | x, y) = 1[correct] makes the E-step the accept-if-
+correct gate ˆq ∝πk1[correct] and the M-step plain SFT. On this binary reward, any threshold κ ∈(0, 1)
+gives the same gate, so the rising thresholds of the original ReST have no effect and the offline-RL losses
+reduce to SFT. Singh et al. (2024) draw traces by temperature sampling. They drop STaR rationalization,
+which they found raised false positives that reach the answer through incorrect reasoning, and they fine-tune
+the base pretrained model afresh every round. REST-PG (Salemi et al., 2025) brings ReSTEM to long-form
+personalized generation, where no correctness check exists. Before the loop starts, an SFT stage teaches
+the policy to precede responses with a reasoning path, a summary of the user’s preferences, background
+knowledge, and writing style distilled from their profile, such that the E-step proposal reasons over the
+personal context it must match. The accept-if-correct gate becomes an LLM judge that scores the samples
+against the user’s reference text. To keep easy prompts from flooding the dataset, the E-step filters samples
+above a score threshold, capped per prompt. The M-step weights the kept log-likelihoods by the judge’s
+reward. The judge scores the final response, not the reasoning path, which stays a latent trace shaped
+indirectly, through its effect on what the policy writes.
+Multimodal STaR (M-STaR) (Liu et al., 2025) brings EM to multimodal reasoning. The E-step correctness
+gate and M-step SFT reduce to the hard-EM step as in ReSTEM. It composes a RAFT-style reward rerank
+inside ReSTEM’s correctness gate. Within the correct subset, it reranks by the minimum step-level score of
+a process reward model and selects the top-K. The iterate is propagated by cold-start from θ0 similar to
+the ReSTEM recipe, warm-start from θk−1, or continuous self-evolving.
+Lee et al. (2025) treat the rationale as the latent variable and derive a reward-filtered EM objective for
+learning to reason, then argue that what separates methods in this family is not the M-step but the E-
+step proposal. The exact E-step would sample the posterior p(z | x, agt) over rationales that justify the
+known answer, which has no closed form for a language model, so the methods in this section all use some
+tractable surrogate for it. They instantiate three proposals, namely budgeted rejection sampling, STaR’s
+generate-and-filter (Section 5.2) and prompt posterior sampling, which conditions on the correct answer
+in the prompt as STaR’s rationalization stage does.
+They find prompt posterior sampling strongest on
+LLM-as-a-judge calibration and on summarization from feedback. That conclusion cuts against ReSTEM
+(Section 5.2), which dropped rationalization precisely because it raised false positives that reach the right
+answer through faulty reasoning, and it locates the disagreement in the choice of E-step proposal, not in the
+loop.
+EM-NeSy (Seibt et al., 2026) runs the loop outside RL, in neuro-symbolic learning, with a network pθ(z | x)
+that predicts latent symbols and a symbolic program that scores them against the label agt through p(agt | z).
+The E-step is the posterior pθk(z | x, agt) ∝pθk(z | x) p(agt | z), the accept-if-correct gate when the program
+is deterministic, and the M-step is cross-entropy to the posterior’s per-symbol marginals. Unlike the rationale
+21
+Under review as submission to TMLR
+posterior above, this posterior can be computed exactly, by belief propagation on tree-structured programs,
+and is otherwise approximated by loopy belief propagation, rejection sampling, or a MAP assignment. Under
+exact inference the M-step gradient equals the log-likelihood gradient.
+Discussion
+Zero-temperature EM has the cleanest guarantees but the coarsest signal. With a fixed binary verifier the
+gate is an exact posterior, but the guarantee concerns passing the check, not reasoning correctly. Pooled
+training spends updates on prompts the policy already solves. These two gaps, not the choice of M-step,
+limit the family.
+Filtering is all you need? The zero-temperature loop replaces the critic and the temperature with a
+verifier or a reward that filters the samples, then fine-tunes the policy on the samples that pass. The filter
+needs only samples and a score, and the M-step is the usual training loss of the model, so RAFT applies the
+loop to language models and to text-to-image diffusion models. The gate reduces every sample to whether
+it passed, so the loop cannot tell a narrowly correct answer from a robust one. The samples it rejects do not
+go into the update.
+The guarantee is exact but narrow.
+Theorem D.2 applies directly to this family, as with a fixed
+binary verifier the gate is the posterior under the likelihood 1[correct].
+Rejection sampling draws from
+that posterior without approximation. An M-step solved to the optimum then does not decrease the log-
+probability of a correct answer. That optimum is of the population objective Eˆq[log πθ]. A fit to a finite
+accepted set maximizes the Monte Carlo estimate instead, as in Monte Carlo EM (Wei & Tanner, 1990).
+The sampling error can make the fit lower the population objective, which we do not bound. Theorem D.15
+covers stochastic gradient steps on newly accepted samples and bounds the expected gradient norm without
+guaranteeing ascent at every iteration. The result for the summed log-probability requires that the accepted
+samples of every prompt carry equal total weight. STaR’s greedy decoding and rationalization step do not
+sample from ˆq, so the guarantee covers STaR with both left out (Table 15). STaR and ReSTEM restart every
+M-step from the base model to limit overfitting. The restart is harmless at the optimum, but a finite fit
+from the base model must still reach the value of Eˆq[log πθ] at the previous iterate, which a limited training
+budget does not ensure. As with DAR’s standardization (Section 5.1), choices made for practical reasons
+remove a method from the result that would otherwise describe it. TRICE converges by Markovian score
+climbing instead (Section 5.2).
+The proposal should follow the task. ReSTEM and Lee et al. (2025) reach opposite conclusions about
+the E-step proposal. ReSTEM dropped the rationalization step of STaR on math and code because it raised
+false positives, which are traces that reach the right answer through faulty reasoning. Lee et al. (2025) instead
+find that prompt posterior sampling, which conditions on the correct answer in the prompt as rationalization
+does, is the strongest of the proposals they compare on judge calibration and summarization from feedback.
+We read the difference as one of what a false positive costs. In math and code the trace is the solution being
+learned, so training on faulty reasoning teaches faulty reasoning. In judge calibration and summarization
+the rationale serves the final output, so a rationale that reaches the right output by a flawed rollout costs
+less. Answer-conditioned proposals therefore suit tasks where the rationale is a means to the output and
+should be avoided where it is the solution itself. Neither paper tests this directly.
+The guarantee is about the check, not the reasoning. A check on the final answer cannot detect
+a false positive by construction, so the fixed-verifier guarantee raises the probability of passing the check.
+Estimating the rate of false positives means inspecting the accepted traces. An LLM judge, as in REST-PG,
+adds errors of its own. With a frozen judge the guarantee concerns the score of the judge. We regard this as
+the main limit of the theory of this family, as the quantity it guarantees and the quantity of interest differ
+whenever the check is incomplete.
+What diagnostics to monitor. To see whether the loop still learns from hard prompts, track the per-
+prompt acceptance rate, its drift across rounds and the fraction of prompts with no accepted sample. In
+a pooled batch, the number of accepted samples per prompt shows which objectives the loop follows (the
+summed log-probability of a correct answer or the expected acceptance rate). The gate discards all rejected
+22
+Under review as submission to TMLR
+samples.
+The negative branch of PMPO is one way to use them, at the cost of a forced reference KL
+(Section 5.3). The accepted-only setting of PMPO reduces to the SFT step of this family.
+When to choose zero-temperature EM. We would choose this family when a reliable check exists and
+a sample is either right or wrong, as in math and code with verifiable answers. We would weight prompts
+equally and draw the proposal from the policy. With a graded reward, the best-of-K step of RAFT keeps
+the top sample per prompt and discards the rest of the signal. The sampled-response methods of Section 5.1,
+which keep the size of the reward, are the natural alternative. We would avoid the family when most prompts
+are rarely solved, since the gate then returns little to learn from, or when the check can pass faulty reasoning
+that matters downstream.
+5.3
+Non-Weighted-MLE M-step Methods
+The methods retain the scalar Boltzmann E-step, either explicitly or as the target implied by a reference-
+KL-regularized objective, but replace the weighted-MLE projection with an M-step that does not reduce
+to a detached-weight, forward-KL update. They take three forms. The first is a reverse-KL, mode-seeking
+projection realized by gradient optimization. The second is a general f-divergence projection that can recover
+KL. The third is a forward-KL fit augmented by a term it cannot express, a policy gradient or a negative-
+likelihood branch. A fourth, a clipped-ratio policy-gradient surrogate that recomputes the policy likelihood
+inside the update, is confined to MaxMin-RLHF and AWM, the two boundary cases that close the section
+(Table 4). Their update is a PPO or GRPO step, and their target is the one that the reference-KL term of
+their objective implies. Figure 4 maps the replaced projections onto the loop.
+E-step
+Boltzmann kept
+q⋆∝πk eA/α
+M-step
+projection replaced̸
+= weighted MLE
+q⋆
+πθ →πk
+SPU
+supervised regression
+minθ DKL(πθ ∥q⋆)
+VIREL
+αω = Bellman residual
+minθ DKL(πθ ∥pω)
+Muesli
+clipped CMPO target
+−Eπ[A] + λ KL(πCMPO ∥π)
+EXO
+empirical target on K samples
+minθ DKL(prθ ∥prϕ)
+f-PO
+preference pairs
+any Df to π⋆∝πref er/α
+PMPO
++ forced ref.-KL
+λ EDa[log π] −(1 −λ) EDr[log π]
+SAC
+soft values, no πk factor
+minθ DKL(πθ ∥eQsoft/α/Z)
+MaxMin-RLHF†
+omin the worst-off subgroup
+q⋆∝πref erϕomin /α
+PPO policy step
+AWM†
+signed group-standardized A, velocity-space KL
+q⋆∝πref eA/α
+GRPO M-step, ratio via flow-matching ELBO
+boundary cases
+replaced projections
+anchor
+tilt
+projection
+Figure 4: Modifications to the Canonical Loop: Non-Weighted-MLE M-step Methods.
+†Boundary case
+(Table 4).
+Supervised policy update (SPU) (Vuong et al., 2019) has an E-step that constructs the advantage-tilted
+Boltzmann target as MPO and V-MPO do, q⋆(a | s) ∝πk(a | s) exp(Aπk(s, a)/α), with α the multiplier of
+an aggregated KL trust region in the derivation. The algorithm tunes α directly as a fixed hyperparameter,
+23
+Under review as submission to TMLR
+and it replaces the per-state clamps of the non-parametric solution with an indicator that drops from the
+loss the states where the current KL to πk exceeds a per-state budget εs. The M-step projects this target
+by the reverse KL, training the network by supervised regression
+min
+θ
+1
+N
+∑︂
+i
+1
+[︁
+DKL(πθ(· | si) ∥πk(· | si)) ≤εs
+]︁
+DKL(πθ(· | si) ∥q⋆(· | si)),
+(28)
+with the indicator held as a stop-gradient mask and the epochs stopped once the batch-mean KL exceeds
+the aggregated budget εM.
+Soft actor-critic (SAC) (Haarnoja et al., 2018a) is the off-policy actor-critic of the maximum-entropy branch
+of control as inference (Section 3). It approximates soft policy iteration, which Haarnoja et al. (2018a) derive
+in the tabular setting (their Section 4.1). Soft policy iteration alternates soft policy evaluation with an
+improvement step that builds the Boltzmann distribution of the soft action value of the current policy at
+every state and projects it onto a policy class Π by the reverse KL, the information projection,
+πk+1(· | s) = arg min
+π∈Π DKL
+(︂
+π(· | s)⃦⃦⃦
+exp
+(︁
+Qπk
+soft(s, ·)/α
+)︁
+Z(s)
+)︂
+.
+The authors describe this step as a projection of the improved policy onto Π, so the loop materializes a
+target and projects onto it in their own terms. SAC does not run either step to convergence. It alternates
+stochastic-gradient steps on a learned soft critic and on the policy, and fits the policy by the KL above
+averaged over states from a replay buffer, minimized through a reparameterized policy. The soft value Qsoft
+adds the entropy of the policy at later states, scaled by α, to the return. Haarnoja et al. (2018a) absorb
+α into the reward by scaling it by 1/α, and Haarnoja et al. (2018b) keep it explicit, fixed or adjusted by a
+dual toward a target entropy. The target carries no factor of πk. These are the three choices of Section 3 in
+which SAC departs from the canonical loop, with a fixed prior as anchor, soft values, and the reverse KL.
+This divergence needs samples of the policy and the value of the critic, not samples of the target, which
+makes it practical for continuous actions. For soft policy iteration with exact soft values and finitely many
+actions, Haarnoja et al. (2018a) prove that the projected policy does not decrease the soft action value (their
+Lemma 2), a guarantee about the entropy-regularized return, not the return itself. The one property of the
+projection that the proof uses is that πk ∈Π is a feasible choice, so the result holds for any πk+1 ∈Π whose
+KL to the target is no larger than that of πk at every state. SAC does not inherit the guarantee, because a
+few gradient steps on the state-averaged KL, against a learned critic, can increase the KL at some states.
+The variational inference framework for RL (VIREL) of Fellows et al. (2019) makes the critic the
+model on which inference is run
+pω(a | s) ∝exp
+(︁ˆQω(s, a)/αω
+)︁
+⏞
+⏟⏟
+⏞
+Boltzmann
+,
+αω ∝⃦⃦
+T πω ˆQω −ˆQω⃦⃦
+2
+2
+⏞
+⏟⏟
+⏞
+Bellman residual
+.
+(29)
+The learned model parameters are the critic’s ω, and the temperature is the critic’s own error. The Boltzmann
+target sets the temperature to the scaled squared L2 Bellman residual, with T πω the Bellman operator under
+the Boltzmann policy πω := pω, a self-referential definition that makes the temperature a functional of the
+critic instead of a constant to tune. While the critic is inaccurate, the large residual flattens the exponent and
+the target is nearly uniform over actions. As ˆQω →Q⋆and αω →0, the vanishing temperature amplifies the
+value differences and the target collapses onto the greedy action, so exploration anneals with the critic’s own
+progress and a deterministic optimal policy is recovered in the limit. The actor update is the mode-seeking
+reverse-KL projection minθ DKL(πθ ∥pω), realized by entropy-regularized policy gradient and scaled by αω
+to cancel the 1/αω ill-conditioning near convergence. VIREL labels the steps in the variational-inference
+tradition, where the E-step optimizes the variational distribution (here the actor πθ) and the M-step the
+model parameters (here the critic ω), the reverse of our convention. VIREL’s E-step is our M-step, and
+VIREL’s M-step is the policy-evaluation step that supplies our E-step.
+They recover MPO (Section 4)
+by adding to the ELBO a parametric prior pθ′(s, a) = U(s) πθ′(a | s), uniform over states with a learned
+action prior, and specifying a hyper-prior p(ω), which yields the MPO objective with the strength of the KL
+regularization set adaptively by αω.
+24
+Under review as submission to TMLR
+Muesli (Hessel et al., 2021) designs a policy update meant to satisfy a list of desiderata that is not met by
+policy gradients or by regularized policy optimization. Policy gradients estimate the update from samples
+which enables them to scale to the large and continuous action spaces a search cannot enumerate. They
+stay sensitive to reward and advantage scale and to off-policy data, the robustness that regularized policy
+optimization supplies. MPO (Section 4) achieves that robustness through constrained optimization at the
+cost of a dual temperature solved every step, and MuZero (Schrittwieser et al., 2020) through a per-step
+tree search. Muesli avoids both, estimating the regularized target by sampling, distilling it into the policy
+network by a forward KL, and acting from the network directly. The E-step clips the normalized advantage
+exponent
+πCMPO(a | s) ∝πprior(a | s) exp(clip(A(s, a), −εclip, εclip)).
+Here πprior is Muesli’s anchor, the previous policy, which the paper allows to be an arbitrary earlier iterate
+so that stale data can be reused. The clip bounds this target’s total-variation distance to the prior. The
+worst case of this distance over priors, advantages, and states is given exactly by
+max
+πprior, A, s DTV
+(︁
+πCMPO(· | s), πprior(· | s)
+)︁
+= tanh
+(︂εclip
+2
+)︂
+,
+with DTV(π′, π) = 1
+2
+∑︁
+a |π′(a | s)−π(a | s)| the total-variation distance, an f-divergence (Csiszár, 1963) with
+generator f(u) = 1
+2|u −1|. This makes the update robust to large advantage magnitudes while preserving
+full support. The M-step combines the forward-KL distillation of this target with a policy-gradient term,
+LPG+CMPO = −Ea∼π[A(s, a)] + λ KL(πCMPO ∥π).
+(30)
+The advantage uses a one-step model look-ahead minus a state-value baseline, standardized by a running
+estimate of its standard deviation, and value learning unrolls the model further with Retrace returns.
+Efficient Exact Optimization (EXO) (Ji et al., 2024) optimizes the alignment objective, maximizing
+reward at minimal deviation from the reference. RL minimizes this KL through high-variance, inefficient
+updates, while DPO minimizes the forward mass-covering KL instead, settling for a solution that spreads
+probability across all the target’s modes without concentrating on the optimal ones. EXO optimizes in the
+mode-seeking direction, provably and for arbitrary policy parameterization. The E-step instantiates the
+empirical Boltzmann target over the K sampled responses per prompt, anchored to a fixed SFT reference
+prϕ(i | y1:K, x) =
+exp(rϕ(x, yi)/α)
+∑︁
+j exp(rϕ(x, yj)/α).
+(31)
+The M-step matches to it the softmax prθ over the policy’s implicit reward rθ, its log-ratio to the reference,
+by minimizing the reverse mode-seeking KL on the simplex, LEXO = E[DKL(prθ ∥prϕ)].
+f-PO (Han et al., 2025) maintains EXO’s E-step tilted target and turns the projection direction into a
+free parameter. This generalizes the M-step from a KL to an arbitrary f-divergence between the policy
+and the optimal tilted policy π⋆∝πref exp(r/α). Writing the implicit reward as the log-ratio rθ(x, y) =
+α
+(︁
+log πθ(y | x) −log πref(y | x)
+)︁
+, it projects onto that target over offline preference pairs, a preferred y+
+and a dis-preferred y−, through the convex generator f, with ℓa label-smoothing parameter that softens the
+pairwise target
+Lf-PO = E(x,y+,y−)∼D
+[︂
+(1 −ℓ) f
+(︂
+σ(rθ(x,y+)−rθ(x,y−))
+1−ℓ
+)︂
+⏞
+⏟⏟
+⏞
+preferred pair
++ ℓf
+(︂
+σ(rθ(x,y−)−rθ(x,y+))
+ℓ
+)︂
+⏞
+⏟⏟
+⏞
+smoothing
+]︂
+.
+(32)
+Preference optimization usually learns from the contrast between paired data, a preferred and a dis-preferred
+response to the prompt. Preference-based MPO (PMPO) (Abdolmaleki et al., 2025) removes that re-
+quirement, enabling settings where the two pools are unpaired, of unequal size, or where just one side is
+available.
+It learns from an arbitrary number of unpaired preferred or dis-preferred outcomes.
+PMPO
+comes from the MPO probabilistic-inference view (Section 4) and applies it to preference optimization,
+staying domain-general across continuous control and LLM alignment. The exponential tilt we have seen
+25
+Under review as submission to TMLR
+is a positive reweighting of sampled outcomes. The probability of a bad outcome can still fall, because
+normalization moves mass toward outcomes with larger weights, but a bad sample is not used as negative
+feedback. PMPO adds a second, negative branch, derived from the variational reparameterization, that
+explicitly drives dis-preferred outcomes down. With a binary success variable S and a reference policy, the
+E-step sets q⋆(y | x) ∝πref(y | x) p(S | y, x). Re-expressing q⋆through the complementary event gives a
+dis-preferred branch, and its Monte-Carlo estimate over rejected samples is
+Jr(πθ; x) = −Ey∼Dr
+[︁
+log πθ(y | x)
+]︁
+⏞
+⏟⏟
+⏞
+lower rejected
+−β DKL
+(︁
+πref ∥πθ
+)︁
+⏞
+⏟⏟
+⏞
+forced anchor
+,
+(33)
+where the KL term is algebraically forced by the variational reparameterization, without which the negative
+term admits arbitrary out-of-data solutions. Abdolmaleki et al. (2025) report that a sufficiently large β
+stabilizes it, and that the more the update leans on negative feedback the larger β must be. Combining the
+branches with a mixing weight λ gives the practical M-step objective
+Jar(πθ; x) = λ Ey∼Da
+[︁
+log πθ(y | x)
+]︁
+⏞
+⏟⏟
+⏞
+raise accepted
+−(1 −λ) Ey∼Dr
+[︁
+log πθ(y | x)
+]︁
+⏞
+⏟⏟
+⏞
+lower rejected
+−β 1[λ < 1] DKL
+(︁
+πref ∥πθ
+)︁
+⏞
+⏟⏟
+⏞
+anchor (forced when λ<1)
+.
+(34)
+Accepted-only (PMPO-A, λ = 1) removes the negative branch, and with it the KL that the reparameter-
+ization ties to that branch. Since accepted-only PMPO is insensitive to β, the objective reduces to plain
+SFT on Da, coinciding in our framing with ReSTEM (Section 5.2) at a fixed reference. The other two are
+rejected-only (PMPO-R, λ = 0) and balanced (PMPO-AR, λ = 1/2). Because Da and Dr enter as indepen-
+dent pools, the accepted-only and rejected-only regimes are the one-sided cases where all feedback is positive
+or all is negative. PMPO runs with either a frozen reference for offline alignment or one refreshed at N-step
+intervals for iterative control. It is also the policy objective of Dreamer 4 (Hafner et al., 2025), which splits
+imagined states by the sign of the λ-return advantage and swaps the prior-KL direction to DKL(πθ ∥πprior).
+MaxMin-RLHF (Chakraborty et al., 2024) shows through an impossibility bound that the single-reward
+alignment gap is lower-bounded proportionally to population diversity. This motivates a mixture of subgroup
+reward models learned by EM with the user subgroup as latent. The E-step hard-assigns every user to the
+subgroup whose Bradley–Terry likelihood best explains the user’s preferences, and the M-step re-estimates
+the rewards by Bradley–Terry cross-entropy. The policy stage pursues an egalitarian max-min objective
+maxπ mino{Jrϕo(π) −α Ex[DKL(π∥πref)]}, with Jr(π) the expected return under reward r. Every round
+selects the current worst-off subgroup omin = arg mino Jrϕo(πk) and takes the RL fine-tuning step of standard
+RLHF on its KL-regularized return, a PPO update in their algorithm. This objective implies the fixed-
+anchor target q⋆∝πref exp(rϕomin /α), the closed form that the authors use in their impossibility proof, but
+the update does not fit it. We discuss MaxMin-RLHF as a boundary case rather than a member, since the
+policy stage is that of PPO-based RLHF. We include it for the reward-learning stage, an EM over latent user
+subgroups that produces the subgroup rewards from which every round picks the worst-off one (Table 4).
+Advantage Weighted Matching (AWM), by Xue et al. (2026), brings the clipped-ratio form to large-scale
+text-to-image diffusion and flow matching models. Despite its name, AWM is not the matching-loss M-step
+discussed in Section 5.4. It optimizes a GRPO objective E
+[︁
+πθ
+πθold Ai
+]︁
+−α DKL(πθ∥πref), with the KL coefficient
+α (β in their notation), where Ai is the signed standardized group-relative advantage, and the likelihood ratio
+is estimated through the flow-matching ELBO as exp
+(︁
+−(ℓθ −ℓθold)
+)︁
+, with ℓθ the flow-matching loss on the
+sampled image. As with MaxMin-RLHF, the reference KL implicitly targets q⋆∝πref exp(A/α). On-policy,
+the gradient reduces to the advantage-weighted flow-matching gradient −Ai∇θℓθ, but the weight is signed
+and the likelihood ratio is recomputed inside the update, so the update is not a detached-weight regression
+onto a fixed target. AWM is therefore also a boundary case. We include it because its on-policy gradient is
+the weighted matching gradient of Section 5.4, which links the clipped-ratio updates of this section to the
+matching losses of generative policies.
+Discussion
+The methods in this family depart from the weighted-MLE projection on explicitly stated grounds. Most
+forfeit the guarantee in doing so. In place of a bound they rely on safeguards, such as clip bands, masks
+26
+Under review as submission to TMLR
+and forced KL terms, of the kind policy gradients already use. For the boundary cases, whose update is a
+policy-gradient step, the EM view exposes the target that the update approaches without adding a guarantee
+or introducing changes to the algorithm.
+Sacrifices made by replacement. This family replaces the detached-weight forward-KL fit with four
+kinds of M-step, adopted for different reasons that all come with a cost. SPU, SAC and EXO fit by the
+reverse KL. SAC adopts it because it needs samples of the policy, not of the target.
+EXO argues that
+the mode-seeking direction concentrates the policy on the optimal modes of the target, where the forward
+KL spreads it across all of them. That concentration is the intended effect, with a loss of diversity as the
+expected cost. f-PO makes the direction a free parameter, which leaves the choice to the user. Like Muesli,
+MaxMin-RLHF and AWM keep the on-policy likelihood-ratio signal that a detached weight discards. They
+inherit the clip band that ratio methods need. PMPO uses rejected samples as explicit negative feedback,
+pushing their probability down directly, where a positive weight lowers a probability indirectly, through
+normalization. Its authors report, however, that the forced reference KL must grow as the update leans on
+negative feedback, so the negative branch does not stand on its own. VIREL ties the temperature to the
+Bellman residual of the critic, which anneals the target with the progress of the critic by design.
+The guarantee follows the target, not the direction of the divergence. Replacing the projection
+costs most of these methods their guarantee on the return. Proposition D.18 still covers SPU, with the iterate
+as anchor, and Muesli, with the prior as anchor. The bound of Qu et al. (2026) covers the reverse-KL form
+of LPO on ∆K−1. For SAC, VIREL, EXO, f-PO, PMPO, MaxMin-RLHF and AWM, Appendix D gives no
+guarantee on the return (Remark D.12). The guarantee of soft policy iteration, which SAC approximates,
+concerns the entropy-regularized return. The KL direction does not decide this, as SPU fits by the reverse
+KL yet stays covered. The bound of Wang et al. (2018) covers reverse-KL fits, as does the guarantee of soft
+policy iteration. The seven methods lose the guarantee through their targets or their updates. The targets
+of SAC and VIREL are not anchored on the current policy, while EXO and f-PO define their targets on the
+sampled responses. The negative branch of PMPO and the clipped-ratio steps of MaxMin-RLHF and AWM
+fit no target. A method that wants to keep the guarantee should change the direction of the fit while leaving
+the target and anchor alone, as SPU does. The direction does not decide how much the guarantee delivers
+either, since the distance from the fitted policy to its target enters Proposition D.18 as a penalty whichever
+divergence the fit minimizes.
+Safeguards approximate the guarantee. In place of a guarantee, the methods rely on their own safe-
+guards, which bound different things. Muesli clips the exponent of the target, which bounds the target itself,
+by tanh(εclip/2) in total variation from the prior. SPU’s per-state KL mask and early stopping enforce KL
+budgets on the update. The clip band of MaxMin-RLHF and AWM removes the incentive to move the ratio
+past the band on the sampled responses, which does not bound the target or the divergence. PMPO relies
+on the forced reference KL, whose weight must be raised as the update leans on negative feedback.
+Some are policy gradients with an EM motivation. Several of these methods implement the projection
+with a policy gradient, VIREL through an entropy-regularized policy gradient, MaxMin-RLHF and AWM
+through PPO and GRPO steps, and Muesli through an added policy-gradient term. For MaxMin-RLHF and
+AWM these steps are the whole update. Casting it as EM identifies the target that the reference KL implies
+without changing the algorithm or adding a guarantee. This also holds for PPO-based RLHF, so it is not
+what admits them. We discuss them as boundary cases for the steps they add, the EM over user subgroups
+of MaxMin-RLHF and the matching gradient of AWM (Table 4). We would not expect results about the
+EM loop to transfer to them. Muesli and VIREL sit in between, with a distillation or a reverse-KL fit beside
+the policy-gradient term. Section 7 traces where the two families coincide and where they separate.
+What diagnostics to monitor. A mode-seeking fit concentrates the policy on the modes of the target
+by design, so tracking policy entropy or response diversity alongside the return shows how much diversity
+the fit gives up. For the clipped-ratio methods, the fraction of samples with a ratio outside the clip band
+shows how far the policy has moved from the policy that generated the samples. For PMPO, the KL to the
+reference shows whether β is large enough for the share of negative feedback.
+When to choose a non-weighted-MLE M-step.
+We would choose a reverse-KL fit when a single
+good mode is worth the loss of diversity, as in alignment toward one preferred behavior. We would use
+27
+Under review as submission to TMLR
+SPU when that fit must keep the guarantee. SAC suits continuous control when the entropy-regularized
+return is an acceptable objective, since the reverse-KL fit needs no samples of the target. PMPO is the
+choice when feedback is unpaired or one-sided, with the KL weight raised as the share of negative feedback
+grows. MaxMin-RLHF is appropriate for a population with conflicting preferences, as the max-min objective
+protects the worst-off subgroup. If the update is going to be a PPO or GRPO step anyway, we see little
+gained from EM beyond a description of the target. We would avoid this family when the diversity of the
+output matters, or when a guarantee on the return is required outside SPU and Muesli.
+5.4
+Matching Losses as M-steps for Generative Policies
+Recent advances in generative models have promoted interest in their use as highly expressive policies. One
+of the biggest challenges in training them is that, when parameterizing πθ as a diffusion (Sohl-Dickstein
+et al., 2015; Ho et al., 2020) or flow matching (Lipman et al., 2023) model, the evaluation of log πθ(a | s) is
+generally prohibitive. While many alternatives have surged to tackle this challenge, in this work we focus
+on a class of methods that fits in the EM mold. These methods keep the Boltzmann E-step but replace the
+exact weighted-MLE projection with a weighted matching loss. To keep the focus of this section on RL and
+presenting the methods within the EM framework, we refer the reader to the excellent resources by Lai et al.
+(2025) and Lipman et al. (2024) for further background in flow-based generative modeling.
+Specifically, a diffusion policy (Chi et al., 2023) represents πθ(a | s) as the marginal of a reverse denoising
+process, where the action may vary from robotic control (Ren et al., 2025) to a generated image (Black
+et al., 2024). Starting from Gaussian noise a(N) ∼N(0, I), the policy iteratively denoises through learned
+transitions pθ(a(n−1) | a(n), s) for n = N, . . . , 1, producing a clean action a(0) that the environment receives.
+The parenthesized superscript (n) indexes the denoising step of the policy’s internal generation process,
+distinct from the MDP time step t.
+With this formulation, log πθ(a | s) may be characterized by the
+following ELBO
+−log πθ(a(0) | s) ≤LELBO(θ; a(0), s) =
+N
+∑︂
+n=1
+λ(n) Eξ∼N (0,I)
+[︂⃦⃦
+ξ −ξθ(
+√︁
+1 −σ2n a(0) + σnξ, n, s)⃦⃦
+2]︂
++ C, (35)
+where ξθ is the noise-prediction network, σn is the noise level of the variance-preserving forward process,
+with signal scale
+√︁
+1 −σ2n, and the λ(n) are ELBO-derived denoising-step weights (Ho et al., 2020). The
+standard score-matching training loss
+LSM(θ; a(0), s) = En∼U{1,...,N}, ξ∼N (0,I)
+[︂⃦⃦
+ξ −ξθ(
+√︁
+1 −σ2n a(0) + σnξ, n, s)⃦⃦
+2]︂
+(36)
+is a reweighting of Equation (35), uniform over denoising steps, that serves as a practical surrogate for
+−log πθ.
+Similarly, flow matching policies (Park et al., 2025) learn a velocity field vθ, which when integrated against
+a probability flow ODE, produces an action sample. The corresponding loss function is given by
+LFM(θ; a(0), s) = En∼U(0,1), ξ∼N (0,I)
+[︂⃦⃦
+(a(0) −ξ) −vθ
+(︁
+(1 −n)ξ + n a(0), n, s
+)︁⃦⃦2]︂
+.
+(37)
+Given these losses, the canonical forward-KL M-step minθ DKL(q⋆∥πθ) = −Eq⋆[log πθ]+const is then replaced
+by a surrogate,
+θk+1 = arg min
+θ
+Es∼dπk , a(0)∼πk(·|s)
+[︂
+wk(s, a(0)) Lmatch(θ; a(0), s)
+]︂
+,
+(38)
+where
+wk(s, a(0)) = exp
+(︂Aπk(s, a(0))
+α
+)︂
+(39)
+is the Boltzmann weight from the E-step, formed at πk and detached from θ. The weight is formed at πk,
+the policy appears in the training loss and nowhere else, and the M-step is a regression onto a fixed target.
+Since −log πθ ≤LELBO and wk ≥0, taking Lmatch = LELBO turns Equation (38) into an upper bound
+on the forward KL DKL(q⋆∥πθ), weighted per state by Zk(s) = Eπk[wk] up to a constant in θ, so every
+28
+Under review as submission to TMLR
+M-step decreases this bound. This does not apply directly to Equation (36), which is not in general an upper
+bound on −log πθ. In particular, Song et al. (2021) show that a weighted combination of score-matching
+losses bounds the KL under a specific weighting of the denoising steps, which the uniform weighting of
+Equation (36) does not match in general. With LSM, the M-step therefore minimizes a surrogate, not a
+bound. Nevertheless, since wk is detached, the objective in every state is simply the matching loss under q⋆
+scaled by Zk(s). With sufficient capacity, the minimizer is therefore the score or velocity field of q⋆at every
+noise level, whatever the per-step weighting. Figure 5 maps the weighted losses onto the loop.
+E-step
+Boltzmann kept
+q⋆∝πk eA/α
+M-step
+projection replaced
+by wk Lmatch
+q⋆
+πθ →πk
+QVPO
+linear; + uniform-action entropy
+max(A, 0) LSM
+DRWR
+exponentiated return, as RWR
+eR/α LSM
+DAWR
+baselined advantage, as AWR
+eA/α LSM
+GMPO
+score and flow instantiations
+1
+Z(s)e(Q−V )/α Lmatch
+EFM/QIPO
+exact at the optimum
+e−E/α LFM, E = −Q
+weighted matching losses
+anchor
+tilt
+projection
+Figure 5: Modifications to the Canonical Loop: Matching Losses as M-steps for Generative Policies. The
+diagram shows the canonical target of Figure 1 for reference, and every row gives the weight of one method.
+As a representative of this class of methods, Ding et al. (2024) present Q-weighted Variational Policy
+Optimization (QVPO), deriving a Q-weighted variational loss that, when Q ≥0, provides a tight lower
+bound on the policy objective for diffusion policies in online RL. Unlike other methods in this family,
+QVPO does not use the Boltzmann weight in Equation (39). Arguing that the exponential weights used
+by AWR and EDP are too conservative for online RL, Ding et al. (2024) make the E-step weight in QVPO
+linear in Q, and the corresponding one-step target is p(a | s) ∝πk(a | s) Q(s, a) on {Q > 0}. To handle
+negative values, the weight is passed through either a floored-Q transform (qcut) or the advantage transform
+w(s, a) = max
+(︁
+Q(s, a) −¯V (s), 0
+)︁
+(qadv), where ¯V (s) is the mean Q over samples from the current policy.
+The weight is still detached and multiplies the M-step score-matching loss, so the update keeps the detached-
+weight matching-loss form in Equation (38) with a non-Boltzmann wk (cf. Table 5). QVPO adds an entropy
+regularization term in the form of a denoising loss on uniformly sampled actions, with the goal of encouraging
+exploration. This targets a failure mode they observe for diffusion policies, whose exploration diminishes
+as the number of diffusion steps is reduced. QVPO uses an efficient behavior policy that samples several
+actions from the diffusion policy, then uses the one with the highest Q, which reduces the diffusion policy’s
+variance and improves sample efficiency during online interaction.
+Ren et al. (2025) introduce DRWR and DAWR. They are the most direct instantiation of the materialize-
+then-project loop with a matching-loss M-step. Ren et al. (2025) introduce these methods as baselines for
+their own Diffusion Policy Policy Optimization (DPPO) method, but DPPO does not fit the EM framework.
+DPPO sidesteps the intractable marginal likelihood by embedding the denoising chain into the environment
+MDP as a two-layer MDP, in which every denoising step is an action with an explicit Gaussian likelihood,
+and applies PPO to this MDP. The update is a clipped-ratio policy gradient on these per-step likelihoods. It
+does not materialize a target distribution to fit, so there is no E-step, and the update is a gradient step on the
+29
+Under review as submission to TMLR
+return. DRWR weights the score-matching loss by the exponentiated return, analogous to RWR (Section 4).
+LDRWR(θ) = Es, a(0)∼πk
+[︂
+exp
+(︁
+R(s, a(0))/α
+)︁
+LSM(θ; a(0), s)
+]︂
+,
+(40)
+and DAWR replaces the return with an advantage to a learned value baseline, similar to AWR (Section 4).
+The temperature α is fixed. The E-step is the standard Boltzmann tilt over trajectory-level outcomes, not
+over individual denoising steps.
+Contemporary to DRWR and DAWR, Zhang et al. (2024) derived the advantage-weighted matching objective
+from the KL-regularized RL objective for Generative Model Policy Optimization (GMPO). Starting
+from the E-step Boltzmann target q⋆(a | s) ∝µ(a | s) exp((Q(s, a) −V (s))/α), the forward-KL M-step
+projection onto a generative policy yields
+LGMPO(θ) = E(s,a)∼Dµ
+[︃exp ((Q(s, a) −V (s))/α)
+Z(s)
+Lmatch(θ; a, s)
+]︃
+,
+(41)
+the matching loss weighted by the normalized exponentiated advantage, with Q and V estimated by a learned
+critic.
+GMPO explicitly treats diffusion and flow matching as interchangeable policy classes within one
+algorithm, providing score-matching and flow-matching instantiations of the same objective. The companion
+method GMPG provides an offline reverse-KL policy-gradient counterpart.
+With Energy-weighted Flow Matching (EFM), Zhang et al. (2025) confirm the exactness of the
+matching-loss M-step. For an E-step target q(a) ∝p(a) exp(−E(a)/α), where E = −Q, EFM proves that,
+given enough model capacity and data, the minimizer of the energy-weighted conditional flow matching loss
+is exactly the velocity field that generates q, so the M-step does not need to be justified through the ELBO
+bound in Equation (35). The resulting algorithm, Q-weighted Iterative Policy Optimization (QIPO),
+fits a Q-function and then repeatedly runs the energy-weighted M-step, regenerating the support actions from
+the current policy. The learned velocity field then samples from the Boltzmann-tilted distribution directly,
+without auxiliary guidance models. The guarantee concerns the optimum of the loss under a fixed energy
+and sufficient model capacity, so it does not cover a learned Q or a regression solved approximately. The
+optimum argument also applies to the normalized weighted loss in GMPO (Equation (41)), which Zhang
+et al. (2024) derive as the matching loss evaluated under q⋆. EFM’s main contribution is therefore to state
+and prove this property for flow-matching policies and to build an iterative algorithm on it. It does not
+provide a guarantee that the other methods lack in principle.
+EFM is not the first exactness result for Boltzmann-tilted generative policies. Contrastive Energy Pre-
+diction (CEP), with its algorithm Q-guided Policy Optimization (QGPO) by Lu et al. (2023), targets
+the same q ∝µ exp(Q/α) in offline RL, but does so at sampling time, not in the M-step. A behavior diffusion
+model is pretrained and kept fixed, a Q-function is learned, and a separate time-dependent energy network
+Eψ(a(n), n, s) is trained with a contrastive (softmax over sampled actions) objective. Lu et al. (2023) prove
+that, given unlimited model capacity and data, the gradient of its optimum equals that of the exact inter-
+mediate energy En(a(n)) = −log Eµ(a(0)|a(n),s)
+[︁
+exp(Q(s, a(0))/α)
+]︁
+, so adding −∇a(n)En to the behavior score
+yields exact guided sampling from q. In practice, QGPO multiplies this guidance by a tuned scale larger
+than one, which no longer samples from q exactly, as Zhang et al. (2025) point out. The main theoretical
+difference is that CEP studies an additive guidance term on top of a frozen behavior model, whereas EFM
+focuses on the policy’s own velocity field. In the EM view, EFM is an M-step in the strict sense and QGPO
+is not, since QGPO does not project πθ onto q. Placing the exact target inside the M-step is what removes
+the auxiliary energy network and its gradient evaluations at sampling time, and it makes iterating the tilt,
+as QIPO does, a matter of retraining the policy.
+Discussion
+The matching-loss M-step brings diffusion and flow-matching policies into the loop at a trade-off from the
+loop’s guarantees.
+The results in this family hold at the population optimum of a surrogate loss.
+The
+improvement bound in Proposition D.18 depends on the fitted policy through its total-variation distance to
+the target. For diffusion policies, convergence results bound that distance by the excess score-matching loss,
+under method-specific assumptions. For flow-matching policies, the available results bound a Wasserstein
+30
+Under review as submission to TMLR
+distance instead, which enters the bound through a critic that is Lipschitz in the action (Appendix D.5).
+How useful the bound is then depends on how well the regression is solved and on how the loss weights the
+noise levels.
+Trade-off on the surrogate loss.
+These methods keep the detached weight, so the M-step is still a
+weighted regression, now of a score or a velocity field. All but QVPO keep the Boltzmann E-step. Keeping
+the regression lets diffusion and flow-matching policies into the loop without a tractable likelihood. However,
+the maximum-likelihood guarantees are now dependent on how closely the policy matches the target, which
+in turn depends on which matching loss is used and how well the regression problem is solved with it. With
+LELBO, the weighted loss bounds the forward KL to the target from above, up to a per-state weight and
+a constant. DRWR, DAWR and QVPO use the uniformly weighted LSM, which is not itself a bound on
+the likelihood, but its excess over the minimum still controls the fit. At every noise level, the excess loss is
+the score error scaled by the noise variance. Chen et al. (2023) and Benton et al. (2024a) bound the total-
+variation distance between the sampled policy and the target by the score error plus discretization terms,
+Benton et al. (2024a) through the KL divergence to the target smoothed by early stopping. In other words,
+the uniform weighting still bounds the fit, but up to a factor that grows at the smallest noise levels. For flow
+matching, Benton et al. (2024b) show a bound for the Wasserstein distance to the target by the uniform loss
+that is exponential in the Lipschitz constant of the learned velocity field. A small Wasserstein distance does
+not imply a small total-variation distance, so this result does not bound the error term of Proposition D.18
+as stated. Using the Wasserstein bound requires the critic to be Ls-Lipschitz in the action at every state
+s, in which case Ls W2 replaces the total-variation penalty (Appendix D.5). EFM proves that, with enough
+capacity and data, the minimizer of the loss is the velocity field that generates q. An analogous argument
+holds for the normalized loss of GMPO. Both results hold at the population optimum for a fixed energy but
+need not hold for a learned Q or an approximate regression. We would use the ELBO weighting wherever
+fidelity to the target matters more than the sample quality for which Ho et al. (2020) preferred the uniform
+weighting.
+Check an M-step through the critic. A low matching loss does not show that an M-step succeeded,
+as the minimum is unknown.
+Nevertheless, for Equation (47) it suffices that the fitted policy raise the
+estimated advantage. We can check this on samples by comparing Eπk+1[ ˆA] with Eπk[ ˆA] under the critic,
+without evaluating a likelihood. The check still relies on the critic. That bound also subtracts the critic’s
+error, so as an alternative we would report it beside the return for every method in this family.
+When to choose a matching-loss M-step. We would choose this family when the action distribution
+is multimodal or high-dimensional enough that a Gaussian policy cannot represent the target, as in robot
+manipulation and image generation.
+We would prefer the normalized, energy-weighted losses of GMPO
+and EFM, whose optima are the target, over uniformly weighted score matching. Where a Gaussian policy
+suffices, the canonical loop keeps the exact projection and guarantees at a lower cost per update.
+We
+would read the optimum results of this family as guarantees that degrade with the regression error and the
+noise-level weighting for diffusion policies, and for flow-matching policies through a Lipschitz critic, not as
+guarantees for a trained policy.
+6
+Code-level Optimizations for EM
+In this section, we collect some of the more meaningful and explicitly stated code-level optimizations the
+surveyed methods make use of, such as the temperature schedules and trust-region tricks, the advantage
+standardization, the top-k filters, and the target-network anchors and their update schedule. The materialize-
+then-project structure gives the M-step a target fixed during the iteration, which removes one source of
+instability the policy gradient must engineer around, but it does not remove the need for implementation-
+level care.
+Empirical setup.
+We illustrate a subset of these optimizations with sweeps and ablations on MPO (Ab-
+dolmaleki et al., 2018b) and V-MPO (Song et al., 2020), the two canonical EM methods for continuous
+control, which between them combine the dual-adaptive temperature, the top-k advantage filter, decoupled
+M-step trust regions, and the target-network anchor. PPO (Schulman et al., 2017), implemented with its
+31
+Under review as submission to TMLR
+37 implementation details (Huang et al., 2022a), is the policy-gradient reference. Every sweep changes one
+setting from the method’s default on three MuJoCo locomotion tasks, with three MPO seeds at 1M steps
+(3M on Humanoid) and five V-MPO seeds at 20M, and we report the return of the deterministic policy at
+the full budget, flagging differences within one s.d. over seeds (Appendix C.1).
+6.1
+E-step modifications
+6.1.1
+Temperature and tilt control
+Dual-adaptive temperature.
+With the temperature fixed, the size of the E-step move drifts with the
+reward scale, jumping too far when returns are large and crawling when they are small. MPO (Abdolmaleki
+et al., 2018b), V-MPO (Song et al., 2020), and REPS (Peters et al., 2010) solve for the temperature through
+the convex dual of a KL budget instead of fixing it, keeping the E-step a constant divergence from the
+previous policy as the reward scale drifts during training. We sweep the KL budget and fixed temperatures
+in Table 8. The effect of the budget depended on the method. Under our default dual update for V-MPO the
+loosest budget of 0.5 scored lowest on all three tasks (within one s.d. on Walker2d), consistent with a target
+that chases high-variance advantages and pulls away from the anchor faster than the projection can track,
+whereas for MPO it scored highest and a fixed α = 1 outperformed the default learned dual. Moreover,
+holding the divergence constant means actually solving the dual. Our V-MPO default takes a single gradient
+step on it per batch, which for budgets of 0.05 and below anneals α instead of meeting the budget, while the
+exactly solved dual meets it on every batch.
+Advantage standardization.
+Reward scales differ across prompts and tasks, which means no temperature
+can sharpen the target consistently. z-scoring the signal within the group of sampled responses removes
+that dependence. Subtracting the group mean is a shift that leaves the target invariant (as V (s) does in
+Equation (4)), while dividing by the group standard deviation σg rescales the tilt to an effective temperature
+σgα, removing the reward scale so that a fixed α sharpens the target consistently across prompts and tasks.
+DAR (He et al., 2025) achieves the same scale removal at the batch level, centering every sample on its
+group-mean baseline but dividing by the standard deviation of the whole batch. We ablate standardization
+in control in Table 9 and Figure 8, z-scoring V-MPO’s advantages over the batch and MPO’s Q over the
+N samples per state. With a learned temperature it changed little, consistent with the dual absorbing the
+scale, except for MPO on Walker2d, where it recovered part of the gap between the learned dual and a fixed
+α. With a fixed temperature it gave V-MPO the same best α on all three tasks, as the scale argument
+predicts, but narrowed the range of α that trains, and for MPO it did not improve on raw Q.
+Advantage estimation.
+The tilt exponentiates an estimated advantage, so the estimator’s bias and vari-
+ance pass directly into the target. MPO estimates Qπk with Retrace (Munos et al., 2016), and V-MPO
+bootstraps n-step returns, for which our implementation uses GAE (Schulman et al., 2016). In our V-MPO
+sweep (Table 10) the default λ = 0.92 scored at or within one s.d. of the best on all three tasks, one-step
+TD fell behind it on all three, and Monte Carlo returns fell far behind on Humanoid.
+Residual-coupled temperature.
+An externally set schedule cannot know whether the underlying critic
+is yet accurate enough to trust. VIREL (Fellows et al., 2019) ties the temperature to the critic’s Bellman
+residual, so the target stays diffuse while the value estimate is poor and sharpens toward the greedy action
+as the estimate improves, making exploration proportional to value inconsistency.
+Annealed temperature schedule.
+A constant temperature over-regularizes toward the prior even after
+enough evidence has accumulated to trust the signal. The visit-count schedule of MCTS-RPO (Grill et al.,
+2020) decreases the temperature as evidence accumulates, weakening the pull toward the prior once the
+signal becomes reliable.
+Weight clipping.
+A few samples with outsized exponential weights dominate the weighted regression
+and destabilize it.
+AWR (Peng et al., 2019) clips the exponential advantage weight.
+DAR (He et al.,
+32
+Under review as submission to TMLR
+2025) clips the product of that weight with the reference-ratio weight, min
+(︁
+(πref/πk)αref/αeA/α, wclip
+)︁
+with
+α = αref + αiter (Section 5.1), so that a large ratio and a large advantage cannot compound.
+6.1.2
+Filtering and support shaping
+The hard accept-if-above-threshold gate is not an implementation trick but a defining design choice of the
+zero-temperature family, and Section 5.2 treats it in full. The entries here are the code-level filters and
+refinements applied within or alongside that gate.
+Top-k advantage filter.
+Low-advantage samples contribute mostly noise to the weighted update, inflating
+the variance of the E-step weights. V-MPO (Song et al., 2020) keeps the top half of the batch by advantage
+before the reweighting and RAFT (Dong et al., 2023) keeps the highest-reward response per prompt, trun-
+cating support to cap that variance. We sweep the kept fraction in Table 11. In these runs every filtered
+setting scored above the unfiltered batch for V-MPO on all three tasks, with the top-half default highest
+throughout (within one s.d. of the next setting on Walker2d and Humanoid), and keeping the best quarter
+or half of MPO’s N samples per state, a per-state counterpart of RAFT’s per-prompt filter, scored above
+MPO’s unfiltered default on all three tasks. The filter left V-MPO’s throughput unchanged, since the M-step
+and trust region run over the full batch whatever the kept fraction.
+Progressive thresholds.
+An acceptance bar that suited the early policy admits too many mediocre
+samples once the policy has improved. The original ReST (Gulcehre et al., 2023) raises the acceptance
+threshold across inner iterations to concentrate on higher-quality outputs as the policy improves.
+Reranking inside the gate.
+A noisy auxiliary signal used as a hard accept-or-reject threshold discards
+too much, yet ignoring it wastes information. M-STaR (Liu et al., 2025) reranks the correctness-gated set by
+a process-reward signal and keeps the top few, found more effective than using the signal as a hard verifier
+threshold.
+6.1.3
+Anchoring the reference policy
+The reference policy πk enters both steps, as the base measure the E-step tilts and the center of the M-
+step trust region, yet if it were the live policy it would move with every inner gradient step, collapsing the
+trust region toward zero and leaving the materialized target without a fixed reference. MPO (Abdolmaleki
+et al., 2018b) and V-MPO (Song et al., 2020) hold the anchor as a separate target network, a periodically
+hard-synced copy of the policy. The E-step then materializes the target and the M-step measures the trust
+region against parameters frozen for a fixed number of updates, with the off-policy variant also keeping a
+target critic on the same schedule for the next-state value in the Bellman target. We sweep the sync period
+in Table 12. For V-MPO, where the period counts batches of 8 gradient updates, the longest period of 30
+scored lowest on all three tasks (within one s.d. on Humanoid). The result is consistent with an anchor
+that must stay close to the improving policy for the target and trust region to remain meaningful. In MPO
+the period counts single updates and sets the critic target, which adds a second constraint. Periods of 5 to
+20 collapse on all three tasks while 1, 30, and the default 200 train normally, and the anchor sync rather
+than the critic sync causes the collapse. In the collapsed runs the covariance KL stays far above its budget
+while the policy’s standard deviation runs to the bound, so the anchor must also move slowly relative to the
+adaptation of the trust-region multipliers. A period of 1 switches the trust region off, as described above,
+yet still trains.
+6.2
+M-step modifications
+6.2.1
+Projection direction and mechanics
+Added policy-gradient term.
+The forward-KL projection discards the on-policy ratio signal that a
+gradient would extract from fresh data. Muesli (Hessel et al., 2021) adds a policy-gradient term alongside
+the distillation loss to reintroduce that signal.
+33
+Under review as submission to TMLR
+Negative-likelihood branch.
+A positive-only weight uses samples known to be bad through their small
+weights, not as negative feedback. PMPO (Abdolmaleki et al., 2025) admits dis-preferred samples through
+a negative-likelihood term in the M-step, using positive and negative feedback, which requires a sufficiently
+large prior-KL penalty to stay well posed.
+Prior-KL direction swap.
+Normalizing returns to a shared scale across heterogeneous tasks is fragile.
+The Dreamer 4 (Hafner et al., 2025) variant of PMPO (Abdolmaleki et al., 2025) reverses the prior-KL
+direction, so the M-step minimizes DKL(πθ ∥πprior), exploiting sign-of-advantage encoding and dropping
+return-scale normalization.
+6.2.2
+Trust regions
+Decoupled mean and covariance budgets.
+A Gaussian trust region ties the speed of mean shifts to
+covariance contraction, shrinking the policy variance prematurely. Decoupled MPO (Abdolmaleki et al.,
+2018a) splits it into separate mean and covariance budgets, which decouples the two and avoids premature
+variance collapse.
+Decoupled hierarchical budgets.
+A trust region over a mixture-of-experts policy couples the high-level
+gating to the low-level experts. RHPO (Wulfmeier et al., 2020) splits it into a budget on the high-level
+categorical (gating) distribution and separate mean and covariance budgets on the low-level components,
+the low-level bound applied to the KL averaged across components, constraining the gating and the experts
+independently.
+Stop-gradient dual updates.
+Optimizing the policy and the Lagrange multiplier jointly couples them
+and softens the constraint into a penalty. V-MPO (Song et al., 2020) enforces the trust region as a hard
+constraint through a stop-gradient split that updates the Lagrange multiplier from the constraint violation
+and the policy at the frozen multiplier.
+Full-batch constraint evaluation.
+If the trust region saw just the filtered top-k used by the tilt, states
+dropped by the filter would place no constraint on the parametric move. V-MPO (Song et al., 2020) evaluates
+the trust-region term over the full batch even when the reweighting uses the filtered top-k, so the dropped
+states still constrain the parametric move.
+7
+Comparison and Future Directions
+The EM view separates what improved behavior looks like, the materialized E-step target, from how the
+policy parameters move toward it, the M-step projection, and the separation lets us compare families from
+different domains one step at a time. Read across the five families, the evidence of Sections 4 and 5, the
+results of Appendix D and our sweeps and ablations support four judgments. First, whether a guarantee
+applies is decided by the target, that is, by the anchor and by the policy whose advantage tilts it, and not
+by the direction of the projection. Keeping the forward-KL fit does not keep the guarantee once the target
+changes source (Section 5.1). SPU keeps it with a reverse-KL fit, because its target and anchor are those
+of the canonical loop (Section 5.3). AWR and AWAC share their projection, and the guarantee holds for
+AWR, whose advantage is that of its anchor, but not for AWAC (Section 4). How much a guarantee delivers
+still depends on how closely the fitted policy matches the target, since that distance enters the bound of
+Proposition D.18 as a penalty in either direction. Second, implementation choices decide whether the stated
+mechanism of a method holds. The batch standardization of DAR, the greedy decoding of STaR and the
+guidance scale of QGPO all remove a method from the result that would otherwise describe it, and in our runs
+the trust region of MPO broke at some anchor sync periods (Section 4). Third, the temperature parameter
+that a method specifies does not by itself determine how sharp the target is, so the sharpness should be
+measured during training. At our default budget and dual step size, the single dual step of V-MPO left the
+KL budget unenforced, a gap between the constraint the method specifies and the one it met. The learned
+dual of MPO did set the temperature from the budget, but settled where a hand-set temperature beat it,
+which is a result of tuning, not a mismatch. TPO runs at the temperature it specifies, but on the raw rewards
+34
+Under review as submission to TMLR
+that temperature is the within-group spread of the rewards, so it varies from prompt to prompt. Logging
+the realized E-step KL, or the effective temperature on the raw signal, would expose all three. Fourth, the
+theory often guarantees something other than what practitioners measure. The guarantees concern the score
+of a verifier (Section 5.2), the sampled responses and the optimum of a matching loss (Section 5.4), while
+practitioners care about correct reasoning, the whole response space and a trained policy. The directions
+below follow from these judgments and name the experiments that would test them.
+Policy gradients and EM families are related, the first differentiating returns through the policy parameters
+and the second regressing onto a materialized target. When the anchor is the current iterate πk = πθk, the
+first gradient of the weighted-MLE projection at θ = θk is Ea∼πk
+[︁
+exp(Aπk/α) ∇θ log πθ(a | s)
+]︁
+, which is a
+policy gradient whose advantage is passed through the exponential tilt. Expanding the tilt, the constant
+term vanishes because the score function has zero mean, leaving the policy gradient rescaled by 1/α up
+to higher-order corrections. The match is exact in the zero-temperature family, where STaR derives the
+accept-and-fine-tune update as a policy gradient on expected correctness (Equation (26)). It is also exact
+for the reverse-KL form of LPO, where the projection gradient at the on-policy point is the group-relative
+policy gradient (Qu et al., 2026). The two families agree on this first step and separate after it, and every
+point of separation is patched by a surveyed method. The policy gradient recomputes the likelihood ratio
+at every update and clips it to survive stale data. The M-step instead freezes the weight and regresses
+toward a fixed target, which is the stability advantage noted in Section 6. A signed advantage lets the policy
+gradient push the probability of a sampled action down directly as well as up, whereas the forward-KL
+projection has positive weights and lowers the probability of a sample through normalization, as mass moves
+to samples with larger weights. PMPO restores the missing explicit negative direction at the price of a
+forced reference KL (Section 5.3). The detached weight discards the on-policy ratio signal, which Muesli
+reintroduces with a policy-gradient term beside the distillation (Equation (30)). The dependence also runs
+in the other direction, where a projection that cannot be written as a detached-weight regression falls back
+on the policy gradient as its implementation. VIREL realizes the reverse-KL step by an entropy-regularized
+policy gradient (Section 5.3), and MaxMin-RLHF updates the policy by PPO in place of a projection
+(Section 5.3). Appendix D offers no guarantee on the return for these updates (Remark D.12).
+We organize future directions along the taxonomy of the survey, from the canonical loop (Section 4) through
+the modifications to it (Section 5) to the code-level optimizations that make it practical (Section 6), and
+state for every direction which of the four judgments above it would test.
+The canonical loop.
+Directions at the level of the loop are the most general, as all families of Section 5
+inherit them. The first is the relationship to policy gradients, which lies outside the four judgments. As sug-
+gested by the above discussions, the two families already interleave. It remains open whether a more general
+framework unifies materialized-target regression with ratio-based gradients, and whether the materialize-
+then-project loop can stabilize policy gradients while preserving their on-policy ratio signal. The second is
+how the E-step tilt behaves as reward signals grow richer, from scalar returns through verifiable correctness
+to process rewards and learned verifiers, and which tilts preserve the guarantees of Appendix D. This direc-
+tion tests the first judgment, since a richer reward changes the target and with it what the guarantee covers.
+The steady arrival of new instantiations, with recent works pending peer review including EM-NeSy (Seibt
+et al., 2026) on neuro-symbolic learning, together with the verifiable-reward work of Qu et al. (2026), Kad-
+dour (2026) and Lee et al. (2025), all now folded into Sections 5.1 and 5.2, suggests the canonical view will
+continue to absorb new domains and policy classes.
+Modifications to the loop.
+Qu et al. (2026) and concurrent work bring the group-relative family of
+verifiable-reward language-model training into the materialize-then-project loop. Kaddour (2026) does so
+with a different anchor, and Section 5.1 describes both methods. These results establish the structure of
+the family. The same group-relative signal serves as the weight of a policy gradient and as the target of an
+EM projection. The target on the K candidates is the E-step tilt of Equation (4) restricted to the sampled
+set. They leave two problems open. The first is the gap between the sampled simplex ∆K−1 and the full
+response space. Qu et al. (2026) prove their improvement bound for the listwise objective on ∆K−1. They
+reach the full space in the idealized limit K →∞, so the cost of a finite K is not quantified. This gap
+is an instance of the fourth judgment. The second problem concerns the projection. Their bound allows
+35
+Under review as submission to TMLR
+an inexact projection at a cost linear in its total-variation error. Proposition D.18 gives a bound of this
+form, with a Jeffreys-divergence gain, on the expected return over the full state and action spaces. The open
+problem is to control that error under the state distribution of the new policy, which the bound requires.
+The M-step reduces it under its own training distribution, so the guarantee does not extend to the state
+distribution of the new policy, again an instance of the fourth judgment. A further problem is to extend
+the bound to the M-steps of Section 5.3, and the first judgment suggests that the target and anchor, more
+than the divergence, decide whether the extension can succeed. Another opening lies in the generative-policy
+family (Section 5.4), where the weighted matching loss stands in for the exact weighted-MLE projection.
+Tightening this surrogate, or characterizing when it tracks the exact projection closely enough to inherit the
+guarantees of Appendix D, is left open by our analysis, and would test the fourth judgment, as the results
+of this family concern the optimum of the loss (Section 5.4).
+Code-level optimizations.
+The open question is whether an optimization is specific to the task, the
+model class, or the reward signal, or is instead a generalizable stabilizer of the loop. The dual-adaptive
+temperature, for example, arose in continuous control (MPO, V-MPO) and within-group standardization in
+language-model training, yet both counter the drift of the E-step tilt with reward scale. Carried into control,
+standardization changes little in most of our runs once a learned dual sets the temperature (Appendix C.3),
+consistent with the two doing one job. To our knowledge, no dual on an E-step KL budget has been tried in
+group-relative language-model training. Trying one would test the third judgment, and so would reporting
+the realized E-step KL against the budget wherever a dual sets the temperature, since the default dual step
+we used for V-MPO left the budget unenforced (Section 4). Our sweeps and ablations (Appendix C) isolate
+individual optimizations at small scale by design. A systematic study of their relative importance and their
+interactions at scale would be a valuable contribution to the field, and would test the second judgment at scale.
+This judgment also calls for guarantees stated for algorithms as they are run, with the batch standardization,
+greedy decoding or guidance scale that practitioners add, and for reporting beside the return the settings
+that decide whether a mechanism holds, such as the anchor sync period and the wall-clock cost. Finally,
+shared implementations and benchmarks of the surveyed methods, spanning control and generative models,
+would give the EM family the reference implementations and baselines that CleanRL (Huang et al., 2022b)
+and Stable-Baselines3 (Raffin et al., 2021) provide for model-free deep RL. For control, Acme (Hoffman et al.,
+2020) already provides distributed implementations of MPO and CRR. Beyond it, the surveyed methods are
+spread across codebases specific to their domain, with their own defaults for the settings that decide whether
+a mechanism holds, so their results are hard to compare across families. A common codebase that exposes
+these settings and logs the realized E-step KL for every method would test the second and third judgments
+across families. Our single-file implementations of MPO and V-MPO (Section 4) are a first step toward
+it, and running our MPO beside the distributed MPO of Acme would show how the wall-clock ranking of
+Table 14 changes with the number of actors.
+8
+Conclusions
+In this survey paper, we covered expectation-maximization methods for policy optimization, unified by the
+materialize-then-project loop. EM-based policy optimization spans a variety of policy classes, task settings,
+and reward signals, from continuous control and robotic manipulation through offline reinforcement learn-
+ing, preference-based alignment of language models, and self-training on verifiable-reward reasoning, most
+recently reaching the expressive generative policies of diffusion and flow matching. We further summarized
+the existing studies that modify the E-step and/or the M-step, organized by how far they depart from the
+canonical loop. We finally presented the code-level optimizations for practical performance, from tempera-
+ture control and advantage filtering to trust regions and reference-policy anchoring, and illustrated a subset
+with reproducible sweeps and ablations on MPO and V-MPO across three continuous-control tasks.
+Acknowledgments
+This work was supported in part by the Engineering and Physical Sciences Research Council (EPSRC)
+through the AI Hub in Generative Models [grant number EP/Y028805/1], and by an EPSRC Doctoral
+36
+Under review as submission to TMLR
+Landscape Award (DLA) from UK Research and Innovation (UKRI). We would like to also acknowledge the
+assistance given by Research IT and the use of the Computational Shared Facility (CSF3) at The University
+of Manchester.

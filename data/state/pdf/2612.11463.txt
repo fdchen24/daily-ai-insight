@@ -1,0 +1,1959 @@
+KlingAI Research
+Abstract. We introduce CausalViT, a native causal vision encoder that scales to millions of visual tokens under constant
+history memory while preserving fine-grained spatial semantics. At its core lies a 3:1 hybrid spatiotemporal backbone
+pairing intra-frame bidirectional interaction with strict cross-frame causality: Kimi Delta Attention (KDA) propagates
+long-range temporal context through a fixed-size recurrent state, while Mixture-of-Time Attention (MoTA) provides direct
+access to bounded recent neighborhoods, backed by continuous-time encoding and bespoke hardware-eﬀicient kernels.
+Pretrained in two stages—first on 20B image–text pairs, then on 5B image–text and 1M-hour video–text data (captions
+and QA)—CausalViT serves as a standalone, transferable visual backbone. To further cut downstream LLM prefill cost,
+we pair it with PatchSelector, a query-independent sparse token selector over CausalViT’s contextualized features, and
+dense-to-sparse on-policy distillation (D2S-OPD). Under fair comparisons, CausalViT surpasses mainstream vision en-
+coders across image retrieval, image understanding (+3.40 average), and frozen-encoder long-video benchmarks, while
+PatchSelector removes 60%–75% of visual tokens with near-lossless accuracy and delivers a 2.23× LLM prefill speedup
+at 256K context. These results establish CausalViT as a scalable, drop-in causal vision backbone for image understanding,
+hour-long video reasoning, live video streams, and multi-turn multimodal agents.
+Keywords: Causal Vision Encoder, Long-Horizon Video Understanding, Kimi Delta Attention, Mixture-of-Time Attention,
+Sparse Visual Token Selection, On-Policy Distillation
+Date: December 9, 2026
+Homepage: https://causalvit.github.io/
+(a) Frame-wise ViT
+Independent encoding per frame
+t−1
+t
+t+1
+No temporal context · Frame-isolated
+(b) Global Spatiotemporal
+All-to-all attention across every frame
+t−1
+t
+t+1 (future)
+Non-causal · O((T P )2) cost
+(c) CausalViT (Ours)
+Bidirectional in-frame · Causal across frames
+KDA layers
+Long-range context via fixed-size recurrent state (channel-wise decay)
+St−2
+St−1
+St
+Future masked
+update / read
+t−2
+t−1
+t (current)
+t+1 (future)
+MoTA layers
+Full in-frame + bounded local neighborhood over recent past frames
+Hybrid backbone
+Patch
+Emb
+KDA
+KDA
+KDA
+MoTA
+×6
+Causal
+Tokens
+Figure 1 Spatiotemporal visual encoding paradigms. (a) Frame-wise ViTs encode each frame in isolation without temporal context; (b) global spa-
+tiotemporal attention attends across all frames (including future frames) at quadratic cost; (c) CausalViT preserves bidirectional in-frame interaction
+under strict cross-frame causality via a hybrid backbone, combining fixed-size KDA recurrent states (St) with bounded local MoTA attention over
+recent past frames at constant history memory.
+1
+arXiv:2612.11463v2  [cs.CV]  9 Dec 2026
+Technical Report
+Contents
+1
+Introduction
+3
+2
+CausalViT Architecture
+4
+2.1
+Hybrid Causal Backbone
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+4
+2.2
+From GDN to Kimi Delta Attention (KDA) . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+5
+2.3
+Mixture-of-Time Attention (MoTA) . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+6
+2.4
+Continuous-Time Encoding . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+7
+3
+Two-Stage Visual Pretraining
+7
+3.1
+Stage 1: Image–Text Semantic Pretraining
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+7
+3.2
+Stage 2: Causal Image–Video Pretraining . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+8
+4
+PatchSelector and Decoder Adaptation
+8
+4.1
+Query-Independent Scorer and Chunked Selection . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+9
+4.2
+Caption-Likelihood Reward Design . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+10
+4.3
+Group-Relative Policy Learning . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+11
+4.4
+Dense-to-Sparse On-Policy Distillation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+11
+5
+Training and Inference Infrastructure
+11
+5.1
+Long-Sequence Latency and Backbone Choice . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+12
+5.2
+Kernel Design across Training and Inference . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+12
+5.2.1
+Halo-Shared MoTA Kernels . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+12
+5.2.2
+Sequence-Parallel KDA Kernel Adaptations
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+13
+5.3
+Context Parallelism and Training Execution . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+14
+6
+Experiments
+15
+6.1
+Image Retrieval and Understanding . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+15
+6.2
+Video Understanding with Frozen CausalViT . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+6.3
+PatchSelector and D2S-OPD
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+6.4
+Ablations and Analysis
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+6.4.1
+Stage 1 Pretraining Ablations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+6.4.2
+Causal Video vs. Frame-wise Encoding . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+6.4.3
+MoTA Window Analysis
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+7
+Conclusion
+21
+Contributors
+21
+References
+22
+A Temporal Feature Diagnostics
+24
+A.1
+Feature Repetition and Temporal Dependence . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+A.2
+MoTA Attention Patterns
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+2
+Technical Report
+1
+Introduction
+As multimodal large language models (MLLMs) evolve into increasingly capable agents [3, 6, 14, 27, 28, 35], the
+representational and computational demands of visual perception—particularly in long-horizon video settings—are be-
+coming a central bottleneck. This shift toward hour-long videos [11, 19, 42], live video streams [8, 10], and multi-turn
+multimodal agent tasks [12, 18], where models must continuously process millions of visual tokens, exposes key limita-
+tions in current visual encoding paradigms. In particular, encoding frames independently omits temporal dynamics and
+pushes long-context reasoning onto the large language model (LLM), whereas global spatiotemporal attention incurs
+quadratic compute and memory costs, hindering throughput, million-token scaling, and real-time interactivity.
+Existing encoders fall short on either temporal modeling or scalability. Mainstream ViTs—such as SigLIP/SigLIP 2 [40,
+51], Meta’s Perception Encoder (PE) [5], MoonViT [27], and the vision encoder of Qwen2.5-VL [3]—deliver strong
+spatial semantics at scale, but process only single frames or short local clips. Spatiotemporal attention architectures [2, 4,
+16] restore cross-frame interaction inside the vision backbone, yet remain non-causal or scale super-linearly in compute
+and memory with video length. The core challenge remains: building a vision encoder that combines fine-grained spatial
+semantics with causal temporal modeling at bounded cost—essential for scalable long-horizon multimodal agents.
+In this work, we present CausalViT, a native causal vision encoder that scales to millions of visual tokens with bounded
+history memory (Figure 1). At its core lies a hybrid spatiotemporal backbone that preserves bidirectional interaction
+within each frame while enforcing strict causality across frames. Kimi Delta Attention (KDA) [26] propagates long-
+range temporal context through a fixed-size recurrent state with channel-wise decay gates. Complementing KDA’s
+compressed memory, our Mixture-of-Time Attention (MoTA)—inspired by MoDA [53]—attends globally within the
+current frame while attending only to a bounded local spatial neighborhood across recent past frames, preserving fine
+visual detail at minimal extra cost. Crucially, both KDA’s recurrent state and MoTA’s short-window KV cache remain
+constant regardless of video length, and we implement MoTA eﬀiciently via a custom TileLang [41] kernel paired with
+FlashAttention [15]. To support variable frame rates and varying image sizes, continuous-time encoding embeds frame
+order and timestamps, while static images are processed natively as single dynamic-resolution frames [17].
+Even with bounded-memory encoding, feeding all video tokens into a downstream LLM incurs heavy prefill over-
+heads [9, 37, 48]. Because CausalViT integrates cross-frame context inside the encoder, we introduce PatchSelector,
+a lightweight, query-independent module selecting a budgeted subset of contextualized features before the vision–
+language projector. The selected features can be cached across queries and reused by different downstream LLMs.
+Following reward-based selection [32, 43], we train the selector via caption likelihood with the encoder frozen, and use
+dense-to-sparse on-policy distillation (D2S-OPD) [1] to adapt downstream LLMs to compressed inputs.
+To realize CausalViT at scale, we develop a two-stage visual pretraining pipeline (Figure 2). Initialized from a hybrid
+language model [35], Stage 1 trains on 20B image–text pairs with SigLIP and SuperClass objectives [6, 22, 51] to
+establish spatial and text-rich semantics. Stage 2 extends this image encoder to causal video modeling on 5B image–text
+and 1M-hour video–text data (captions and QA) via multimodal language modeling, yielding a standalone, transferable
+visual encoder. Across image–text retrieval [29, 39, 49] and downstream image and long-video benchmarks [19, 21,
+42, 45, 52], CausalViT achieves substantial improvements over mainstream vision encoders. On Qwen3.5-0.8B-LM,
+PatchSelector removes 75% of visual tokens with a mean drop of 0.38 points. With additional D2S-OPD on Qwen3.5-
+4B, removing 60% of visual tokens yields a mean drop of 0.22 points relative to the adapted model’s full-input reference.
+Contributions
+• CausalViT: a native causal hybrid vision encoder combining KDA, MoTA, and continuous-time encoding to scale to
+millions of visual tokens with constant history memory.
+• PatchSelector: a query-independent, multi-budget token selector over CausalViT’s contextualized features (paired
+with D2S-OPD) enabling cross-query reuse and 60%–75% token removal with near-lossless accuracy.
+• Fair empirical validation at scale: through two-stage visual pretraining on 20B image–text pairs and then 5B image–
+text and 1M-hour video–text data (captions and QA), CausalViT delivers substantial gains over mainstream vision
+encoders across image–text retrieval, image understanding, and long-video benchmarks.
+3
+Technical Report
+Stage 1: Images
+Stage 2: Images + Video
+Downstream Adaptation
+CausalViT
+GDN + frame attention
+CausalViT
+KDA + MoTA
+CausalViT
+KDA + MoTA
+convert
+freeze
+Global pooling
+SigLIP
+LSigLIP
+SuperClass
+LSuperClass
++
+Limage
+Projector
+Large-scale LLM
+Multimodal LM loss
+PatchSelector
+optional
+Projector
+bypass
+LM
+20B image–text pairs
+5B images + 1M video hours
+Videos
+Figure 2 Two-stage pretraining and downstream adaptation of CausalViT. Stage 1 learns image–text semantics on 20B pairs with
+joint SigLIP and SuperClass supervision; Stage 2 extends the Stage 1 encoder to causal temporal modeling (KDA + MoTA) on 5B
+image–text and 1M-hour video–text data (captions and QA) with a large-scale LLM; Downstream Adaptation freezes CausalViT and
+adapts a downstream LM through a projector, with an optional PatchSelector (or direct bypass) for visual token compression.
+2
+CausalViT Architecture
+CausalViT is a native causal vision encoder for both images and long-horizon videos, scaling to millions of visual
+tokens with constant history memory (Figure 3). Pairing bidirectional spatial interaction within each frame with strict
+temporal causality across frames, it comprises a 3:1 hybrid causal backbone (Section 2.1), Kimi Delta Attention (KDA)
+converted from Gated DeltaNet (Section 2.2), Mixture-of-Time Attention (MoTA) over bounded recent neighborhoods
+(Section 2.3), and continuous-time encoding (Section 2.4).
+2.1
+Hybrid Causal Backbone
+Shared visual path and frame-level causality. CausalViT processes images and videos through one shared visual path-
+way. A learned patch embedding maps aspect-ratio-preserving, native-resolution inputs [17] into the backbone hidden
+space, with static images entering natively as single-frame sequences. Causality is enforced strictly at the frame level:
+every patch attends bidirectionally across the current frame, while cross-frame access is restricted solely to preceding
+frames, leaving future frames inaccessible.
+3:1 hybrid architecture. As shown in Figure 3, the 24-block encoder is organized into six groups, each stacking three
+linear-attention blocks (GDN →KDA) followed by one frame-attention block (Attn →MoTA), with block internals
+illustrated on the right. Within this 3:1 layout, KDA compresses long-range temporal context into a fixed-size recurrent
+state, while MoTA preserves global intra-frame semantics and direct access to a bounded recent-frame KV cache.
+Together, they keep history memory constant across video lengths and scale compute linearly with frames (Section 5.1).
+Initialization and stage-wise extension. We initialize the 24-block backbone from Qwen3.5-0.8B-LM [35] (3 GDN
++ 1 Attention). Stage 1 confines the recurrent state and spatial attention within each image to learn visual semantics
+with GDN [46] and frame attention (Section 3.1). Extending to video in Stage 2 (Section 3.2), state propagation carries
+across frames, the linear-attention blocks convert from GDN to KDA [26], the frame-attention blocks extend to MoTA,
+and continuous-time features are added to distinguish frame order from elapsed time (orange in Figure 3), while static
+images pass through identically with empty history.
+4
+Technical Report
+CausalViT backbone
+Image / video
+Patch embedding
++
+Time embedding
+6×
+RMSNorm
+GDN →KDA
++
+RMSNorm
+SwiGLU
++
+3×
+RMSNorm
+Attn. →MoTA
++
+RMSNorm
+SwiGLU
++
+1×
+RMSNorm
+All patch features
+GDN →KDA
+hi
+Wq
+Conv
+SiLU
+ℓ2
+Wk
+Conv
+SiLU
+ℓ2
+Wv
+Conv
+SiLU
+Wα
++
+αi
+Wβ
+σ
+Wz
+SiLU
+Wδ
+init = 0
+Kimi Delta Attention
+qi
+ki
+vi
+αi
+βi
+RMSNorm
+×
+Wo
+Frame attention →MoTA
+W = 8, 3×3
+hi
+Wq
+RMSNorm
+2D RoPE
+Wk
+RMSNorm
+2D RoPE
+Wv
+Wg
+1 + η tanh
+Wz
+σ
+Q
+Kt, Kh
+Vt, Vh
+QK⊤
+t /√dh
+QK⊤
+h /√dh
+Q, Kt
+Q, Kh
+×
+Joint softmax
+PfVt + PhVh
+Vt, Vh
+×
+Wo
+Figure 3 CausalViT hybrid causal architecture. The 24-block encoder consists of six groups, each stacking three linear-attention
+blocks (GDN →KDA) followed by one frame-attention block (Attn →MoTA). Orange marks Stage 2 temporal extensions:
+continuous-time embeddings, the zero-initialized channel-wise decay residual Wδ in KDA, and MoTA’s gated historical branch
+(W = 8, 3 × 3) with joint softmax.
+2.2
+From GDN to Kimi Delta Attention (KDA)
+Stage 1 inherits Gated DeltaNet (GDN) [46], which pairs a delta-rule update with a single scalar forget gate shared
+across all key channels in each head. In video, however, global scene context persists across many frames while local
+motion shifts rapidly. Converting to Kimi Delta Attention (KDA) [26] replaces the scalar gate αi with a channel-wise
+decay vector αi ∈(0, 1)dk, allowing each key channel to learn its own retention horizon within the same fixed-size
+state. Using the key-first convention of Kimi Linear [26] with state Si ∈Rdk×dv, query qi ∈Rdk, key ki ∈Rdk, value
+vi ∈Rdv, and write gate βi ∈(0, 1), the two updates read:
+5
+Technical Report
+SGDN
+i
+=
+
+I −βikik⊤
+i
+
+Si−1
++
+βikiv⊤
+i
+SKDA
+i
+=
+
+I −βikik⊤
+i
+
+Si−1
++
+βikiv⊤
+i
+αi
+diag
+
+αi,1
+· · ·
+αi,dk
+
+oi = S⊤
+i qi.
+(1)
+Function-preserving conversion. Because GDN is an exact special case of KDA, we convert Stage 1’s GDN layers
+without perturbing learned image representations at step zero. For head h and channel j, we copy all pretrained GDN
+parameters—scalar logit ai,h, decay scale Ah, write gate, and q/k/v projections—and add a zero-initialized channel
+residual δi,h,j (Wδ in Figure 3) with bias initialized to bGDN
+h
+:
+αi,h,j = exp[−exp(Ah) softplus(ai,h + δi,h,j + bh,j)] ,
+δi,h,j
+  
+init = 0,
+bh,j
+  
+init = bGDN
+h
+=⇒
+αi,h
+  
+init = αGDN
+i,h 1.
+(2)
+At initialization, diag(αi,h) = αGDN
+i,h I, so Equation (1) reproduces GDN identically on any sequence. We preserve
+GDN’s original unbounded softplus parameterization rather than adding a new log-decay clamp (numerical handling is
+detailed in Section 5.2.2), letting Stage 2 specialize channel retention at constant state size O(dkdv) per head.
+2.3
+Mixture-of-Time Attention (MoTA)
+Causal candidate set and gated joint softmax. To retain fine local detail beyond KDA’s compressed state, MoTA
+extends the cross-source key–value mixing of MoDA [53] along time. For a query at spatial position p in frame t, its
+candidate set Ct,p combines all patches Pt in the current frame (bidirectional) with the k × k neighborhood Nk(p)
+across the preceding min(W, t) frames (strictly causal, excluding out-of-bounds offsets and unavailable history):
+Ct,p = {(t, u) : u ∈Pt} ∪
+min(W,t)
+[
+ℓ=1
+{(t −ℓ, u) : u ∈Nk(p)}.
+(3)
+For query i = (ti, pi) with hidden state hi and candidate j = (tj, pj) ∈Ci, MoTA keeps current-frame logits unmodu-
+lated (gi,j = 1) and modulates historical logits via a head-shared, query-conditioned gate indexed by relative lag ti −tj
+and offset pj −pi (scaled by ηhist, head dimension dh), then applies a single joint softmax across Ci:
+gi,j =
+(
+1,
+tj = ti,
+1 + ηhist tanh
+ [Wghi + bg]ti−tj, pj−pi
+
+,
+tj < ti,
+ai,j = gi,j
+q⊤
+i kj
+√dh
+,
+πi,j =
+exp(ai,j)
+P
+r∈Ci exp(ai,r),
+oi =
+X
+j∈Ci
+πi,jvj.
+(4)
+Exact dual-branch decomposition. The joint softmax in Equation (4) decomposes exactly into an intra-frame branch
+(Of, ℓf) and a historical branch (Oh, ℓh) merged via their per-query log-sum-exp normalizers:
+ℓ= logaddexp(ℓf, ℓh),
+O = eℓf −ℓOf + eℓh−ℓOh.
+(5)
+When history is empty (Oh = 0, ℓh = −∞), MoTA collapses identically to standard intra-frame attention for static
+images and the first video frame. Decoupling the two branches also pairs stock FlashAttention [15] for the dense current
+frame with our halo-shared TileLang [41] kernel for sparse history (Section 5.2.1).
+Window budget and constant history memory. We use W = 8 and k = 3 (3×3), adding at most Wk2 = 72 historical
+candidates per query; Section 6.4.3 verifies empirically that historical attention concentrates sharply within this window
+(see also Appendix A). For T frames with P patches each, one MoTA layer evaluates at most
+A(T, P) ≤TP 2 + Pk2
+T −1
+X
+t=0
+min(W, t) ≤TP(P + Wk2).
+(6)
+6
+Technical Report
+At fixed resolution P, compute scales linearly with T and the historical KV cache remains constant at O(WPd) re-
+gardless of video length, pairing with KDA to bound total history memory.
+2.4
+Continuous-Time Encoding
+Under variable frame rates, discrete frame indices capture order but cannot distinguish rapid motion from long pauses.
+CausalViT therefore encodes frame index ft, elapsed seconds τt = ut−u0, and causal sampling interval ∆t = ut−ut−1
+(∆0 = 0, where ut is the timestamp) using Fourier and normalized logarithmic features:
+FP(s) =
+
+(sin(2πs/pm))|P|
+m=1, (cos(2πs/pm))|P|
+m=1
+
+,
+ℓ(s; s0, R) = log(1 + s/s0)
+log(1 + R/s0),
+ϕt =
+
+FPf (ft), ℓf(ft), FPτ (τt), ℓτ(τt), ℓ∆(∆t)
+
+,
+et = Wtimeϕt + btime.
+(7)
+Here Pf, Pτ are logarithmically spaced period sets and each ℓ(·) uses its signal-specific unit s0 and reference scale R. A
+learned aﬀine layer projects ϕt to et, which is added to all patch embeddings in frame t before the visual blocks (Figure 3).
+Because et depends only on (u0, ut−1, ut), the encoding is strictly causal and handles irregular sampling rates without
+modifying model parameters; when timestamps are absent (including static images), the timestamp channels are zeroed
+while frame-order features remain active.
+3
+Two-Stage Visual Pretraining
+We train CausalViT through a two-stage visual pretraining pipeline (Figure 2). Stage 1 establishes spatial and text-
+rich image semantics on 20B image–text pairs using complementary SigLIP and SuperClass supervision (Section 3.1).
+Stage 2 then extends it to causal video modeling on 5B image–text and 1M-hour video–text data (captions and QA) via
+multimodal language modeling (Section 3.2), yielding a frozen encoder for downstream MLLMs.
+3.1
+Stage 1: Image–Text Semantic Pretraining
+Data curation and native-resolution input. Stage 1 trains on a Chinese and English image–text mixture combining
+web pairs, recaptioned images, and OCR-oriented examples. To control data quality, we score collected pairs with
+SigLIP 2 [40] and regenerate captions for selected low-scoring images; the retained original and recaptioned pairs form
+our 20B Stage 1 corpus. Following NaViT [17], aspect-ratio-preserving inputs are segmented into 14×14 patches with
+per-image pixel area bounded to [3,136, 200,704] (16–1,024 patches, equivalent to 562–4482), which covers the vast
+majority of the pretraining corpus while keeping batch compute balanced.
+Language-model weight initialization. Rather than training from random weights or introducing a separate masked-
+image-modeling pre-stage, we initialize the 24-block visual backbone directly from Qwen3.5-0.8B-LM [35], which sig-
+nificantly accelerates early visual–semantic convergence compared with random initialization (Section 6.4). Through-
+out Stage 1, GDN recurrence and frame attention operate strictly within each image.
+Complementary SigLIP and SuperClass supervision. Following Seed1.5-VL [6], we supervise the globally pooled
+visual representation jointly with SigLIP [51] and SuperClass [22] at equal weights (Limage = LSigLIP + LSuperClass).
+SigLIP applies a pairwise sigmoid objective over ℓ2-normalized image and caption embeddings for global cross-modal
+alignment, while SuperClass predicts the deduplicated caption vocabulary using smoothed online IDF targets, down-
+weighting common words to emphasize discriminative concepts and text-rich details.
+Muon optimization. We optimize the visual backbone with Muon [23] using Moonlight [31] update-RMS scaling.
+Under identical initialization and a 5 × 10−4 peak learning rate, Muon converges markedly faster than AdamW on
+zero-shot retrieval (Section 6.4).
+Logit-scale capping. To stabilize SigLIP representation geometry at scale, we cap the learned logit scale α at 30. This
+intermediate operating point avoids the late-stage rise in unmatched-pair similarity observed under a tighter cap of 20
+while preserving a wider positive–negative separation margin than a loose cap of 100 (Section 6.4).
+Two-phase training schedule. Using a global batch size of 32K under the same joint objective, Stage 1 runs in two
+consecutive sub-stages: an initial phase over roughly 12B seen image–text pairs at a peak learning rate of 5 × 10−4,
+followed by a second phase resuming from that checkpoint over roughly 9B seen pairs at a 1 × 10−4 peak learning
+7
+Technical Report
+rate (approximately one pass over the 20B corpus). Image retrieval and transfer evaluations appear in Section 6.1, with
+design-choice ablations in Section 6.4.
+3.2
+Stage 2: Causal Image–Video Pretraining
+Causal temporal extension. Stage 2 resumes from Stage 1 and activates the three temporal extensions of Section 2—
+function-preserving GDN-to-KDA conversion, MoTA over bounded recent neighborhoods, and continuous-time
+encoding—integrating temporal context before the language model.
+Images and video frames share the same
+14 × 14 patch size, with pixel area bounded to [3,136, 200,704] (16–1,024 patches) per video frame and up to
+[3,136, 16,056,320] (16–81,920 patches) for static images.
+Mixed image–video multimodal corpus. Stage 2 trains on 5 billion images and 1 million hours of videos, with both
+image and video samples paired with captions or question answering (QA) across general scenes, text-rich imagery,
+spatial relations, science and math, and actions and events. Joint image–video training preserves fine spatial and OCR
+perception while supervising cross-frame dynamics.
+Multimodal language-modeling supervision. Stage 2 connects CausalViT (Eθ) via a vision–language projector (Πψ)
+to the large-scale LLM (Pϕ). Given image or video X, prompt x, and target text response y = (y1, . . . , yL) (a caption
+or QA answer), the objective is:
+Z = Πψ(Eθ(X)),
+LLM(X, y) = −
+L
+X
+j=1
+log Pϕ(yj | x, Z, y<j).
+(8)
+Two-phase training schedule. Under Equation (8), negative log-likelihood is evaluated strictly on target response
+tokens (batch balancing and context parallelism appear in Section 5). Stage 2 runs in two phases: an alignment phase
+freezing the Stage 1 backbone and the large-scale LLM while training only CausalViT’s new temporal modules (KDA
+decay residuals, MoTA historical gates, and continuous-time encoding) with Πψ, followed by a joint phase unfreezing
+all modules (Eθ, Πψ, and Pϕ) end-to-end. Afterward, the LLM is detached and CausalViT is exported frozen for
+downstream transfer (Figure 2, Section 6.2) and PatchSelector (Section 4).
+4
+PatchSelector and Decoder Adaptation
+Although CausalViT encodes long videos with constant history memory, feeding every output visual token into a down-
+stream language model remains expensive at long horizons. Moreover, because CausalViT integrates temporal context
+inside the encoder, adjacent frames exhibit substantial feature redundancy: at the final checkpoint, 57.6% of spatially
+merged tokens match a 3 × 3 neighbor in the preceding frame with cosine similarity above 0.95 (Appendix A). We
+therefore introduce PatchSelector, a lightweight, query-independent module that selects a budgeted subset of frozen
+CausalViT’s spatially merged features prior to the vision–language projector (Figure 4).
+Inspired by our companion work Re2Re [32], we design PatchSelector to rely solely on visual features—with no question
+text, caption, or language-model attention map—so the compressed representation can be cached across follow-up
+queries and reused across different downstream language models sharing CausalViT’s feature space. We train it via
+caption-likelihood rewards from a frozen language model and pair it with dense-to-sparse on-policy distillation (D2S-
+OPD) [1] to further adapt downstream decoders to compressed visual inputs (evaluations appear in Section 6.3).
+8
+Technical Report
+(a) Query-Independent Sparse Selection (Inference)
+Visual cues only · Reusable across queries & LMs
+Video frames
+t1
+t2
+t3
+CausalViT
+2×2 merged
+PatchSelector θsel
+Cues: zi, ∆zi, ri,d
+Chunked Top-K
+ZF
+Budget ρ ∈{10%, 25%, 40%}
+Retained ZM (e.g., 40%)
+t1
+t2
+t3
+Sequence-ordered gather
+M ρ
+Projector
+ZM
+LM
+Answer
+(b) Selector Learning (GRPO)
+Update θsel only
+PatchSelector
+Scores sρ(ZF )
+Proj. + LM
+Caption y NLL ℓj(M)
+Reward & GRPO
+Quality q(M) + budget Bρ
+vs. full ZF / empty ∅
+Bernoulli sampling
+calibrated E[r]=ρ
+{ZMg }G
+g=1
+Caption y (training only)
+Lsel
+(c) Dense-to-Sparse OPD
+Update ϕ only
+Full ZF
+100% tokens
+Selected ZM
+ρ tokens
+Teacher LM
+¯ϕ, dense input
+Student LM
+ϕ, sparse input
+Student rollout ˆy<j
+Reverse KL
+DKL(pS,j∥pT,j)
+pT,j
+pS,j
+LD2S-OPD
+CausalViT, Proj.,
+Selector frozen
+Figure 4
+PatchSelector and D2S-OPD overview.
+(a) Frozen CausalViT features ZF are scored purely from visual cues
+(zi, ∆zi, ri,d) and compressed by chunked Top-K selection (40% example), then gathered for the projector and LM. (b) Selec-
+tor learning samples subsets via calibrated Bernoulli masks evaluated by a frozen projector and LM with caption-likelihood and
+budget rewards, updating only θsel via GRPO. (c) D2S-OPD aligns student LM ϕ (ZM) to frozen teacher ¯ϕ (ZF ) on shared student
+rollouts ˆy<j via reverse KL.
+4.1
+Query-Independent Scorer and Chunked Selection
+Spatiotemporal cue extraction. Let ZF = {zi}N
+i=1 denote the complete sequence of spatially merged visual fea-
+tures output by CausalViT, where token zi = zt,h,w carries spatiotemporal coordinates (t, h, w). To identify both
+semantic salience and frame-to-frame novelty, PatchSelector extracts temporal differences across consecutive frames
+(using ∆zi = zi on the first frame) alongside local spatial contrast against each of the eight spatial neighbors nd(i)
+(d ∈{1, . . . , 8}) via a shared projection:
+∆zt,h,w =
+(
+zt,h,w,
+t = 0,
+zt,h,w −zt−1,h,w,
+t > 0,
+ri,d =
+(
+GELU
+ Ws[LN(zi) −LN(znd(i))] + bs
+
+,
+bi,d = 1,
+0,
+bi,d = 0.
+(9)
+Multi-budget scoring. Binary flags bi = (bi,1, . . . , bi,8) mark in-bounds neighbors so boundary tokens retain explicit
+validity indicators while invalid relations are zeroed. A shared MLP fuses the token feature, temporal difference, ordered
+neighbor relations, and validity flags; three linear heads then produce budget-specific importance scores across target
+retention ratios B = {0.10, 0.25, 0.40}:
+hi = GELU(Wf[zi, ∆zi, ri,1, . . . , ri,8, bi] + bf) ,
+sρ
+i = w⊤
+ρ hi,
+ρ ∈B = {0.10, 0.25, 0.40}.
+(10)
+The budget heads share the lightweight cue extractor while remaining free to learn distinct token rankings for aggressive
+versus moderate compression.
+Deterministic chunked Top-K inference. At inference, PatchSelector runs a single scoring pass with no stochastic
+sampling or reward evaluation. Given a requested retention ratio ρ, the total token budget is K = max(1, ⌊ρN⌋). We
+partition the sequence into consecutive temporal chunks Cc and allocate quotas Kc proportionally to chunk lengths
+(distributing integer remainders so P
+c Kc = K), then apply deterministic Top-Kc selection within each chunk:
+M ρ
+c =
+arg max
+M⊆Cc, |M|=Kc
+X
+i∈M
+sρ
+i ,
+M ρ =
+[
+c
+M ρ
+c ,
+X
+c
+Kc = K.
+(11)
+9
+Technical Report
+Per-chunk quotas prevent any single dense segment from exhausting the entire video’s budget. The retained original
+features ZM ρ and their spatiotemporal coordinates are gathered in sequence order and passed to the vision–language
+projector. CausalViT still executes its full causal encoding pass; PatchSelector shortens the visual sequence entering
+the downstream language model.
+4.2
+Caption-Likelihood Reward Design
+Visually weighted caption quality. Following caption-rewarded visual-token selection [43], a retained subset should
+preserve the visual evidence needed to match full-input caption prediction. Captions serve solely as training supervision
+and never enter the selector. Given caption y = (y1, . . . , yL) and prompt x, a frozen projector and language model Pfrozen
+evaluate target-token negative log-likelihood ℓj(M) under retained features ZM, full features ZF , and empty input ∅,
+defining weighted loss eC(M) and normalized quality q(M) ∈[0, 1]:
+ℓj(M) = −log Pfrozen(yj | x, ZM, y<j),
+eC(M) =
+PL
+j=1 wjℓj(M)
+PL
+j=1 wj
+,
+d = max
+
+eC(∅) −eC(F), λgap max( eC(F), ϵ)
+
+,
+q∗(M) = 1 −
+eC(M) −eC(F)
+d
+,
+q(M) = [q∗(M)]1
+0.
+(12)
+Here [·]1
+0 clips to [0, 1], and d normalizes degradation against the visual benefit eC(∅) −eC(F) with a positive floor for
+stability (q = 1 matches full-input prediction). To focus supervision on visually grounded words rather than generic
+syntax, weights wj track the positive loss increase [ℓk(∅) −ℓk(F)]+ when visual input is removed, smoothed over a
+local caption window Wj with sensitivity exponent γ > 0:
+uj =
+1
+|Wj|
+X
+k∈Wj
+[ℓk(∅) −ℓk(F)]+,
+¯u = 1
+L
+L
+X
+j=1
+uj,
+wj = stopgrad
+ 
+ay
+
+wmin +
+
+uj
+max(¯u, ϵ)
+γwmax
+wmin
+!
+,
+1
+L
+L
+X
+j=1
+wj = 1.
+(13)
+Here [·]+ = max(·, 0), bounds satisfy 0 < wmin ≤1 ≤wmax, and per-caption scale ay > 0 normalizes clipped
+weights to unit mean (defaulting to wj = 1 when visual sensitivity is negligible). Bounding wj preserves full-caption
+supervision while curbing outlier tokens; weights are detached and shared across candidate masks of the same caption.
+Quality-gated budget reward. Because stochastic sampling fluctuates around target ratio ρ, we measure budget agree-
+ment Bρ(M) from realized retention r(M) = |M|/N and gate it by caption quality. With unweighted caption loss
+C(M) = L−1 PL
+j=1 ℓj(M) and ratio c(M) = C(M)/ max(C(F), ϵ), a smooth Hermite gate g(M) ∈[0, 1] couples
+quality interval q−< q+ with tolerance interval c−< c+, blending low- and high-quality branches (floor κ, threshold
+q0, quality weight λq, bonus cap η):
+Bρ(M) =
+
+1 −|r(M) −ρ|
+min(ρ, 1 −ρ)
+1
+0
+,
+c(M) =
+C(M)
+max(C(F), ϵ),
+H(u) = ([u]1
+0)2 3 −2[u]1
+0
+
+,
+g(M) = H
+q(M) −q−
+q+ −q−
+
+H
+c+ −c(M)
+c+ −c−
+
+,
+Rlow = κ[q(M)/q0]1
+0,
+Rhigh = κ + (1 −κ)
+ λqq(M) + (1 −λq)Bρ(M)
+
+,
+R(M) =
+
+(1 −g(M))Rlow + g(M)Rhigh + η[q∗(M) −1]1
+0
+1
+0 .
+(14)
+Requiring both factors in g(M) to be large prevents degenerate masks that score well on a few high-weight words while
+degrading overall fluency, and smooth gating avoids discontinuities at the tolerance boundary. Within Rhigh, visual
+quality dominates while Bρ penalizes symmetric deviations above and below ρ; the bounded bonus η[q∗−1]1
+0 rewards
+subsets that outperform full visual input.
+10
+Technical Report
+4.3
+Group-Relative Policy Learning
+Chunk-calibrated Bernoulli policy. To explore discrete masks during training, each budget head parameterizes a
+stochastic Bernoulli policy. Within temporal chunk c of size Nc, scores sρ
+i are standardized to ˆsρ
+i , and a differentiable
+bias aρ,c calibrates the mean retention probability to ρ:
+pρ
+i = σ(ˆsρ
+i + aρ,c),
+1
+Nc
+X
+i∈c
+pρ
+i = ρ,
+mi ∼Bernoulli(pρ
+i ).
+(15)
+Group-relative policy updates. For each video and budget ρ ∈B, we sample a group Gρ of independent candidate
+masks, score them with Equation (14), and apply GRPO-style within-group normalization [36] using the group reward
+mean µρ and standard deviation σρ:
+Aρ,g = R(Mρ,g) −µρ
+σρ
+(σρ > ϵ, else 0),
+¯ℓθsel(Mρ,g) = 1
+N
+N
+X
+i=1
+
+mi log pρ
+i + (1 −mi) log(1 −pρ
+i )
+
+,
+Lsel = −1
+|B|
+X
+ρ∈B
+1
+|Gρ|
+X
+g∈Gρ
+stopgrad(Aρ,g) ¯ℓθsel(Mρ,g).
+(16)
+The loss weights all three budgets equally and skips zero-variance groups. Throughout this stage, CausalViT, the
+vision–language projector, and the captioning LLM remain completely frozen; gradients propagate solely through mask
+probabilities to update the lightweight selector parameters θsel (Figure 4).
+4.4
+Dense-to-Sparse On-Policy Distillation
+Because PatchSelector operates purely on CausalViT’s frozen feature space, a trained selector can be reused directly
+across downstream language models sharing the same encoder (Section 6.3). However, a downstream language model
+trained only on full visual inputs may still exhibit a performance gap when directly fed sparse, compressed token subsets.
+We therefore introduce dense-to-sparse on-policy distillation (D2S-OPD) [1] to adapt the downstream decoder to
+compressed inputs while keeping CausalViT, the projector, and PatchSelector fixed.
+Dense-to-sparse reverse-KL objective.
+Teacher P ¯ϕ and student Pϕ are initialized from the same downstream
+language-model checkpoint.
+For prompt x and budget ρ
+∈
+B, the student generates an on-policy rollout
+ˆy ∼Pϕold(· | x, ZM) conditioned on the selected visual tokens ZM, while the frozen teacher evaluates the iden-
+tical generated prefix conditioned on the full visual sequence ZF . Aligning response positions j = 1, . . . , L by token
+order despite the differing visual-prefix lengths, we minimize full-vocabulary reverse KL:
+pS,j = Pϕ( · | x, ZM, ˆy<j),
+pT,j = P ¯ϕ( · | x, ZF , ˆy<j),
+Dj = DKL(pS,j∥pT,j) =
+X
+v∈V
+pS,j(v) log pS,j(v)
+pT,j(v),
+LD2S-OPD = Ex,ρ, ˆy∼Pϕold(·|x,ZM)
+
+1
+L
+L
+X
+j=1
+Dj
+
+.
+(17)
+Here ϕold denotes the rollout policy and the loss averages over response tokens and then examples. Only the student
+language model’s trainable backbone parameters are updated; CausalViT, the projector, PatchSelector, and token em-
+bedding/output weights remain frozen. Together, caption-likelihood reward learning determines which contextualized
+visual tokens to retain without query dependence, while D2S-OPD aligns downstream decoders to reason accurately
+over those retained tokens (Section 6.3).
+5
+Training and Inference Infrastructure
+We build on existing attention kernels and parallel algorithms, adapting them to CausalViT’s causal video neighbor-
+hoods, unbounded recurrent decay, and mixed KDA–MoTA backbone. This section presents the single-layer scaling
+11
+Technical Report
+evidence motivating our recurrent backbone choice alongside the kernel, context-parallelism, and memory optimiza-
+tions required across training and inference.
+5.1
+Long-Sequence Latency and Backbone Choice
+Figure 5 compares single-layer KDA and DeepSeek Sparse Attention (DSA) [16] forwards at the encoder hidden size,
+in BF16 with batch size one, over 8K–4M visual tokens before merging or selection. KDA latency grows approximately
+linearly; the tested DSA implementation scores each query against all keys before selection. At 4M tokens, latency is
+1.67 versus 94.6 s (56.6×), and peak memory including input/output activations is 16.6 versus 76.1 GiB. These results
+support the recurrent KDA component of the video backbone [26], which retains fixed-size state and linear-scan updates
+(Section 2.2); the reported ratio describes the tested KDA and DSA layers.
+8K
+32K
+128K
+512K
+4M
+Sequence length (tokens)
+0.001
+0.01
+0.1
+1
+10
+100
+Latency (s, log scale)
+(a) Forward latency
+KDA
+DSA
+8K
+32K
+128K
+512K
+4M
+Sequence length (tokens)
+0
+20
+40
+60
+80
+Peak memory (GiB)
+76.1 GiB
+16.6 GiB
+(b) Peak memory
+8K
+32K
+128K
+512K
+4M
+Sequence length (tokens)
+0
+15
+30
+45
+60
+DSA / KDA
+1.0×
+1.2×
+2.5×
+7.9×
+14.8×
+28.9×
+56.6×
+(c) Latency ratio
+Figure5 Single-layer KDA vs. DSA scaling (8K–4M tokens, BF16, batch size 1). (a) Forward latency on a log scale, (b) peak memory
+including input and output activations, and (c) DSA-to-KDA latency ratio, reaching 56.6× at 4M tokens.
+5.2
+Kernel Design across Training and Inference
+5.2.1
+Halo-Shared MoTA Kernels
+Spatial halo reuse. MoDA [53] provides prior work on chunk-aware and group-aware K/V access for depth attention.
+We adapt tiled K/V reuse to MoTA’s 3 × 3 spatial neighborhoods across preceding frames. Our TileLang [41] kernel
+loads one shared 2D halo per query tile and history frame, applies temporal gates and per-query spatial/history masks,
+and packs query heads sharing a K/V head along the matrix row dimension. For an interior 4 × 8 query tile, the shared
+6 × 10 halo contains 60 unique locations rather than 288 expanded neighborhood entries, reducing these K/V loads by
+4.8× (Figure 6). The 60 halo positions are padded to 64 columns; with four query heads per K/V head, the 32 spatial
+queries form a 128 × 64 score tile.
+Training with the stock FlashAttention backward. Current-frame attention uses standard variable-length FlashAtten-
+tion [15], paired with the historical kernel. The branches return normalized outputs and log-sum-exp values and use the
+exact merge in Equation (5). Because the stock backward does not expose an external LSE-gradient input, our backward
+bridge passes the merged output O and global LSE ℓto the unmodified current-frame backward, so its reconstructed
+probabilities and correction D = ⟨dO, O⟩correspond to the joint candidate set. The history branch receives gradi-
+ents for both its output and LSE, jointly computes Q/K/V and temporal-gate gradients, and accumulates shared K/V
+gradients in FP32, preserving exact joint normalization without materializing the attention matrix.
+Inference-specific sub-tiling and merging. Short inference chunks require finer parallelism to occupy the device, while
+the absence of backward removes the need to save branch statistics for gradient recomputation. We therefore use a 4×4
+query tile sharing a 6 × 6 historical halo, then split it into 2 × 2 sub-tiles that each multiply against a local 4 × 4 halo
+slice. This exposes finer parallelism and raises the valid-entry density from 9/64 in the padded training tile to 9/16.
+We also seed online softmax with the current-frame LSE: m(0) = ℓf, l(0) = 1, and u(0) = 0. After scanning history,
+the running maximum m, denominator l, and history accumulator u yield
+O = exp(ℓf −m) Of + u
+l
+⊙σ(gout).
+(18)
+12
+Technical Report
+(a) Shared Spatial Halo
+4.8× fewer K/V loads
+Current query tile
+4×8 = 32 queries
+3×3
+per query
+One history frame
+6×10 = 60 unique K/V
+Naive 32×9 = 288 loads −→60 unique halo K/V
+(b) Grouped-Query Tiling
+GQA G = 4
+HBM
+Shared on-chip K/V (SRAM)
+Q : 128×d
+×
+K⊤: d×64
++4 pad
+Valid mask
+9/64
+valid
+32 queries × 4 heads = 128 rows · 60 halo + 4 pad = 64 cols
+(c) Streaming Online Softmax, Exact Merge & Backward
+Exact joint softmax · Stock FA backward
+t−1
+t−2
+· · ·
+t−W
+Gate & Mask
+TileLang BF16
+Online Softmax
+FP32 (m, l, u)
+stream update
+Current frame
+t
+Current-Frame FA
+Stock FlashAttention (dense)
+Exact LSE Merge
+ℓ= logaddexp(ℓf , ℓh)
+O = eℓf −ℓOf + eℓh−ℓOh
+Oh, ℓh
+Of , ℓf
+O
+Backward bridge
+no P materialized
+Unmodified FA Backward
+uses merged (O, ℓ) for joint D
+History Backward (TileLang)
+recompute probs · FP32 K/V & gate grads
+Saved merged (O, ℓ)
+Saved (Oh, ℓh)
+Figure 6 Halo-shared MoTA training kernel. (a) Shared 6 × 10 historical halo per 4 × 8 query tile (4.8× fewer K/V loads), (b)
+grouped-query matrix tiling (128 × 64) with local valid mask, and (c) online softmax streaming with exact current/history branch
+merging; backward recomputes probabilities from saved statistics.
+Because current-frame terms stay in the denominator throughout the scan, branch merging and sigmoid gating finish
+in one epilogue without intermediate history-output/LSE writes. Asynchronous halo loading overlaps memory access
+with matrix products, while the final history step reuses freed buffers to prefetch frame output and gate.
+5.2.2
+Sequence-Parallel KDA Kernel Adaptations
+Parallelexecution. For a long visual window with few local attention heads, chunk-serial KDA exposes too few indepen-
+dent recurrence chains to occupy the device. We adopt temporal segmentation and aﬀine state composition [26, 27, 47]:
+segments compute transition summaries in parallel, a prefix pass recovers incoming states, and local recurrences run
+concurrently, preserving causality while exposing sequence parallelism.
+Numerical stability. CausalViT preserves the unbounded softplus decay inherited from GDN (Section 2.2), whose steep
+log-decay exponents can overflow standard sub-block formulations. Our implementation applies adaptive midpoint
+rescaling on diagonal sub-blocks with an exact pairwise fallback under extreme decay, adjusting the evaluation path
+while retaining the exact recurrence. To curb state drift across repeated segment transitions and visual windows, we
+retain high-precision transition summaries and apply unbiased rounding during aﬀine composition.
+Operator fusion. We fuse normalization, gating, and joint triangular inversion, and ingest the preceding depthwise-
+convolution output directly in its existing tensor layout, eliminating intermediate transposes and memory round-trips.
+Together, these numerical and layout adaptations enable the adopted parallel execution scheme to satisfy CausalViT’s
+unbounded decay and state-carrying requirements.
+13
+Technical Report
+5.3
+Context Parallelism and Training Execution
+Frame-intact, chunk-aligned context parallelism. We build on FLA’s native state-passing context parallelism (CP) for
+KDA [27, 47]. Our hybrid backbone additionally requires a shared partition that preserves KDA’s contiguous recurrence
+while keeping MoTA’s current-frame attention local. We therefore align shard boundaries jointly to complete frames
+and KDA chunks: for Ppatch tokens per frame and chunk size Cchunk, the atomic group spans
+∆f =
+Cchunk
+gcd(Ppatch, Cchunk).
+(19)
+This prevents variable-resolution frame splits from shifting KDA chunk boundaries, keeping CP > 1 numerically closer
+to CP = 1. Under these alignment constraints, a binary-search planner partitions contiguous frame groups to minimize
+the maximum token count per rank; the rule applies within each sample, with the final partial group ending at the sample
+boundary where the next sample resets the chunk origin. Both layer types run on the same shards with zero cross-layer
+redistribution (Figure 7): KDA exchanges compact states and transition matrices via the existing FLA implementation,
+while MoTA runs intra-frame FlashAttention locally and uses precomputed P2P routes to exchange only the required
+K/V from at most Whist preceding frames, returning boundary gradients along reverse routes.
+(a) ViT-DP Load Balancing
+Order-preserving · Analytical FLOPs
+Full-step input (1 LLM DP replica)
+I1
+V1
+I2
+V2
+I3
+V3 (Long)
+I4
+Image (I)
+Video (V)
+Order I1. . . I4 →LLM
+Order-preserving
+FLOPs cut
+Balanced ViT-DP instances
+FLOPs sync
+ViT 0
+I1
+V1
+ViT 1
+I2
+V2
+ViT 2
+CP = 4
+I3
+V3 · R0
+V3 · R1
+V3 · R2
+V3 · R3
+I4
+(b) Context Parallelism over Shared Shards (3× KDA + 1× MoTA)
+ViT 2 (CP=4) · Zero cross-layer re-layout
+∆f = Cchunk/ gcd(Ppatch, Cchunk)
+e.g., Ppatch=32, Cchunk=64 ⇒∆f=2
+Frames (32)
+Chunks (64)
+F0
+F1
+F2
+F3
+F4
+F5
+F6
+F7
+C0
+C1
+C2
+C3
+×
+× Splits C0
+V3·R0
+V3·R1
+Aligned cut
+Shared shards
+KDA (×3): State All-Gather
+MoTA (×1): Boundary History P2P
+Zero
+re-layout
+All-Gather
+(S, M)
+Bwd:
+(dS, dM)
+R0
+Chunk KDA
+All H heads
+QKV
+Sparse KV
+Intra-Frame FA
+LSE merge
+Y0
+R1
+Chunk KDA
+All H heads
+QKV
+Sparse KV
+Intra-Frame FA
+LSE merge
+Y1
+R2
+Chunk KDA
+All H heads
+QKV
+Sparse KV
+Intra-Frame FA
+LSE merge
+Y2
+R3
+Chunk KDA
+All H heads
+QKV
+Sparse KV
+Intra-Frame FA
+LSE merge
+Y3
+I3
+V3·R0
+V3·R1
+V3·R2
+V3·R3
+I4
+≤Whist K,V
+≤Whist K,V
+≤Whist K,V
+KDA All-Gather (S, M): O(Hdk(dv+dk))
+MoTA P2P (≤Whist K,V): O(WhistPpatchd)
+Bwd grads: (dS, dM; dK, dV )
+Figure 7 Context parallelism and ViT-DP load balancing for the hybrid backbone. (a) Order-preserving, analytical-FLOPs bal-
+ancing across ViT-DP instances for mixed image–video steps; (b) shared frame-intact, chunk-aligned shards coupling FLA KDA
+state-passing CP with MoTA bounded boundary-history P2P exchange.
+Order-preserving ViT-DP load balancing. For mixed image–video batches, each LLM data-parallel replica pairs with
+multiple ViT-DP instances. Visual samples in each step are partitioned into order-preserving contiguous groups bal-
+anced by analytical FLOPs, distributing compute across samples while preserving alignment with language-model
+inputs. When a long video cannot be balanced at the sample level, CP shards it across ranks within its ViT-DP instance;
+each instance runs one vision forward per step and one backward after collecting LLM micro-batch gradients.
+Staged backward and tensor lifetimes. We complete the projector backward first and release its outputs along with
+upstream language-model gradients before launching the vision-backbone backward. Within KDA layers, intermedi-
+ates are released immediately after their last use. Together, these lifetime optimizations reduce peak vision-backward
+memory by approximately 10 GB at 256K context length.
+14
+Technical Report
+6
+Experiments
+We evaluate CausalViT across four axes: image–text retrieval and image understanding from Stage 1 (Section 6.1),
+frozen-encoder video understanding from Stage 2 (Section 6.2), visual token selection with PatchSelector and D2S-
+OPD adaptation across language decoders (Section 6.3), and ablations covering Stage 1 pretraining choices, causal
+versus frame-wise video encoding, and MoTA’s historical window budget (Section 6.4).
+6.1
+Image Retrieval and Understanding
+Zero-shot image–text retrieval. We evaluate the final Stage 1 CausalViT checkpoint trained on 20B image–text pairs
+under the two-phase SigLIP + SuperClass recipe of Section 3.1. Using its pretrained vision and text encoders directly
+without downstream tuning, we compare against SigLIP [51] and SigLIP 2 [40] on Flickr30K [49], COCO [29] (Karpa-
+thy test splits [24]), and English/Chinese Crossmodal-3600 (XM3600) [39].
+Table 1 Zero-shot image–text retrieval. Recall@1 (%) for text-to-image (T→I) and image-to-text (I→T) retrieval, with XM3600
+averaging English and Chinese results. Bold and underlined mark the best and second-best scores per column.
+Encoder
+Flickr30K
+COCO
+XM3600
+T→I
+I→T
+T→I
+I→T
+T→I
+I→T
+SigLIP
+83.04
+94.30
+54.31
+72.38
+30.74
+39.08
+SigLIP 2
+83.40
+94.50
+56.19
+72.04
+54.51
+64.33
+CausalViT
+85.74
+95.70
+59.56
+78.04
+68.52
+76.24
+CausalViT leads in both retrieval directions across all three benchmarks (Table 1), surpassing SigLIP 2 by +2.34/+1.20
+Recall@1 on Flickr30K, +3.37/+6.00 on COCO, and +14.01/+11.91 on bilingual XM3600.
+Multimodal image understanding. To evaluate how the same Stage 1 CausalViT checkpoint transfers to downstream
+image understanding, we pair each pretrained image encoder—KeyeViT-2.0 [28], SigLIP 2 [40], MoonViT-V2 [27],
+and Stage 1 CausalViT—with Qwen3-0.6B [45], keeping the visual encoder frozen throughout a two-stage adaptation
+on identical image–text data: connector alignment on 0.5B total tokens (training only the projector) followed by mul-
+timodal tuning on 2B total tokens (training both the projector and language model). Table 2 reports results across six
+benchmarks: OCRBench [30], RealWorldQA [44], MMStar [7], AI2D [25], TextVQA [38], and SimpleVQA [13].
+Table 2 Multimodal image understanding with Qwen3-0.6B. All vision encoders share identical alignment and instruction-tuning
+data. Bold and underlined mark the best and second-best scores per column.
+Encoder
+OCRBench
+RealWorldQA
+MMStar
+AI2D
+TextVQA
+SimpleVQA
+Avg.
+KeyeViT-2.0
+41.10
+44.84
+36.67
+30.93
+44.72
+22.16
+36.74
+SigLIP 2
+45.70
+45.88
+33.40
+29.34
+48.00
+23.96
+37.71
+MoonViT-V2
+52.40
+48.37
+38.73
+33.13
+45.70
+22.58
+40.15
+CausalViT
+56.80
+50.33
+38.00
+30.44
+58.62
+27.10
+43.55
+CausalViT outperforms the strongest baseline by +3.40 points on average (43.55 vs. 40.15) and ranks first on four of six
+benchmarks (Table 2). Large margins on TextVQA (+10.62 over SigLIP 2) and OCRBench (+4.40 over MoonViT-V2)
+confirm strong text-rich perception, while gains on RealWorldQA and SimpleVQA reflect broad visual understanding.
+15
+Technical Report
+6.2
+Video Understanding with Frozen CausalViT
+After Stage 2 pretraining on 5B image–text and 1M-hour video–text data (captions and QA) with the large-scale LLM
+(Section 3.2), we detach Stage 2 CausalViT as a standalone encoder and evaluate frozen transfer alongside SigLIP 2 [40],
+MoonViT-V2 [27], and Stage 1 CausalViT. Keeping each encoder frozen, we train a fresh projector and Qwen3.5-
+0.8B-LM [35] via two-stage adaptation on identical video–image–text data—connector alignment on 1B tokens (pro-
+jector only) followed by multimodal tuning on 6B tokens (projector and LM)—then evaluate on Video-MME [19],
+MMVU [52], and LVBench [42] with full visual input and non-thinking decoding alongside native Qwen3.5-0.8B.
+Table 3 Frozen-encoder video understanding with Qwen3.5-0.8B-LM. Evaluated with full visual input and non-thinking decoding;
+Mean is the unweighted average across all three benchmarks. Qwen3.5-0.8B (native, own ViT) is the oﬀicial multimodal checkpoint
+evaluated with its built-in vision encoder. Bold and underlined mark the best and second-best scores per column.
+Configuration
+Video-MME
+MMVU
+LVBench
+Mean
+Qwen3.5-0.8B (native, own ViT)
+48.33
+36.00
+38.99
+41.11
+Language model: Qwen3.5-0.8B-LM (frozen vision encoder)
+SigLIP 2
+47.33
+32.60
+36.80
+38.91
+MoonViT-V2
+47.93
+32.70
+37.96
+39.53
+CausalViT (Stage 1, framewise)
+51.48
+34.70
+40.93
+42.37
+CausalViT (Stage 2, causal video)
+51.93
+35.91
+42.67
+43.50
+With the visual encoder completely frozen, Stage 2 CausalViT achieves the highest mean score of 43.50 (Table 3),
+improving upon framewise Stage 1 CausalViT by +1.13 points, MoonViT-V2 by +3.97 points, SigLIP 2 by +4.59
+points, and the native Qwen3.5-0.8B reference by +2.39 points, with its largest gain on long-horizon LVBench (42.67
+vs. 37.96 for MoonViT-V2).
+6.3
+PatchSelector and D2S-OPD
+We train PatchSelector once via caption-likelihood group-relative policy learning (Sections 4.2–4.3) with three bud-
+get heads ({10%, 25%, 40%}), keeping both Stage 2 CausalViT and the adapted Qwen3.5-0.8B-LM from Section 6.2
+frozen. We evaluate it on Qwen3.5-0.8B-LM first, then reuse the same selector on a CausalViT-backed Qwen3.5-4B-LM
+checkpoint (before and after D2S-OPD) and directly on the large-scale LLM without further training.
+Multi-budget token selection on Qwen3.5-0.8B-LM. Using the trained PatchSelector atop the frozen CausalViT +
+Qwen3.5-0.8B-LM model, Table 4 compares 10%, 25%, and 40% visual-token retention against full visual input on
+Video-MME, MMVU, and LVBench.
+Table 4 PatchSelector token selection with CausalViT + Qwen3.5-0.8B-LM. Scores are percentages; ∆Mean is the change relative
+to 100% visual input (computed before rounding).
+Retention
+Video-MME
+MMVU
+LVBench
+Mean
+∆Mean
+100%
+51.93
+35.91
+42.67
+43.50
+—
+10%
+48.96
+35.30
+42.09
+42.12
+−1.39
+25%
+50.07
+36.00
+43.31
+43.13
+−0.38
+40%
+50.14
+34.70
+42.67
+42.50
+−1.00
+Retaining 25% of visual tokens achieves a mean score of 43.13 versus 43.50 for full input—a drop of only 0.38 points
+while removing 75% of visual tokens (Video-MME drops by 1.86 points while MMVU and LVBench slightly improve).
+The 10% and 40% budgets show mean drops of 1.39 and 1.00 points, respectively; because each budget head learns an
+independent token ranking, 25% retention offers the strongest operating point on the 0.8B decoder.
+Cross-decoder transfer and D2S-OPD on Qwen3.5-4B-LM. Next, we pair the same frozen Stage 2 CausalViT encoder
+with a larger Qwen3.5-4B-LM multimodal model and reuse the 0.8B-trained PatchSelector directly (Before D2S-OPD).
+We then apply D2S-OPD (Section 4.4), updating only the 4B student language model against its frozen full-input teacher
+while keeping CausalViT, the projector, and PatchSelector frozen (After D2S-OPD). Table 5 compares both checkpoints
+across all retention budgets.
+16
+Technical Report
+Table5 PatchSelector with CausalViT + Qwen3.5-4B-LM before and after D2S-OPD. Each 100% row evaluates the corresponding
+student checkpoint on full visual input, and ∆Mean is measured against that reference (computed before rounding).
+Adaptation
+Retention
+Video-MME
+MMVU
+LVBench
+Mean
+∆Mean
+Before D2S-OPD
+100%
+63.77
+55.50
+52.80
+57.36
+—
+10%
+60.52
+51.90
+45.10
+52.51
+−4.85
+25%
+63.67
+53.00
+48.93
+55.20
+−2.16
+40%
+64.22
+53.00
+48.81
+55.34
+−2.01
+After D2S-OPD
+100%
+66.41
+54.20
+52.94
+57.85
+—
+10%
+62.81
+50.70
+49.97
+54.49
+−3.36
+25%
+64.15
+53.90
+51.39
+56.48
+−1.37
+40%
+64.67
+55.40
+52.81
+57.63
+−0.22
+Without decoder adaptation, directly reusing the 0.8B-trained selector on Qwen3.5-4B-LM leaves a wider gap to full
+visual input (55.20 and 55.34 at 25% and 40% vs. 57.36 full, with LVBench dropping by 3.87–3.99 points; Table 5).
+D2S-OPD closes this gap markedly across all three budgets: at 40% retention, it lifts the mean score from 55.34 to
+57.63, within 0.22 points of the adapted student’s full-input reference (57.85) while discarding 60% of visual tokens;
+at 25% retention, the gap shrinks from −2.16 to −1.37 points. Moreover, the D2S-OPD-adapted model surpasses the
+original unadapted 100% baseline (57.36) at both full input (57.85, +0.49) and 40% retention (57.63, +0.27).
+Training-free generalization and prefill speedup on the large-scale LLM. Finally, we apply the same 0.8B-trained
+selector directly to the CausalViT-backed large-scale LLM at 40% token retention, with neither selector retraining nor
+decoder adaptation (Table 6).
+Table 6 Training-free PatchSelector generalization to the large-scale LLM at 40% retention. Accuracies (%) on matched ques-
+tions across five video benchmarks; ∆is PS 40% minus Full (computed before rounding).
+Input
+Video-
+MME
+Video-MME
+v2
+LVBench
+MMVU
+Video-
+MMMU
+Mean
+Full
+88.44
+61.25
+77.86
+76.00
+84.11
+77.53
+PS 40%
+89.11
+62.19
+76.82
+76.90
+84.56
+77.92
+∆
++0.67
++0.94
+−1.03
++0.90
++0.44
++0.38
+At 40% retention, PatchSelector achieves a mean accuracy of 77.92 versus 77.53 for full visual input (+0.38 points,
+improving four of the five benchmarks; Table 6). At the 256K setting, retaining 40% of visual tokens yields a 2.23×
+speedup in language-model prefill.
+6.4
+Ablations and Analysis
+6.4.1
+Stage 1 Pretraining Ablations
+We ablate the three core Stage 1 training choices introduced in Section 3.1: backbone initialization, optimizer, and
+SigLIP logit-scale capping.
+Language-model weight initialization. We compare random initialization against initializing the 24-block backbone
+from Qwen3.5-0.8B-LM [35], using identical image–text losses, data, and AdamW [33] schedule (peak learning rate 5×
+10−4). Figure 8 tracks SigLIP/SuperClass losses and zero-shot retrieval through 6k steps; language-model initialization
+lowers early losses and outperforms random initialization across both directions on all three benchmarks (Table 7).
+17
+Technical Report
+Table 7 Initialization ablation at 6k training steps. Recall@1 (%) for T→I and I→T retrieval.
+Initialization
+Flickr30K
+COCO
+XM3600
+T→I
+I→T
+T→I
+I→T
+T→I
+I→T
+Random initialization
+5.00
+35.90
+1.49
+17.42
+3.58
+21.01
+Qwen3.5-0.8B-LM
+10.10
+44.60
+4.48
+23.86
+6.80
+34.60
+1
+2
+3
+4
+5
+6
+Training step (thousands)
+0
+5
+10
+Loss
+(a) SigLIP loss
+1
+2
+3
+4
+5
+6
+Training step (thousands)
+4
+6
+8
+10
+Loss
+(b) SuperClass loss
+1
+2
+3
+4
+5
+6
+Training step (thousands)
+0
+20
+40
+Recall@1 (%)
+(c) Flickr30K
+1
+2
+3
+4
+5
+6
+Training step (thousands)
+0
+10
+20
+Recall@1 (%)
+(d) COCO
+1
+2
+3
+4
+5
+6
+Training step (thousands)
+0
+10
+20
+30
+Recall@1 (%)
+(e) XM3600
+Qwen3.5 init (Ours)
+Random init
+I2T (image-to-text)
+T2I (text-to-image)
+Figure 8 Stage 1 initialization ablation through 6k steps. (a–b) Logged and EMA SigLIP and SuperClass training losses; (c–e)
+zero-shot I2T (solid circles) and T2I (dashed triangles) Recall@1 on Flickr30K, COCO, and XM3600.
+Optimizer comparison (Muon vs. AdamW). Under identical Qwen3.5-0.8B-LM initialization and a 5 × 10−4 peak
+learning rate, we compare AdamW [33] against Muon [23] with Moonlight [31] update-RMS scaling. Across 15k
+training steps, Muon accelerates convergence sharply (Figure 9) and surpasses AdamW in both directions on every
+benchmark at 15k steps, including +22.14 T→I Recall@1 on Flickr30K and +14.95 on XM3600 (Table 8).
+0
+5
+10
+15
+Training step (thousands)
+0
+20
+40
+60
+80
+Recall@1 (%)
+(a) Flickr30K
+0
+5
+10
+15
+Training step (thousands)
+0
+20
+40
+60
+Recall@1 (%)
+(b) COCO
+0
+5
+10
+15
+Training step (thousands)
+0
+20
+40
+60
+Recall@1 (%)
+(c) XM3600
+Muon (Ours)
+AdamW
+I2T (image-to-text)
+T2I (text-to-image)
+Figure 9 Optimizer comparison on zero-shot retrieval through 15k steps. Muon with Moonlight scaling consistently outperforms
+AdamW across I2T (solid circles) and T2I (dashed triangles) on Flickr30K, COCO, and XM3600.
+18
+Technical Report
+Table 8 Optimizer comparison at 15k training steps. Metrics follow Table 7 (T→I and I→T Recall@1, %).
+Optimizer
+Flickr30K
+COCO
+XM3600
+T→I
+I→T
+T→I
+I→T
+T→I
+I→T
+AdamW
+28.72
+75.80
+13.97
+45.92
+24.66
+54.67
+Muon
+50.86
+84.80
+26.10
+55.52
+39.61
+62.56
+Logit-scale cap and representation geometry. To analyze how bounding the SigLIP scale α shapes embedding geom-
+etry, we compare caps of 20, 30, and 100 over steps 0.4k–14k by tracking mean matched-pair cosine µ+, unmatched-pair
+cosine µ−, and separation gap ∆pair over B > 1 normalized image–text embeddings:
+µ+ = 1
+B
+B
+X
+i=1
+v⊤
+i ti,
+µ−=
+1
+B(B −1)
+X
+i̸=j
+v⊤
+i tj,
+∆pair = µ+ −µ−.
+(20)
+2
+6
+10
+14
+Training step (thousands)
+0.2
+0.4
+0.6
+0.8
+Cosine
+(a) Positive-pair cosine
+2
+6
+10
+14
+Training step (thousands)
+-0.25
+-0.20
+-0.15
+-0.10
+-0.05
+0.00
+Cosine
+(b) Negative-pair cosine
+2
+6
+10
+14
+Training step (thousands)
+0.4
+0.6
+0.8
+Δ cosine
+(c) Positive–negative gap
+Cap 30 (Ours)
+Cap 20
+Cap 100
+Figure 10 Embedding geometry under three SigLIP logit-scale caps. Left to right: mean positive-pair cosine µ+, mean negative-
+pair cosine µ−, and separation gap ∆pair over steps 0.4k–14k (pale raw logs, solid EMA).
+Under cap 20, positive-pair cosine remains high, yet negative-pair cosine climbs back up in the second half of training,
+signaling weaker separation of unmatched pairs (Figure 10). Under cap 100, positive-pair alignment degrades steadily
+and the positive–negative gap shrinks. Cap 30 provides a balanced operating point—maintaining lower unmatched-
+pair similarity than cap 20 while preserving a substantially wider gap than cap 100—balancing the observed geometric
+trends rather than maximizing a single cosine statistic.
+6.4.2
+Causal Video vs. Frame-wise Encoding
+To isolate the net effect of cross-frame visual modeling in Stage 2, we initialize two visual encoders from the same Stage 1
+CausalViT checkpoint and train both jointly with the same large-scale LLM under the same image–video multimodal
+LM objective: a frame-wise baseline that processes every frame independently, and our causal video encoder with KDA,
+MoTA, and continuous-time encoding enabled. Table 9 compares both checkpoints across three video benchmarks—
+Video-MME [19], Video-MMMU [21], and LVBench [42]—and three image benchmarks—OCRBench [30], Math-
+Vista [34], and MMMU [50].
+19
+Technical Report
+Table 9 Controlled ablation: causal video vs. independent-frame encoding. Both encoders initialize from the same Stage 1 check-
+point and train jointly with the same large-scale LLM under the same multimodal LM objective. Scores are percentages; Avg.
+denotes the unweighted mean within each modality group, and ∆is causal minus frame-wise in percentage points (computed before
+rounding).
+Encoder
+Video
+Image
+Video-
+MME
+Video-
+MMMU
+LVBench
+Avg.
+OCRBench
+MathVista
+(mini)
+MMMU
+(dev–val)
+Avg.
+Frame-wise
+45.78
+43.33
+25.31
+38.14
+58.70
+59.60
+58.29
+58.86
+Causal video
+45.28
+44.89
+27.57
+39.25
+58.84
+59.32
+60.67
+59.61
+∆
+−0.50
++1.56
++2.26
++1.11
++0.14
+−0.28
++2.38
++0.75
+Causal video encoding raises the three-benchmark video average by +1.11 points (39.25 vs. 38.14)—led by Video-
+MMMU (+1.56) and LVBench (+2.26)—while slightly improving the three-benchmark image average by +0.75 points
+(59.61 vs. 58.86, including +2.38 on MMMU), with Video-MME, OCRBench, and MathVista staying within 0.50
+points (Table 9). These results confirm that cross-frame modeling strengthens video reasoning without degrading static
+image perception (feature-level sensitivity diagnostics appear in Appendix A).
+6.4.3
+MoTA Window Analysis
+To ground MoTA’s W = 8 and 3 × 3 design (Section 2.3), we train two diagnostic CausalViT encoders under the
+Stage 2 multimodal LM objective probing spatial extent and history depth separately: one with 8 historical frames and
+a 7 × 7 neighborhood, and one with 32 historical frames and a 3 × 3 neighborhood. Figure 11 summarizes attention
+distributions across all six MoTA layers (encoder layers 4, 8, 12, 16, 20, and 24) and their pre-normalization aggregate.
+0
+1
+2
+3
+Spatial ring radius
+0
+3
+6
+9
+12
+Historical attention per offset (%)
+(a) Spatial attention distribution
+Uniform: 2.04%
+1×1
+3×3
+5×5
+7×7
+Spatial neighborhood
+0
+25
+50
+75
+100
+Cumulative share (%)
+(b) Cumulative spatial coverage
+All historical attention
+Above-uniform component
+32.1%
+1
+8
+16
+24
+32
+Look-back distance (frames)
+0
+1
+2
+3
+4
+5
+Share of all attention (%)
+(c) Temporal attention distribution
+1
+8
+16
+24
+32
+Look-back distance (frames)
+0
+15
+30
+45
+Cumulative share of all attention (%)
+(d) Cumulative temporal attention
+12.0%
+36.9%
+MoTA Layer 1
+MoTA Layer 4
+MoTA Layer 2
+MoTA Layer 5
+MoTA Layer 3
+MoTA Layer 6
+Aggregated
+Figure 11 MoTA historical window analysis. (a,b) Spatial attention density per ring and cumulative coverage (positive excess above
+the 1/49 uniform baseline normalized separately); (c,d) attention share by look-back distance and cumulative share over 32 historical
+frames (shading marks the most recent 8 frames). Spatial panels normalize within history; temporal panels by all attention.
+20
+Technical Report
+Spatial neighborhood extent. Historical attention peaks sharply at the spatially aligned offset and decays rapidly with
+ring radius (Figure 11(a,b)). A 3 × 3 neighborhood spans only 18.4% of a 7 × 7 window yet captures 32.1% of its
+historical attention; moreover, when subtracting the uniform reference (1/49) per offset and weighting positive excess
+by ring size, essentially all above-uniform concentration lies inside the 3 × 3 neighborhood.
+Temporal history depth. Historical attention likewise concentrates on recent frames (Figure 11(c,d)). In the 32-frame
+model, the most recent 8 frames receive 12.0% of total attention out of 36.9% allocated to the entire historical branch—
+carrying 32.5% of historical attention with 25% of temporal positions. Fixing a 3×3 neighborhood and setting W = 8
+instead of W = 32 cuts the per-query historical candidate cap from 288 to 72 (4× smaller cache and compute), focusing
+MoTA on recent fine details while KDA’s recurrent state carries longer-range context. Feature-level sensitivity under
+six inference-time interventions and final-checkpoint SSV2 attention measurements are detailed in Appendix A.
+7
+Conclusion
+We have presented CausalViT, a native causal vision encoder that scales to millions of visual tokens under bounded his-
+tory memory while preserving fine-grained spatial semantics. By pairing intra-frame bidirectional interaction with strict
+cross-frame causality in a 3:1 hybrid backbone—combining Kimi Delta Attention (KDA) for fixed-size recurrent state
+propagation, Mixture-of-Time Attention (MoTA) for direct access to bounded recent neighborhoods, and continuous-
+time encoding for variable-rate streams—CausalViT resolves the long-standing trade-off between frame-wise isolation
+and quadratic spatiotemporal attention. With halo-shared TileLang kernels, sequence-parallel KDA, and frame-intact
+context parallelism, the encoder sustains linear throughput and constant history memory over long horizons.
+Through two-stage visual pretraining—first on 20B image–text pairs, then on 5B image–text and 1M-hour video–text
+data (captions and QA)—CausalViT establishes strong spatial and text-rich semantics while transferring effectively as a
+standalone frozen encoder across downstream MLLMs, outperforming mainstream vision encoders on image retrieval,
+image understanding, and long-video benchmarks. Building on CausalViT’s temporally contextualized features, our
+query-independent PatchSelector and dense-to-sparse on-policy distillation (D2S-OPD) substantially reduce the vi-
+sual sequence entering downstream language decoders while preserving accuracy: removing 75% of visual tokens on
+Qwen3.5-0.8B-LM incurs only a 0.38-point mean drop, removing 60% on D2S-OPD-adapted Qwen3.5-4B-LM stays
+within 0.22 points of its full-input reference, and training-free transfer at 40% retention to the large-scale LLM preserves
+full accuracy while delivering a 2.23× language-model prefill speedup at 256K context.
+Overall, these results validate a clean division of labor across the visual–language pipeline: CausalViT models temporal
+dynamics natively inside the vision encoder with constant history memory, while PatchSelector filters its contextual-
+ized output so that only informative visual tokens enter the language model. Together, they provide a practical foundation
+for hour-long video understanding, live video streams, and multi-turn multimodal agents.
+Contributors (Alphabetical order)
+Core Contributors
+Muxi Diao, Lele Yang
+Project Leaders
+Jiankang Chen, Bin Wen
+Contributors
+Jiapeng Chen, Xiaohui Chen, Yulong Chen, Yuzhe Chen, Anran Ding, Haonan Fan, Yiyang Fan, Hongyi Fu,
+Xujie Han, Yufei Han, Wentao Hong, Kaiyu Jiang, Shixin Jiang, Bingyi Li, Chunyang Li, Xiaowei Li, Yingxin Li,
+Zihan Lin, Changyi Liu, Mingqiao Liu, Xikai Liu, Xinwei Long, Yancheng Long, Zeyi Lu, Na Nie, Yijie Nie,
+Qile Su, Jianxiong Wang, Xu Wang, Yunkun Wang, Zeyu Wang, Qingliu Wu, Yu Xia, Hanwei Xiao, Haoyang Xu,
+Wenbin Xu, Zhonghao Yan, Haoyu Zhang, Luoyuan Zhang, Qi Zhang, Tianke Zhang, Xuanyu Zheng, Lingzhi Zhou
+Project Sponsors
+Tingting Gao, Chengru Song
+21
+Technical Report
