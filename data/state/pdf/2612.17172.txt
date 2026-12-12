@@ -1,0 +1,1284 @@
+PyRUA-Coder 1.0: Towards a Real-Time Open-World
+Robot-Use Agent
+Ruiyang Si1∗Guodong Lv1∗Jiayu Huang1∗Haoqing Wang1 Xiaoyi Zhang1
+Kewei Zhang1 Feixiang Ruan1 Yintianrun Zhang1 Yufan Deng1 Yichen Liu1
+Xu Huang1 Ye Huang1 Yihao Zhang1 Hao Chen1 Shukai Gong1
+Duomin Wang2 Haiwen Feng3 Xiuyu Li3 Zhen Dong2 Daquan Zhou1†
+1DAGroup, Peking University
+2NVIDIA
+3Magenta Labs, Impossible Inc.
+∗Equal Contribution, †Corresponding Author
+Abstract
+Robot-use agents must reconcile two seemingly competing objectives: real-time execution and open-
+world generalization. We observe that the need for explicit reasoning is intrinsically tied to text-based
+action representation. Things become different when it comes to code-based action representation.
+While conventional end-effector (EEF) actions encode isolated motions, executable code inherently
+captures spatial relationships, temporal dependencies, and compositional logic, making much of the
+explicit chain-of-thought redundant. This motivates Residual Contextual Reasoning (RCR), which
+replaces standalone reasoning with line-level semantic annotations that preserve task-relevant context
+beyond what executable code expresses. By unifying direct EEF control and high-level function calls
+with residual contextual semantics, code becomes a shared representation for action, reasoning, and
+memory. Building on this principle, we introduce PyRUA-Coder 1.0, an open 27B robot-use agent
+trained exclusively in simulation through Residual Context Distillation and reinforcement learning.
+Across five simulation benchmarks, PyRUA-Coder outperforms an equally sized reasoning agent with
+18–45× lower token consumption and achieves approximately 1 s per inference turn. RCR further
+improves zero-shot task success over code-only generation by 6.6 and 12.1 percentage points on two
+unseen benchmarks. On RoboTwin 2.0, involving an unseen robot and physics engine, PyRUA-Coder
+achieves 57.1% success, 3.8× that of the strongest evaluated vision-language-action or world action
+model. The same policy operates zero-shot and in real time on an unseen physical dual-arm robot.
+These results suggest that effective open-world robot use requires not more explicit reasoning, but a
+more expressive action representation complemented by task-relevant residual context.
+Project Page: https://dagroup-pku.github.io/PyRUA-Lean/coder/
+GitHub Repo: https://github.com/DAGroup-PKU/PyRUA-Lean/tree/Coder
+Corresponding Author: Daquan Zhou
+1
+Introduction
+Open-world manipulation requires following novel instructions in unfamiliar scenes, often on unfamiliar robots.
+Vision-language-action (VLA) models learn low-level control from large teleoperated datasets [4, 5, 27, 41],
+yet their performance degrades sharply when goals or layouts change [71]. An emerging alternative is the
+robot-use agent: a vision-language model (VLM) observes camera feeds and acts through an end-effector
+(EEF) interface, analogous to how a computer-use agent operates a desktop [13, 49, 54, 65]. Because these
+agents build on pre-trained VLMs, they bring broad, generalizable visual and semantic knowledge to each
+task and can be post-trained in simulation rather than on teleoperated demonstrations [13, 31, 54].
+1
+arXiv:2612.17172v1  [cs.RO]  10 Dec 2026
+(a) Tokens per episode (k), vs. PEAR
+LIBERO
+1.7k
+48k
+29.2× fewer
+LIBERO-PRO
+1.8k
+55k
+30.3× fewer
+RoboDojo
+8.8k
+160k
+18.1× fewer
+RoboTwin 2.0
+3.9k
+176k
+44.9× fewer
+RoboLab-120
+7.2k
+142k
+19.7× fewer
+(b) Turn latency (s)
+GPT-6 Astra
+API
+22.3 s
+24× faster
+PEAR
+RTX 5090
+~12.9 s
+14× faster
+Ours
+RTX 4090
+(48 GB)
+~0.9 s
+PEAR
+GB300
+~3.8 s
+25× faster
+Ours
+2× B300
+~0.15 s
+(c) In-domain success (%)
+75.5
+PEAR
+88.5
+Ours
+77.5
+77.5
+GPT-6 Astra
+GPT-6 Astra
+LIBERO
+62.4
+PEAR
+80.6
+Ours
+73.1
+73.1
+LIBERO-PRO
+2.6
+2.6
+PEAR
+34.1
+Ours
+22.5
+22.5
+RoboDojo
+Higher than GPT-6 Astra
+(d) Zero-shot success (%)
+20.0
+20.0
+Base
+52.5
+52.5
+SFT
+61.2
+61.2
+Ours
+PEAR
+PEAR
+RoboLab-120
+23.3
+23.3
+Base
+48.6
+48.6
+SFT
+57.1
+57.1
+Ours
+RoboTwin 2.0
+Generalizes to unseen benchmarks
+Real-Time
+Open-World
+An open 27B robot-use agent, trained only in simulation
+with ~12,000 H100-equivalent GPU-hours
+(e) Zero-shot on an unseen dual-arm Franka
+Copy Painting
+Toy Sorting
+Clutter Search
+Chemistry Experiment
+Block Arrangement
+Towel Folding
+Desk Tidying
+Figure 1 PyRUA-Coder 1.0 at a glance. An open 27B agent post-trained only in simulation runs zero-shot, in real
+time, on an unseen dual-arm Franka Research 3 (center). (a) Generated tokens per episode, reasoning included, against
+PEAR. (b) Seconds per LIBERO turn; GPT-6 Astra is measured via its API. (c) In-domain success against GPT-6
+Astra controlling the end effector directly (EEF as Action), at maximum effort with PEAR’s protocol (RoboDojo: the
+public leaderboard at medium effort, on another episode set). (d) Zero-shot success on two unseen benchmarks: base
+model, SFT and RL (ours), against PEAR. (e) Real-world runs in seven task families.
+Yet real-time execution and open-world generalization appear to be at odds, because generalization has so far
+relied on explicit reasoning. EEF-as-Action agents such as PEAR [54] emit one end-effector target per turn,
+each preceded by a chain of thought of about three thousand tokens, so routine manipulation becomes many
+slow turns. GPT-6 Astra [40] reaches high success on LIBERO in the same way at maximum reasoning effort,
+but takes 22.3 s per turn through its API.
+We observe that the need for explicit reasoning is intrinsically tied to the action representation. Consider
+asking a robot to lift a block: the arm moves above the object, descends, closes its gripper, and lifts. An
+end-effector action encodes each such motion in isolation, so the agent must reason in natural language
+about where to move, in what order, and how to verify each step. Executable code inherently captures
+these relations: spatial relationships as coordinates computed from perception, temporal dependencies as the
+order of its lines, and compositional logic as branches and loops over measured results. Code thus holds the
+mathematics, semantics, and reasoning of a task in one executable representation, which suits robot-use agents
+and makes much of the explicit chain of thought redundant. Code as Action is a higher-level abstraction that
+subsumes EEF as Action: a Code-as-Action agent writes the whole lift as one short Python cell over the same
+end-effector commands, while a cell holding a single robo.move_to is exactly one EEF-as-Action step.
+This view distinguishes three ways to act (Figure 2). (a) An EEF-as-Action agent reasons about every
+waypoint from scratch and then emits one end-effector target. (b) A Code-as-Action agent chains several
+actions into one call but typically still writes a standalone chain of thought first, which its code then largely
+restates. (c) We replace this standalone reasoning with Residual Contextual Reasoning (RCR): line-level
+semantic annotations that preserve the task-relevant context beyond what the executable code expresses.
+2
+Unifying direct end-effector control and high-level function calls with this residual context makes code a
+shared representation for action, reasoning, and memory, as variables persist across cells in one Python session
+and earlier cells stay in context. As in residual learning [21], this residual is far easier to produce than the full
+reasoning, yet it remains essential: a policy that writes code alone falls into repetition loops on unseen robots.
+Prior work such as PyRUA-Lean [49] showed that frontier coding models reach strong accuracy at low token
+cost with Code as Action, but relied mainly on proprietary cloud APIs and trained its compact open coder on
+a single benchmark. We present PyRUA-Coder 1.0, an open 27B Code-as-Action robot-use agent with RCR,
+post-trained entirely in simulation for real-time zero-shot deployment (Figure 1). It operates in a unified
+robot-use harness spanning four simulation suites and an unseen physical dual-arm Franka Research 3, sharing
+one system prompt and one twelve-function Robot API across all platforms while swapping only a short
+Embodiment Card per robot. The Robot API pairs Cartesian end-effector pose and gripper commands, at
+the same level as an EEF-as-Action interface, with high-level function calls for perception, and has no frozen
+VLAs or scripted skills underneath, so the higher-level abstraction comes from the program alone.
+We post-train Qwen3.8-27B [44] in only two simulators, LIBERO [30] and RoboDojo [6], keeping the vision
+encoder frozen throughout so visual representations do not overfit to synthetic renderings. In Stage 1, Residual
+Context Distillation, we perform supervised fine-tuning (SFT) on balanced successful trajectories from GPT-6
+Astra in both simulators, distilling RCR from the teacher’s context into a student that then writes it on its
+own with extended thinking disabled. In Stage 2, we run online reinforcement learning (RL) with Group
+Relative Policy Optimization (GRPO) [48] and Score Centering [36] under a sparse binary task-success reward
+that mirrors real-world deployment where no dense simulator oracle exists.
+Short, structured Python also suits real-time local serving: unlike free-form prose, robot code follows regular
+syntax and recurring API patterns, so it is easy to draft via speculative decoding, and a turn takes about 1 s
+on a single 48 GB RTX 4090 GPU alongside perception, fast enough for closed-loop control of a real robot.
+Across five simulation benchmarks spanning three physics engines and four embodiments, PyRUA-Coder 1.0
+outperforms PEAR on every benchmark with 18–45× fewer tokens and transfers zero-shot to unseen grippers,
+robots and physics engines; on RoboTwin 2.0 it reaches 57.1%, 3.8× the strongest evaluated VLA or world
+action model. It also runs zero-shot on an unseen physical dual-arm Franka Research 3 in seven real-world
+task families, including whiteboard sketching, semantic toy sorting, image-guided clutter search, glassware
+manipulation, goal-conditioned block arrangement, bimanual towel folding, and multi-step desk tidying,
+without real-robot training data (Figure 1). Together, these results suggest that open-world robot use needs
+not more explicit reasoning but a more expressive action representation complemented by residual context.
+The main contributions of this work are as follows:
+1. A unified robot-use harness and action space. We unify four simulation suites and a physical dual-arm
+Franka Research 3 under one shared system prompt, one low-level Robot API of twelve Python functions,
+and a swappable Embodiment Card, so moving to a new robot changes only that card. Casting end-effector
+control as executable Python makes EEF as Action a special case of Code as Action, which also captures
+spatial relationships, temporal dependencies, and compositional logic. A perception ablation shows how
+spatial-grounding needs shift from compact open backbones to frontier VLMs.
+2. Residual Contextual Reasoning learned in simulation. With extended thinking disabled, the policy
+replaces the standalone chain of thought with RCR, line-level semantic annotations that carry only the
+task-relevant context its code does not express. We post-train Qwen3.8-27B purely in simulation with
+Residual Context Distillation, a form of context distillation, followed by binary-reward RL with GRPO
+and Score Centering. Against code alone, RCR suppresses repetition loops and improves zero-shot success
+by 6.6 and 12.1 points on two unseen benchmarks; against EEF as Action, it costs an order of magnitude
+fewer tokens.
+3. Real-time zero-shot robot use in the open world. A robot-code MTP draft head and equivalence-verified
+FP8 serving reach ∼1 s per turn on a single 48 GB RTX 4090 GPU, 14× faster than PEAR. Trained
+only in simulation, the policy transfers zero-shot to unseen tasks, robots and physics engines (61.2% on
+RoboLab-120, 57.1% on RoboTwin 2.0) and to an unseen physical dual-arm Franka Research 3 in seven
+real-world task families, succeeding in 7/10 goal-image stacking and 8/10 clutter-search trials.
+3
+Residual Contextual Reasoning
+Sort toys into two baskets
+LIBERO
+1 Panda arm
+RoboDojo
+2 ARX arms
+trained in simulation
+zero-shot
+Unseen embodiment
+2 real Franka FR3 arms
+CoT
+1 EEF target
+(a) EEF as Action
+e.g., PEAR
+CoT
+N×
+action
+action chunk
+(b) Code as Action
+e.g., PyRUA-Lean
+N×
+RCR
+action
+action chunk
+(c) Code as Action + RCR (ours)
+Unified Robot-Use Harness
+Robot API
+Observe
+task
+state
+image
+show
+camera_meta
+Perceive
+locate
+segment
+back_project
+Act
+move_to
+finish
+set_gripper
+home
+Embodiment Card
+LIBERO
+RoboDojo
+RoboTwin 2.0
+zero-shot
+RoboLab-120
+zero-shot
+Real Franka
+zero-shot
+RCR Post-Training
+Residual Context Distillation
+SFT
+Multi-Sim RL
+LIBERO
+RoboDojo
+Real-Time
+token by token
+draft + verify
+robo.move_to([0.42, 0.10, 0.15])
+accept
+accept
+ResearchBoost-Agent
+L2 cache
+draft head
+VRAM
+FP8 weights
+BF16 KV cache
+new camera images and printed results
+1
+2
+Figure 2 Training and inference of PyRUA-Coder 1.0. Top: three ways to act in one call, and zero-shot transfer
+from simulation to an unseen dual-arm Franka. (a) EEF as Action: a chain of thought (CoT), then one end-effector
+target. (b) Code as Action: a CoT, then N actions as one action chunk. (c) Ours: Residual Contextual Reasoning
+(RCR) within the code replaces the CoT; the chunk runs through one Robot API and one Embodiment Card per
+embodiment. Bottom left: Residual Context Distillation, then Multi-Sim RL. Bottom right: MTP drafting with Block
+Verification (red: draft misses), and the GPU layout ResearchBoost-Agent kept.
+2
+Unified Robot-Use Harness
+2.1
+Unified Embodiments
+Building on PyRUA-Lean [49], we bring four simulators (LIBERO [30], RoboDojo [6], RoboTwin 2.0 [7], and
+RoboLab-120 [61]) and an unseen physical dual-arm Franka Research 3 under one shared system prompt
+and one Robot API. Unlike benchmark-specific coding harnesses, our prompt has no task- or benchmark-
+specific knowledge sections; it is a single shared template, and the policy ends each episode explicitly with
+finish("success" | "failure"). All platform-specific geometry (arm names, base poses, gripper bounds,
+camera parameters, and step budgets) lives in a short Embodiment Card that is swapped per station. The
+Robot API’s twelve functions fall into observation (robo.task, robo.state, robo.image, robo.show, robo.camera_
+meta), perception (robo.locate, robo.segment, robo.back_project), and actuation or termination (robo.move_to,
+robo.set_gripper, robo.home, finish). Actuation calls return results that the next line can test, such as
+m.reached after a move or g.holding after a grasp.
+2.2
+Unified Action: EEF as Action and Code as Action
+EEF-as-Action agents such as PEAR [54] output one change of each end effector’s pose and gripper width per
+turn, and inverse kinematics turns it into joint commands. Our harness acts at the same level: robo.move_to
+takes a Cartesian end-effector target in a canonical table frame, robo.set_gripper sets the parallel-jaw opening,
+and robo.home returns the arm, with no frozen VLA policy or scripted task skill underneath. Because a
+pose target is an ordinary function call, a cell that holds a single robo.move_to is exactly one EEF-as-Action
+step. Code as Action therefore subsumes EEF as Action, unifies direct end-effector control with high-level
+function calls, and adds what a single-pose interface cannot express: spatial relationships, computed as
+4
+Table 1 Unified action. Motion commands (move_to, set_gripper, home) executed per model call. An EEF-as-Action
+agent executes exactly one in every call. PyRUA-Coder 1.0 chooses per code cell: none (look or verify), one, or an
+action chunk of more than one; the last row averages the five benchmarks.
+Share of Calls (%)
+Motion Commands per Call
+= 0
+= 1
+> 1
+Mean
+EEF as Action
+0.0
+100.0
+0.0
+1.00
+PyRUA-Coder 1.0 (Code as Action)
+LIBERO
+19.8
+52.6
+27.6
+1.14
+LIBERO-PRO
+20.6
+52.9
+26.5
+1.12
+RoboDojo
+18.7
+36.6
+44.7
+2.56
+RoboTwin 2.0
+20.6
+56.3
+23.0
+1.14
+RoboLab-120
+22.5
+47.9
+29.6
+1.20
+Average
+20.4
+49.3
+30.3
+1.43
+exact 3D geometry from perception calls and standard Python libraries such as NumPy and OpenCV (for
+example, ray-plane intersection, or stroke extraction in real-world Copy Painting); temporal dependencies, by
+chaining several targets into an action chunk; and compositional logic, by guarding transitions with branching
+checks and loops, while requesting a camera view only when contact or alignment needs one. Because every
+cell runs in one persistent Python session and earlier cells stay in the model’s context, variables such as
+measured positions, along with helper functions and imports, stay available across turns, making code a
+shared representation for action, reasoning, and memory. On unseen RoboLab-120, for example, one cell
+carries a cube over a bin, lowers it, opens the gripper and withdraws, four EEF-as-Action steps in a single
+call. An EEF-as-Action agent instead reasons at length before every waypoint, so a multi-step manipulation
+takes many turns and builds up a large visual context.
+PyRUA-Coder 1.0 picks the granularity on every call. Averaged over the five benchmarks, 49.3% of its code
+cells execute exactly one motion command (move_to, set_gripper or home), the step an EEF-as-Action agent
+takes; 30.3% chain two or more; and 20.4% only look or verify (Table 1). On average a cell executes 1.43
+motion commands, where an EEF-as-Action agent executes exactly one per call. The mix follows the task:
+the bimanual tasks of RoboDojo get the most chunks (45%, and 5% of their cells chain seven or more actions),
+and RoboTwin 2.0 the most single steps (56%). RoboDojo also has the highest mean, 2.56 motion commands
+per cell against 1.12–1.20 on the other benchmarks, largely from loops that repeat a gripper or pose command
+to let time pass while an opponent plays tic-tac-toe, a demonstrator sorts objects, or a conveyor carries them,
+all within a single cell. Writing code thus keeps the step-by-step control of EEF as Action and adds chunks
+where the task allows them.
+2.3
+Weaker Models Need Stronger Harnesses
+We ask how much perception a robot-use harness should provide, and how much 3D grounding it can leave to
+the VLM. To see how the answer changes with model capability, we remove our perception stack one layer
+at a time. Starting from the full harness (Full), we disable open-vocabulary segmentation (−SAM3), then
+remove metric depth back-projection but keep the camera matrices (−Depth), and finally remove camera
+calibration so that only raw RGB remains (−Calib). We run this study with four models on single-arm tasks
+in counterfactual LIBERO-PRO [71] and dual-arm tasks in RoboDojo [6] (Figure 3 and Table 2). The three
+frontier GPT models run at high reasoning effort across all four perception levels; base Qwen3.8-27B runs in
+extended reasoning (xhigh) mode so that it has accuracy to lose, whereas Sections 3 and 4 compare Base and
+PyRUA-Coder 1.0 under the same direct code decoding. Raising GPT-6 Astra from high to max reasoning
+effort in the full harness lifts LIBERO-PRO from 69.3% (1.9k tokens/episode) to 79.1% (5.1k tokens/episode),
+above the 73.1% (21.2k tokens/episode) it reaches at max effort under PEAR’s direct EEF-as-Action protocol
+(Section 3.3), and RoboDojo from 46.7% to 53.0%.
+The results fall into three regimes. First, the compact open backbone relies on every perception layer.
+Qwen3.8-27B drops with each removed component on both benchmarks: on RoboDojo down to near zero,
+and on LIBERO-PRO from 28.8% to 22.5% without segmentation and to 12.5% without depth, reaching 0.0%
+once calibration is removed. Second, the mid-frontier models (GPT-6 Astra and GPT-6.1 Sol) cope fairly well
+5
+(a) LIBERO-PRO
+0
+20
+40
+60
+80
+Success (%)
+Full
+−SAM3
+−Depth
+−Calib
+GPT-6.2 Astra (77.6)
+GPT-6 Astra (36.9)
+GPT-6.1 Sol (22.4)
+28.8
+22.5
+12.5
+Qwen3.8-27B (0.0)
+(b) RoboDojo
+0
+20
+40
+60
+Full
+−SAM3
+−Depth
+−Calib
+GPT-6.2 Astra (44.8)
+GPT-6 Astra (22.6)
+GPT-6.1 Sol (22.6)
+8.5
+6.3
+2.2
+Qwen3.8-27B (0.4)
+Figure 3 Perception stack ablation across model scales. Success rate (%) as segmentation (−SAM3), metric
+depth (−Depth, calibration kept), and camera calibration (−Calib, RGB only) are removed in turn on LIBERO-PRO
+(left) and 54-task RoboDojo (right), with GPT models at high effort and Qwen3.8-27B at xhigh. Qwen3.8-27B fails
+without calibration, whereas GPT-6.2 Astra degrades gently.
+Table 2 Perception stack ablation across model scales. Success rate (%) and total drop ∆(Full →−Calib, in
+percentage points) as perception layers are removed. GPT models run at high effort; at max effort in the full harness,
+GPT-6 Astra reaches 79.1% on LIBERO-PRO and 53.0% on RoboDojo.
+LIBERO-PRO
+RoboDojo
+Model
+Full
+−SAM3
+−Depth
+−Calib
+∆
+Full
+−SAM3
+−Depth
+−Calib
+∆
+Qwen3.8-27B (xhigh)
+28.8%
+22.5%
+12.5%
+0.0%
+−28.8
+8.5%
+6.3%
+2.2%
+0.4%
+−8.1
+GPT-6 Astra (high)
+69.3%
+66.0%
+67.1%
+36.9%
+−32.4
+46.7%
+44.1%
+38.9%
+22.6%
+−24.1
+GPT-6.1 Sol (high)
+70.0%
+69.9%
+65.4%
+22.4%
+−47.6
+44.1%
+37.0%
+38.1%
+22.6%
+−21.5
+GPT-6.2 Astra (high)
+81.8%
+85.8%
+81.4%
+77.6%
+−4.2
+60.7%
+57.8%
+52.6%
+44.8%
+−15.9
+without segmentation and depth on single-arm tasks, but fall steeply once camera geometry is removed; on
+dual-arm 3D alignment they already lose 6–8 points once segmentation and depth are both gone. Third, the
+strongest frontier model (GPT-6.2 Astra) handles far more of the geometry itself. With uncalibrated RGB
+alone it reaches 77.6% on LIBERO-PRO, and its RGB-only 44.8% on RoboDojo already matches GPT-6.1
+Sol with the full harness; segmentation and depth still help on precise bimanual placement.
+Weaker models need stronger harnesses, while stronger models cope better with fewer perception layers. PyRUA-
+Coder 1.0 builds on a compact 27B open model that must run locally in real time, so we keep SAM 3
+segmentation, metric depth, and camera calibration, which together provide the spatial grounding it needs.
+3
+RCR Post-Training
+With direct code generation in our unified robot-use harness, the untrained Qwen3.8-27B [44] base model
+succeeds in only 3.0% of episodes on LIBERO and 2.6% on RoboDojo; it cannot reliably ground 3D
+coordinates across multi-step Robot API calls or terminate episodes. We post-train it in simulation only.
+Because executable code already captures spatial relationships, temporal dependencies, and compositional
+logic, the policy does not need a standalone chain of thought; it only needs Residual Contextual Reasoning
+(RCR), the task-relevant context its code does not express (Section 3.1). Residual Context Distillation from
+GPT-6 Astra teaches it RCR, together with compact single-arm and bimanual code-control priors (Section 3.2),
+and online reinforcement learning (RL) then optimizes end-to-end task completion (Section 3.3). In both
+stages, we keep the pre-trained vision encoder frozen so that its visual features do not overfit to synthetic
+renderings. Training took about 12,000 H100-equivalent GPU-hours.
+6
+3.1
+Residual Contextual Reasoning
+An end-effector action encodes an isolated motion, so an EEF-as-Action agent reasons about every waypoint
+from scratch. Before each end-effector target, PEAR [54] writes about three thousand tokens of prose that work
+out where to move, in what order and how to verify each step, and only then emits that target (Figure 2(a)).
+The cost compounds over a task: about two-thirds of PEAR’s episodes on RoboDojo and RoboTwin 2.0
+exhaust a 256k-token budget before they finish (Section 4.1).
+Executable code captures most of this reasoning itself: spatial relationships become coordinates computed
+from perception, temporal dependencies the order of its lines, and compositional logic the branches and loops
+over measured results. A Code-as-Action agent built on a reasoning model still writes a chain of thought
+before each cell, now followed by N actions in one action chunk (Figure 2(b)), so much of what it thinks is
+then expressed again by its code.
+RCR keeps only what the code leaves out. In place of the chain of thought, the policy writes line-level semantic
+annotations within its code that preserve the task-relevant context the executable statements do not express
+(Figure 2(c)). The whole cell, written in a single model call, is one action chunk, and the policy’s reasoning
+becomes the code together with its annotations.
+The name follows residual learning [21]: the policy reasons with reference to its own code rather than from
+scratch, so the residual is short. A turn of PyRUA-Coder 1.0 takes fewer than 200 generated tokens on
+average, against several thousand for an EEF-as-Action turn. Because the cells run in one persistent Python
+session and remain in the policy’s context, code also serves as memory: later cells reuse earlier measurements
+and variables, and the annotations keep the context of earlier actions in view. Code alone is not enough for
+open-world generalization: trained on the same data without RCR, the policy matches in-domain accuracy
+but on unseen benchmarks repeats failing cells and declares success too early (Section 4.2).
+3.2
+Stage 1: Residual Context Distillation
+Starting from Qwen3.8-27B, we collect a balanced cold-start corpus of 2,048 successful trajectories split evenly
+between LIBERO and RoboDojo. We choose GPT-6 Astra as the distillation teacher. OpenAI reports it as
+its strongest model for software engineering and computer use [40], and in our harness it combines perception
+queries, NumPy coordinate math, reachability guards, and multi-waypoint action chunks in short Python
+cells with few tokens [49].
+The main design choice in Stage 1 is how to distill RCR without long chains of thought. We address it with
+Residual Context Distillation, a form of context distillation [2, 52], which trains a model to behave without a
+prompt as it does with it: the teacher writes its cells under guidance that appears only in its own context,
+and the student, fine-tuned on these cells without that guidance, learns to produce RCR on its own with
+extended thinking disabled. As Section 4.2 shows, RCR changes little in domain but adds 6.6 and 12.1 points
+on the two unseen benchmarks.
+3.3
+Stage 2: Multi-Simulation Reinforcement Learning
+From the Stage 1 SFT checkpoint, we run online multi-simulation RL jointly on all 40 LIBERO tasks and
+on the 21 RoboDojo tasks in the 5%–85% SFT success band. Dropping near-zero tasks avoids rollouts that
+carry no signal under a sparse binary reward, and dropping saturated tasks keeps training on the tasks where
+within-group variance is highest.
+Stopping is part of the task. A benchmark’s success check normally ends an episode the moment the scene is
+solved, so a policy trained against it never decides that it is done, yet a real robot has no such check. We
+therefore hide it: the simulator never ends an episode on success or tells the policy so, and an episode ends
+when the policy calls finish, or one reply after its budget runs out. The reward is binary: 1 when the policy
+calls finish("success") while the check holds, and 0 otherwise, including false claims, give-ups and episodes
+that never finish. A rewarded episode is thus a claim the policy makes and the scene confirms. RL makes
+these claims more reliable: the share of finish("success") calls made while the scene is solved rises on all five
+benchmarks, from 66.2% after SFT to 74.0% on average.
+7
+Base
++ SFT
++ RL (Ours)
+GPT-6 Astra
+(a) Multi-sim RL training reward
+0.0
+0.5
+1.0
+Mean reward
+0
+130
+260
+390
+RL step
+0.53
+0.75
+(b) In-domain evaluation
+0
+50
+100
+Success (%)
+3.0
+77.5
+75.5
+88.5
++85.5
+LIBERO
+3.6
+73.1
+66.1
+80.6
++77.0
+LIBERO-PRO
+2.6
+22.5
+19.6
+34.1
++31.5
+RoboDojo
+Figure 4
+Multi-simulation RL. Left: mean episode reward over LIBERO and RoboDojo per rollout (light) and
+smoothed (bold), over 390 optimizer steps. Right: held-out in-domain success of the base model, after SFT and after
+RL (step 390). Dashed lines mark GPT-6 Astra controlling the end effector directly: our runs with PEAR’s protocol
+at maximum effort on LIBERO and LIBERO-PRO, and the public leaderboard (medium effort, official protocol) on
+RoboDojo.
+Table 3 Evaluation protocol for the five simulation benchmarks. On RoboTwin 2.0, 5 of the 250 seeds fail
+RoboTwin’s own expert feasibility check before evaluation and are excluded, leaving 245 valid episodes. Every method
+is scored over the full episode count listed, with any episode that fails to complete counted as a failure.
+Benchmark
+Simulator
+Robot
+Tasks
+Setting
+Per Task
+Episodes
+LIBERO
+MuJoCo
+Single-arm Franka Panda
+40
+In-domain
+5 held-out initial states
+200
+LIBERO-PRO
+MuJoCo
+Single-arm Franka Panda
+160
+In-domain
+5 trials
+800
+RoboDojo
+Isaac Sim
+Dual-arm ARX-X5
+54
+In-domain
+5 unseen layouts
+270
+RoboTwin 2.0
+SAPIEN 3
+Dual-arm Aloha-AgileX
+50
+Unseen robot and engine
+5 seeds
+245
+RoboLab-120
+Isaac Sim
+Single-arm Franka Panda, Robotiq 2F-85
+120
+Unseen benchmark
+2 seeds
+240
+We optimize the policy with GRPO [48] plus Score Centering [36], with no learned value critic and no KL
+penalty. Rollouts come from a separate inference engine whose numerics differ slightly from the trainer’s,
+and each batch of rollouts feeds two optimizer steps, so the sampling and training distributions differ. Score
+Centering subtracts from each token’s score its expectation under the sampler’s next-token distribution, which
+corrects the drift this mismatch adds to the policy gradient. Over 390 optimizer steps, the balanced training
+reward rises steadily from 0.53 to 0.75 (Figure 4, left). On held-out in-domain layouts (Figure 4, right),
+Stage 2 RL improves over SFT on LIBERO, counterfactual LIBERO-PRO, and the full 54-task RoboDojo
+suite. PyRUA-Coder 1.0 reaches 88.5% on LIBERO and 80.6% on LIBERO-PRO; the frontier GPT-6 Astra,
+controlling the end effector directly at maximum reasoning effort, scores 77.5% and 73.1% in our runs with
+PEAR’s protocol, and PEAR reports 80.6% for it on LIBERO [54]. At the same maximum effort in our full
+harness, GPT-6 Astra reaches 79.1% on LIBERO-PRO with 4.2× fewer tokens (Table 2 uses high effort). On
+RoboDojo our policy scores 34.1% on our 270-episode set; the public leaderboard lists 22.48% for GPT-6 Astra
+at medium effort on its own 2,100-trial protocol [68], so the two numbers are not from the same evaluation.
+4
+Simulation Experiments and Analysis
+We evaluate PyRUA-Coder 1.0 on five simulation benchmarks that span three physics engines (MuJoCo,
+Isaac Sim, SAPIEN 3) and four robot embodiments (Table 3). LIBERO, counterfactual LIBERO-PRO, and
+54-task RoboDojo measure in-domain performance and robustness to perturbations, whereas RoboTwin 2.0
+(Aloha-AgileX in SAPIEN 3) and RoboLab-120 (Panda with a Robotiq 2F-85 gripper and an angled shoulder
+camera) are never seen in SFT or RL. For every method, an episode succeeds if the benchmark’s success check
+holds at any step within its budget, as in PEAR’s protocol.
+8
+PEAR (EEF as Action)
+PyRUA-Coder 1.0 (Ours)
+(a) Task success (%)
+In-domain
+Zero-shot
+0
+50
+100
+75.5
+88.5
++13.0
+LIBERO
+62.4
+80.6
++18.2
+LIBERO-
+PRO
+2.6
+34.1
++31.5
+RoboDojo
+12.2
+57.1
++44.9
+RoboTwin
+2.0
+33.3
+61.2
++27.9
+RoboLab-
+120
+(b) Generated tokens per episode
+In-domain
+Zero-shot
+0
+100k
+200k
+48k
+1.7k
+29.2×
+29.2×
+LIBERO
+55k
+1.8k
+30.3×
+30.3×
+LIBERO-
+PRO
+160k
+8.8k
+18.1×
+18.1×
+RoboDojo
+176k
+3.9k
+44.9×
+44.9×
+RoboTwin
+2.0
+142k
+7.2k
+19.7×
+19.7×
+RoboLab-
+120
+Figure 5 Comparison with PEAR. Success rate (left) and generated tokens per episode, reasoning included (right), on
+three in-domain and two zero-shot benchmarks. PEAR runs with its released model and its own protocol at its default
+reasoning effort; we ported the protocol to RoboTwin 2.0, which PEAR does not cover. PyRUA-Coder 1.0 succeeds
+more often on all five with 18–45× fewer tokens.
+4.1
+Higher Success with 18–45× Fewer Tokens
+We first compare our policy with EEF as Action (Figure 2, (c) against (a)). Figure 5 compares PyRUA-
+Coder 1.0 with PEAR [54], an open EEF-as-Action agent, which we run with its released model and its own
+observation-and-action protocol at the default xhigh reasoning effort (PEAR does not cover RoboTwin 2.0, so
+we ported the protocol there). PEAR’s own paper reports 74.4% on LIBERO, 3.9% on RoboDojo and 37.3%
+on RoboLab-120, on larger episode sets than ours (Table 3).
+PyRUA-Coder 1.0 outperforms PEAR on every benchmark while cutting generated tokens per episode by 18–
+45×. On the single-arm suites, compact Python action chunking brings LIBERO to 88.5% and counterfactual
+LIBERO-PRO to 80.6%, with about 30× fewer tokens than PEAR. The gap to PEAR is much wider on
+long-horizon bimanual and unseen benchmarks. Because PEAR reasons at length before each waypoint,
+roughly two-thirds of its episodes on RoboDojo and RoboTwin 2.0 exhaust its 256k token limit without
+finishing. PyRUA-Coder 1.0 completes these episodes in a few thousand tokens and leads PEAR by +31.5 pt
+on 54-task RoboDojo, +44.9 pt on zero-shot RoboTwin 2.0 (with 44.9× fewer tokens), and +27.9 pt on
+zero-shot RoboLab-120.
+4.2
+RCR Helps Zero-Shot Transfer
+To find out why PyRUA-Coder 1.0 transfers well to unseen robots without long chains of thought, we remove
+RCR and keep the code. We train two SFT checkpoints with the same recipe on the same 2,048 teacher
+trajectories: one keeps the RCR annotations, and the other sees the same Python statements with the
+annotations removed before training, so it learns the code alone (Figure 6 and Table 4). On in-domain
+benchmarks, removing RCR changes the success rate by about one point. On the two unseen benchmarks,
+however, RCR adds +6.6 pt on RoboTwin 2.0 and +12.1 pt on RoboLab-120.
+Paired rollouts on the same unseen tasks and seeds show why. Without RCR, once a motion misses or stalls
+on an unfamiliar gripper or geometry, the policy often repeats identical code cells until its step budget runs
+out, or declares success too early. These repetition loops occur in 35.8% of RoboLab-120 episodes and 12.7%
+of RoboTwin 2.0 episodes, against 3.3% and 0.4% with RCR. The model with RCR also claims success less
+often when the task is not done: 69.9% of its finish("success") calls are correct on RoboLab-120 and 56.1%
+on RoboTwin 2.0, against 54.6% and 43.0% without it. Here RCR serves as memory as well as reasoning:
+by keeping task-relevant context in view across turns, it helps the policy avoid repeating ineffective cells on
+grippers and objects it has never seen and adapt its next cell when a motion or a perception result fails.
+Avoiding futile retries saves calls. On the unseen episodes that only the model with RCR solves, it uses
+30–51% fewer calls than the plain model spends on them; on episodes both solve it needs 10–25% fewer calls,
+9
+SFT w/o RCR
+SFT w/ RCR (Ours)
+In-domain
+Unseen benchmarks (zero-shot)
+0
+20
+40
+60
+80
+Success (%)
+76.5
+75.5
+LIBERO
+65.1
+66.1
+LIBERO-PRO
+18.9
+19.6
+RoboDojo
+42.0
+48.6
++6.6
+RoboTwin 2.0
+40.4
+52.5
++12.1
+RoboLab-120
+Figure 6 Controlled SFT ablation of RCR across five benchmarks. Both checkpoints train on the same 2,048
+trajectories, with or without RCR. In domain the two differ by about one point, while RCR adds +6.6 pt on unseen
+RoboTwin 2.0 and +12.1 pt on unseen RoboLab-120.
+Table 4 RCR ablation and repetition loops. Success rate on the five benchmarks, and the loop rate: the fraction of
+episodes on the two unseen benchmarks that get stuck repeating identical cells.
+In-Domain
+Unseen Benchmarks
+Loop Rate (↓)
+SFT Variant
+LIBERO
+LIBERO-PRO
+RoboDojo
+RoboTwin 2.0
+RoboLab-120
+RoboTwin
+RoboLab
+w/o RCR
+76.5%
+65.1%
+18.9%
+42.0%
+40.4%
+12.7%
+35.8%
+w/ RCR
+75.5%
+66.1%
+19.6%
+48.6%
+52.5%
+0.4%
+3.3%
+although its annotations make each reply 52–85% longer, so it generates 13–66% more tokens per episode.
+4.3
+Zero-Shot Transfer to Unseen Benchmarks
+Training uses only LIBERO (MuJoCo) and RoboDojo (Isaac Sim), yet each post-training stage adds to
+zero-shot performance on unseen robots, grippers and camera angles, and on RoboTwin’s unseen physics
+engine (Figure 7). On RoboLab-120, which brings 120 unseen tasks, a new Robotiq 2F-85 gripper, and an
+angled shoulder viewpoint, success rises from 20.0% for the base model to 52.5% after SFT and 61.2% after
+multi-simulation RL. On RoboTwin 2.0, where both the SAPIEN 3 simulator and the Aloha-AgileX robot are
+unseen, success rises from 23.3% to 48.6% after SFT and 57.1% after RL. Post-training in two simulators thus
+builds programmatic control habits that transfer, rather than memorized simulator dynamics.
+PyRUA-Coder 1.0 also generalizes much better than current vision-language-action (VLA) and world action
+models (WAMs). Table 5 compares them on RoboTwin 2.0’s randomized setting, where no method has seen
+RoboTwin data. Four of the nine VLAs and WAMs succeed in no episode, the best VLA reaches 4.0%, and
+the best WAM, Dream-1 [12], reaches 15.0%. PyRUA-Coder 1.0 reaches 57.1%, about 3.8 times the best
+of them, while PEAR, which reasons at length before every end-effector target, reaches 12.2%. Moving our
+policy to this robot takes only its Embodiment Card, because it computes end-effector targets in code from
+segmentation, depth and camera calibration, whereas VLAs and WAMs map images to motor commands
+learned on their training robots.
+5
+Real-World Deployment
+5.1
+Real-Time Local Serving
+Writing robot control as short Python lowers latency on local workstation hardware in two ways. First, a
+PyRUA-Coder 1.0 turn on LIBERO generates 154 tokens on average, against 2,850 for a PEAR turn that
+reasons in natural language before each target, so the full 27B policy can run locally on a single 48 GB
+RTX 4090 GPU, alongside perception and stereo depth, without aggressive 4-bit weight quantization.
+10
+Qwen3.8-27B Base
++ SFT
++ Multi-Sim RL (Ours)
+(a) Zero-shot on RoboLab-120
+0
+20
+40
+60
+Success (%)
+20.0
+52.5
+61.2
++32.5
++41.2
+Base
++ SFT
+Ours
+(b) Zero-shot on RoboTwin 2.0
+0
+20
+40
+60
+23.3
+48.6
+57.1
++25.3
++33.8
+Base
++ SFT
+Ours
+Figure 7 Zero-shot transfer to unseen benchmarks. Success of Qwen3.8-27B before post-training, after SFT and
+after RL (ours) on RoboLab-120 (left) and RoboTwin 2.0 (right), neither of which is used in training; all three run
+with extended thinking disabled, and arrows mark the gain over the base model.
+Table 5 Zero-shot comparison with VLAs and WAMs on RoboTwin 2.0. Success rate (%) on the Aloha-AgileX
+robot in RoboTwin’s randomized setting, over all 50 tasks, with no RoboTwin data or adaptation. VLA and WAM
+results are taken from Open-HumanWAM [35] (50 episodes per task); PEAR and PyRUA-Coder 1.0 are evaluated
+under our protocol in Table 3.
+Method
+Type
+Success (%)
+InternVLA-A1.5 [34]
+VLA
+0.0
+Hy-VLA-UMI [66]
+VLA
+0.0
+π0 [4]
+VLA
+0.1
+π0.5 [41]
+VLA
+1.2
+Pelican-VLA 0.5 [11]
+VLA
+4.0
+InternW0-∆[37]
+WAM
+0.0
+Zero-WAM [70]
+WAM
+0.0
+HumanWAM-Goal, robot data only [35]
+WAM
+11.6
+HumanWAM-Goal, human and robot data [35]
+WAM
+14.2
+Dream-1 [12]
+WAM
+15.0
+PEAR [54]
+Robot-use agent
+12.2
+PyRUA-Coder 1.0 (ours)
+Robot-use agent
+57.1
+Second, code is easy to draft: multi-token-prediction drafts decode code faster than text (3.0× against
+2.7×) [17], and speculative decoding leaves the target model’s outputs unchanged [28]. Free-form natural-
+language reasoning varies widely in phrasing and word choice, which limits how many draft tokens a verifier
+can accept per step. Robot Python, by contrast, has strict grammar, regular indentation, recurring robo.* API
+calls, and structured coordinate arrays, so its tokens are much easier to predict. Distilling the model’s native
+Multi-Token Prediction (MTP) draft head on PyRUA-Coder 1.0 trajectories raises held-out mean acceptance
+under standard verification (without Block Verification) from 3.75 to 5.75 tokens per step (+53%); enabling
+lossless Block Verification [53] on live Franka runs reaches up to 7.90 tokens per step at peak (Figure 8, left).
+To speed up inference without changing the model’s outputs, we let ResearchBoost-Agent [46] profile the
+serving stack of the full FP8 backbone; it keeps a change only if its frozen equivalence judge accepts it. The
+changes it kept are an L2-resident draft head, lossless Block Verification, and keeping the KV cache in its
+native BF16, none of which alters the model’s output distribution. A PyRUA-Coder 1.0 turn on LIBERO takes
+0.91 s on the RTX 4090 GPU shared with SAM 3 segmentation and ZED-M stereo depth (Figure 1(b) and
+Figure 8, right), 14× faster than PEAR on an RTX 5090 [54] (12.9 s) and 24× faster than GPT-6 Astra [40],
+which took 22.3 s per turn at max effort through its API on our robot (123 turns). In the cloud, FlashRobo’s
+serving recipe [60] (NVFP4 weights, a DFlash2 drafter and a two-GPU decode megakernel) brings a turn
+11
+(a) MTP acceptance (tokens/step)
+0
+2
+4
+6
+8
+Base MTP
+held-out mean
+3.75
+Distilled MTP
+held-out mean
+5.75 (+53%)
+Live Franka
++ Block Verify (peak)
+7.90 (peak)
+(b) Turn latency (s)
+0
+6
+12
+18
+24
+GPT-6 Astra
+22.3 s
+24× faster
+24× faster
+PEAR (RTX 5090)
+12.9 s
+14× faster
+14× faster
+Ours (RTX 4090, 48 GB)
+0.91 s
+PEAR (GB300)
+3.8 s
+25× faster
+Ours (2× B300)
+0.15 s
+Figure 8 Local serving speed. Left: accepted tokens per verification step: held-out mean under standard verification
+(without Block Verification), from 3.75 with the base MTP head to 5.75 after training on robot Python, separated by
+the dashed rule from peak 7.90 on live Franka runs with Block Verification. Right: seconds per LIBERO turn on the
+GPU in each label (PEAR at its reported speeds); GPT-6 Astra is measured at max effort via its API on our robot.
+Copy Painting
+Pikachu sketch
+Little Prince
+Toy Sorting
+Small mixed toys
+Plush toys and cars
+Clutter Search
+Turtle found
+Shark found
+Chemistry Experiment
+Beaker pouring
+Extinguish lamp
+Block Arrangement
+Spelling 'DA'
+4-block stack
+Towel Folding
+Both arms lift corners
+Folded into quarters
+Desk Tidying
+Six chores in a row
+Pen into holder
+Figure 9
+Zero-shot real-world deployment on an unseen dual-arm Franka Research 3. Keyframes from
+continuous, unedited runs in seven task families (Copy Painting, Toy Sorting, Clutter Search, Chemistry Experiment,
+Block Arrangement, Towel Folding and Desk Tidying), served locally on a single 48 GB RTX 4090 GPU without
+real-robot training data.
+to 0.15 s on two B300 GPUs, against 3.8 s for PEAR on a GB300. Because each turn often chains multiple
+motion commands, the per-action speedup is larger still.
+5.2
+Zero-Shot Transfer to an Unseen Dual-Arm Franka
+With zero real-robot demonstrations and no training on this robot, we deploy the simulation-trained PyRUA-
+Coder 1.0 directly on an unseen physical dual-arm Franka Research 3 station with dual Robotiq 2F-85 grippers,
+an overhead ZED-M stereo camera, and dual wrist RealSense D405 RGB-D cameras, using the same unified
+harness and prompt prefix with only the Franka Embodiment Card swapped in.
+Figure 9 and Table 6 summarize continuous, unedited real-world runs across seven task families, all run locally
+in real time on a single 48 GB RTX 4090 GPU. Because the policy writes executable Python on top of the
+perception functions of its Robot API, one model handles different kinds of manipulation without task-specific
+engineering. In Copy Painting, it extracts single-line strokes from a reference image in Python, maps the
+waypoints onto the whiteboard plane, calibrates marker contact by touch, and draws detailed figures such as
+The Little Prince and Pikachu. In Toy Sorting, one natural-language instruction is enough for long-horizon
+semantic sorting of plush and rigid objects into separate baskets in cluttered scenes. In Clutter Search, a
+12
+Table 6 Summary of the zero-shot real-world runs on the unseen dual-arm Franka Research 3. All runs
+execute locally on a single 48 GB RTX 4090 GPU using the simulation-trained PyRUA-Coder 1.0 27B policy, without
+real-robot training data. Real time is the mean over each family’s runs.
+Task Family
+Input
+Representative Tasks
+Avg. Real Time (s)
+Copy Painting
+Reference image
+The Little Prince, Pikachu, Luffy, portrait, robot
+280.6
+Toy Sorting
+Language
+Plush toys to blue basket, rigid toys to white basket
+368.3
+Clutter Search
+Target image
+Find the pictured turtle or shark in a pile, setting others aside
+206.4
+Chemistry Experiment
+Language
+Cap lit lamp, pour beaker to funnel, beaker on gauze, dropper
+57.0
+Block Arrangement
+Goal image
+Finish “DA” layout, 4-block stack, 3-block re-stack
+81.6
+Towel Folding
+Language
+Two-stage bimanual quarter fold of cloth towel
+89.0
+Desk Tidying
+Language
+Pen upright in holder, stand marker tube, six chores in one instruction
+110.3
+picture names the target, a plush turtle in one run and a shark in another: the policy searches a pile of more
+than a dozen plush toys, setting the others aside with either arm until it can lift the pictured one out, in 27
+and 29 model calls. In Chemistry Experiment, the agent handles fragile glassware: it caps a lit alcohol lamp,
+pours a beaker cleanly into a glass funnel, sets a beaker on wire gauze, and transfers liquid with a dropper.
+In Block Arrangement, a goal image specifies the arrangement, for tasks such as spelling “DA” and stacking
+blocks. The policy also notices and fixes its own errors: when a stacked block sits tilted, it zooms in, regrasps,
+rotates, and re-seats the block squarely before finishing. In Towel Folding, the two arms work together to fold
+a deformable towel into quarters; Desk Tidying covers everyday cleanup, including inserting a pen upright
+into a mesh holder, righting a fallen marker tube, and completing six consecutive chores from one instruction
+in 30 model calls.
+5.3
+Repeated Trials
+The runs above show what the policy can do; to measure how reliably it does so, we repeat two real-world
+tasks for ten consecutive trials each, filmed in one uncut take per task (Table 7).
+Protocol.
+Before each trial a person rebuilds the scene by hand, and every trial of a task uses the same
+instruction and runs without human help. We judge each outcome from the video of the final state, not from
+the policy’s report, and count trials that the operator stops or that end in an error as failures.
+Goal-Image Stacking.
+The policy receives a photo of a four-block tower taken in another room (purple, green,
+light blue and red from bottom to top) and the instruction “Stack the blocks on the table in the order shown
+in the picture”; before each trial a person places the four blocks apart on the table. A trial succeeds if the four
+blocks stand in the goal order when the run ends (Figure 10). PyRUA-Coder 1.0 succeeds in 7 of the 10 trials.
+A successful trial takes 99.6 s and 12.1 model calls on average (85–117 s, 10–16 calls). Of the three failures,
+the operator stopped two, after a partial tower toppled or the blocks ended up side by side; the third ended
+after 40 model calls, when the connection to the local model server failed while the policy was rebuilding a
+three-block tower that had fallen twice. The policy never reported success on a failed trial: in all 7 trials
+where it called finish, the tower matched the goal.
+Clutter Search.
+About ten plush toys lie in a pile on the table, fewer than in the runs above. The policy
+receives a photo of one of them, taken elsewhere, and the instruction to find that toy in the pile and grab it,
+setting aside with either arm the toys that cover it. Before each trial a person piles the toys again, and the
+target starts fully or mostly hidden; it is a shark in trial 1, a turtle in trials 2–6 and a pink round-face toy in
+trials 7–10 (Figure 11). A trial succeeds if the policy holds the pictured toy above the table when the run
+Table 7 Repeated trials on the unseen dual-arm Franka Research 3. Ten consecutive trials per task, filmed in
+one uncut take and judged from the video; real time is the mean over successful trials.
+Task
+Success Rate
+Avg. Real Time (s)
+Goal-Image Stacking
+70% (7/10)
+99.6
+Clutter Search
+80% (8/10)
+108.8
+13
+Goal image
+Final state of ten consecutive trials, one uncut take
+Trial 1 Failure
+137 s, 15 calls, stopped
+Trial 2 Failure
+115 s, 10 calls, stopped
+Trial 3 Success
+85 s, 10 calls
+Trial 4 Success
+88 s, 10 calls
+Trial 5 Failure
+232 s, 40 calls, connection error
+Trial 6 Success
+90 s, 10 calls
+Trial 7 Success
+114 s, 14 calls
+Trial 8 Success
+91 s, 10 calls
+Trial 9 Success
+111 s, 16 calls
+Trial 10 Success
+117 s, 15 calls
+Figure 10 Repeated goal-image stacking on the unseen dual-arm Franka. Left: the goal photo given to the
+policy, taken in another room. Right: the final state of ten consecutive trials filmed in one uncut take, in order, with
+each trial’s real time and number of model calls. Seven of the ten end with the four blocks stacked in the goal order.
+The operator stopped trials 1 and 2 after a partial tower fell or the blocks ended up side by side; trial 5 ended when
+the connection to the model server failed. The uncut video is on the project page.
+Target images
+Trial 1
+Trials 2–6
+Trials 7–10
+Final state of ten consecutive trials, one uncut take
+Trial 1 Success
+108 s, 16 calls
+Trial 2 Success
+123 s, 17 calls
+Trial 3 Success
+120 s, 18 calls
+Trial 4 Failure
+164 s, 24 calls, wrong toy
+Trial 5 Failure
+69 s, 15 calls, protective stop
+Trial 6 Success
+146 s, 26 calls
+Trial 7 Success
+119 s, 17 calls
+Trial 8 Success
+76 s, 11 calls
+Trial 9 Success
+107 s, 20 calls
+Trial 10 Success
+71 s, 14 calls
+Figure 11 Repeated clutter search on the unseen dual-arm Franka. Left: the target photos given to the policy,
+taken elsewhere. Right: the final state of ten consecutive trials filmed in one uncut take, in order, with each trial’s real
+time and number of model calls. In eight of the ten the policy holds the pictured toy. In trial 4 it called finish holding
+a burger-shaped toy it took for the turtle; trial 5 ended when the controller stopped the right arm for a self-collision.
+The uncut video is on the project page.
+ends. PyRUA-Coder 1.0 succeeds in 8 of the 10 trials. A successful trial takes 108.8 s and 17.4 model calls
+on average (71–146 s, 11–26 calls). In trial 5 the robot controller halted the right arm with a self-collision
+protective stop as the arm withdrew after setting a toy aside; this fault needs an operator to clear it, and the
+run ended in an error after 15 model calls. Trial 4 holds the only false report in the two tasks: with the turtle
+still buried, the policy grasped a burger-shaped toy, took its brown band and yellow top for the turtle lying
+upside down, and called finish.
+6
+Related Work
+Vision-Language-Action and World Action Policies.
+VLA models such as RT-2 [5], OpenVLA [27], π0 [4],
+π0.5 [41] and Gemini Robotics [16] fine-tune VLMs on teleoperated demonstrations to output low-level actions;
+world action models such as Cosmos 3 [39], VPP 2 [20], InternW0-∆[37] and zero-shot world action policies [63]
+add video dynamics prediction, and ViGAR [18] extends them with visual subgoal planning for compositional
+and in-context manipulation. They do well in domain, for example on LIBERO [30], but degrade under
+counterfactual layouts or instructions [14, 71] and need embodiment-specific demonstrations to move across
+robots, cameras and physics engines [6, 7, 61]. PyRUA-Coder 1.0 instead acts through a cross-embodiment
+end-effector interface and is trained only in simulation, without real-robot demonstrations.
+14
+Robot-Use Agents.
+Language-conditioned planners first grounded high-level skills through affordances or
+feedback [1, 23], and Code as Policies [29], ProgPrompt [51] and VoxPoser [24] showed that generated programs
+can compose skills, task logic and spatial constraints. The Robot API of PyRUA-Coder 1.0 has no scripted
+skills: it exposes end-effector targets, the gripper, cameras and perception, and the policy reads each cell’s
+printed results and new images before writing the next. Building on code actions in language-model agents [57],
+recent robot-use agents give a VLM an interactive perception and motion interface. Some write code, as
+in CaP-X [15], ASPIRE [33], VLCP [38] and PhysicalRSI 1.0 [22]; others call structured primitives, as in
+Harness VLA [69] and Show-Harness [8], or terminal commands, as in OpenRUA [10]. uni-robot-agent [65]
+builds such a harness for open-weight models, and frontier-model probes run GPT-6 Astra directly as an
+end-effector policy [59, 68]. In the PyRUA family, PyRUA-Lean [49] showed that interactive Python beats
+single-call tool use at far lower token cost; PyRUA-REAL [56] and PyRUA-Dex [47] use frontier cloud agents
+for real-world self-improvement and dexterous policies, and in PyRUA-DataFarm [67] a coding agent takes
+the teleoperator’s place, rebuilding a task in simulation from one calibration episode while a video model
+renders the rollouts as photographic training data. PyRUA-Coder 1.0 takes PyRUA-Lean’s harness to five
+platforms under one prompt and swaps its cloud models for an open 27B model running locally in real time.
+Post-Training for Computer and Robot Use.
+Open multimodal models have been post-trained into computer-
+use agents through demonstration SFT with synthesized reflective thoughts [58], verifiable environments [55],
+native GUI agents [32, 43] and online RL [3, 42], building on verifiable-reward RL such as GRPO [19, 48] and
+DAPO [64], off-policy corrections such as Score Centering [36], and studies of when SFT generalizes [9, 26, 45].
+For robot use, PEAR [54] post-trains Qwen3.8-27B in simulation as an EEF-as-Action agent that reasons for
+thousands of tokens before each pose, CaPtain [13] trains a code-emitting agent with an online simulator-state
+critic in one simulator, AgenticRoboRL [31] trains planners that mainly call a frozen VLA, and ORA [62] is a
+zero-shot tool-calling harness for an open-weight model. PyRUA-Coder 1.0 trains jointly in two simulators
+from a binary success reward and replaces standalone reasoning with Residual Contextual Reasoning, which
+preserves only the task-relevant context its code does not express, helping zero-shot transfer with 18–45× fewer
+tokens than PEAR. The name follows residual learning [21]; unlike residual policies that learn a correction to
+a base controller’s actions [25, 50], RCR consists of line-level semantic annotations within the policy’s own
+code, and the actions come entirely from that code.
+7
+Conclusion, Limitations, and Future Directions
+We presented PyRUA-Coder 1.0, a step towards a real-time open-world robot-use agent: an open 27B model,
+trained entirely in simulation, that acts in code with Residual Contextual Reasoning and runs zero-shot on
+physical robots in real time. We designed its parts together: a unified robot-use harness built on PyRUA-
+Lean, Residual Context Distillation, in which the model learns to write RCR on its own, binary-reward
+multi-simulation RL with GRPO and Score Centering, and self-trained MTP speculative decoding with
+FP8 serving that ResearchBoost-Agent sped up without changing the model’s outputs. Together they give
+PyRUA-Coder 1.0 large gains in manipulation accuracy, token efficiency, and local execution speed at the
+same time. On all five simulation benchmarks, PyRUA-Coder 1.0 outperforms PEAR while generating
+18–45× fewer tokens per episode. It transfers zero-shot to the unseen benchmarks, robots and grippers of
+RoboTwin 2.0 and RoboLab-120, where RCR adds 6.6 and 12.1 points over code alone, and its 57.1% on
+RoboTwin 2.0 is 3.8× the strongest evaluated VLA or world action model. It also runs directly on an unseen
+physical dual-arm Franka Research 3 at ∼1 s per turn, locally on a single 48 GB RTX 4090 GPU, with zero
+real-robot demonstrations. Our findings suggest that effective open-world robot use requires not more explicit
+reasoning but a more expressive action representation complemented by task-relevant residual context: code
+captures spatial relationships, temporal dependencies and compositional logic over a cross-embodiment Robot
+API, RCR adds the task-relevant context the code does not express and aids zero-shot transfer without long
+chains of thought, and regular syntax speeds up speculative decoding.
+Several limitations and open robustness questions remain. First, because of limited compute, PyRUA-Coder 1.0
+starts from a compact 27B backbone (Qwen3.8-27B), uses a modest SFT cold-start corpus, and runs RL
+in only two simulators without real-robot training data. Its benchmark gains over existing open robot-use
+agents are large, but it is still clearly behind frontier proprietary models on complex, long-horizon bimanual
+15
+geometry and fine physical edge cases. Second, a 27B model has limited capacity to resolve ambiguous goals,
+so its reliability on complex multi-stage tasks, including several of our real-world demonstrations, can depend
+strongly on how clearly the prompt spells out task semantics and physical constraints. Third, training uses a
+simple 1:1 split between LIBERO and RoboDojo, and we have not systematically studied multi-simulator
+data mixtures across morphologies, physics engines, or task difficulty. As the perception ablation (Section 2.3)
+shows, a compact 27B policy also depends heavily on its perception modules, whose failure boundaries under
+heavy occlusion, reflective glassware, or calibration drift we have not yet fully stress-tested.
+With PyRUA-Coder 1.0 as a starting point, we see several directions for future work. First, we expect
+further gains in embodied capability to depend on scaling foundation model capacity, trajectory synthesis,
+and multi-simulator RL together, including systematic data-mixture schedules and broader coverage of robot
+morphologies, articulated environments, and contact-rich manipulation tasks. Second, we plan to pursue
+model–harness co-design, developing the policy and its harness together so that stronger models can gradually
+rely less on explicit perception while keeping programmatic precision, verifiable guards, and low-latency local
+serving. Third, we aim to cut local inference latency further and to add lightweight real-world interaction and
+failure-recovery experience, to improve robustness to underspecified instructions and unconstrained physical
+scenes. By improving capability and real-time local efficiency together, we hope PyRUA-Coder helps make
+generalizable physical intelligence practical on real robots.
