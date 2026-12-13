@@ -1,0 +1,952 @@
+Lost in the Canvas: Suppress-Release Decoding Against Length-Induced
+Degeneration in Diffusion Language Models
+Yumo Fan, Zhiyun Jiang∗, Zhenzhong Lan∗
+Westlake University
+Hangzhou, China
+yf199@duke.edu, jiangzhiyun@westlake.edu.cn
+Abstract
+Diffusion language models (DLMs) generate text by itera-
+tively denoising a masked sequence and committing tokens
+whose confidence exceeds a threshold. We find that, under
+confidence-based decoding, DLMs exhibit increasingly se-
+vere degeneration in open-ended generation as the maximum
+generation length grows. We attribute the failure modes to
+the token-commitment schedule: global decoding commits
+far-ahead tokens too early, causing premature termination,
+whereas blockwise decoding can delay effective termination
+across blocks and produce repetitive continuations. Motivated
+by this analysis, we introduce Suppress-Release Decoding
+(SRD), a training-free strategy that dynamically rescales to-
+ken confidence. Early in denoising, SRD suppresses far-ahead
+positions to prevent premature commitments. Later, it re-
+leases these positions in parallel to complete the sequence
+while reducing repetition. Across two masked DLM families
+(LLaDA and Dream) and four open-ended generation bench-
+marks, SRD achieves the lowest degeneration in nearly every
+setting and the highest accuracy in most, with larger improve-
+ments at longer generation lengths.
+Code — https://github.com/Yumo199/Suppress-Release-
+Decoding
+Introduction
+Autoregressive models(ARMs) based on Transformer archi-
+tecture generate text one token through one forward from
+left to right (Vaswani et al. 2017), while Diffusion language
+models (DLMs) generate a whole sequence in parallel by
+iteratively denoising a masked sequence, and can unmask
+tokens in any order (Austin et al. 2023; Lou, Meng, and Er-
+mon 2024; Sahoo et al. 2024). Recent open-weight DLMs
+such as LLaDA and Dream match autoregressive models of
+similar size on many tasks (Nie et al. 2025; Ye et al. 2025),
+making parallel generation a practical alternative rather than
+a research curiosity.
+Because a DLM can unmask any subset of positions at
+each step, its decoding strategy, which tokens to unmask and
+in what order, sets both its speed and its quality. The domi-
+nant approach is confidence-based parallel decoding, which
+∗Corresponding author.
+Copyright © 2027, Association for the Advancement of Artificial
+Intelligence (www.aaai.org). All rights reserved.
+unmasks every position whose predicted confidence passes a
+threshold (Chang et al. 2022; Wu et al. 2025). The threshold
+can act on the whole sequence at once (global decoding) or in-
+side a fixed left-to-right window (block decoding), and since
+global decoding tends to produce noticeably worse text (Nie
+et al. 2025), block decoding is the common practice (Arriola
+et al. 2025). Recent work refines these strategies by adapting
+the per-step budget, softening the window, or reweighting
+confidence (Israel, den Broeck, and Grover 2025; Luo et al.
+2026; Wang et al. 2026; Park et al. 2026; Ye et al. 2025).
+Most of this effort, however, targets decoding speed rather
+than text quality, and how these strategies behave when the
+preset generation length is larger than the answer needs has
+rarely been measured.
+Faster decoding is worth little when the text it produces
+is degraded, and the stakes are high for open-ended genera-
+tion, the largest category of real-world language model use
+(Chatterji et al. 2025; Zhao et al. 2024; Handa et al. 2025),
+where the generation length must be preset before the answer
+length is known.
+We find that the commonly used decoding strategies de-
+generate on these tasks as the preset generation length grows,
+and we trace both failure modes to the token unmasking or-
+der (Figure 2). Global decoding can unmask any position at
+any step, so trailing end-of-sequence (EOS) tokens commit
+before the content ahead of them is written, which thus trun-
+cates the response. Block decoding confines unmasking to a
+left-to-right window, so the trailing EOS cannot commit for
+most of the decode progress, the model sees no termination
+signal, and it pads the output with repetition once the mean-
+ingful content is finished. Both failures begin with tokens
+committed when they should not be, so we suppress such
+positions before they commit.
+Guided by this diagnosis, we introduce suppress-release
+decoding (SRD), a training-free strategy that multiplies each
+token’s confidence by a factor before unmask. The factor
+depends on two quantities: the token’s distance from the un-
+masked prefix, and how far decoding has progressed. Early in
+decoding it lowers the confidence of far-ahead tokens, which
+prevents the premature EOS that truncates global decoding.
+Late in decoding the factor returns to one, which releases the
+mature far positions in parallel and lets the model place the
+EOS once, avoiding the repetition of block decoding (Fig-
+ure 1). SRD needs no training, no architecture change, and
+arXiv:2612.16437v1  [cs.CL]  10 Dec 2026
+Figure 1: SRD at a glance, shown at different decoding stages. SRD multiplies each masked position’s confidence by a field
+built from a suppression curve of the distance from the frontier F and a floor that rises with the progress ρ. The orange box
+is the resulting committable horizon, the range from F to the horizon H inside which a confident token can still pass the
+threshold τ. Left, the token view: hatched tokens are confident enough to commit, and green marks positions predicted (dashed)
+or committed (solid) as EOS. Right, the curve view: the field against position, with the threshold dashed in red. Early, the
+horizon is local, so the trailing EOS predictions at ˆE stay suppressed, which prevents the truncation of global decoding. Middle,
+the suppression curve stretches with progress and the horizon widens. Late, the rising floor lifts the field over τ everywhere,
+the EOS at ˆE commit, avoiding the repetition of block decoding. ( ˆE itself shifts as more content is written.)
+one hyperparameter setting, tuned on LLaDA-8B-Instruct
+and reused unchanged for every model, benchmark, and
+generation length. On two open-weight DLMs, LLaDA-8B-
+Instruct and Dream-v0-Instruct-7B, and four open-ended
+benchmarks, it achieves the lowest degeneration in every
+setting while maintaining or improving accuracy. As the gen-
+eration length grows from 256 to 1024, its margin over block
+decoding on IFEval widens from 2.1 to 14.9 degeneration
+points on LLaDA and from 8.6 to 20.0 on Dream, and unlike
+the baselines its accuracy, output length, and content density
+stay stable.
+Related Work
+Diffusion Language Models
+Diffusion language models replace left-to-right generation
+with iterative denoising over a masked sequence (Austin et al.
+2023; Sahoo et al. 2024), and the LLaDA and Dream fami-
+lies scaled this to competitive open-weight systems (Nie et al.
+2025; Ye et al. 2025; Zhu et al. 2025; Bie et al. 2025, 2026).
+At each step a confidence-based strategy unmasks a subset
+of positions, either globally over the whole sequence or in-
+side a fixed left-to-right block, and this thresholded selection
+underpins most practical DLM inference (Chang et al. 2022;
+Wu et al. 2025; Arriola et al. 2025). Later work adapts the
+per-step budget or softens the block boundary: sequence-
+level agreement, trace credits, confidence trajectories, and
+early convergence set how many tokens to accept, while
+sliding, delimiter-aligned, uncertainty-deferring, or convo-
+lutional windows loosen the block (Israel, den Broeck, and
+Grover 2025; Wang et al. 2026; Chen et al. 2025; Li et al.
+2026; Luo et al. 2026; Lu et al. 2026; Shu et al. 2026; Seo et al.
+2025). These methods still bound unmasking with a window
+whose size is the controlled quantity. SRD instead suppresses
+far positions early and progressively releases them as decod-
+ing proceeds, so both the early locality and its late release
+come from one field, with global bidirectional attention kept
+intact.
+Degeneration in DLMs
+Repetition and other text degeneration are long-standing fail-
+ures of neural generation, addressed in autoregressive models
+by decoding-time interventions and anti-repetition training
+objectives (Holtzman et al. 2020; Welleck et al. 2019; Xu
+et al. 2022). In masked DLMs, degeneration is instead cou-
+pled to the preset generation length. Remedies either retrain
+the model, with distinct padding tokens or native variable-
+length generation, or edit the length at decoding time by
+growing or shrinking the sequence (Kim et al. 2025; Yang
+et al. 2025; Yang, Jiang, and Shao 2026; Li et al. 2025), and
+interpretability work shows that suffix EOS representations
+carry sequence-level information (Breckner and Schuster
+2026). Closest to ours, suffix anchoring rescales confidence
+near manually inserted anchors, with progress measured by
+the mask ratio (Park et al. 2026). These approaches rely on
+dedicated length controllers, sequence edits, or inserted an-
+chors. SRD leaves the sequence untouched, treats truncation
+and repetition as two manifestations of a single unmasking-
+order problem, and reads progress from the model’s own
+predictions: its distinctive element is an anchor-free, EOS-
+relative progress coordinate and a release timed by it.
+Figure 2: Length sensitivity on LLaDA-8B-Instruct. Left:
+degeneration rate against generation length for both standard
+rules across benchmarks. Right: mean unmask order against
+absolute position on IFEval at length 256.
+Diagnosis: Unmasking Order and Length
+Sensitivity
+We observe that on open-ended text-generation tasks (Holtz-
+man et al. 2020), such as instruction following(Zhou et al.
+2023; Fan, Lewis, and Dauphin 2018), both LLaDA’s offi-
+cial decoding strategies degenerate, global decoding or block
+decoding, as the preset generation length grows (Figure 2).
+Block decoding lowers the level of degeneration, but the
+growth with length remains. Although the two rules share
+this length-sensitivity pattern, they degenerate in different
+ways (Figure 3).
+Figure 3: Degeneration type at generation length 1024
+on LLaDA-8B-Instruct and Dream-v0-Instruct-7B, split by
+failure mode for each decoding strategy and pooled over the
+four open-ended benchmarks.
+We attribute both failure modes to the unmasking order,
+and analyze them in turn.
+EOS Truncation under Global Decoding
+Under global decoding, any position may be unmasked at
+any step, and the actual commit order is not necessarily
+left-to-right (Figure 2, right). On average, trailing EOS to-
+kens begin to reach the threshold through middle denois-
+ing stage, while part of the content ahead of them is still
+masked, consistent with prior analyses of DLM decoding
+(Kim et al. 2025; Guo and Tan 2026; Park et al. 2026). The
+phenomenon will cause self-reinforcing EOS cascade: each
+trailing EOS tokens raises the EOS confidence of the posi-
+tions still masked(Figure 4), so once enough of the tail has
+turned to EOS, front masked tokens would more likely be
+committed as EOS (Table A1 in the Appendix), and thus, the
+output comes out truncated, with the median global-decoding
+output far shorter than every other strategy (Figure 6), or in
+the extreme entirely empty (Figure 3).
+The longer the preset generation length, the more trailing
+positions predict EOS and the stronger the cascade, so the
+failure grows with length.
+The design of block diffusion prevents any token outside
+the current block from unmasking, which suppresses the
+commit of trailing EOS in the early stage that drives the
+cascade.
+Figure 4: Back-contagion of EOS. The probability of EOS
+increase at any positions in front of trailing EOS after manu-
+ally committing the last 5, 25, or 50% of a 512-token canvas
+as EOS.
+Repetition under Block Decoding
+Unlike global decoding, block decoding drifts into repeti-
+tion, which often happens in the generation of autoregressive
+models (Holtzman et al. 2020; Welleck et al. 2019; Xu et al.
+2022), but the cause here is different.
+DLMs are trained to denoise full sequences in which the
+model can see an unmasked EOS region at the end (Nie et al.
+2025), so during global decoding the model can unmask EOS
+early as termination signal and arrange the content accord-
+ingly. However, under block decoding, every earlier block
+must be fully written before the output can stop which pre-
+vents EOS unmasking at the end during most of denoising
+stage. The model thus keeps treating every masked position
+as content still to write and pads the output with repetition
+when it doesn’t know what to write: on IFEval at length 1024,
+21% of block outputs collapse into repetition loops and the
+median output runs to 270 tokens.
+A visible termination signal mitigates this repetition,
+which we test directly in Table 1: pre-planting a single EOS
+at the position where SRD stops on the same task, so that
+block decoding can see where the output should end, sharply
+reduces repetition: the repetition-loop rate falls from 21%
+to 7% and the median output from 270 to 67 tokens. This
+identifies the missing termination signal as a key driver of
+block repetition.
+In practice, however, it is impossible to know in advance
+where the model wants to end, therefore, SRD provides the
+Degen.
+Repeat
+Median
+(%)
+(%)
+tokens
+IFEval
+Block
+23.8
+21.1
+270
++ planted EOS
+15.3
+7.2
+67
+Table 1: EOS injection under block decoding on LLaDA-
+8B-Instruct IFEval at length 1024, before and after pre-
+planting one EOS at the position where SRD stops the same
+task.
+end estimate ˆE (Equation 2), reading the model’s own EOS
+predictions to locate that position.
+Method
+A model’s output should not degrade merely because the
+preset generation length is increased, as long as the gener-
+ation length is sufficient to generate the content. We thus
+propose Suppress-Release Decoding (SRD), a training-free
+decoding strategy that multiplies each token’s confidence by
+a factor before unmasking, suppressing far-ahead positions
+early and releasing them gradually as decoding progresses.
+Preliminary: Confidence-Based Parallel Decoding
+Let x(t) = (x(t)
+1 , . . . , x(t)
+L ) be the partially decoded sequence
+at denoising step t, where L is the preset generation length
+and noised positions hold the mask token. Let M(t) = { i :
+x(t)
+i
+= [MASK] } be the set of masked positions. At each step
+the model predicts a token distribution over every masked
+position,
+pθ
+(︁
+· | x(t), i
+)︁
+,
+i ∈M(t).
+(1)
+A confidence-based strategy assigns each masked position a
+confidence score c(t)
+i , such as the maximum predicted prob-
+ability, and unmasks a subset of high-confidence positions
+(Chang et al. 2022; Wu et al. 2025). Global decoding un-
+masks every position with c(t)
+i
+> τ, or the single most confi-
+dent one if none exceeds τ. Block decoding applies the same
+strategy inside a fixed window that advances block by block.
+SRD reweights c(t)
+i
+after it is computed, so it applies to any
+choice of confidence score.
+We define the frontier F (t) = min M(t) as the left-
+most masked position and the distance d(t)
+i
+= max
+(︁
+0, i −
+F (t))︁
+as how far position i lies to its right, and we let
+a(t)
+i
+= 1
+[︁
+arg maxv pθ(v | x(t), i) = [EOS]
+]︁
+mark an EOS
+argmax. We define the end estimate ˆE(t) as the leftmost
+position whose masked suffix is at least a fraction θ EOS,
+ˆE(t) = min
+{︂
+j ∈M(t) :
+∑︁
+i∈M(t), i≥j a(t)
+i⃓⃓
+{ i ∈M(t) : i ≥j }⃓⃓≥θ
+}︂
+,
+(2)
+and the progress ρ(t) as the fraction of that estimate already
+decoded,
+ρ(t) = min
+(︂
+1, F (t)
+ˆE(t)
+)︂
+,
+(3)
+which lives in position space, so progress is measured against
+where the model expects the answer to end rather than against
+the preset length. When no masked suffix reaches the fraction
+θ, we set ˆE(t) = L.
+The Suppression Curve
+The first part of SRD suppresses positions far from the fron-
+tier, by keeping the factor near one close to the frontier and
+lowers it smoothly for positions farther ahead, which we call
+a suppression curve:
+w(d) =
+1
+1 + (d/S)P ,
+(4)
+This is a smooth Butterworth curve (Butterworth 1930) with
+scale S: the factor stays near one within a distance S of the
+frontier and then falls off beyond it at a steepness set by P. We
+define the horizon as the range of positions whose rescaled
+confidence can still reach the threshold, w(d) > τ, running
+from the frontier out to
+h = S
+(︃1 −τ
+τ
+)︃1/P
+.
+(5)
+Beyond the horizon, the confidence is increasingly sup-
+pressed but never forced to zero, so a far position is not
+forbidden from unmasking, only held below τ. Because the
+EOS region lies far beyond the frontier for most of decoding,
+this horizon keeps it suppressed, which prevents the prema-
+ture EOS unmasking of the Diagnosis and stops the output
+from ending before its content is written. When no position
+clears τ, SRD commits the most confident non-EOS posi-
+tion among the eight leftmost masked positions (among all
+masked positions if those eight all predict EOS), so an un-
+certain step always advances the content and never commits
+a termination signal. Once every remaining masked position
+predicts EOS, the answer is complete and SRD returns it. The
+gains come from the field itself: global decoding given the
+same EOS-free fallback reaches 52.9% and 46.0% accuracy
+on LLaDA-8B-Instruct and Dream at length 1024, against
+57.9% and 60.1% for SRD (Table A8 in the Appendix).
+The Release Curve
+A fixed horizon barely lets the far positions commit, but the
+still-masked remaining tokens become reliable as its context
+fills in (Li et al. 2026). The second part of SRD therefore
+releases the far positions as decoding progresses, in two ways.
+First, the horizon widens. We let the half-width grow with
+progress, replacing the fixed S by
+S(ρ) = S + max
+(︁
+0, ˆE −F + δ
+)︁
+ρq,
+(6)
+so the curve becomes w(d, ρ) = 1/(1 + (d/S(ρ))P ). Early,
+S(ρ) ≈S keeps the reach local. As progress rises, the ρq
+term stretches the horizon over the still-masked span between
+the frontier and the end estimate, with q delaying the growth
+until progress is high and δ carrying the reach just past ˆE.
+The horizon follows the frontier along the sequence, borrow-
+ing the notion of a travelling front from reaction-diffusion
+systems (Fisher 1937; Kolmogorov, Petrovsky, and Piskunov
+Figure 5: The Suppress-Release Decoding field at ˆE = 200. Left: the suppression curve w(d) alone, without the release.
+Middle: the full field f(d, ρ) at four progress values ρ. Right: f over the whole (d, ρ) plane.
+1937; van Saarloos 2003). Because the span ˆE −F shrinks
+as the frontier advances, this stretch acts over the middle of
+decoding, and the final release of the whole canvas is left to
+the floor.
+Second, that floor rises under the whole sequence and
+finally lifts the horizon away,
+g0(ρ) = σ
+(︁
+κ (ρ −ρc)
+)︁
+=
+1
+1 + e−κ(ρ−ρc) ,
+(7)
+a logistic curve centered at ρc (we use ρc=0.7) with sharpness
+κ. It stays near 0 while progress is below ρc, so the horizon
+still governs the early and middle decode, then rises past ρc
+and releases the far positions together rather than one at a
+time. Because ˆE is re-estimated at every step, the release
+follows the model’s current plan: when the model predicts
+most of an oversized canvas as EOS, ˆE moves to the frontier
+and SRD releases that confident EOS tail early.
+The Full SRD Field
+Dropping the step index, the suppression curve and the re-
+lease combine into the field
+f(d, ρ) = g0(ρ) +
+(︁
+1 −g0(ρ)
+)︁
+w(d, ρ),
+(8)
+˜c(t)
+i
+= c(t)
+i
+· f
+(︁
+d(t)
+i , ρ(t))︁
+.
+(9)
+SRD multiplies every masked position’s confidence by this
+field, and then unmask every i ∈M(t) with ˜c(t)
+i
+> τ, while
+falls back to the non-EOS position described above when
+none reaches τ, so a stuck step always advances the content
+but never forces termination. Algorithm A1 in the Appendix
+lists the complete procedure. Figure 5 shows the field: the
+suppression curve alone without the release (left), the full
+field (middle), and the whole (d, ρ) surface (right). Block
+decoding is a limiting case of this field: a frontier-aligned
+hard window (P →∞) with no release (Appendix F).
+Experimental Setup
+Implementation Details. We evaluate two open-weight
+masked DLMs from different families, LLaDA-8B-Instruct
+(Nie et al. 2025) and Dream-v0-Instruct-7B (Ye et al. 2025),
+in bf16 with greedy prediction, so each result comes from a
+single deterministic run. Results on LLaDA-1.5 (Zhu et al.
+2025) are in Appendix H. Dream predicts each position from
+the hidden state one step to its left, so we shift its logits as its
+official sampler does. Each benchmark is decoded at preset
+generation lengths of 256, 512, and 1024. All runs use a sin-
+gle NVIDIA RTX A5000, RTX 5000 Ada, RTX 6000 Ada,
+A100, or H800 GPU.
+Benchmarks and Baselines. We evaluate on four open-
+ended text-generation benchmarks: IFEval (Zhou et al.
+2023), IFBench (Pyatkin et al. 2025), MulDimIF (Ye et al.
+2026), and COLLIE (Yao et al. 2023). Though global and
+block decoding (with blocks of 32 tokens) are the primary
+baselines, we also compare against ρ-EOS (Yang, Jiang, and
+Shao 2026) and AdaBlock (Lu et al. 2026) under their of-
+ficial settings, each with its original fallback, since ρ-EOS
+claims to control the EOS flood by shrinking and growing
+the canvas while AdaBlock softens the block boundary along
+semantic content.
+Hyperparameter Settings. Every strategy shares the con-
+fidence threshold τ=0.9. We sweep several combinations of
+hyperparameters on IFEval prompts 0–299 with LLaDA-8B-
+Instruct at length 512, and finally use S=12, P=6, θ=0.6,
+κ=20, ρc=0.7, δ=4, and q=4 for SRD, unchanged for ev-
+ery other benchmark, model, and length. On the 241 IFEval
+prompts never used for tuning, SRD’s advantage over block
+decoding is as large as on the tuning prompts (degenera-
+tion 8.3 / 8.7 / 9.1% versus 10.0 / 17.8 / 26.1% at lengths
+256 / 512 / 1024, at equal or higher accuracy, Table A7 in the
+Appendix). The choice S=12 puts the early horizon of Equa-
+tion 5 at h ≈8, matching the block size of 8 that the official
+LLaDA configuration uses (Nie et al. 2025). We provide the
+ablation in Table A2 in the Appendix.
+Metrics. All metrics are computed on the cleaned gener-
+ation before the first EOS token. Accuracy uses each bench-
+mark’s official checker, any empty output counts as a failure,
+and we report prompt strict accuracy for IFEval and IFBench,
+and 01 scoring for MulDimIF. A sample counts as degen-
+erate when any of the following detectors fires: a duplicate
+4-gram fraction above 0.5 (Welleck et al. 2019), an empty
+output (Stahlberg and Byrne 2019), leaked pre-training tem-
+Model
+Decoding Method
+IFEval
+IFBench
+MulDimIF
+COLLIE
+256
+512
+1024
+256
+512
+1024
+256
+512
+1024
+256
+512
+1024
+Accuracy (%), higher is better
+LLaDA-Instruct
+Global decoding
+42.5
+41.0
+33.8
+21.0
+19.0
+17.3
+29.2
+24.0
+22.8
+14.3
+11.7
+11.3
+Block decoding
+57.5
+58.8
+56.4
+17.0
+20.7
+20.3
+33.2
+31.8
+33.0
+23.3
+19.3
+18.0
+ρ-EOS
+46.8
+46.8
+45.5
+17.7
+16.7
+19.0
+27.4
+27.4
+26.0
+26.0
+25.0
+25.0
+AdaBlock
+56.0
+59.0
+56.0
+20.0
+20.3
+20.0
+33.6
+32.2
+31.8
+23.3
+19.3
+18.7
+SRD (ours)
+57.9
+61.9
+57.9
+21.7
+21.7
+20.0
+33.4
+34.2
+35.4
+29.7
+30.0
+30.0
+Dream-Instruct
+Global decoding
+22.6
+25.3
+21.3
+14.0
+13.0
+12.3
+20.2
+21.4
+19.0
+10.0
+9.7
+8.7
+Block decoding
+51.6
+51.0
+51.4
+17.7
+17.7
+18.3
+33.8
+32.8
+32.6
+13.7
+12.7
+12.3
+ρ-EOS
+45.1
+44.9
+44.7
+14.7
+15.0
+14.7
+26.8
+27.2
+27.6
+20.3
+20.3
+20.3
+AdaBlock
+48.1
+51.2
+49.7
+17.3
+18.7
+18.0
+33.6
+33.4
+32.0
+12.3
+13.3
+14.3
+SRD (ours)
+60.1
+61.4
+60.1
+16.3
+18.0
+17.0
+32.8
+32.4
+33.6
+20.3
+24.7
+20.3
+Degeneration (%), lower is better
+LLaDA-Instruct
+Global decoding
+20.7
+21.8
+21.8
+20.0
+30.0
+31.0
+13.0
+18.8
+23.6
+57.7
+77.7
+77.7
+Block decoding
+11.3
+17.7
+23.8
+7.0
+15.3
+24.3
+4.2
+6.4
+12.6
+1.0
+2.3
+4.0
+ρ-EOS
+22.9
+24.0
+23.8
+19.0
+20.7
+19.7
+9.2
+10.6
+11.2
+12.0
+11.3
+11.3
+AdaBlock
+11.5
+18.5
+22.0
+7.7
+11.7
+21.0
+3.0
+8.4
+12.4
+1.3
+2.0
+3.3
+SRD (ours)
+9.2
+10.2
+8.9
+5.0
+6.7
+7.7
+2.8
+4.8
+3.2
+0.0
+1.3
+0.7
+Dream-Instruct
+Global decoding
+44.5
+41.8
+53.2
+60.3
+63.7
+68.7
+36.2
+36.0
+45.4
+87.3
+85.3
+90.7
+Block decoding
+16.5
+19.4
+25.0
+14.3
+18.7
+24.3
+4.8
+8.2
+9.4
+34.0
+34.0
+34.7
+ρ-EOS
+22.4
+24.4
+24.8
+29.0
+30.3
+29.7
+12.8
+13.0
+13.0
+30.7
+31.0
+31.0
+AdaBlock
+14.2
+20.9
+25.1
+13.3
+20.7
+25.7
+4.2
+7.6
+8.6
+27.7
+32.0
+35.7
+SRD (ours)
+7.9
+7.4
+5.0
+7.0
+7.0
+4.3
+2.2
+1.8
+2.0
+1.7
+2.0
+0.3
+Table 2: Accuracy and degeneration rate at generation lengths 256, 512, and 1024 on LLaDA-8B-Instruct and Dream-v0-
+Instruct-7B, with accuracy from each benchmark’s official checker on the text before the first EOS and bold marking the best
+strategy per column. SRD uses the same hyperparameters on both models. LLaDA-1.5 (Table A6), NFE and TPF (Table A4
+and Table A10), paired bootstrap confidence intervals (Appendix K), and the comparison with suffix anchoring and DAEDAL
+(Table A8) are in the Appendix.
+plate fragments or special-token floods (Shaib et al. 2024b),
+or a single non-ASCII character repeated over 20 times. As
+an auxiliary metric, we also report information density: the
+fraction of distinct 4-grams (Li et al. 2016) in the output
+divided by its gzip compression ratio (Shaib et al. 2024a).
+We report NFE, the mean number of forward passes per
+task, and TPF, the total committed tokens divided by the to-
+tal forward passes, as hardware-independent costs. On one
+A100-80GB, a forward pass costs 0.11–0.12 s under every
+strategy, so latency follows NFE.
+Results
+Across the four benchmarks, two models, and three genera-
+tion lengths, SRD has the lowest degeneration rate in every
+column while maintaining or improving accuracy, with the
+largest accuracy gains on IFEval and COLLIE.
+SRD Decouples Degeneration from Generation
+Length
+Table 2 reports accuracy and degeneration. SRD has the low-
+est degeneration rate in every one of the 24 columns and stays
+flat as the preset length grows, for example 9.2 / 10.2 / 8.9
+on IFEval for LLaDA-8B-Instruct, 7.9 / 7.4 / 5.0 for Dream,
+and at most 2.0 on COLLIE, while block decoding rises from
+11.3 to 23.8 on IFEval and global decoding reaches 77.7 on
+COLLIE. Figure 6 reflects the two failure modes in gener-
+ation length: the median output length of global-decoding
+Figure 6: IFEval body length in tokens on LLaDA-8B-
+Instruct at each generation length (dashed line). Boxes give
+the interquartile range, the 10th–90th percentile.
+shrinks from 19 to 11 tokens as the length grows (Kim et al.
+2025), block decoding drifts toward the preset length, and
+SRD holds a stable length distribution at every preset gen-
+eration length. Its outputs are also the densest (Table A3 in
+the Appendix), so the low degeneration reflects real content
+rather than compressible filler (Shaib et al. 2024a). The two
+extra baselines inherit the two failure modes of the Diagno-
+sis: ρ-EOS holds a flat but high degeneration rate dominated
+by empty outputs, and AdaBlock repeats more as the length
+grows, the same pattern as the fixed block.
+Accuracy Rises as Degeneration Is Mitigated
+Mitigated degeneration converts into accuracy. SRD reaches
+the best accuracy in every IFEval and COLLIE column on
+both models, and its accuracy is stable where the baselines
+fall: on IFEval it holds 57.9 / 61.9 / 57.9 on LLaDA-8B-
+Instruct and 60.1 / 61.4 / 60.1 on Dream, while global decod-
+ing drops to 33.8 and 21.3. Paired bootstrap 95% confidence
+intervals over prompts (Appendix K) confirm the gains over
+block decoding on COLLIE (+12.0 points at length 1024 on
+LLaDA-8B-Instruct, CI [8.0, 16.0]) and on Dream’s IFEval
+(+8.5 to +10.4 points), and the reduction in degeneration
+(IFEval at 1024: −15.0 points, CI [−18.3, −11.6]). On IF-
+Bench and MulDimIF, SRD keeps accuracy on par with or
+above the strongest baseline while lowering its degenera-
+tion in every column. SRD never produces an empty output,
+whereas 17 to 26% of global-decoding outputs on IFBench
+are empty.
+Closest methods and speed. Against the closest training-
+free alternatives on IFEval at length 1024 (Table A8 in the
+Appendix), DAEDAL (official code) reaches 56.4% accuracy
+with 15.3% degeneration on LLaDA-8B-Instruct and 52.3%
+with 17.0% on Dream, and suffix anchoring (our reimple-
+mentation, anchored at the canvas end) 47.9% with 44.0%
+and 21.8% with 52.1%, versus 57.9% with 8.9% and 60.1%
+with 5.0% for SRD. At this length SRD also needs fewer
+forward passes than block decoding on all four benchmarks
+(178 versus 220 on IFEval), about 19 versus 24 s per prompt
+on one A100-80GB. NFE and TPF of every strategy are in
+Table A4 and Table A10 in the Appendix.
+Ablation 1: The Release Curve Choice
+The progressive release provides the length robustness. Re-
+moving it leaves the suppression curve of Equation 4 alone,
+and Table 3 shows the result on IFEval: degeneration in-
+creases with length from 10.7% to 23.7%, the same pattern
+as block decoding, while the full field keeps both metrics
+roughly constant, because the matured far positions are re-
+leased late rather than suppressed for the whole decode (Li
+et al. 2026).
+IFEval, LLaDA-Instruct
+256
+512
+1024
+Accuracy (%), higher is better
+Suppression only
+57.7
+59.5
+58.6
+SRD (full)
+57.9
+61.9
+57.9
+Degeneration (%), lower is better
+Suppression only
+10.7
+19.8
+23.7
+SRD (full)
+9.2
+10.2
+8.9
+Table 3: Ablation of the progressive release on LLaDA-
+8B-Instruct IFEval.
+SRD also needs no tuned release curve. To test this, we
+replace the logistic gate of Equation 7 with a slope-matched
+linear ramp, glin
+0 (ρ) = clip
+(︁1
+2 + κ
+4 (ρ −ρc), 0, 1
+)︁
+, and,
+separately, replace the position-space progress of Equation 3
+with the mask-ratio progress ρmask = 1 −|M(t)|/L, which
+dilutes as the preset length L grows. Table 4 shows the result:
+the linear ramp moves accuracy by under two points, while
+the mask-ratio progress nearly doubles degeneration to 21.3.
+The shape of the gate is therefore free, and the position-space
+progress coordinate is what carries the robustness.
+IFEval subset, LLaDA-Instruct, 512
+Acc.
+Degen.
+SRD (main configuration)
+62.7
+11.3
+Linear gate
+61.0
+10.7
+Mask-ratio progress
+59.0
+21.3
+Table 4: Release-gate variants on a 300-prompt IFEval sub-
+set at length 512, with the main-table SRD configuration in
+bold.
+Ablation 2: Robustness to the Confidence Definition
+SRD rescales the confidence after it is computed, so it works
+with any confidence definition. With the top-1/top-2 margin
+or Dream’s entropy score (Ye et al. 2025) it keeps 58–60%
+accuracy (62.7% with the maximum probability), and with
+top-p sampling (Holtzman et al. 2020) it lowers degenera-
+tion further to 2.3%, since sampling breaks the deterministic
+repetition loops of greedy prediction (Zhang et al. 2026)
+(Table A5 in the Appendix).
+Ablation 3: Hyperparameter Sensitivity
+Varying each field hyperparameter around the paper setting
+on the same subset (29 variants, Table A2 in the Appendix)
+shows that SRD needs no tuning of the field’s shape: P, δ,
+q, and S from 6 to 48 move accuracy by at most about four
+points and degeneration by about one. The three parameters
+that time the release are the sensitive ones: a flat gate (κ=5)
+or a late center (ρc=0.9) raises degeneration to about 20, and
+θ shifts the end estimate. SRD’s robustness therefore comes
+from when it releases, not from a tuned curve shape.
+Conclusion
+We propose a training-free parallel decoding strategy that
+multiplies each token’s confidence by a factor before thresh-
+olding, using the token’s distance from the unmasked prefix
+and how far decoding has progressed. Suppressing far-ahead
+positions early stops the premature EOS unmasking through
+which global decoding truncates the output, and releasing
+them late avoids the repetition of block decoding. On LLaDA-
+8B-Instruct and Dream-v0-Instruct-7B and four open-ended
+benchmarks, SRD makes degeneration independent of the
+preset generation length: it is the least degenerate strategy
+in every setting, holds its accuracy where the baselines col-
+lapse, and needs fewer forward passes than block decoding at
+long lengths, all with a single hyperparameter setting shared
+across every model, benchmark, and length.
+Acknowledgments
+This work was supported by the Key R&D Program of Zhe-
+jiang (Grant No. 2025C01104) and the Scientific Research
+Project of Westlake University (Grant No. WU2026A002).
