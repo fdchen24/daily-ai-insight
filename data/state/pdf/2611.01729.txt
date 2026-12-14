@@ -1,0 +1,1569 @@
+ODE Policy: Robot Learning
+via Action Dynamics, Not Actions
+Jindou Jia∗,‡, Jingliang Li∗, Kuangji Zuo∗, Tuo An∗, Yuxuan Hu, Mengfei Zhao, Bofan Lyu,
+Jiaqi Bai, Daoyuan Zhu, Hengyu Dai, Junpeng Zhang, Jianfei Yang†
+MARS Lab, Nanyang Technological University
+‡Project Lead, ∗Equal Contribution, †Corresponding Author
+ Project Page
+§ Code
+Correspondence jindou.jia@ntu.edu.sg, jianfei.yang@ntu.edu.sg.
+U
+n
+i
+m
+a
+n
+u
+a
+l
+B
+i
+m
+a
+n
+u
+a
+l
+D
+e
+x
+t
+e
+r
+o
+u
+s
+L
+o
+c
+o
+m
+o
+t
+i
+o
+n
+L
+o
+c
+o
+-
+M
+a
+n
+i
+p
+u
+l
+a
+t
+i
+o
+n
+P O L I C Y
+Visuomotor
+VLA
+WAM
+RL Actor
+Figure 1 ODE policy across embodiments and models. ODE policy learns how the action evolves over time,
+instead of the action itself. The same formulation serves as visuomotor policies, as the action head of VLAs and WAMs,
+and as RL actors. On numerous real-world tasks, including high-precision, long-horizon, deformable, multi-modal,
+dexterous, locomotion, and loco-manipulation tasks, it achieves high learning efficiency, fast inference, smooth execution,
+robust generalization, and stable multi-modality. (A) Single-arm manipulation on a Franka arm. (B) Bimanual
+manipulation on a Galaxea R1 Lite. (C) Dexterous manipulation on Sharpa dexterous hands. (D) Whole-body
+motion tracking on a real Unitree G1. (E) Loco-manipulation on the G1 with Inspire dexterous hands.
+Abstract
+Human movement is continuous. The neural activity that drives it is thought to evolve as a dynamical
+system rather than encode movement targets. Current robot policies work differently. They predict their
+commands as a discrete sequence and must learn continuity implicitly from data. This makes them costly in
+data and compute, and the resulting motion can still be jerky, which limits how far robot learning can scale.
+Here we introduce the ordinary differential equation (ODE) policy, which learns how actions change over
+time rather than the actions themselves. A neural ODE learns these dynamics, and each command unfolds
+from the previous one, so the robot moves continuously by design. Our experiments show that it works
+across visuomotor policies, vision-language-action models, world action models, and reinforcement learning.
+We evaluate it on five real robots across unimanual, bimanual, dexterous, locomotion, and loco-manipulation
+tasks. On every real-world task with baselines, it achieves the highest success rate, and on most of them, it
+generates actions several times faster and generalizes best to new scenarios. In most cases, it also acts more
+smoothly than the human demonstrations. Building the continuity of motion into the policy, rather than
+learning it from data, offers a path toward efficient and scalable robot learning.
+1
+arXiv:2611.01729v2  [cs.RO]  11 Dec 2026
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+2
+1 Introduction
+Natura non facit saltus.
+(Nature does not make jumps.)
+— G. W. Leibniz, 1704
+Robots are learning to act in the open world (Gu et al., 2026; Dreczkowski et al., 2025; Lei et al., 2026;
+Luo et al., 2026). Visuomotor policies (Chi et al., 2025; Zhao et al., 2023), vision-language-action (VLA)
+models (Black et al., 2025b,a; Bjorck et al., 2025), and world action models (WAMs) (Zhang et al., 2026; Hou
+et al., 2026), trained by imitation learning (IL), now enable robots to perform a wide range of manipulation
+tasks. Policies trained by reinforcement learning (RL) in massively parallel simulation let legged and humanoid
+robots walk and track human motions (Rudin et al., 2022; Liao et al., 2026b). Despite their differences, most
+of these policies share the same design. They map what the robot perceives directly to the values of its next
+actions at discrete time steps, which we refer to as direct-action policies.
+This design has several drawbacks. Robot motion is continuous by nature, yet direct-action policies must
+rediscover this known property from data, at the cost of data and compute. Even so, the commands can still
+jump at chunk boundaries in IL (Black et al., 2025c) and oscillate between steps in RL, which wastes control
+effort, wears the actuators, and hurts the transfer from simulation to reality (Mysore et al., 2021; Raffin et al.,
+2022; Peng et al., 2020). Moreover, prevalent generative policies (Chi et al., 2025; Black et al., 2025b) need
+numerous network evaluations to generate each action chunk and react to new observations only after the
+chunk is complete, which limits real-time execution (Black et al., 2025c; Bai et al., 2026; Jia et al., 2026c). A
+novel robot policy that supports both IL and RL and is efficient in learning, inference, and execution,
+and suited to scaling, is therefore needed.
+Human and animal movements are smooth and continuous, and human reaching is close to minimum jerk (Flash
+and Hogan, 1985). In the primate brain, the motor cortex does not simply encode where the hand should
+go. Its activity evolves as a dynamical system from a preparatory state, and the movement unfolds from
+it (Churchland et al., 2012; Shenoy et al., 2013; Pandarinath et al., 2015). In this view, the brain does not store
+each posture of a movement. It learns a law of how the movement evolves and lets the motion follow. Robot
+actions share this structure. Commands teleoperated by humans are largely continuous, so a demonstration is
+a sampling of a continuous trajectory at the control frequency. An ordinary differential equation (ODE) (Chen
+et al., 2018) describes exactly such a law of change, and integrating it yields a continuous trajectory by
+construction. ODEs have long been used to model robot motion (Ijspeert et al., 2013; Bahl et al., 2020).
+However, conventional ODE-based approaches often rely on fixed functional forms or single-attractor dynamics,
+limiting the diversity of motions that a single model can represent.
+In this work, we propose ODE policy, which learns how the action evolves rather than the action itself.
+A neural ODE (Chen et al., 2018), conditioned on what the robot perceives, learns the vector field of the
+action, and integrating this field over the physical time of the robot yields the commands. Unlike earlier ODE
+models of motion, the field is a general network, enabling one model to cover many tasks. In IL, we integrate
+over action chunks (Chi et al., 2025; Zhao et al., 2023), a key to current direct-action policies (Pan et al.,
+2026; Lazzati et al., 2026), and train the field to reproduce the demonstrated path. In RL, we integrate over
+single control steps. At inference, each action continues from the previous one, across chunks and steps, so
+the motion is continuous by construction. Multi-modal behavior (Chi et al., 2025; Jia et al., 2026a) is further
+kept in two feasible ways, by a lightweight diversity head that samples the direction of the velocity field or by
+a generative variant that selects the ODE by flow matching.
+We test ODE policy across nearly all mainstream settings of robot learning (Fig. 1). It serves as a visuomotor
+policy (Chi et al., 2025; Jia et al., 2026c), as the action head of the VLAs π0.5 (Black et al., 2025a) and
+GR00T N1.7 (Bjorck et al., 2025) and of the WAM ImageWAM (Zhang et al., 2026), and as the actor of
+SuperMimic (Liao et al., 2026a), which trains a humanoid by RL to track human motions. In simulation,
+it is tested on the manipulation benchmarks LIBERO (Liu et al., 2023a), ManiSkill3 (Tao et al., 2025),
+and robomimic (Mandlekar et al., 2022), and on LIBERO-plus (Fei et al., 2026) for generalization. On five
+real robots, a Franka arm (Franka Robotics, 2026), a dual-arm R1 Lite (Galaxea Dynamics, 2026), Sharpa
+dexterous hands (Sharpa Robotics, 2026a), Inspire dexterous hands (Inspire Robots, 2026), and a Unitree
+G1 humanoid (Unitree Robotics, 2026), it performs high-precision, long-horizon, deformable, multi-modal,
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+3
+dexterous, locomotion, and loco-manipulation tasks. We compare ODE policy with 15 state-of-the-art baselines.
+Within each setting, all methods share the same backbone, data, and training schedule, so that mainly the
+generation of actions differs.
+Experiments show that ODE policy brings several substantial benefits. First, it learns fastest. After one
+epoch on LIBERO, it succeeds in 75.8% of the episodes, against at most 43.2% for the baselines. Its learning
+speed is maintained on ManiSkill3 and robomimic as well. As the action head of π0.5 and of ImageWAM,
+it reaches 96.0% and 82.6% after one epoch, against 75.5% and 24.6% for their original heads learned from
+scratch. It matches flow matching with a fifth of the demonstrations, and as an RL actor, it reaches a higher
+return early in training. On real robots, it achieves the highest success rate on all 18 tasks with baselines. It
+also generates actions fast and smoothly. A chunk takes 10.8 times less time than with flow matching
+in simulation and 1.5 to 27 times less than with the multi-step generative baselines on real robots, and in
+most cases its motion is smoother than the human demonstrations. Moreover, it generalizes robustly, both
+to unseen perturbations in simulation and from public data of another lab to our real robot. It also keeps
+multi-modal behavior on a navigation task and on a real bimanual task, where it preserves the diversity of
+the demonstrations.
+Finally, since it learns a law of motion in continuous time rather than a sequence of action values, ODE policy
+naturally supports extensions that direct-action policies cannot offer. Its field gives the velocity of each action,
+which lets it learn from data without action labels, such as recordings with handheld interfaces. Moreover, its
+integration step is chosen at deployment, so one trained model runs at arbitrary control rates. These are
+likely only a first step, since a policy written as a dynamical system can draw on the many tools that control
+theory (Jia et al., 2025b) has developed for such systems, which leaves much room for further extensions.
+2 Related Work
+2.1 ODE in Robot Policies
+Action dynamics as ODEs. Robot motion has long been modeled as a dynamical system, from dynamical
+movement primitives (Ijspeert et al., 2013) and stable dynamical systems (Khansari-Zadeh and Billard, 2011)
+to neural vector fields with contraction or stability guarantees (Beik-Mohammadi et al., 2024; Sochopoulos
+et al., 2024). Neural dynamic policies (Bahl et al., 2020; Totsila et al., 2025) predict the parameters of such
+systems from images. Their fixed form or stability constraint, however, limits each system to a few motions
+toward an attractor, mostly on single tasks. ODE policy places no structural constraint on the field and learns
+one field for many tasks.
+State dynamics as ODEs. Many works learn the dynamics of the robot or its environment, often as neural
+ODEs, and build a policy or a controller on top, for model-based RL (Yildiz et al., 2021) or for feedback
+control under model uncertainty (Jia et al., 2025b,a, 2026b). Continuous-time networks (Hasani et al., 2022)
+evolve the hidden state of a policy by an ODE. In all of them, the ODE describes the system or the network,
+and a separate controller or output layer produces the action. ODE policy learns the ODE of the action itself.
+Generative processes as ODEs. Diffusion and flow matching policies (Chi et al., 2025; Black et al., 2025b)
+integrate over a generation time without physical meaning. Streaming flow policy (Jiang et al., 2025) aligns
+the flow time with the execution time, but regresses velocities derived from the demonstrations and regenerates
+each chunk over a rescaled interval. Chronos policy (Wang et al., 2026) feeds the physical times of observations
+and actions to a diffusion transformer, but still generates actions at a fixed rate. ODE policy integrates over
+physical time itself, is trained through the integrated path without velocity labels, and continues each chunk
+from the previous one.
+2.2 Action Chunking
+Predicting a chunk of actions per observation was popularized by ACT (Zhao et al., 2023) and diffusion
+policy (Chi et al., 2025) and is now standard in large foundation models (Black et al., 2025b,a; Bjorck et al.,
+2025). Chunking is a key factor in the performance of current IL policies (Lazzati et al., 2026; Pan et al.,
+2026), and executing a chunk open-loop often beats updating the action at every observation (Park, 2026),
+unlike the classical view that a higher closed-loop rate is better. Independently predicted chunks, however, can
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+4
+disagree at their boundaries, which temporal ensembling (Zhao et al., 2023) or conditioning on the committed
+actions of the previous chunk (Black et al., 2025c) mitigates.
+ODE policy uses the chunk as the unit of integration. In training, the gradient passes through the few solver
+steps of one chunk, without the adjoint method. At inference, each action is integrated from the previous one,
+so the actions stay continuous across chunks and are executed without waiting for the whole chunk. Policies
+that predict actions relative to the current pose (Chi et al., 2024) still output each action as a separate value,
+whereas in ODE policy all actions of a chunk follow from one vector field along the path.
+2.3 Efficient Policies
+Efficient IL policies.
+Generative policies need several network evaluations per chunk.
+Consistency
+models (Song et al., 2023; Zhang et al., 2025), self-distillation (Li et al., 2026), and mean flows (Geng et al.,
+2025; Fang et al., 2026) cut the sampling to one or a few steps, and informed source distributions shorten the
+transport path (Scholz and Turner, 2025; Dai et al., 2026). VITA (Gao et al., 2026), A2A (Jia et al., 2026c;
+Zuo et al., 2026), and FLASH (Bai et al., 2026) start the flow from image observations or past actions, which
+improves both learning efficiency and inference speed. All of them stay within the direct-action paradigm,
+whereas ODE policy changes the paradigm to an ODE that exploits the continuity of physical motion.
+Efficient RL policies. In RL, sample efficiency is mostly improved on the side of the critic and the update,
+e.g., by high update-to-data ratios with ensembled or regularized critics (Chen et al., 2021b; Hiraoka et al.,
+2022; Bhatt et al., 2024), scaled networks (Lee et al., 2025; Kim et al., 2026), or learned world models (Hansen
+et al., 2024). SuperMimic (Liao et al., 2026a) trains the actor by backpropagating analytic gradients through
+short rollouts imagined in a differentiable world model, and surpasses a state-of-the-art motion tracker after 3
+hours on one GPU, with more than 1000 times fewer GPU hours. These methods keep the actor as a direct
+map from states to actions. ODE policy changes the actor itself and further speeds up SuperMimic as a
+drop-in replacement.
+3 Preliminaries
+We consider a robot that sends an action to its low-level controller at every control step, and we seek a
+policy that generates these actions, learned either from demonstrations in IL or through interaction in RL.
+Let ct = (ot, lt, st) denote the condition at control step t ∈N, with the visual observation ot ∈O in the
+image space O, a language instruction lt ∈T in the space of instruction texts T , and the proprioceptive state
+st ∈Rds, and let at ∈Rda denote the action, where ds, da ∈N. Most IL policies encode the condition into an
+embedding zt ∈Rdz, dz ∈N, and map it directly to a chunk of H ∈N future actions (Zhao et al., 2023; Chi
+et al., 2025),
+At = [at, . . . , at+H−1] ∼π(· | zt),
+(1)
+with At ∈RH×da, and RL actors usually output a single action (H = 1). We call them direct-action policies,
+since the network outputs the action values themselves, so any relation between consecutive actions, such as the
+continuity, must be learned from data. Regression policies tend to average multi-modal demonstrations (Zhao
+et al., 2023), and generative policies (Chi et al., 2025; Lipman et al., 2023; Black et al., 2025b) integrate over
+a generation time τ ∈[0, 1] without physical meaning and generate each chunk anew. ODE policy instead
+builds on a neural ODE (Chen et al., 2018), which parameterizes the time derivative of an action with a
+network and obtains its trajectory by integration. Appendix A gives the full formulation.
+4 ODE Policy
+ODE policy models how the action evolves over the physical time of the robot as an ODE (Fig. 2(A)).
+We present it mainly for IL, namely the vector field, its training from demonstrations, and its execution,
+followed by two available ways to keep multi-modal behavior and the use of the same field as the actor in RL.
+Derivations and further details are in Appendix A.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+5
+chunk i ¡ 1
+chunk i
+chunk i + 1
+t
+chunk i ¡ 1
+chunk i
+chunk i + 1
+t
+A
+Direct-action policies
+ot; lt; st
+or
+ct
+Encoder
+zt
+Regression
+Generative
+or
+RL actor
+or
+Action head π
+At
+ODE policy (ours)
+ot; lt; st
+or
+ct
+Encoder
+zt
+Vector field fµ
+_a(t) = fµ(a(t); zt)
+Z
+dt
+features
+of fµ
+sg
+hÃ
+ε »
+X
+j
+wj N(μj; σ2
+j) fµ + ¸k ¯ ε
+fixed ε
+per chunk
+ε
+¸k
+¤k
+step k in a chunk
+B Plain ODE
+C-i Diversity head
+C-ii With the head
+D Generative ODE policy
+Figure 2 Schematic of ODE policy. (A) Direct-action policies (left) map the embedding to action values, whereas
+ODE policy (right) learns a vector field fθ of the action and integrates it. Both encode the proprioception together
+with the image history and the instruction (IL) or the reference motion (RL). (B-D) Multi-modal demonstrations
+passing an obstacle on the left or the right. (B) The plain field averages the routes. (C, D) Two parallel ways to keep
+multi-modal behavior. (C) The diversity head. (C-i) It samples a direction ϵ and adds λk ⊙ϵ to the velocity. (C-ii)
+The offset tilts the whole field toward one route. (D) Generative ODE policy feeds a noisy chunk to the condition,
+and its predictions, each a path integrated with the field, settle on one route over M denoising steps.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+6
+4.1 Vector Field Formulation
+With the same embedding zt, we parameterize the velocity of the action with a neural network (Chen et al.,
+2018),
+˙a(t) = fθ
+(︁
+a(t), zt
+)︁
+,
+(2)
+where fθ : Rda × Rdz →Rda, t ∈R≥0 is the physical time of the robot in units of control steps, a(t) ∈Rda is
+an action the robot is commanded to reach, and ˙a is its velocity. At a decision step t, the policy computes zt
+once, holds it fixed over the chunk as in action chunking (Zhao et al., 2023; Chi et al., 2025), and integrates
+Eq. (2) from the last action ˆat−1 ∈Rda with a numerical solver,
+ˆat+k = ˆat+k−1 +
+∫︂t+k
+t+k−1
+fθ
+(︁
+a(t′), zt
+)︁
+dt′,
+k = 0, . . . , H −1,
+(3)
+where t′ ∈R is the integration variable, which gives the chunk ˆAt = [ˆat, . . . , ˆat+H−1] ∈RH×da at the same
+steps as At in Eq. (1). Each action thus follows from the previous one, so consecutive actions are related by
+construction rather than learned from data. Since a chunk spans only H control steps, the gradient in training
+passes directly through its few solver steps, without the adjoint method (Chen et al., 2018) needed for long
+trajectories. We find that eliminating action chunking (H = 1) leads to lower success rates (Fig. C9(A)).
+These performance results are consistent with prior findings that action chunking can mitigate compounding
+errors (Lazzati et al., 2026; Park, 2026).
+Discrete gripper. Some datasets, such as LIBERO and ManiSkill3, contain a binary gripper command that
+jumps at each switch and cannot be modeled by an ODE directly. Without modifying the dataset, we smooth
+each switch into a short linear ramp only in the training targets of the field and integrate the gripper as one
+more dimension of the action, carried over from one chunk to the next like the pose, so the field knows how
+far the gripper has closed. At execution, the integrated state is thresholded into a binary command, or sent
+directly to a gripper with continuous commands. This simple strategy performs about as well as training on
+truly continuous gripper data (Table C8).
+4.2 Training by Path Matching
+Given a demonstration segment, we perturb its start action at−1, integrate Eq. (3) for H steps, and require
+the integrated path to return to the demonstration,
+Lδ
+path = 1
+H
+H−1
+∑︂
+k=0⃦⃦
+ˆat+k(at−1 + δ) −(at+k + ρk+1δ)⃦⃦
+2
+2,
+δ ∼N
+(︁
+0, diag(σ2
+δ)
+)︁
+,
+(4)
+where ˆat+k(·) denotes the path of Eq. (3) integrated from the given start point, δ ∈Rda is the perturbation
+with scale σδ ∈Rda
+>0, and ρ ∈(0, 1) is a decay rate. Each segment is perturbed with probability p ∈[0, 1].
+Otherwise, δ = 0 and the loss only matches the integrated path to the demonstration. The gradient is
+backpropagated through the solver steps, and the field is never regressed on velocity labels. Since the target
+deviation ρk+1δ shrinks geometrically, the field learns to pull nearby states back to the demonstrations, a
+local contraction (Beik-Mohammadi et al., 2024) that we call contractive perturbation. It relies on the field
+taking the action as input and thus has no counterpart in direct-action policies (ablated in Fig. C10(A)).
+Table A1 contrasts this training with the direct regression or generation of action chunks.
+4.3 Inference with Seamless Chunking
+At inference, each action within a chunk is obtained from the previous one by a single integration step
+(Table A1), and each chunk starts from the last action of the previous one, ˆat−1, rather than from the
+measured state. With this seamless chunking (ablated in Fig. C10(B, C)), successive chunks join without
+jumps, each action is sent to the controller as soon as it is integrated, and the integration step can be chosen
+freely at deployment (Fig. C8(C)).
+4.4 Multi-Modal Behavior
+Multi-modal behavior means that several distinct actions are valid in the same situation, e.g., passing an
+obstacle on the left or on the right (Chi et al., 2025; Jia et al., 2026a; Ma et al., 2026). A deterministic
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+7
+field fits the mean velocity of the demonstrations and thus averages such modes (Fig. 2(B)). We provide two
+parallel ways to select a mode, and with both, every executed chunk remains a solution of the ODE.
+Diversity head. Since a mode is decided by the direction in which the integration sets off, a lightweight
+head hψ with parameters ψ reads the features of fθ at the start of a chunk and samples a velocity offset
+(Fig. 2(C)), namely a direction ϵ ∈Rda from a K-component (K ∈N) Gaussian mixture (Bishop, 1994) and
+a non-negative rate λk ∈Rda
+≥0 for each step k,
+˙a(t′) = fθ
+(︁
+a(t′), zt
+)︁
++ λk ⊙ϵ,
+t′ ∈[t + k −1, t + k],
+(5)
+where ⊙denotes the element-wise product. The head is fitted to how the demonstrations deviate from the
+plain path, with its input and target detached, so it leaves the gradient of fθ unchanged.
+Generative paradigm. Alternatively, the ODE formulation extends naturally to the denoising paradigm
+of generative policies. Generative ODE policy lets flow matching (Lipman et al., 2023) select the ODE
+(Fig. 2(D)). A noisy chunk yτ ∈RH×da at a denoising time τ enters the condition through a small network
+qφ : RH×da × [0, 1] →Rdz with parameters φ,
+zτ
+t = zt + qφ(yτ, τ),
+(6)
+and the path integrated with zτ
+t is trained with Eq. (4). At inference, the chunk is refined from Gaussian noise
+in M ∈N steps, each of which integrates the field over the chunk, and the path of the last step is executed.
+Different noise thus leads to different ODEs over the physical time of the robot, without an additional head or
+loss.
+Default choice. The diversity head generates a chunk with a single integration, whereas generative ODE policy
+integrates the field M times. Since we aim at fast generation, the diversity head is our default. Strong
+multi-modality, moreover, occurs in only a small part of robot tasks. All our main IL experiments therefore
+use the head, sampling ϵ within the drawn component on the multi-modal tasks and using the component
+mean elsewhere (ablated in Appendix C.10), and generative ODE policy is tested on the navigation task and
+ManiSkill3 (Fig. 8(H, I) and Table C1).
+4.5 Reinforcement Learning
+The same field can also serve as the actor in RL, where the losses above are not used. The actor acts at every
+control step (H = 1) and takes one Euler step from the previous action,
+ˆat = ˆat−1 + fθ
+(︁ˆat−1, zt
+)︁
+,
+(7)
+where zt embeds the state history and the reference motion instead of the images. The field is trained
+through this step by the objective of the RL algorithm, while the critic and the algorithm stay unchanged. In
+SuperMimic (Liao et al., 2026a), which backpropagates the return through rollouts imagined in a differentiable
+world model, ∂ˆat/∂ˆat−1 contains the identity, so the gradient reaches early actions along the chain of actions
+without decay (measured in Section 5.3.3).
+The chunk length, the integration solver, the contractive perturbation, seamless chunking, the placement of
+the proprioception, and the diversity head are deliberately ablated in Appendix C.10.
+5 Experiments
+We first deploy ODE policy on real robots and then examine the properties behind its results, namely how
+fast it learns, how fast it generates actions, how smoothly the robot executes them, how well it generalizes to
+unseen perturbations, and whether it keeps multi-modal behavior. Each property is measured under controlled
+conditions, as a visuomotor policy, as the action head of a VLA and a WAM, and as an RL actor where
+applicable. The design choices are deliberately ablated in Appendix C.10.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+8
+5.1 Experimental Setup
+Baselines. We compare ODE policy with both generative and regression-based direct-action policies. The
+generative ones are flow matching (FM) (Lipman et al., 2023) and denoising diffusion probabilistic model
+(DDPM) (Ho et al., 2020; Chi et al., 2025) policies, each with a diffusion transformer (DiT) (Peebles and Xie,
+2023) or a UNet head (FM-DiT, FM-UNet, DDPM-DiT, and DDPM-UNet), the DDPM-UNet sampled in
+fewer steps of the denoising diffusion implicit model (Song et al., 2021) (DDIM-UNet), and action-to-action
+flow matching (A2A) (Jia et al., 2026c) with a DiT head (A2A-DiT), which starts its flow from the previous
+actions. The regression-based one is the action chunking transformer (ACT) (Zhao et al., 2023). In the large
+models, namely the VLAs π0.5 (Black et al., 2025a) and GR00T N1.7 (Bjorck et al., 2025) and the WAM
+ImageWAM (Zhang et al., 2026), the baseline is their original action head. The visuomotor ones share the
+image and language encoder with ODE policy and have about 24M parameters outside it. The real robots use
+FM-DiT, DDPM-UNet, and DDIM-UNet, which samples the DDPM-UNet in 16 steps, with A2A-DiT added
+on the single-arm robot, and the navigation task adds MARS (Jia et al., 2026a). The flow matching expert of
+π0.5 starts from the pretrained weights (FM) or from random ones (FM-R). Since the ODE head replaces the
+expert entirely and starts from random weights, FM-R gives the fair comparison.
+Benchmarks. For visuomotor IL, we train one model on the four LIBERO suites (Liu et al., 2023a) and test
+its generalization zero-shot on LIBERO-plus (Fei et al., 2026). The VLA π0.5 (Black et al., 2025a) and the
+WAM ImageWAM (Zhang et al., 2026) are fine-tuned on the same suites and tested on LIBERO and on a
+shared set of LIBERO-plus instances. We further compare ODE policy with FM-DiT on ManiSkill3 (Tao
+et al., 2025) and robomimic (Mandlekar et al., 2022). Multi-modality is tested on a 2D navigation task with
+four routes. On a Franka Research 3 arm, a dual-arm Galaxea R1 Lite, a Sharpa North robot with Sharpa
+dexterous hands, and a Unitree G1 humanoid with Inspire DFX dexterous hands, we test 18 real-world tasks,
+three of them trained on public data of another lab. For RL, we replace the actor of SuperMimic (Liao et al.,
+2026a), which tracks the 40 LAFAN1 motion clips (Harvey et al., 2020) with a simulated Unitree G1, and
+deploy the trained actor on the real G1.
+Implementation. ODE policy uses a FiLM-MLP vector field (Perez et al., 2018) integrated with Euler,
+the contractive perturbation, and the diversity head, whose component means are used on LIBERO. The
+real robots use fourth-order Runge–Kutta (RK4), except the humanoid. In π0.5, a learned query reads the
+condition from the vision-language model (VLM) once per chunk, and a FiLM-MLP field of 13.7M parameters
+in total, randomly initialized, replaces the action expert of 430M parameters. In ImageWAM and GR00T
+N1.7, the field likewise reads the condition once per chunk and is integrated with Euler, with about 5M
+parameters fine-tuned on top of GR00T N1.7. In RL, it takes one Euler step per control step (Eq. (7)), with
+bounds on the change and on the action. The architectures, encoders, training schedules, and settings of each
+baseline are given in Appendix B.
+Evaluation. On LIBERO, each visuomotor checkpoint runs 20 episodes per task from the fixed initial states
+of the benchmark, and we report the success rate averaged over the four suites, with the execution quality
+measured on the successful episodes. Unless stated otherwise, visuomotor experiments use three random
+seeds. On the real robots, each method is trained for 300 epochs (50 on the single-arm robot, to test the early
+performance, and 90 on the humanoid) and evaluated with 20 trials per task. In RL, each actor is trained
+with three random seeds for 3 hours on one GPU and evaluated on all 40 clips following SuperMimic.
+Statistical analysis. A trial succeeds when the completion criterion of its task holds, judged from the
+simulator state in simulation and by the same criterion for all methods on the real robots. In simulation, we
+report the mean over three random seeds, or over one seed for the VLA, the WAM, and where stated in the
+captions, with bands or error bars for the standard deviation as stated in each caption. On the real robots, we
+treat each of the 20 trials per method and task as an independent Bernoulli trial. The two-sided Fisher exact
+test against the best baseline gives P < 0.05 on 10 of the 18 tasks. Since 20 trials leave little power for small
+gaps, we also test across tasks, where ODE policy has the higher success rate on all 18 tasks (P = 8 × 10−6,
+two-sided sign test). Inference times are measured on the GPU of each platform and compared only within a
+platform.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+9
+Mango
+Box
+Mango in
+Closed
+DDPM-
+UNet
+DDIM-
+UNet
+FM-
+DiT
+A2A-
+DiT
+ODE
+(ours)
+0
+50
+100
++20
+60
+40
+50
+75
+95
+Holder
+Key in gripper
+DDPM-
+UNet
+DDIM-
+UNet
+FM-
+DiT
+A2A-
+DiT
+ODE
+(ours)
+0
+50
+100
++15
+30
+35
+35
+75
+90
+Sock
+Drawer
+Drawer closed
+DDPM-
+UNet
+DDIM-
+UNet
+FM-
+DiT
+A2A-
+DiT
+ODE
+(ours)
+0
+50
+100
++35
+20
+15
+40
+30
+75
+Block
+Board
+DDPM-
+UNet
+DDIM-
+UNet
+FM-
+DiT
+A2A-
+DiT
+ODE
+(ours)
+0
+50
+100
++50
+10
+5
+20
+0
+70
+A
+(i) Grasp
+(ii) Place
+(iii) Close lid
+(iv) Closed
+B
+(i) Approach
+(ii) Grasp key
+(iii) Move to hook
+(iv) Hang
+C
+(i) Pick sock
+(ii) Fold
+(iii) Into drawer
+(iv) Close drawer
+D
+(i) Approach
+(ii) Grasp
+(iii) Carry
+(iv) Insert
+Figure 3 Tasks on a real single-arm robot. ODE policy on a Franka Research 3, with frames from rollouts and
+success rates over 20 trials on the right. All policies are trained for only 50 epochs on 40 demonstrations per task. (A)
+Putting a mango into a box and closing the lid. (B) Hanging a key on a holder. (C) Folding a sock and putting it
+into a drawer. (D) Inserting a block into a board. Failed trials are hatched, and arrows give the gain over the best
+baseline (dashed line).
+5.2 Real-World Tasks Across Robots
+We start with what matters most for deployment, whether ODE policy succeeds on different robots. On a
+single-arm robot, a dual-arm robot, a robot with dexterous hands, and a humanoid, we test high-precision,
+long-horizon, deformable, multi-modal, dexterous, locomotion, and loco-manipulation tasks, with 20 trials per
+setting. ODE policy achieves the highest success rate on all 18 tasks with baselines (P = 8 × 10−6, two-sided
+sign test across tasks), and the gap is significant on 10 of them individually (Section 5.1). On each robot, all
+methods share the same backbone, demonstrations, and number of epochs. We compare them both early in
+training and after full training. We next describe the tasks robot by robot.
+5.2.1 Single-Arm Manipulation
+On a Franka arm, all policies are trained for only 50 epochs, with 40 demonstrations (Fig. 3). The four tasks
+span several stages, a small target, a deformable object, and a tight fit, namely putting a mango into a box
+and closing the lid, hanging a key, folding a sock into a drawer, and inserting a block into a board. ODE policy
+achieves the highest success rate on all four (95%, 90%, 75%, and 70% against at most 75%, 75%, 40%, and
+20%). Its margin is small on the first two tasks and large on the last two, where it succeeds about twice and
+more than three times as often as the best baseline. A2A-DiT (Jia et al., 2026c), which generates each chunk
+from the previous actions, comes closest on the first two tasks but fails every insertion, the task that demands
+the most precise contact.
+5.2.2 Dual-Arm Manipulation
+On the dual-arm R1 Lite, with all policies trained for a full 300 epochs, we test five tasks, three of them with
+both arms (Fig. 4). In flower insertion, a thin stem must meet the narrow opening of a vase, and ODE policy
+succeeds more often than FM-DiT with both flowers, likely because its motion stays smooth up to the opening.
+Inserting two flowers in a row, it places the first one far more often (55% vs. 20%), although the second
+remains hard for all methods. In the bimanual microwave task, learned from only 35 demonstrations, it
+succeeds in 75% of the trials against 20% for FM-DiT, which often leaves the door open. In folding a towel, it
+succeeds three times as often as FM-DiT (45% vs. 15%). In the drawer task, one arm puts a tomato into a
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+10
+Target vase
+Target vase
+Poppy
+Dahlia
+0
+50
+100
+0
+0 20 30
+0
+5 40 60
+Bowl
+Bowl inside
+0
+50
+100
+0
+0 20 75
+First in
+Both in
+One
+Both
+0
+50
+100
+0
+0 20 55
+0
+0
+5 10
+0
+50
+100
+15
+45
+Tomato in
+Closed
+Tomato in
+Closed
+0
+50
+100
+0
+60
+Left
+Right
+0
+50
+100
+Arm share (%)
+70
+40
+30
+60
+A
+(i) Grasp poppy
+(ii) Insert poppy
+(i) Grasp dahlia
+(ii) Insert dahlia
+B
+(i) Grasp bowl
+(ii) Place
+(iii) Push in
+(iv) Close door
+C
+(i) Insert first
+(ii) Grasp second
+(iii) Insert second
+(iv) Done
+D
+(i) Grasp
+(ii) First fold
+(iii) Regrasp
+(iv) Second fold
+E
+Mode 1, left arm places
+Mode 2, right arm places
+(i) Left places
+(ii) Right closes
+(i) Right places
+(ii) Left closes
+DDPM-UNet
+DDIM-UNet
+FM-DiT
+ODE (ours)
+Failed trials
+Demonstrations (50% per arm)
+Figure 4 Tasks on a real dual-arm robot. ODE policy on a Galaxea R1 Lite, with frames from rollouts and success
+rates over 20 trials on the right. (A) Inserting a poppy or a dahlia into a narrow vase, with the opening enlarged. (B)
+Putting a bowl into a microwave and closing the door. (C) Inserting two flowers in a row, counted for one and for both
+flowers. (D) Folding a towel. (E) Either arm places a tomato in a drawer and the other closes it, i.e., multi-modal
+behavior, with the share of trials per arm on the right and the demonstrations at 50% (dashed line). Failed trials are
+hatched, and arrows give the gain over the best baseline.
+drawer and the other closes it, with both assignments of the arms in the demonstrations. ODE policy uses
+both and succeeds in 60% of the trials, whereas FM-DiT never places the tomato. Both diffusion policies fail
+almost every trial of the flower and microwave tasks.
+5.2.3 Dexterous Hand Manipulation
+On a Sharpa North robot with Sharpa hands (Fig. 5), whose many joints greatly enlarge the action space, all
+policies are trained for 300 epochs. ODE policy places a can on a plate in nearly every trial (90%), more
+often than FM-DiT (70%) and DDIM-UNet (40%) (Fig. 5(A)). From only 10 demonstrations, the robot
+learns to pick up a deck of cards, pass it to the other hand, and deal four cards (Fig. 5(B)). ODE policy
+completes this task in a few trials (10%) and often deals some of the cards, whereas both baselines never
+succeed and cannot even pick up the deck. Finally, three tasks are learned only from the public SharpaDex
+dataset (Sharpa Robotics, 2026b), recorded by Sharpa in its own lab, and tested in ours with other objects
+and another background (Fig. 5(C-E)). ODE policy succeeds in most trials in reorienting a fallen cup, pouring
+pills between two cups with two hands, and stacking cubes (85%, 85%, and 65%). FM-DiT never grasps the
+cup, DDIM-UNet hovers above it with the hand jittering at the period of one chunk, and neither baseline
+stacks a cube.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+11
+Can
+Plate
+Placed
+DDIM-
+UNet
+FM-
+DiT
+ODE
+(ours)
+0
+50
+100
++20
+40
+70
+90
+Deck
+Four cards
+DDIM-
+UNet
+FM-
+DiT
+ODE
+(ours)
+0
+10
+20
+30
++10
+0
+0
+10
+Fallen cup
+Upright
+DDIM-
+UNet
+FM-
+DiT
+ODE
+(ours)
+0
+50
+100
++85
+0
+0
+85
+Pink cup
+Yellow cup
+DDIM-
+UNet
+FM-
+DiT
+ODE
+(ours)
+0
+50
+100
++35
+0
+50
+85
+Green
+Red
+DDIM-
+UNet
+FM-
+DiT
+ODE
+(ours)
+0
+50
+100
++65
+0
+0
+65
+A
+(i) Start
+(ii) Grasp can
+(iii) Place
+(iv) Release
+B
+(i) Start
+(ii) Hand over deck
+(iii) Deal a card
+(iv) Four cards dealt
+C
+Training data (SharpaDex)
+Deployment (our lab)
+(i) Grasp
+(ii) Upright
+(i) Grasp
+(ii) Upright
+D
+(i) Grasp cups
+(ii) Pour
+(i) Grasp cups
+(ii) Pour
+E
+(i) Grasp cube
+(ii) Stack
+(i) Grasp cube
+(ii) Stack
+Figure 5 Tasks on a real robot with dexterous hands. ODE policy on a Sharpa North, with frames from rollouts
+and success rates over 20 trials on the right. (A) Placing a can on a plate. (B) Dealing four cards, learned from only
+10 demonstrations. (C-E) Learned only from public data of another lab (Sharpa Robotics, 2026b) and deployed in our
+lab, reorienting a cup (C), pouring pills between cups (D), and stacking cubes (E). Failed trials are hatched, and
+arrows give the gain over the best baseline (dashed line).
+5.2.4 Humanoid Whole-Body Control
+On a Unitree G1 with Inspire DFX dexterous hands, ODE policy replaces the action head of GR00T
+N1.7 (Bjorck et al., 2025) (Fig. 6(A-D)). All four tasks couple walking with a precise grasp, so the legs, the
+torso, and the arms must move together. Each is learned from 78 to 90 demonstrations over 90 epochs. In the
+toy task, the robot walks to a toy on the floor, squats to grasp it, stands up, and places it into a box on the
+sofa. In the microwave task, it grasps a rice ball, turns and walks to a microwave, puts the ball inside, and
+closes the door. ODE policy roughly doubles the success rate of the original head on both tasks (60% vs. 35%
+and 70% vs. 30%), likely because small errors of the stance and the grasp accumulate less over these long
+tasks. In the basket task, the robot picks up a basket from a side table, walks to a desk, and places the basket
+on it, where ODE policy succeeds in 95% of the trials against 60% for the original head.
+In the pillow task, the robot picks up a pillow from a bed, carries it across the room, and places it on a sofa,
+learned from 78 demonstrations, 48 of them with pauses and jittery motions. Here, ODE policy succeeds in
+60% of the trials against 20% for the original head, and its motion stays smooth despite the jitter of the data,
+likely because each action is integrated from the previous one rather than copied from the demonstrations. Its
+arm commands jump about a quarter as much at chunk boundaries as those of the original head, and its
+measured arm jerk is about half. We further deploy the ODE actor of SuperMimic (Liao et al., 2026a), trained
+by RL in simulation, directly on the real G1 to track two dances, one indoors and one outdoors (Fig. 6(E, F)).
+The robot crouches, lunges, raises its arms, and leans with the whole body, keeping its balance until the end
+of each motion.
+Across the real robots, ODE policy thus succeeds more often than every baseline, from few demonstrations,
+both early in training and after full training. The following sections deliberately examine the properties
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+12
+Toy
+Box
+Dexterous hand
+Toy in box
+GR00T
+ODE
+(ours)
+0
+50
+100
++25
+35
+60
+Rice ball
+Microwave
+Rice ball inside
+Door closed
+GR00T
+ODE
+(ours)
+0
+50
+100
++40
+30
+70
+Basket
+Desk
+On the desk
+GR00T
+ODE
+(ours)
+0
+50
+100
++35
+60
+95
+Pillow
+On the sofa
+GR00T
+ODE
+(ours)
+0
+50
+100
++40
+20
+60
+A
+(i) Approach
+(ii) Squat and grasp
+(iii) Stand up
+(iv) Place
+B
+(i) Grasp rice ball
+(ii) Turn and walk
+(iii) Put inside
+(iv) Close door
+C
+(i) Approach
+(ii) Grasp basket
+(iii) Walk to desk
+(iv) Place
+D
+(i) Grasp pillow
+(ii) Lift and turn
+(iii) Walk to sofa
+(iv) Place
+E
+F
+Figure 6 Loco-manipulation and dance tracking on a real humanoid. ODE policy on a Unitree G1, with
+frames from rollouts. (A-D) The G1 with Inspire DFX dexterous hands and ODE policy as the action head of GR00T
+N1.7, with success rates over 20 trials on the right. (A) Carrying a toy from the floor into a box on the sofa. (B)
+Putting a rice ball into a microwave and closing the door. (C) Carrying a basket from a side table to a desk. (D)
+Carrying a pillow from a bed to a sofa, learned from demonstrations with many pauses and jitter. (E, F) Tracking
+two dances, indoors and outdoors, with the ODE actor of SuperMimic, trained by RL in simulation. Failed trials are
+hatched, and arrows give the gain over the original head of GR00T (dashed line).
+behind these results.
+5.3 High Learning Efficiency
+Robot data are expensive to collect and large models are expensive to train, so a policy that learns from fewer
+epochs, demonstrations, and parameters lowers the cost of every new task. We now measure how quickly
+ODE policy learns, as a visuomotor policy, in large pretrained models, and in RL.
+5.3.1 Visuomotor Imitation Learning
+We compare the training speed on LIBERO (Liu et al., 2023a) with the six visuomotor baselines, FM-DiT,
+FM-UNet, DDPM-DiT, DDPM-UNet, A2A-DiT, and ACT (Fig. 7(A)). ODE policy learns from the very first
+epoch. After a single pass over the data, it succeeds in 75.8% of the episodes, 1.75 times the best baseline,
+while the FM and DDPM policies have barely started. It reaches a high success rate an order of magnitude
+earlier than these policies and still leads at the end of training. Learning how the action changes is thus far
+easier than learning the action itself, without giving up the final performance. The early lead is not specific to
+LIBERO. On ManiSkill3 (Tao et al., 2025) and robomimic (Mandlekar et al., 2022), ODE policy also leads
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+13
+FM-DiT early in training (Table C1).
+The same holds with less data and smaller models. With fewer demonstrations (Fig. 7(B)), ODE policy stays
+ahead of FM-DiT at every data scale. With 10 demonstrations per task, a fifth of the data, it already matches
+FM-DiT trained on all of them (86.6% vs. 85.4% at epoch 100). When we scale the model (Fig. 7(C)), the
+gain stays large at every size, and the smallest ODE policy, with 1.5M parameters, outperforms the largest
+FM-DiT, with 48M. Likewise, the same network trained to regress the actions directly succeeds in only 42.0%
+of the episodes after one epoch, against 80.0% for ODE policy with the same seed, and generalizes far worse
+on LIBERO-plus (35.8% vs. 62.4%, Fig. C12). The advantage therefore comes from the formulation rather
+than from the capacity of the model.
+5.3.2 Imitation Learning at Scale
+We next ask whether the gain carries over to large pretrained models, where the action head is only a small
+part of the network. In the VLA π0.5 (Black et al., 2025a), we replace the action expert by a randomly
+initialized ODE head with about 3% of its parameters (Fig. 7(D)). Without any pretrained action weights, it
+leads both flow matching experts early in training, with 96.0% after one epoch against 75.5% for the expert
+trained from scratch, and the pretrained expert catches up only later. In the WAM ImageWAM, with billions
+of trainable parameters (Fig. 7(E)), the ODE head succeeds in 82.6% of the episodes after one epoch, against
+24.6% for the original head, and A2A-based WAM (Zuo et al., 2026) lies in between. The same holds on real
+hardware, where the ODE head of the VLA GR00T N1.7 succeeds more often than its original head on all
+four humanoid tasks (Fig. 6(A-D)).
+5.3.3 Reinforcement Learning
+We further replace the actor of SuperMimic (Liao et al., 2026a) and keep its world model, critic, rewards, and
+hyperparameters (Fig. 7(F) and Fig. C7), with proximal policy optimization (PPO) (Schulman et al., 2017)
+trained for the same time as a reference without a world model. The ODE actor pulls ahead early. Its return
+on all 40 clips is 30% higher than that of the direct-action actor after less than half an hour, and it stays
+ahead until the end of training, while PPO remains far behind (Fig. C7(B, C)). This likely stems from how the
+gradient flows along the chain of imagined actions (Section 4.5). We measure the gradient norm with respect
+to the first imagined action relative to that of the last one. It is about 0.57 for the direct-action actor and 1.0
+to 1.1 for the ODE actor, so early actions receive a stronger learning signal under the ODE formulation.
+5.4 Fast Action Inference
+A robot must react to what it sees while it moves, so the time needed to generate actions limits how quickly
+it can respond. With ODE policy, generating a chunk takes a single network evaluation of the condition and a
+few cheap steps of the vector field. Since the solver barely changes the success rate (Fig. C9(C)), we use Euler
+(Fig. 8(A)). ODE policy then generates a chunk of 8 actions in 5.7 ms, 10.8 times faster than FM-DiT and
+as fast as single-pass policies, whereas DDPM exceeds the time budget of a 20 Hz controller. Only ACT is
+slightly faster, at a much lower success rate. On one idle GPU, A2A-DiT is about as fast (Table C2). On
+ManiSkill3 and robomimic, ODE policy is 8.2 and 5.5 times faster than FM-DiT (Table C1).
+In large pretrained models, the saving is even larger, since the backbone reads the condition only once per
+chunk. In π0.5, the ODE head is more than an order of magnitude faster than the flow matching expert and
+saves about a third of the time of the full model (Fig. 8(B)), and in ImageWAM it cuts the time per chunk
+about fourfold (Fig. C1). On the real robots above, ODE policy generates a chunk 1.5 to 27 times faster than
+the multi-step generative baselines (Fig. 8(D)). Moreover, each action can be sent to the controller as soon as
+it is integrated (Section 4.3), whereas the baselines must first generate the whole chunk. ODE policy thus
+combines the speed of single-pass policies with a higher success rate than generative ones.
+5.5 Smooth Action Execution
+Jerky commands waste control effort, wear the actuators, and hurt the transfer from simulation to reality, so
+how smoothly a policy moves matters as much as whether it succeeds. In simulation, ODE policy has the
+lowest end-effector jerk at epochs 20 and 50 and stays within 3% of the smoothest baseline at epoch 100,
+and it finishes tasks in fewer control steps than all baselines (Fig. 8(C) and Fig. C2). On ManiSkill3 and
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+14
+1
+2
+5
+10
+20
+50 100
+Epoch (log scale)
+0
+25
+50
+75
+100
+Success rate (%)
+85%
+Epochs to 85%
+ODE (ours)
+2
+A2A-DiT
+4 (2×)
+FM-DiT
+30 (15×)
+FM-UNet
+50 (25×)
+DDPM-DiT 50 (25×)
+DDPM-UNet60 (30×)
+ACT
+>100
+1
+10
+20
+50
+100
+Epoch
+50
+30
+20
+10
+5
+Demonstrations per task
+62.3
+±1.8
+13.3
+±2.2
+7.0
+±4.4
+6.6
+±1.2
+7.7
+±1.0
+55.6
+±3.4
+19.5
+±3.0
+10.7
+±2.9
+8.4
+±1.5
+6.9
+±1.4
+44.2
+±2.4
+22.4
+±1.3
+15.0
+±2.0
+10.7
+±1.4
+10.0
+±0.4
+7.0
+±1.7
+38.3
+±3.4
+25.9
+±2.7
+20.7
+±1.8
+16.1
+±2.3
+0.9
+±0.3
+48.8
+±4.2
+38.9
+±3.1
+36.6
+±1.4
+35.3
+±1.4
+1
+10
+50
+100
+Epoch
+48M
+24M
+12M
+6M
+1.5M
+Parameters
+59.6
+±1.9
+14.2
+±2.3
+6.5
+±1.7
+6.0
+±1.7
+62.3
+±1.8
+13.3
+±2.2
+6.6
+±1.2
+7.7
+±1.0
+63.9
+±1.9
+15.9
+±1.3
+7.8
+±1.5
+9.9
+±1.4
+62.7
+±1.2
+16.0
+±0.9
+11.1
+±0.7
+11.0
+±3.2
+58.1
+±3.9
+19.5
+±0.9
+12.7
+±1.4
+12.4
+±1.1
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+Epoch
+0
+25
+50
+75
+100
+Success rate (%)
++33.5
+ODE (ours)
+FM
+FM, random init.
+1 2
+4
+6
+8
+10
+Epoch
+0
+25
+50
+75
+100
+Success rate (%)
++58.0
+ODE (ours)
+A2A
+FM
+0
+1
+2
+3
+Wall-clock time (h)
+0
+10
+20
+30
+Gain in return (%)
++30%
+ODE actor over
+direct-action actor
+1
+10
+100
+Epoch (log scale)
+0
+25
+50
+75
+100
+Success rate (%)
+ODE (ours)
+A2A-DiT
+FM-DiT
+FM-UNet
+DDPM-DiT
+DDPM-UNet
+ACT
+0.5
+1.0
+1.5
+2.0
+2.5
+3.0
+Epoch
+0
+25
+50
+75
+100
+Success rate (%)
+ODE (ours), 13.7M
+FM, 430M
+FM, random init., 430M
+1
+2
+4
+6
+8
+10
+Epoch
+0
+25
+50
+75
+100
+Success rate (%)
+0
+20
+40
+60
+Gain over FM-DiT (points)
+A Training efficiency
+B Data efficiency
+C Parameter efficiency
+D VLA on LIBERO
+E WAM on LIBERO
+F RL actor
+G Visuomotor on LIBERO-plus
+H VLA on LIBERO-plus
+I WAM on LIBERO-plus
+Figure 7 Quantitative results of learning efficiency and generalization. (A-C) Visuomotor policies on LIBERO,
+mean over the four suites and three random seeds. (A) Success rate during training, with the epochs to reach 85%.
+(B, C) Gain of ODE policy over FM-DiT in percentage points with fewer demonstrations per task and with fewer
+parameters. (D, E) The VLA π0.5 and the WAM ImageWAM on LIBERO. (F) Gain of the ODE actor over the
+direct-action actor of SuperMimic in the evaluation return, mean over three random seeds. (G-I) Zero-shot success
+rate on LIBERO-plus of the policies in (A, D, E). Bands show the standard deviation over three random seeds in (A,
+G) and over suites in (D, E, H, I).
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+15
+2
+10
+100
+1000
+Time per chunk (ms, log scale)
+70
+75
+80
+85
+90
+95
+100
+Success rate (%)
+20 Hz
+ODE (RK4)
+ODE (RK2)
+ODE (Euler)
+A2A-DiT
+ACT
+FM-DiT
+FM-UNet
+DDPM-
+DiT
+DDPM-
+UNet
+Faster
+Higher
+success
+Action head
+Full model
+0
+25
+50
+75
+Time per chunk (ms)
+2.2
+42.4
+31.8
+66.6
+31.8
+66.6
+ODE (ours), 13.7M
+FM, 430M
+FM, random init., 430M
+ODE
+A2A-DiT
+FM-DiT
+FM-UNet
+DDPM-DiT
+DDPM-UNet
+ACT
+4
+5
+6
+7
+8
+9
+Jerk (m/s3)
+1.02×
+1.11×1.09×1.13×1.09×1.12×
+Epoch 20
+Epoch 50
+Epoch 100
+Single
+arm
+Dual
+arm
+Hand Humanoid
+10
+1
+10
+2
+10
+3
+Time per chunk (ms)
+408
+83.4
+64.5
+15.1
+223
+38.0
+31.0
+8.4
+53.1
+36.3
+10.3
+67.0
+46.0
+Single
+arm
+Dual
+arm
+Hand Humanoid
+10
+0
+10
+1
+Relative to demonstrations
+9.7
+10.0
+8.0
+1.4
+14.5
+13.1
+5.4
+1.0
+7.1
+6.2
+0.7
+1.5
+0.4
+Single
+arm
+Dual
+arm
+Hand Humanoid
+10
+0
+10
+1
+Relative to demonstrations
+12.1
+6.0
+4.7
+1.0
+2.3
+2.7
+1.4
+0.9
+1.8
+2.1
+0.8
+0.5
+0.3
+0
+1
+2
+3
+Wall-clock time (h)
+0
+6
+12
+18
+24
+Acceleration (×10−3)
+ODE actor (ours)
+Direct-action actor
+PPO
+1
+3
+5
+10
+20
+Epoch (log scale)
+0
+20
+40
+60
+80
+100
+Success rate (%)
+1
+3
+5
+10
+20
+Epoch (log scale)
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+Mode balance γ
+A2A-DiT, inner routes only
+3.3×
+A Inference cost
+B VLA inference
+C Smoothness
+D Real-robot inference
+E Boundary acceleration
+F Measured jerk
+G RL actor smoothness
+H Navigation success
+I Mode balance
+DDPM-UNet
+DDIM-UNet
+FM-DiT
+ODE (ours)
+Demonstrations
+ODE (ours)
+Generative ODE (ours)
+FM-DiT
+A2A-DiT
+MARS
+Figure 8 Quantitative results of inference cost, execution smoothness, and multi-modality. (A) Time per
+chunk vs. success rate of the visuomotor policies on LIBERO at epoch 100, shaded where too slow for 20 Hz. (B) Time
+per chunk in the VLA π0.5. (C) RMS jerk of the end effector on LIBERO, with each baseline relative to ODE policy
+at epoch 50. (D-F) Single-arm, dual-arm, dexterous-hand, and humanoid robots, (D) time per chunk, (E) command
+acceleration at chunk boundaries, and (F) RMS jerk of the arm, relative to the demonstrations (dashed line). On the
+humanoid, FM-DiT denotes the original head of GR00T N1.7, itself a flow matching DiT. (G) Action acceleration
+in RL. (H, I) Success rate and mode balance γ on a 2D navigation task with four routes. Generative ODE policy
+(dashed) replaces the diversity head by flow matching with 10 sampling steps. Three random seeds in (G-I).
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+16
+robomimic, its jerk is about half that of FM-DiT (Table C1). In RL, after about the first hour of training,
+the ODE actor commands smaller accelerations than both the direct-action actor and PPO (Fig. 8(G)).
+On the real robots above, we record two measures during the trials (Appendix B), the acceleration of the
+joint commands at chunk boundaries, which reveals jumps between chunks, and the jerk of the measured joint
+angles, which reflects how smoothly the robot actually moves, both relative to the demonstrations. Across the
+single-arm, dual-arm, dexterous-hand, and humanoid robots, the baselines command a 3.8 to 14 times higher
+acceleration at chunk boundaries than ODE policy, and their measured jerk is 1.5 to 12 times higher (Fig. 8(E,
+F) and Fig. C6). Since each chunk continues from the end of the previous one, the commands of ODE policy
+change about as little at chunk boundaries as inside chunks, close to the demonstrations, whereas the baselines
+jump at every boundary. In most cases, its measured joint motion is as smooth as or smoother than the
+human demonstrations, while the baselines are up to an order of magnitude rougher. Linking consecutive
+actions by integration thus makes the executed motion smooth by design. Appendix C.7 reports the same
+measures on further real robot tasks.
+5.6 Robust Generalization Performance
+Robots in the open world inevitably meet conditions that differ from their training data. We then test how
+well ODE policy generalizes to perturbations unseen in training, such as changed object layouts, lighting,
+backgrounds, camera views, and sensor noise in LIBERO-plus (Fei et al., 2026).
+As a visuomotor policy (Fig. 7(G)), ODE policy is the most robust throughout training and succeeds in 65.0%
+of the perturbed episodes at epoch 100, against at most 43.0% for the baselines. It leads under every type of
+perturbation, most clearly under changed backgrounds, lighting, and sensor noise, and only it copes with a
+changed camera view in part (21.0% vs. at most 1.8%, Fig. C3). Large pretrained models generalize far better
+than visuomotor policies (Fig. 7(H, I)). In π0.5, the small ODE head leads the flow matching expert trained
+from scratch throughout training. In ImageWAM, it leads the original head throughout training, most clearly
+after one epoch (70.5% vs. 17.1%).
+On real robots, the three dexterous tasks learned only from the public data of another lab test a harder shift,
+from the setup of that lab to ours (Fig. 5(C-E)). ODE policy succeeds in most trials on all three, while the
+baselines fail completely in reorienting the cup and stacking the cubes. Its robustness thus extends from
+perturbations in simulation to a change of the whole setup.
+5.7 Stable Multi-Modal Behavior
+Demonstrations often solve a task in several equally valid ways, and a policy that averages them can fail. We
+first test whether ODE policy keeps the modes of the demonstrations on a toy 2D navigation task, where an
+agent passes one of four gaps in a wall to reach a goal and a policy that averages the routes hits the wall
+(Fig. 8(H, I) and Fig. C4(A)). Besides the success rate, we report the mode balance γ = 4 minr pr ∈[0, 1],
+where pr ∈[0, 1] is the share of successful rollouts through gap r ∈{1, . . . , 4}.
+ODE policy keeps the modes in two feasible ways (Section 4.4). A lightweight diversity head randomizes the
+direction of the field at the start of a chunk, which suffices to send the integrated path into another mode in a
+single pass. Generative ODE policy instead selects the ODE by flow matching (Lipman et al., 2023) over
+several sampling steps, while every chunk remains a solution of the ODE. With the diversity head, our default
+for its inference speed, ODE policy takes all four routes from the first epoch (Fig. C4). Early in training, it is
+about as successful as FM-DiT but more balanced, with 3.3 times its mode balance after one epoch, and both
+methods become similarly balanced once trained. Generative ODE policy ends on par with the diversity head,
+although it covers the routes less evenly early in training. A2A-DiT (Jia et al., 2026c; Zuo et al., 2026) learns
+only the two inner routes, and MARS (Jia et al., 2026a), a policy with adaptive multi-modal ability, covers all
+routes but learns slowly. In the real drawer task above, ODE policy likewise uses both assignments of the
+arms in the demonstrations (Fig. 4(E)). ODE policy thus keeps diverse behavior while learning fast.
+5.8 Toward Broader Applications
+Since ODE policy describes actions in continuous time, it offers capabilities that direct-action policies do not
+naturally have. We test two of them in preliminary experiments.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions
+17
+5.8.1 Learning without Action Labels
+Data from handheld interfaces such as UMI (Chi et al., 2024) or from human videos (Kareer et al., 2026)
+record only the measured pose, which lags behind the command sent to the controller (Zhao et al., 2026).
+Trained on such measured poses of LIBERO, ODE policy still succeeds in 86.3% of the episodes against 53.5%
+for FM-DiT, including 78% against 24% on LIBERO-Long (Fig. C8(A)). Its field also gives the velocity of each
+action naturally, which we feed to the proportional-derivative (PD) controller as kp(pref −p) + kd( ˙pref −˙p)
+instead of kp(pref −p) −kd ˙p, with the measured and reference poses p, pref ∈Rda, where da ∈N is the action
+dimension, and the gains kp, kd ∈R>0. Successful episodes then become 3% to 9% shorter at a similar success
+rate (Fig. C8(B)).
+5.8.2 Arbitrary Control Rates
+The integration step of ODE policy is chosen at deployment rather than fixed by the model, whereas direct-
+action policies output actions at the fixed rate of their training data. We take a model trained with one Euler
+step per control step at 20 Hz and change only the integration (Fig. C8(C)). Two or four substeps per control
+step change the success rate by at most 1.2 points, and sending every intermediate point runs the same model
+at 40 or 80 Hz with almost the same success rate (94.0% and 93.3% vs. 94.0%). One trained model can thus
+serve controllers of different rates without retraining.
+6 Discussion
+We presented ODE policy, which models how the action of a robot evolves over its physical time as an ODE,
+so that each action continues from the previous one. Across visuomotor policies, large pretrained models, and
+RL, it learns faster, needs fewer demonstrations and parameters, and generates actions several times faster
+than generative policies. On real robots, it achieves the highest success rate on all 18 tasks with baselines and
+in most cases moves more smoothly than the human demonstrations. These results suggest that building the
+continuity of motion into the policy, rather than learning it from data, makes robot learning more efficient,
+and that this gain holds from small policies to large pretrained models and from IL to RL.
+Viewing a policy as a vector field in physical time also opens uses that direct-action policies do not naturally
+offer. The velocity from the field lets ODE policy learn from data without action labels, such as handheld
+recordings or human videos, while partly restoring the demonstrated pace. This velocity could further depend
+on the phase of a task, fast in free space and slow near contact, which is natural to express with a vector field
+but hard with direct-action policies. Because the integration step is chosen at deployment, one model can
+also serve controllers of different rates, whereas conventional policies, and even those conditioned on physical
+time (Wang et al., 2026), keep a fixed action rate. The step might even be adapted online, e.g., refined near
+contact. We believe that much more remains to be explored, for instance, combining the field with control
+barrier functions (Ames et al., 2017) to respect dynamic constraints or avoid obstacles during execution.
+The main limitation of ODE policy lies in discrete signals. Most robot actions, such as joint and end-effector
+commands, are continuous, and contact does not hurt ODE policy, which leads FM-DiT on the eight contact-
+rich tasks of LIBERO (97.5% vs. 78.8% at epoch 10). The binary command of a gripper, however, lowers
+the success rate on LIBERO when integrated directly into the ODE, mostly on the long tasks. With a short
+linear ramp (Section 4.1), it matches a truly continuous gripper on three ManiSkill3 tasks (Tao et al., 2025)
+(Tables C8 and C9). The employed ramp strategy is still a workaround, and ODE policy may be limited on
+data dominated by bang-bang control, which switches abruptly between extremes. In model-free RL, the
+built-in continuity may also smooth the exploration and bring less benefit (Mysore et al., 2021; Rudin et al.,
+2022). Neural ODEs for discontinuous dynamics, such as learned event functions (Chen et al., 2021a) and
+jump terms (Jia and Benson, 2019), might handle such switches more precisely.
+Acknowledgments
+We thank Sharpa Robotics for releasing the SharpaDex dataset (Sharpa Robotics, 2026b) and for their support
+with the Sharpa North robot and the Sharpa hand.
+ODE Policy: Robot Learning via Action Dynamics, Not Actions

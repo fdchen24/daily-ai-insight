@@ -1,0 +1,702 @@
+2026-12-14
+Accelerating RL Post-Training Rollouts via
+System-Integrated Speculative Decoding
+Hayate Iso, Tiyasa Mitra, Sudipta Mondal, Rasoul Shafipour, Venmugil Elango, Terry Kong, Yuki
+Huang, Seonjin Na, Izzy Putterman, Benjamin Chislett, Maor Ashkenazi, Joseph Guman, Gerald
+Shen, Tugrul Konuk, Ashwath Aithal, Ritika Borkar, Ran Zilberstein, Bita Rouhani
+Abstract. Reinforcement learning (RL) post-training of frontier language models is increas-
+ingly bottlenecked by autoregressive rollout generation, and most rollout accelerators gain
+throughput by changing the sampling or optimization regime. We describe the design, imple-
+mentation, and evaluation of speculative decoding as a lossless rollout accelerator in NeMo
+RL, an open-source RL post-training framework with a vLLM rollout engine and a Mega-
+tron learner. The integration works with both synchronous and asynchronous pipelines and
+supports EAGLE-3 draft heads, standalone draft models, and native multi-token-prediction
+(MTP) heads. In a reasoning post-training workload at 8B scale, speculative decoding speeds
+up rollout generation by up to 1.8× and the overall RL step by up to 1.4× without changing
+learning dynamics, and the gains carry over to a 30B mixture-of-experts policy. Our measure-
+ments show that acceptance length alone does not determine speedup, since standalone and
+𝑛-gram drafts are slower than autoregressive decoding despite non-trivial acceptance lengths,
+and that under asynchronous RL speculative decoding shifts the optimal GPU allocation
+toward training, making the best speculative configuration up to 2.0× faster than the best
+non-speculative one at a fixed GPU budget. Using a performance simulator, we project up to
+2.2× end-to-end training speedup at 235B scale.
+1. Introduction
+Reinforcement learning (RL) post-training of frontier language models is increasingly bottlenecked by
+autoregressive rollout generation. RL is widely used to improve reasoning performance in language
+models, especially on mathematical and other verifiable tasks (Shao et al., 2024; Guo et al., 2025), and
+in these reasoning-oriented workloads overall training time is dominated by rollout generation rather
+than by gradient computation: across recent large-scale RL systems, rollout generation is routinely
+the single largest wall-clock component (Shen et al., 2024; Hu et al., 2025; Noukhovitch et al., 2025;
+Wu et al., 2025; Piché et al., 2026). The same issue is emerging in agentic RL, where long-horizon
+tasks require many repeated model calls across tool-use, retrieval, and web-interaction steps and
+further amplify the cost of every decoded token (Jin et al., 2025; Qian et al., 2025; Wang et al.,
+2025b; Qi et al., 2025). This makes generation efficiency increasingly important, and speculative
+decoding offers a way to improve it without changing the verifier-side training semantics.
+Several approaches reduce this cost by changing the training dynamics. Asynchronous execution
+overlaps generation with learning but introduces policy lag (Noukhovitch et al., 2025; Wu et al., 2025;
+Piché et al., 2026). Off-policy replay and importance-sampling corrections reuse stale trajectories (Li
+et al., 2025a; Zheng et al., 2025a; Wang et al., 2025a; Sheng et al., 2025b). Lower-precision rollouts
+reduce compute but introduce distribution mismatch (Xi et al., 2026; Qiu et al., 2026; Li et al.,
+2026). Selective prompt filtering skips uninformative prompts (Zheng et al., 2025b). These methods
+are effective, but each changes the sampling or optimization semantics of the original problem.
+© 2026 NVIDIA. All rights reserved.
+arXiv:2604.26779v2  [cs.LG]  11 Dec 2026
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+Figure 1 | System overview of NeMo RL with speculative decoding. The vLLM backend produces
+rollout trajectories, and the policy model (Megatron-LM) runs the verifier forward pass for the
+GRPO policy loss. When online adaptation is enabled, hidden states and log-probabilities from that
+same pass are cached and reused by a separate speculative-decoding loss for the draft head through
+a gradient-detached pathway (.detach()). The detached boundary ensures that draft training does
+not alter the policy gradient signal.
+Speculative decoding offers a different trade-off. A draft model proposes several tokens at once, and
+the target model verifies them through a rejection procedure that preserves its output distribution
+(Leviathan et al., 2023; Chen et al., 2023; Cai et al., 2024; Li et al., 2024; Gloeckle et al., 2024). Applied
+to RL rollouts, this makes generation faster without changing what distribution the trajectories are
+drawn from, a property that matters because the RL training signal depends on the policy’s own
+samples. In practice, however, the gains depend on how well the draft matches the policy, how many
+tokens are proposed per step, and what fraction of the RL step is spent on generation.
+We study speculative decoding as a rollout acceleration primitive integrated into an open-source
+RL training framework. We implement it in NeMo RL (NeMo RL, 2025) with a vLLM serving
+backend, supporting a general drafting path based on EAGLE-3 (Li et al., 2024, 2025b) that works
+with any pretrained model, as well as a native path for models with built-in multi-token prediction
+(MTP) heads (Gloeckle et al., 2024). The integration (Figure 1) handles weight synchronization
+between the learner and the rollout engine, optional online draft adaptation, and composition with
+both synchronous and asynchronous RL pipelines. Speculative decoding for RL rollouts is an active
+area (Section 6); rather than proposing a new drafter, we characterize what determines realized
+end-to-end gains in a production-grade RL stack: drafting cost, draft length and initialization, model
+architecture, and GPU allocation under asynchronous execution.
+This paper reports our experience building and operating this integration. Our contributions are:
+• We integrate speculative decoding into NeMo RL as a rollout primitive that preserves verifier-
+exact training semantics, and describe the system requirements (weight synchronization, draft
+coherence, and stage-level telemetry) needed for a working deployment. The integration ships
+in open-source NeMo RL and is enabled through configuration alone (Section 2.4).
+• On 8B-scale reasoning RL on 32 GB200 GPUs, EAGLE-3 speculative decoding speeds up
+rollout generation by 1.5–1.8× and the overall RL step by up to 1.41×, with matching learning
+curves and rollout statistics. On a 30B mixture-of-experts policy, the step is up to 1.38× faster.
+• We show that acceptance length alone does not predict speedup. On RL-Think, standalone
+draft models accept more tokens than EAGLE-3 yet run at under half of autoregressive speed,
+and 𝑛-gram drafting is also slower than autoregressive decoding, because one speculation step
+2
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+costs them too much wall-clock time. Draft initialization and draft length decide the remaining
+gains.
+• Under asynchronous RL, speculative decoding moves the optimal trainer:generator GPU split
+toward training. At a fixed 12-node (48-GPU) budget, the best speculative configuration is up
+to 2.0× faster than the best non-speculative one.
+• Using a performance simulator, we characterize how the gains vary with model scale, GPU
+count, generation share, and policy lag, and project up to 2.2× end-to-end speedup for a 235B
+model.
+Section 5 turns these results into guidance for practitioners.
+2. Speculative Decoding for RL Rollouts
+2.1. Learning speed and lossless acceleration
+We view RL progress through a simple decomposition (Piché et al., 2026):
+learning speed = effectiveness × throughput.
+Here, throughput is how much rollout and training work the system completes per unit time, and
+effectiveness is how much useful learning signal is extracted from that work. In RL post-training, the
+training distribution is generated online by the policy itself, so a mechanism that increases throughput
+by perturbing the sampling distribution may reduce effectiveness. Methods such as asynchronous
+execution, off-policy replay, and low-precision rollouts each trade effectiveness for throughput in
+different ways. Speculative decoding targets throughput without changing the sampling distribution:
+the rejection procedure guarantees that rollouts follow the verifier policy, so effectiveness is preserved
+by construction.
+2.2. Speedup analysis
+In NeMo RL, a synchronous RL step decomposes as
+𝑇step = 𝑇data + 𝑇prepare + 𝑇gen + 𝑇logprob + 𝑇train,
+where 𝑇data covers data loading, 𝑇prepare covers weight synchronization and rollout backend prepara-
+tion, 𝑇gen covers rollout generation, 𝑇logprob is log-probability recomputation under the current policy,
+and 𝑇train includes advantage computation and policy optimization. Speculative decoding targets
+only 𝑇gen, and within generation, only the autoregressive decode phase (not prefill). The technique
+is therefore most useful when generation dominates the RL step and generation is decode-heavy.
+The step-level speedup is bounded by
+𝑆step ≤
+1
+𝑅gen/𝛼+ (1 −𝑅gen),
+where 𝑅gen = 𝑇gen/𝑇step is the generation share and 𝛼is the mean acceptance length, defined as
+the average number of tokens produced per speculation step. This bound follows from Amdahl’s
+law under the assumption that each speculation step costs the same as one autoregressive forward
+pass.
+In practice, draft model overhead, prefill time, and batching effects reduce the realized
+speedup below this bound. The bound nevertheless captures the central trade-off: speculation helps
+only to the extent that (i) generation dominates step time and (ii) the acceptance length is high
+enough to outweigh verification cost. To make the second condition measurable, we report alongside
+each generation speedup 𝑆gen the implied per-iteration cost ^𝑐= 𝛼/𝑆gen, the wall-clock cost of one
+speculation step in units of an autoregressive decode step; the bound above assumes ^𝑐= 1.
+3
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+2.3. System integration
+Integrating speculative decoding into an RL training loop goes beyond adding a draft model to
+the serving backend. As the policy updates each step, the rollout engine must receive new weights,
+and the draft model should remain aligned with the current policy to sustain acceptance. Because
+the rejection step samples from the verifier policy for any draft, a stale draft lowers efficiency but
+does not change the rollout distribution; the training-side requirement is that log-probabilities, KL
+penalties, and the policy loss are computed from the verifier forward pass rather than reused from
+the draft. These requirements distinguish RL integration from standalone inference serving, where
+model weights are fixed.
+Figure 1 shows the architecture. The vLLM backend generates rollout trajectories using speculative
+decoding. The policy model (Megatron-LM) then runs the forward pass used to compute the GRPO
+policy loss (Shao et al., 2024). When online draft adaptation is enabled, that same forward pass also
+produces cached hidden states and log-probabilities, which are reused for EAGLE-3 draft supervision
+rather than recomputed in a separate policy pass. The hidden-state cache is routed through a
+gradient-detached pathway to the draft head, so that draft training does not interfere with the policy
+gradient signal.
+The system supports two drafting paths. The general path, based on EAGLE-3 (Li et al., 2024,
+2025b), works with any pretrained model without requiring native multi-token-prediction support.
+A native path is also available for models that ship with built-in MTP heads (Gloeckle et al., 2024),
+where the model’s own auxiliary heads serve as the draft mechanism, and standalone draft models
+from the same family can be used as well.
+Speculative decoding composes with both synchronous and asynchronous RL. In synchronous mode,
+it directly reduces rollout latency. In asynchronous mode, generation overlaps with other pipeline
+stages, reducing the effective generation share on the critical path; at a fixed GPU split, this lowers
+the speedup from speculation (Section 3.3). The two mechanisms are complementary: speculation
+makes each rollout cheaper, while async overlap hides remaining generation cost behind training and
+log-probability computation.
+2.4. Deployment in NeMo RL
+Configuration. Speculation is enabled through the generation configuration of an RL recipe. The
+vLLM speculative-decoding block selects the drafting method (EAGLE-3 in our main experiments),
+the draft checkpoint, and the draft length 𝑘; no change to the RL algorithm or loss is required.
+Online draft adaptation is a separate switch on the Megatron backend. When it is on, the draft
+weights are refit into vLLM together with the policy weights, and the learner logs the policy loss
+and the unweighted draft loss separately, so draft training can be monitored without affecting the
+policy objective. Appendix C lists the configuration keys.
+Costs outside generation. Weight synchronization to the rollout engine is part of the Prepare
+stage, which takes about 2 s per step, at most 2% of step time (Table 1). The offline draft is trained
+once before RL on the policy’s own responses, off the RL critical path, and is reused across runs.
+This one-time cost is not included in the per-step speedups we report, and with the default fixed
+draft, RL itself adds no draft-training cost.
+Telemetry. NeMo RL records per-stage timings for every step (the breakdown in Table 1) together
+with the acceptance length of the rollout engine. Monitor acceptance length alongside rollout latency.
+If acceptance falls, compare the fixed draft with an adapted or re-initialized draft on matched
+rollouts.
+4
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+3. Experiments
+3.1. Setup
+Policy. We evaluate GRPO-based RL post-training (Shao et al., 2024) on mathematical reasoning
+in two settings. RL-Think continues training a reasoning-capable model to refine thinking traces,
+while RL-Zero starts directly from the corresponding base model. RL-Think uses Qwen3-8B, and
+RL-Zero uses Qwen3-8B-Base (Yang et al., 2025). For training we use DAPO-Math-17K (Yu et al.,
+2025), and for validation we report accuracy on AIME-2024. To test a larger mixture-of-experts
+(MoE) policy, we additionally train Qwen3-30B-A3B-Instruct-2507 on the same data.
+Draft. Our approach uses the general EAGLE-3 drafting path (Li et al., 2024, 2025b), which enables
+speculative decoding for models that do not have native MTP heads (Gloeckle et al., 2024; Guo
+et al., 2025) or specially distilled external draft models. We deliberately focus the empirical study
+on EAGLE-3 as the harder case: it requires training and maintaining an external drafter, which
+must be kept aligned with a moving policy throughout RL. We expect the system-level findings
+below (draft initialization, draft length, online adaptation, and composition with asynchronous
+execution) to apply to the native MTP path (Gloeckle et al., 2024) as well, where the model’s built-in
+auxiliary heads play the role of the draft; our implementation supports this path, but we do not
+evaluate it here. In the main experiments, we initialize the draft offline using responses generated
+by the policy on the training prompts, aligning the draft to the actual rollout distribution. Unless
+otherwise specified, we adopt a draft length of 𝑘= 3 and keep the EAGLE-3 draft weights fixed
+during RL. Section 3.3 further examines the impact of draft initialization, draft length, and online
+draft adaptation.
+Configurations. Synchronous experiments run on 8 nodes (32 GPUs) of a GB200 NVL72 system,
+with 4 GB200 GPUs per node, each GPU with 186 GB of HBM3E memory, connected by fifth-
+generation NVLink; the asynchronous study uses 12 nodes. We compare autoregressive decoding
+against EAGLE-3, 𝑛-gram drafting, and standalone Qwen3-0.6B and Qwen3-1.7B draft models under
+otherwise matched RL configurations; each speedup compares against an autoregressive run under
+the same configuration. Table 8 in Appendix A lists the hyperparameters.
+3.2. Main results
+We begin by examining where time goes in a typical RL step, since this determines the ceiling for
+any rollout-side optimization. Table 1 shows the per-stage breakdown. Generation is the single
+largest stage, roughly 65–72% of step time in both settings, and is the only stage that speculative
+decoding directly accelerates. Log-probability recomputation and training together account for
+another ∼27–33% and are unchanged regardless of how tokens are generated.
+Given that generation dominates, Table 2 shows how speculative decoding targets this bottleneck.
+EAGLE-3 reduces generation latency from 100.0 s to 56.6 s on RL-Zero (1.8×) and from 133.6 s to
+87.0 s on RL-Think (1.5×). These generation-side gains translate to the 1.41× and 1.35× overall
+step speedups in Table 1, bounded by the non-generation stages that speculative decoding cannot
+touch.
+We also compare against 𝑛-gram drafting, a model-free speculative baseline, and against standalone
+draft models, Qwen3-0.6B and Qwen3-1.7B, a stronger learned baseline. Despite achieving non-
+trivial acceptance lengths (2.47 on RL-Zero, 2.05 on RL-Think), 𝑛-gram drafting is slower than the
+autoregressive baseline in both settings. The standalone drafts accept even more tokens than EAGLE-
+3 (2.98 and 3.08) yet run at under half of autoregressive speed, because invoking a separate model 𝑘
+times per speculation step costs more than the accepted tokens save: their implied per-iteration cost
+5
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+Table 1 | Mean step-time breakdown per RL step. Generation accounts for 65–72% of step time
+in the autoregressive baseline; speculative decoding reduces it by 1.77× on RL-Zero and 1.54× on
+RL-Think. Log-prob recomputation and training are unchanged, capping total step speedup at
+1.41× and 1.35× respectively.
+RL-Think
+RL-Zero
+Stage
+AR (s)
+Spec (s)
+AR (s)
+Spec (s)
+Data
+0.3
+0.2
+0.2
+0.2
+Prepare
+2.1
+1.6
+1.9
+2.1
+Generation
+133.6
+87.0
+100.0
+56.6
+Log-prob
+17.9
+18.1
+17.8
+18.1
+Training
+31.4
+30.5
+31.3
+30.5
+Overall
+185.3
+137.4 (1.35×)
+151.2
+107.5 (1.41×)
+is ^𝑐≈6.5 autoregressive steps, against 1.8–1.9 for EAGLE-3, whose single-layer head drafts from the
+policy’s own hidden states. This confirms that positive acceptance alone is insufficient; drafting and
+verification overhead can erase the benefit entirely. Figure 2 places every synchronous Qwen3-8B
+configuration we measured on one acceptance–speedup map.
+Table 2 | Rollout generation comparison at 𝑘= 3. EAGLE-3 substantially reduces generation latency,
+while 𝑛-gram drafting and standalone draft models are slower than autoregressive decoding despite
+non-trivial acceptance lengths. The 𝑛-gram runs are shorter than the baselines, so their speedups
+compare against the autoregressive run over the same steps.
+Method
+Accept. len.
+Gen latency / step (s)
+Speedup
+RL-Zero
+Autoregressive
+–
+100.0
+1.00×
+𝑛-gram
+2.47
+140.2
+0.65×
+EAGLE-3
+3.32
+56.6
+1.77×
+RL-Think
+Autoregressive
+–
+133.6
+1.00×
+𝑛-gram
+2.05
+262.9
+0.52×
+Qwen3-0.6B draft
+2.98
+289.4
+0.46×
+Qwen3-1.7B draft
+3.08
+282.1
+0.47×
+EAGLE-3
+2.77
+87.0
+1.54×
+Figure 3 confirms these findings over the full training run. Generation latency under EAGLE-3
+remains consistently below the autoregressive baseline, with mean speedups of 1.54× on RL-Think
+and 1.79× on RL-Zero (Figure 3a). Notably, the RL-Zero baseline latency rises sharply between steps
+∼100 and ∼200 as the policy transitions from short outputs to longer reasoning traces; the EAGLE-3
+speedup tracks this shift without degradation. Validation accuracy evolves indistinguishably under
+both decoding modes (Figure 3b), confirming that speculative decoding delivers a faster rollout
+engine without altering optimization behavior. Rollout statistics also match: on RL-Think over 251
+matched steps, mean reward is 0.795 under both modes, mean response length is 9,372 versus 9,332
+tokens, and the token-level KL between rollout-engine and learner log-probabilities is 0.00065 versus
+0.00066, so speculation adds no measurable rollout–learner mismatch beyond what vLLM-based RL
+already has. With the fixed in-domain draft, mean acceptance length in every 25-step window stays
+between 2.73 and 2.75 over these 251 steps rather than decaying as the policy moves (Figure 8 in
+Appendix B).
+6
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+Figure 2 | Generation speedup versus acceptance length for every measured synchronous configuration
+on Qwen3-8B. Dashed lines are iso-cost lines 𝑆gen = 𝛼/^𝑐. Configurations with similar acceptance
+(2.7–3.1) range from 0.46× to 1.57×: acceptance alone does not predict speedup; the per-iteration
+cost ^𝑐explains it. Lines connect draft lengths 𝑘= 3, 5, 7 of one draft; light points are the chat-
+initialized and online-adapted drafts.
+3.3. Analysis
+The main results show that speculative decoding speeds up rollout generation without changing the
+learning trajectory. How much speedup is realized, however, depends on three practical decisions:
+how the draft model is initialized, how many tokens it proposes, and whether it is updated during
+training. We study each in turn, then repeat the draft-length study on a larger MoE policy and
+examine the interaction with asynchronous execution.
+Draft initialization.
+Table 3 shows that draft initialization strongly affects realized speedup. We
+train an EAGLE-3 draft on UltraChat and Magpie (Ding et al., 2023; Xu et al., 2025) to obtain a
+general chat-domain draft, and compare it against a draft trained on the policy’s own responses
+to the DAPO training prompts (Yu et al., 2025). At matched draft length 𝑘= 3, the DAPO
+initialization consistently outperforms the chat draft: speedup rises from 1.51× to 1.77× on RL-Zero
+and from 1.19× to 1.54× on RL-Think. Initialization quality is not only about generic drafting
+ability, but about alignment with the rollout distribution encountered during RL. Figure 4 shows
+that this gap holds along the training run: on RL-Think, the in-domain draft stays ahead of the
+chat draft throughout.
+Table 3 | Effect of draft initialization at fixed draft length 𝑘= 3 under offline drafting. UltraChat
+is the chat-domain draft (UltraChat and Magpie) and DAPO the in-domain draft; speedup is for
+rollout generation. In-domain initialization improves both acceptance length and realized speedup.
+Initialization
+RL-Zero
+RL-Think
+Acceptance
+Speedup
+Acceptance
+Speedup
+UltraChat
+2.88
+1.51×
+2.40
+1.19×
+DAPO
+3.32
+1.77×
+2.77
+1.54×
+7
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+(a) Generation latency per training step. EAGLE-3 achieves mean speedups of 1.54× (max 1.81×) on
+RL-Think and 1.79× (max 2.85×) on RL-Zero.
+(b) Validation accuracy (AIME-2024) versus training step. RL-Think rises from ∼0.60 to ∼0.70 and RL-Zero
+from ∼0.03 to ∼0.33 under both decoding modes.
+Figure 3 | Training dynamics under autoregressive and speculative decoding for RL-Think (left) and
+RL-Zero (right). (a) Generation latency per step; (b) validation accuracy on AIME-2024. Speculative
+decoding reduces rollout latency throughout training while producing indistinguishable accuracy
+curves.
+Figure 4 | Rollout generation speedup over autoregressive decoding along RL-Think training for
+the in-domain (DAPO) and chat (UltraChat+Magpie) draft initializations (𝑘= 3). Thick lines are
+moving averages; thin lines are per-step values.
+Draft length.
+Table 4 studies draft lengths 𝑘∈{3, 5, 7}. The smallest tested draft, 𝑘= 3,
+consistently gives the best generation speedup. On RL-Zero, increasing the draft length raises
+acceptance from 3.32 to 4.35 and 5.06, but speedup falls from 1.77× to 1.43× and 1.19×. On
+RL-Think, speedup drops from 1.54× at 𝑘= 3 to 0.89× at 𝑘= 5 and 0.75× at 𝑘= 7, making the
+8
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+longer drafts slower than autoregressive decoding. Larger drafts increase speculative work enough to
+erase the benefit of higher acceptance, especially in harder regimes. This finding aligns with the
+speedup analysis in Section 2.2: the draft-length sweet spot is narrower than the acceptance-length
+curve would suggest.
+Table 4 | Effect of draft length on Qwen3-8B. Acceptance length increases with 𝑘, but generation
+speedup declines. For RL-Think, 𝑘≥5 is slower than autoregressive decoding.
+Draft length 𝑘
+RL-Zero
+RL-Think
+Acceptance
+Speedup
+Acceptance
+Speedup
+3
+3.32
+1.77×
+2.77
+1.54×
+5
+4.35
+1.43×
+3.23
+0.89×
+7
+5.06
+1.19×
+3.48
+0.75×
+Online draft adaptation.
+We study online draft adaptation by reusing rollouts generated by
+the current policy as supervision for the EAGLE-3 draft. Concretely, when online adaptation is
+enabled, the draft reuses hidden-state and verifier-log-probability caches from the same Megatron-LM
+forward pass that computes the GRPO loss, avoiding an additional policy recomputation. Table 5
+shows that online updating provides no additional gain when the draft is already well initialized:
+DAPO-initialized EAGLE-3 performs similarly offline (1.77×) and online (1.74×) on RL-Zero. The
+benefit appears for weaker initialization, where online adaptation improves speedup from 1.51× to
+1.57× on RL-Zero and from 1.19× to 1.26× on RL-Think. Online draft maintenance thus serves as
+insurance against distribution mismatch rather than a general improvement strategy.
+Table 5 | Effect of online draft adaptation at fixed 𝑘= 3 (generation speedup). Online updates help
+the weaker UltraChat initialization, but provide little additional benefit when the draft is already
+well aligned.
+RL-Zero
+RL-Think
+Variant
+Acceptance
+Speedup
+Acceptance
+Speedup
+UltraChat, offline
+2.88
+1.51×
+2.40
+1.19×
+UltraChat, online
+3.04
+1.57×
+2.55
+1.26×
+DAPO, offline
+3.32
+1.77×
+2.77
+1.54×
+DAPO, online
+3.29
+1.74×
+2.74
+1.48×
+Larger mixture-of-experts policy.
+We repeat the draft-length study on Qwen3-30B-A3B-
+Instruct-2507, a mixture-of-experts policy with 3B active parameters, on the same 32 GPUs with an
+in-domain EAGLE-3 draft kept fixed (Table 6). Speculative decoding accelerates rollout generation
+by 1.51× and the overall RL step by up to 1.38×, while validation accuracy, reward, and rollout–
+learner KL stay on par with autoregressive decoding (mean AIME-2024 accuracy 0.756–0.769 versus
+0.760). Draft length matters less than on the dense 8B policy: each additional draft token raises
+the implied per-iteration cost by only about 0.1 autoregressive decode steps, compared with about
+0.6–0.7 on Qwen3-8B, so 𝑘= 5 performs on par with 𝑘= 3 and only 𝑘= 7 falls behind. The best
+draft length therefore depends on the model and should be tuned per configuration.
+Interaction with asynchronous execution.
+The main experiments use synchronous RL to
+isolate rollout-engine effects. Under asynchronous execution, generation overlaps with training, so
+9
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+Table 6 | Effect of draft length on Qwen3-30B-A3B-Instruct-2507 (MoE), synchronous RL on 32
+GPUs with a fixed in-domain EAGLE-3 draft. Speedups are relative to autoregressive decoding.
+Draft length 𝑘
+Acceptance
+Gen speedup
+Step speedup
+3
+2.61
+1.51×
+1.37×
+5
+2.81
+1.51×
+1.38×
+7
+2.95
+1.40×
+1.28×
+Table 7 | Asynchronous RL on Qwen3-8B (RL-Think) with a fixed 12-node budget. Mean step time
+in seconds (lower is better, validation steps excluded) for trainer:generator node splits and maximum
+policy lag 𝐿, without (AR) and with EAGLE-3 speculation (Spec). Bold marks the fastest split in
+each AR and Spec column (at 𝐿= 2 the two Spec splits are within 0.05 s). Speculation moves the
+best split toward the trainer at every lag.
+𝐿= 1
+𝐿= 2
+𝐿= 4
+Trainer:Generator
+AR
+Spec
+Speedup
+AR
+Spec
+Speedup
+AR
+Spec
+Speedup
+4:8 (generator-heavy)
+80.8
+51.7
+1.56×
+55.2
+53.7
+1.03×
+53.6
+53.8
+1.00×
+6:6 (balanced)
+87.2
+39.9
+2.19×
+59.4
+36.3
+1.64×
+45.0
+36.0
+1.25×
+8:4 (trainer-heavy)
+105.6
+47.0
+2.25×
+74.0
+36.3
+2.04×
+56.5
+29.5
+1.92×
+Best Spec vs. best AR
+2.03×
+1.52×
+1.53×
+speculative decoding can only remove the generation time that remains exposed on the critical path,
+and the benefit depends on how GPUs are split between generation and training. We therefore
+sweep the trainer:generator node split at a fixed 12-node budget (4:8, 6:6, 8:4) and maximum policy
+lag 𝐿∈{1, 2, 4} on RL-Think, with and without speculative decoding (Table 7, Figure 5).
+Speculative decoding changes the optimal allocation. Without speculation, the generator-heavy
+split is fastest at 𝐿= 1 and 𝐿= 2 and the balanced split at 𝐿= 4; with speculation, the optimum
+moves toward the trainer at every lag (balanced at 𝐿= 1, balanced or trainer-heavy at 𝐿= 2,
+trainer-heavy at 𝐿= 4). Speculation makes generation cheap enough that training capacity, not
+inference, sets throughput. At a matched budget, the best speculative configuration is 2.0× faster
+per step than the best non-speculative one at 𝐿= 1 and 1.5× faster at 𝐿= 2 and 𝐿= 4. At a
+fixed allocation, the gain declines with lag, gently for the trainer-heavy split (2.25× to 1.92×) and
+steeply for the generator-heavy split (1.56× to 1.00×), where asynchronous overlap already hides
+generation. Training reward and validation accuracy are unaffected (differences of at most 0.003
+and 0.007 between decoding modes at every split and lag). Speculative decoding and asynchronous
+execution are complementary, but the GPU split must be re-tuned when speculation is enabled.
+4. Deployment Scale Projections
+The experiments in Section 3 demonstrate 1.5–1.8× generation speedup and up to 1.4× overall
+step speedup at 8B scale under synchronous RL on 32 GPUs. A natural question is how these
+gains extrapolate: as model size, GPU count, and policy lag change, does speculative decoding
+remain effective? Furthermore, while our experimental results capture the overheads of the current
+software implementation, practitioners may want a software-agnostic view of the maximum speedup
+opportunity. To bridge this gap, we employ a high-fidelity performance simulator to project the
+benefits of speculative decoding across a broader deployment design space. The speedups reported
+in this section should be interpreted as opportunity envelopes, with emphasis on trends rather than
+10
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+Figure 5 | Asynchronous RL at a fixed 12-node budget: mean step time versus trainer:generator
+split for maximum policy lag 𝐿= 1, 2, 4. Circles mark the fastest split for each decoding mode.
+Speculative decoding moves the optimum toward the trainer.
+(a) Rollout generation speedup
+(b) End-to-end RL step speedup
+Figure 6 | Simulated rollout (a) and end-to-end (b) speedup for synchronous RL with Qwen3-235B-
+A22B on 512 GB200 GPUs, as a function of draft length (𝑦-axis) and acceptance length (𝑥-axis).
+Gray cells are infeasible (acceptance exceeds 𝑘+ 1) or not simulated. Non-generation stages bound
+the peak rollout gain of 6.49× to 2.22× end-to-end.
+absolute values.
+4.1. Simulation methodology
+A faithful simulation framework for RL rollouts must satisfy three requirements: (i) accurately
+represent device-level and system-level performance characteristics of the serving infrastructure, (ii)
+support a broad spectrum of model sharding strategies, and (iii) capture the long-tailed response
+length distributions characteristic of RL rollout workloads.
+We use a proprietary GPU performance simulator that incorporates detailed models of GPU compute
+units, memory hierarchies, and interconnects. It leverages a kernel-aware analytical framework to
+evaluate state-of-the-art model partitioning strategies, including operator overlap and power-aware
+optimizations. A dynamic traffic generator estimates rollout batch sizes at each step based on a given
+response length distribution, enabling assessment of speculative decoding’s impact on long-tailed
+rollout latencies across both synchronous and asynchronous configurations.
+We study models from the Qwen3 family using a rollout batch size of 4096, scaling to deployments
+of up to 2048 GB200 GPUs at FP8 precision.
+11
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+(a) Qwen3-235B-A22B
+(b) Qwen3-8B
+Figure 7 | Simulated rollout speedup across GPU count (32–2048 GB200s) and maximum policy lag
+(0–8) with draft length 𝑘= 5 and acceptance length 𝛼= 4. (a) Qwen3-235B-A22B exhibits strong
+sensitivity to deployment scale: speedup degrades with lag at smaller GPU counts (32, 128) but
+degrades much less at 512–2048 GPUs. (b) Qwen3-8B is largely insensitive to both scale and lag,
+with all configurations achieving ∼2.6–3.2× rollout speedup.
+4.2. Draft length and acceptance length sensitivity
+One key lever for optimizing speedup is the draft length. The optimal choice depends on the
+achievable acceptance length, which is in turn determined by the dataset and task. Figure 6 presents
+heatmaps of simulated speedups across a range of draft and acceptance lengths for Qwen3-235B-A22B
+in a synchronous RL deployment on 512 GPUs.
+Longer draft lengths are beneficial only when workloads achieve high acceptance. For example, if 5
+tokens are accepted on average at 𝑘= 7, the longer draft yields a 4.07× rollout speedup but only
+a 1.96× end-to-end speedup, since non-generation stages dilute the benefit. If acceptance remains
+at 3 regardless of draft length, 𝑘= 3 achieves a 2.72× rollout speedup and a 1.70× end-to-end
+speedup, a comparable end-to-end operating point with far lower speculative overhead. This mirrors
+the experimental finding in Table 4: higher acceptance length does not automatically justify longer
+drafts, and the gap between rollout and end-to-end gains grows with draft length.
+4.3. Sensitivity to deployment scale and policy lag
+Asynchronous RL reduces the effective rollout share on the critical path, which limits the opportunity
+for rollout-side acceleration. However, Figure 7 shows that substantial gains from speculative
+decoding remain achievable under realistic async settings. The effect of policy lag is scale-dependent:
+for the 235B model, smaller deployments (32, 128 GPUs) show pronounced speedup degradation as
+lag increases, while larger deployments (512, 2048 GPUs) maintain relatively stable rollout speedup
+even at lag 8. For the 8B model, all configurations are largely insensitive to lag. In all cases,
+speculative decoding provides meaningful improvement at typical operating lag values.
+For sufficiently large models, larger deployments generally derive more benefit from speculation
+(Figure 7a). With a fixed rollout batch size, more GPUs result in a smaller local batch per model
+instance, exacerbating long-tail under-utilization and creating more room for speculative acceleration.
+However, this relationship is not monotonic: at zero lag, the 2048-GPU deployment (∼3.0×)
+underperforms 512 GPUs (∼3.4×), likely because stretching the batch too thin forces suboptimal
+sharding. With modest async overlap (lag 2), the 2048-GPU configuration recovers and reaches
+the highest rollout speedup (∼3.5×), as the additional pipeline concurrency compensates for the
+12
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+sharding inefficiency.
+The 235B model (Figure 7a) shows markedly higher sensitivity to deployment scale and policy
+lag than the 8B model (Figure 7b), where all configurations cluster within a narrow 2.6–3.2×
+band. Larger models occupy more GPUs per instance (e.g., 64 GPUs for 235B versus 8 for 8B in a
+2048-GPU deployment) without compromising utilization, while smaller models partition the batch
+across more instances, fully exposing long-tail effects even at smaller scales. Practitioners training
+frontier-scale models should therefore pay attention to deployment configuration to maximize the
+benefit of speculative decoding. At the most favorable simulated operating point (Qwen3-235B-A22B,
+2048 GPUs, lag 2), rollout speedup reaches ∼3.5×; end to end, the synchronous projection for this
+model reaches up to 2.2× (Figure 6b).
+5. Lessons for Deployment
+We summarize what we would tell a team that enables speculative decoding in an RL post-training
+stack.
+Profile the step before tuning the draft. Speculation accelerates only the decode phase of
+generation, so the stage breakdown bounds the gain. With generation at 65–72% of step time, a
+1.5–1.8× generation speedup becomes a 1.35–1.41× step speedup (Table 1).
+Judge a drafter by its per-iteration cost, not only by its acceptance length. On RL-Think,
+standalone draft models accept more tokens than EAGLE-3 at the same draft length, but one
+speculation step costs about 6.5 autoregressive steps, against 1.8–1.9 for EAGLE-3, so they run
+slower than autoregressive decoding (Figure 2). Reporting ^𝑐next to acceptance makes this visible.
+Train the draft once on the policy’s own rollouts. In-domain initialization raised the speedup
+from 1.19× to 1.54× on RL-Think and from 1.51× to 1.77× on RL-Zero, and with a fixed draft,
+acceptance stayed flat over training. Online adaptation is insurance for a poorly matched draft, not
+a default.
+Start with a short draft and tune 𝑘per model. On the dense 8B policy, each extra draft
+token costs about 0.6–0.7 autoregressive steps, and 𝑘≥5 is slower than autoregressive decoding on
+RL-Think. On the 30B MoE policy, an extra token costs about 0.1 steps, and 𝑘= 5 ties 𝑘= 3.
+Re-tune the GPU split when enabling speculation under asynchronous RL. Keeping
+the split that is fastest for autoregressive decoding yields 1.56×, 1.03×, and 1.25× at 𝐿= 1, 2, 4.
+Moving GPUs to the trainer raises this to 2.0×, 1.5×, and 1.5× (Table 7).
+Keep the verifier in charge of training statistics. Correctness does not depend on the draft,
+but only if log-probabilities, KL terms, and the loss come from the verifier forward pass. With this
+rule, reward, response length, and rollout–learner KL match autoregressive decoding (Section 3.2).
+6. Related Work
+RL post-training systems.
+Open RL post-training stacks now include NeMo-Aligner, OpenRLHF,
+veRL, and slime, which provide scalable orchestration and rollout-serving integration (Shen et al.,
+2024; Hu et al., 2025; Sheng et al., 2025a; verl Team, 2025; Zhu et al., 2025). Our work is narrower:
+rather than a new framework, we study speculative decoding as a deployable rollout primitive inside
+NeMo RL.
+13
+Accelerating RL Post-Training Rollouts via System-Integrated Speculative Decoding
+Rollout efficiency.
+Recent systems improve throughput through asynchronous generation, pipelined
+training, disaggregated engines, replay, importance-sampling corrections, and low-precision rollouts
+(Noukhovitch et al., 2025; Wu et al., 2025; Li et al., 2025a; Zheng et al., 2025a; Wang et al., 2025a;
+Sheng et al., 2025b; Zheng et al., 2025b; Piché et al., 2026; Xi et al., 2026; Qiu et al., 2026; Li et al.,
+2026). Long-tail schedulers reshape which responses are generated when (Zhou et al., 2025; Gao
+et al., 2026); they are orthogonal to speculative decoding and can be combined with it. Frontier
+model reports show that RL post-training typically combines several of these levers (DeepSeek-AI,
+2024; Yang et al., 2025; MiniMax, 2025a,b; GLM-4.5 Team, 2025; DeepSeek-AI, 2025; Kimi Team,
+2026; GLM-5-Team, 2026; NVIDIA, 2026a,b). Speculative decoding is complementary: it accelerates
+rollout generation while preserving the target model’s sampling distribution.
+Speculative decoding for RL.
+Speculative decoding was introduced as a lossless inference
+accelerator (Leviathan et al., 2023; Chen et al., 2023) and extended through tree verification, Medusa-
+style heads, and EAGLE drafting (Zhang et al., 2024; Cai et al., 2024; Miao et al., 2024; Li et al.,
+2024; Gloeckle et al., 2024; Li et al., 2025b). Several papers apply it to RL specifically. FastGRPO
+(Zhang et al., 2026) focuses on concurrency-aware scheduling and online draft learning under high-
+concurrency group sampling. ReSpec (Chen et al., 2026) studies adaptive draft configurations and
+reward-weighted drafter adaptation. TLT trains the drafter on GPUs idled by long-tail rollouts (Hu
+et al., 2026), SpecActor decouples drafting from verification at large scale (Cheng et al., 2025), and
+DAS, RhymeRL, and Seer draft from suffix trees or earlier rollouts without a draft model (Shao
+et al., 2026; He et al., 2026; Qin et al., 2026).
+7. Conclusion
+We integrated speculative decoding into NeMo RL as a rollout acceleration primitive that preserves
+verifier-exact training semantics. On 8B-scale reasoning workloads under synchronous RL, EAGLE-3
+speculative decoding reduces rollout generation latency by 1.5–1.8× and overall RL step time by
+up to 1.41×, with no measurable change in validation accuracy, and the gains carry over to a 30B
+mixture-of-experts policy. Under asynchronous RL, speculative decoding shifts the optimal GPU
+allocation toward training, and the best speculative configuration is up to 2.0× faster than the best
+non-speculative one at a matched budget. Simulator projections suggest that these gains grow at
+deployment scale: at favorable operating points for a 235B model, rollout speedups exceed 3× and
+projected end-to-end training speedup reaches up to 2.2×. Draft initialization quality, draft length,
+per-iteration drafting cost, and generation share are the primary determinants of realized gain, and
+speculative decoding composes with asynchronous execution as a complementary mechanism.
+Our measurements cover mathematical-reasoning RL on Qwen3 policies. Agentic and multi-turn
+workloads, which change the generation share and verifier batch sizes, and draft lengths that adapt to
+the shrinking rollout batch within a step are natural next steps, as is extending the GPU-allocation
+study to larger asynchronous deployments and other policies. Because the deployment-scale results are
+simulator projections of an idealized implementation, measuring speculative rollouts on frontier-scale
+MoE policies with well-aligned drafts remains important future work.
