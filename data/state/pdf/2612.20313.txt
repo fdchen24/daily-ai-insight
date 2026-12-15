@@ -1,0 +1,914 @@
+NexTron: Next-Generation Training Engine for
+Frontier Models
+Eric Zhengqing Yuan, Jiahao Nick Li, Evelyn Qin Zhang
+{eric.yuan,jiahaoli,qin}@physionlabs.ai
+The cost of advancing frontier intelligence depends as much on software as on hardware. We present Nex-
+Tron, Physion Labs’ GPU-agnostic training engine, which introduces a new paradigm for model training
+by breaking the traditional dependence of model scale and training efficiency on GPU mem-
+ory capacity through a RAM-centric architecture: persistent model states reside in host RAM, while
+GPU high-bandwidth memory (HBM) holds only the working set of computation. This separation enables
+larger batches, less recomputation, and longer contexts, while the runtime overlaps data movement and
+state updates with GPU execution. Across 14 open dense and Mixture-of-Experts (MoE) models spanning
+4B to 2.8T parameters on 8 to 224 NVIDIA H100 GPUs, NexTron achieves up to 54.9% Model FLOPs Uti-
+lization (MFU) in BF16, scales MoE pre-training to 224 GPUs at 97.5% of linear throughput, and enables
+full-parameter training of the 2.8T-parameter Kimi-K3.1-Pro at a million-token context length. On the
+same models, NexTron achieves 1.13–6.6× the per-GPU throughput of NVIDIA’s fastest published Mega-
+tron Bridge runs, including one using FP8 matrix multiplications, and 3.35–21.4× that of Megatron Core
+and DeepSpeed ZeRO-3. On eight AMD Instinct MI325X GPUs, the same engine achieves 45.6% MFU, up
+to 4.44× the throughput of ROCm + Megatron, and 1.22–1.67× its own throughput on eight NVIDIA H200
+GPUs. In online reinforcement learning, NexTron achieves 1.3–3.3× the GRPO iteration throughput of
+veRL and Miles on Qwen3.8-27B using the same 16 GPUs, with GRPO and vLLM rollouts demonstrated
+across eight models on up to 96 GPUs. Within the same hardware budget, NexTron enables the training
+of far larger models while extracting substantially more computational performance from existing GPUs.
+Date: December 12, 2026
+PHYSION LABS
+1 Introduction
+Intelligence is expensive to scale. It need not be this expensive.
+Existing training backends tie the scale and efficiency of training to the memory capacity of GPUs. NexTron, Physion
+Labs’ next-generation training engine, breaks this coupling through software. By overcoming GPU memory bottle-
+necks, NexTron enables intelligence to scale more efficiently within a given GPU budget, shifting the intelligence-
+per-dollar frontier, as shown in Fig. 1: greater intelligence, lower cost, faster iteration. The implications span
+the entire training cycle, from pre-training and post-training to recursive self-improvement (RSI). Greater training
+efficiency can reduce energy consumption and environmental impact, reshape the economics of AI development,
+and lower the barriers to frontier AI research.
+Training requires far more memory to store model states than to use them. Mixed-precision training with Adam
+requires 16 bytes per parameter: half-precision weights and gradients, FP32 master weights, and two FP32 optimizer
+moments (Micikevicius et al., 2018; Rajbhandari et al., 2020). For trillion-parameter models, this amounts to tens of
+terabytes before activations. Conventional backends accommodate these states in GPU High-Bandwidth Memory
+(HBM) through model parallelism (Shoeybi et al., 2019; Narayanan et al., 2021; Lepikhin et al., 2021) or sharding
+(Rajbhandari et al., 2020; Zhao et al., 2023). Yet only a fraction of these states is needed at any given moment, and
+optimizer states are accessed only during parameter updates. Keeping idle states in HBM comes at the expense of
+batch size, context length, and computational efficiency. The problem is particularly acute in Mixture-of-Experts
+© 2026 Physion Labs Corporation. All rights reserved.
+1
+arXiv:2612.20313v1  [cs.CL]  12 Dec 2026
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+a Intelligence per GPU dollar
+35T pre‑training tokens · H100 $2, GB200 $6.50 per GPU‑hour
+Megatron Bridge
+NexTron
+25
+30
+45
+$1M
+$3M
+$10M
+$30M
+$100M
+$300M
+pre‑training cost, log scale
+Intelligence Index
+Gain from NexTron
+Qwen4‑35B‑A3B −48% $1.63M saved
+MiMo‑V2.6‑Flash −75% $16.7M saved
+GLM‑5.3‑Flash −71% $16.9M saved
+MiniMax‑M3.1‑Flash −78% $28.1M saved
+Kimi‑K3.1‑Pro −80% $149.8M saved
+b Pre‑training cost
+H100 GPUs at $2 per GPU‑hour · bars scaled to each baseline
+Open models
+Our own model, in pre‑training
+Olmo‑3‑7B Dense · 5.93T tokens
+−27%
+OLMo‑core
+$428K
+NexTron
+$312K
+Qwen3.8‑27B Dense · 10T tokens
+−38%
+Megatron Bridge
+$3.11M
+NexTron
+$1.93M
+35B‑A4B MoE · 10T tokens
+−63%
+Megatron Bridge on Qwen3.6‑35B‑A3B
+$944K
+NexTron
+$347K
+Figure 1 | (a) Artificial Analysis Intelligence Index v5.0.2 (Artificial Analysis, 2026) vs. cost of pre-training on 35T-token ($2/GPU-
+hr H100; $6.50/GPU-hr lowest on-demand GB200, American Compute, 2026), comparing NexTron’s H100 throughput (Table 1)
+against NVIDIA’s published Megatron Bridge BF16 throughput on the closest-size MoE models (NVIDIA, 2026b; proxy mapping
+in Section C). (b) H100 pre-training cost ($2/GPU-hr) from per-GPU throughput: Olmo-3-7B (5.93T tokens) vs. OLMo-core (Team
+Olmo et al., 2025); Qwen3.8-27B and 35B-A4B MoE (10T tokens) vs. NVIDIA’s published H100 Megatron Bridge runs (NVIDIA,
+2026f,e), using NexTron’s Table 1 and Section 5 throughput.
+(MoE) models, where the total parameter count far exceeds the number of parameters active per token. Parallelism
+introduced to fit a model does not necessarily make it faster; it can instead increase communication and exacerbate
+load imbalance (He et al., 2022; Yan et al., 2026).
+NexTron separates the two memory requirements. Persistent model states reside in host RAM; HBM holds the
+working set of computation. Model capacity is thus governed primarily by host memory rather than GPU memory,
+allowing large dense and MoE models to be trained on substantially fewer GPUs. Additional HBM can accommodate
+larger batches, less recomputation, and longer contexts, enabling higher training throughput. On AMD Instinct
+MI325X GPUs with 256 GB of HBM, NexTron achieves 595.7 TFLOPS per GPU (Fig. 2b). On NVIDIA B300 GPUs, it
+reaches 944.0 TFLOPS per GPU on Qwen3.8-27B (Fig. 4).
+This design gives NexTron direct control over state streaming, gradient synchronization, and CPU optimizer updates.
+All of these overlap with GPU computation. Our blog post (Physion Labs, 2026b) introduces the design. Unless
+otherwise specified, all experiments in this report use BF16 computation with FP32 master weights and Adam states.
+With this work, we wish to make a simple point: advances in intelligence need not await advances in hardware.
+Highlights.
+• High computational efficiency. In BF16, NexTron achieves 54.9% Model FLOPs Utilization (MFU) on Qwen3.5-
+9B, 44.8–54.9% across five dense models on eight H100 GPUs, and up to 41.1% across nine MoE models on 8 to
+224 GPUs (Section 3).
+• Efficiency across hardware architectures. On eight AMD Instinct MI325X GPUs, NexTron achieves 41.0–
+45.6% MFU across three dense models, reaching 595.7 TFLOPS per GPU on Qwen3.5-9B. Throughput is up to
+4.44× that of ROCm + Megatron (NVIDIA, 2026h) and 1.22–1.67× that of NexTron on eight NVIDIA H200 GPUs
+(Section 4).
+2
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+• Near-linear scaling to hundreds of GPUs. Pre-training a 35B-A4B MoE model with Muon (Jordan et al.,
+2024) achieves 97.5% scaling efficiency and 110.9 PFLOPS on 224 GPUs. Qwen3.8-Flash-Next-180B achieves 99.8%
+scaling efficiency from 16 to 64 GPUs. The 2.8T-parameter Kimi-K3.1-Pro trains on 224 GPUs at 34.6% MFU
+(Section 5).
+• Million-token training at frontier model scale. NexTron supports full-parameter training at one million
+tokens, from Qwen4-35B-A3B on 8 GPUs to the 2.8T-parameter Kimi-K3.1-Pro on 224 GPUs. At a context length
+of 256K, Qwen3.8-27B achieves 42.7% MFU (Section 6).
+• More computation from the same hardware. On the same models, NexTron achieves 1.36–6.6× the per-
+GPU throughput of NVIDIA’s fastest published Megatron Bridge (NVIDIA, 2026g) results on the same or fewer
+GPUs, and 1.13× that of a run using FP8 matrix multiplications, while NexTron itself computes in BF16. Against
+Megatron Core (NVIDIA, 2026h) and DeepSpeed ZeRO-3 (Rajbhandari et al., 2020), the gains range from 3.35× to
+21.4× (Section 8).
+• Faster reinforcement learning. On Qwen3.8-27B with GRPO, NexTron achieves 1.30×, 2.19×, and 3.26× the
+iteration throughput of veRL (Sheng et al., 2025) with PyTorch FSDP2 (Zhao et al., 2023), veRL with Megatron
+Core, and Miles (RadixArk, 2025), respectively, on the same 16 GPUs. GRPO with vLLM rollouts scales across
+eight models from 26B to 763B parameters on 8 to 96 GPUs (Section 10).
+2 Setup and metrics
+We evaluate NexTron on NVIDIA and AMD GPUs. Sections 3 and 4 report throughput on NVIDIA H100, AMD
+MI325X, NVIDIA H200 and NVIDIA B300 GPUs, Section 5 scales MoE training to 224 GPUs, Section 6 trains on se-
+quences of up to one million tokens, and Section 7 adds FP8 matrix multiplications and the Muon optimizer. Section 8
+compares NexTron with Megatron Bridge, Megatron Core and DeepSpeed ZeRO-3 on the same models, Section 9
+tests convergence, and Section 10 uses NexTron as the policy-update backend of online RL.
+The H100 experiments in Sections 3, 5 to 8, 9.2 and 10 use H100 SXM GPUs (80 GB), with eight GPUs per node,
+NVLink for intra-node communication, and RDMA for inter-node communication. AMD experiments use a single
+node with eight Instinct MI325X GPUs (256 GB). For comparison, Section 4 also includes results from a single node
+with eight NVIDIA H200 SXM GPUs (141 GB), which Section 9.1 also uses, and from a single node with eight NVIDIA
+B300 SXM GPUs (2.1 TB in total; NVIDIA, 2025). Unless stated otherwise, every NexTron run computes in BF16 and
+keeps FP32 master weights, gradients and Adam states in host memory. We report token throughput in tokens per
+second per GPU, compute throughput in model TFLOPS per GPU, and MFU. MFU is computed by dividing the model
+FLOPs per step by the wall-clock step time, the number of GPUs, and the dense BF16 peak throughput per GPU. The
+latter is 989 TFLOPS for both the H100 (NVIDIA, 2023) and H200 (NVIDIA, 2024a), 1,307.4 TFLOPS for the MI325X
+(AMD, 2024), and 2,250 TFLOPS for the B300 (NVIDIA, 2025). All TFLOPS and MFU values reported for NexTron
+follow the same FLOP-counting convention (Section A): each training step counts three times the forward FLOPs,
+excludes recomputation, and counts attention token pairs only within individual samples. Section B provides the
+configuration of each run.
+3 NVIDIA H100: 14 models on 8 to 224 GPUs
+Figure 2a presents NexTron’s training performance across 14 open models (Physion Labs, 2026a), and Table 1 in
+Section B lists each run with its training data and sample lengths. All five dense models, ranging from 4B to 30B
+parameters, are trained on a single node each, achieving 44.8–54.9% MFU and 443–543 TFLOPS per GPU. Qwen3.5-9B
+reaches 54.9%, and four of the five exceed 45%. The nine MoE models run on one to 28 nodes, achieving 16.5–41.1%
+MFU. MiniMax-M3.1-Flash reaches 41.1% on 32 GPUs, while MiMo-V2.6-Flash reaches 36.7%; Kimi-K3.1-Pro, the
+largest model in this report at 2.8T parameters, trains on 224 GPUs at 34.6% MFU and 342.7 TFLOPS per GPU. MoE
+models perform less computation per parameter moved than dense models, so the same engine reaches a lower MFU
+on them.
+3
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+a
+NVIDIA H100 SXM
+14 models on 1 to 28 nodes · bars: tokens/s per GPU · labels: TFLOPS per GPU and MFU against the 989 TFLOPS dense BF16 peak
+0
+5,000
+10,000
+15,000
+tokens/s per GPU
+Dense
+Qwen3.5‑4B
+8 GPUs
+14,887 443.1 TFLOPS · 44.8% MFU
+Olmo‑3‑7B
+8 GPUs
+10,558 473.6 TFLOPS · 47.9% MFU
+Qwen3.5‑9B
+8 GPUs
+9,980 543.2 TFLOPS · 54.9% MFU
+Qwen3.8‑27B
+8 GPUs
+2,884 472.1 TFLOPS · 47.7% MFU
+Muse‑Glimmer‑30B
+8 GPUs
+2,954 497.6 TFLOPS · 50.3% MFU
+Mixture‑of‑experts
+Gemma‑4‑26B‑A4B
+8 GPUs
+6,805 237.5 TFLOPS · 24.0% MFU
+Qwen4‑35B‑A3B
+8 GPUs
+10,872 259.1 TFLOPS · 26.2% MFU
+Nemotron‑3‑Super‑120B
+16 GPUs
+4,046 316.5 TFLOPS · 32.0% MFU
+Qwen3.8‑Flash‑Next‑180B
+16 GPUs
+3,999 163.7 TFLOPS · 16.5% MFU
+MiMo‑V2.6‑Flash
+32 GPUs
+3,553 363.5 TFLOPS · 36.7% MFU
+MiniMax‑M3.1‑Flash
+32 GPUs
+2,439 406.2 TFLOPS · 41.1% MFU
+GLM‑5.3‑Flash
+32 GPUs
+2,854 312.2 TFLOPS · 31.6% MFU
+DeepSeek‑V4.1‑Flash
+64 GPUs
+2,558 282.4 TFLOPS · 28.5% MFU
+Kimi‑K3.1‑Pro
+224 GPUs
+530 342.7 TFLOPS · 34.6% MFU
+b
+Instinct MI325X
+6 models on one node with 8 GPUs · bars: tokens/s per GPU · labels: TFLOPS per GPU and MFU against the 1,307.4 TFLOPS dense BF16 peak
+0
+5,000
+10,000
+15,000
+tokens/s per GPU
+Dense
+Qwen3.5‑9B
+8 GPUs
+10,978 595.7 TFLOPS · 45.6% MFU
+Qwen3.8‑27B
+8 GPUs
+3,403 555.5 TFLOPS · 42.5% MFU
+Muse‑Glimmer‑30B
+8 GPUs
+3,342 536.1 TFLOPS · 41.0% MFU
+Mixture‑of‑experts
+Gemma‑4‑26B‑A4B
+8 GPUs
+11,097 387.8 TFLOPS · 29.7% MFU
+Qwen4‑35B‑A3B
+8 GPUs
+11,897 280.2 TFLOPS · 21.4% MFU
+Qwen3.8‑Flash‑Next‑180B
+8 GPUs
+5,148 237 TFLOPS · 18.1% MFU
+c
+35B‑A4B MoE pre‑training with Muon on H100
+8 to 224 GPUs · labels: PFLOPS (% of linear)
+0
+30
+60
+90
+120
+PFLOPS
+8
+160
+224
+GPUs
+4.06 (baseline)
+80.6 (99.2%)
+110.9 (97.5%)
+measured
+linear scaling
+d Qwen3.8‑Flash‑Next‑180B on H100
+16 to 64 GPUs · labels: PFLOPS (% of linear)
+0
+2
+4
+6
+8
+10
+PFLOPS
+16
+32
+64
+GPUs
+2.50 (baseline)
+5.01 (100.2%)
+9.98 (99.8%)
+measured
+linear scaling
+Figure 2 | NexTron training throughput. (a) NVIDIA H100 SXM GPUs: 14 models on 1–28 nodes, each with 8 GPUs. (b) AMD
+Instinct MI325X GPUs: six models on a single eight-GPU node. In (a) and (b), bars give tokens per second per GPU on a common
+scale, and labels give model TFLOPS per GPU and MFU relative to each GPU’s dense BF16 peak (989 TFLOPS for the H100, 1,307.4
+TFLOPS for the MI325X). The two platforms use different data (Section B). (c) Pre-training of a 35B-A4B MoE model with the Muon
+optimizer on 8 to 224 H100 GPUs. (d) Qwen3.8-Flash-Next-180B from 16 to 64 H100 GPUs. In (c) and (d), every GPU processes the
+same number of tokens per step at every scale; the dashed line is linear scaling from the smallest run, and percentages indicate
+the fraction of ideal throughput achieved. The runs in (a), (b) and (d) use BF16 computation and keep master weights and Adam
+states in FP32.
+4 GPU-agnostic training
+NexTron is GPU-agnostic: the same engine trains the same models on NVIDIA and AMD GPUs, using BF16 computa-
+tion with FP32 master weights and Adam states. On a single node with eight AMD Instinct MI325X GPUs, it trains six
+of the models in Table 1 (Fig. 2b). The three dense models reach 41.0–45.6% MFU: Qwen3.5-9B sustains 595.7 TFLOPS
+4
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+NexTron and Megatron on AMD Instinct MI325X and NVIDIA H200
+one node with 8 GPUs each · bars: tokens/s per GPU · labels: TFLOPS per GPU and MFU against each GPU’s dense BF16 peak · ×: NexTron’s speedup on the same GPU
+both nodes are cloud instances that do not allow NUMA binding
+0
+3,000
+6,000
+9,000
+12,000
+tokens/s per GPU
+Qwen3.8‑27B
+NexTron
+MI325X
+3,403 555.5 TFLOPS · 42.5% MFU
+H200
+2,782 454.1 TFLOPS · 45.9% MFU
+Megatron
+MI325X
+1,655 270.2 TFLOPS · 20.7% MFU
+2.06×
+H200
+2,035 332.3 TFLOPS · 33.6% MFU
+1.37×
+Gemma‑4‑26B‑A4B
+NexTron
+MI325X
+11,097 387.8 TFLOPS · 29.7% MFU
+H200
+7,197 251.5 TFLOPS · 25.4% MFU
+Megatron
+MI325X
+2,499 86.9 TFLOPS · 6.7% MFU
+4.44×
+H200
+2,205 76.6 TFLOPS · 7.7% MFU
+3.26×
+Qwen3.8‑Flash‑Next‑180B
+NexTron
+MI325X
+5,148 237 TFLOPS · 18.1% MFU
+H200
+3,082 141.9 TFLOPS · 14.3% MFU
+Megatron
+MI325X
+OOM
+does not fit on one node
+H200
+OOM
+does not fit on one node
+Figure 3 | NexTron and Megatron on AMD Instinct MI325X and NVIDIA H200 SXM GPUs, using a single eight-GPU node per
+run and the same models and data. Both nodes are cloud instances that do not allow NUMA binding. For each model, the NexTron
+runs on the MI325X and H200 nodes come first and the Megatron runs on the same two nodes below them; Megatron runs on
+ROCm on the MI325X. The label on each Megatron bar gives NexTron’s throughput relative to Megatron on the same GPU.
+Megatron cannot fit Qwen3.8-Flash-Next-180B on a single node with either GPU (OOM). Bars give tokens per second per GPU,
+and labels give model TFLOPS per GPU and MFU relative to each GPU’s dense BF16 peak. NexTron uses BF16 computation with
+FP32 master weights and Adam states on both platforms.
+per GPU (45.6%), the highest per-GPU TFLOPS among the MI325X runs, while Qwen3.8-27B and Muse-Glimmer-30B
+reach 42.5% and 41.0%, respectively. The three MoE models reach 18.1–29.7% MFU, led by Gemma-4-26B-A4B, and
+the 180B-parameter Qwen3.8-Flash-Next trains on a single node at 5,148 tokens per second per GPU.
+The MI325X outpaces the H200. With NexTron, GPU choice becomes a question of hardware performance rather
+than software compatibility. On the same models and data, a single node with eight AMD Instinct MI325X GPUs
+trains 1.22–1.67× as many tokens per second as a single node with eight NVIDIA H200 SXM GPUs (NVIDIA, 2024a)
+(Fig. 3): 11,097 against 7,197 tokens per second per GPU on Gemma-4-26B-A4B (1.54×), 3,403 against 2,782 on
+Qwen3.8-27B (1.22×), and 5,148 against 3,082 on Qwen3.8-Flash-Next-180B (1.67×). On the 180B-parameter model,
+the MI325X node, with 256 GB of HBM per GPU, trains on 160K-token packed sequences, while the H200 node, with
+141 GB per GPU, trains on 64K-token sequences.
+NexTron against Megatron on both GPUs. On the same MI325X node, NexTron processes 4.44× as many tokens per
+second as ROCm + Megatron (Megatron Core and Megatron Bridge (NVIDIA, 2026h) running on ROCm) on Gemma-
+4-26B-A4B (11,097 against 2,499), and 2.06× as many on Qwen3.8-27B (3,403 against 1,655) (Fig. 3). On the same H200
+node, NexTron processes 3.26× as many tokens per second as Megatron on Gemma-4-26B-A4B (7,197 against 2,205)
+and 1.37× as many on Qwen3.8-27B (2,782 against 2,035). Megatron cannot fit Qwen3.8-Flash-Next-180B on a single
+node with either GPU, whereas NexTron trains it at 5,148 tokens per second per GPU on the MI325X node and 3,082
+on the H200 node.
+Relative GPU performance across training engines. With Megatron, the MI325X node processes 1.13× as many
+tokens per second as the H200 node on Gemma-4-26B-A4B (2,499 vs. 2,205) and 0.81× as many on Qwen3.8-27B
+(1,655 vs. 2,035), while neither node can fit Qwen3.8-Flash-Next-180B (Fig. 3). With NexTron, the corresponding
+throughput ratios are 1.54× and 1.22×, respectively, and the MI325X node trains the 180B-parameter model at 5,148
+tokens per second per GPU. Section B details the configurations for all runs.
+5
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+NexTron and Megatron on NVIDIA B300
+one node with 8 GPUs · bars: tokens/s per GPU · labels: TFLOPS per GPU and MFU against the 2,250 TFLOPS dense BF16 peak · ×: NexTron’s speedup over Megatron
+0
+6,000
+12,000
+18,000
+tokens/s per GPU
+Qwen3.8‑27B
+NexTron
+5,782 944.0 TFLOPS · 42.0% MFU
+Megatron
+4,552 743.2 TFLOPS · 33.0% MFU
+1.27×
+Gemma‑4‑26B‑A4B
+NexTron
+16,979 589.5 TFLOPS · 26.2% MFU
+Megatron
+3,462 120.2 TFLOPS · 5.3% MFU
+4.90×
+Qwen3.8‑Flash‑Next‑180B
+NexTron
+6,802 313.2 TFLOPS · 13.9% MFU
+Megatron
+955 44.0 TFLOPS · 2.0% MFU
+7.1×
+Figure 4 | NexTron and Megatron on a single node with eight NVIDIA B300 GPUs, on the models and data of Fig. 3. Bars give
+tokens per second per GPU, and labels give model TFLOPS per GPU and MFU relative to the 2,250 TFLOPS dense BF16 peak of
+the B300. The label on each Megatron bar gives NexTron’s throughput relative to Megatron. NexTron uses BF16 computation
+with FP32 master weights and Adam states.
+NexTron on NVIDIA B300. On a single node with eight NVIDIA B300 GPUs (NVIDIA, 2025), NexTron remains ahead
+of Megatron on every model (Fig. 4). On Qwen3.8-27B, it processes 5,782 tokens per second per GPU at 944.0 TFLOPS
+per GPU (42.0% MFU), 1.27× Megatron’s 4,552. On Gemma-4-26B-A4B, it processes 16,979 tokens per second per GPU
+on 256K-token packed sequences, 4.90× Megatron’s 3,462 on 128K-token sequences. On Qwen3.8-Flash-Next-180B,
+NexTron processes 6,802 tokens per second per GPU on 128K-token sequences, 7.1× Megatron’s 955, which fits the
+model on the node only with 32K-token sequences. Section B gives the configurations.
+5 Scaling
+We measure weak scaling on H100 GPUs: each GPU processes the same number of tokens per step at every scale.
+Under ideal scaling, per-GPU throughput remains constant and total throughput grows linearly with the GPU count
+(Fig. 2c,d). When pre-training a 35B-A4B MoE model with the Muon optimizer (Jordan et al., 2024), NexTron achieves
+4.06 PFLOPS on 8 GPUs and 110.9 PFLOPS on 224 GPUs. Relative to ideal linear scaling, efficiency is 100.6% at 16
+GPUs, 99.2% at 160 GPUs, and 97.5% at both 216 and 224 GPUs. For Qwen3.8-Flash-Next-180B, total throughput
+increases from 2.50 PFLOPS on 16 GPUs to 9.98 PFLOPS on 64 GPUs, reaching 99.8% of ideal linear scaling, with
+per-GPU throughput remaining within 155.9–156.5 TFLOPS across all scales. Section B gives the configurations.
+6 Long-context training
+Long sequences move the bottleneck from weights to activations and attention: activation memory grows linearly
+with sequence length, and attention FLOPs grow quadratically. NexTron handles both. It keeps model states in host
+memory, which leaves GPU memory for activations, and with context parallelism it splits each sequence, with its
+activations and attention computation, across several GPUs. Figure 5 reports full-parameter training on sequences
+of 256K and 1M tokens, as well as sequences of 128K tokens for Muse-Glimmer-30B, corresponding to its maximum
+context length. At 256K, Qwen3.8-27B trains at 42.7% MFU on one node and Nemotron-3-Super-120B at 34.8% on
+two. Muse-Glimmer-30B maintains 49.5% MFU at 128K, compared with 50.3% in Table 1. At one million tokens per
+sequence, Qwen4-35B-A3B trains on a single node at 5,504 tokens per second per GPU, and Kimi-K3.1-Pro, with 2.8T
+parameters, trains on 224 GPUs at 310 TFLOPS per GPU (31.4% MFU). Table 4 lists step times and configurations.
+6
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+Long‑context training on NVIDIA H100 SXM
+bars: tokens/s per GPU · labels: TFLOPS per GPU and MFU against the 989 TFLOPS dense BF16 peak · CP: GPUs per sequence
+0
+2,000
+4,000
+6,000
+tokens/s per GPU
+1M‑token sequences
+Kimi‑K3.1‑Pro
+224 GPUs · CP 32
+415 310 TFLOPS · 31.4% MFU
+Qwen4‑35B‑A3B
+8 GPUs · CP 8
+5,504 128.7 TFLOPS · 13.0% MFU
+256K‑token sequences
+Qwen3.8‑27B
+8 GPUs · CP 4
+1,333 422.8 TFLOPS · 42.7% MFU
+Gemma‑4‑26B‑A4B
+8 GPUs · CP 2
+2,191 203.7 TFLOPS · 20.6% MFU
+Nemotron‑3‑Super‑120B
+16 GPUs · CP 4
+2,661 344.6 TFLOPS · 34.8% MFU
+Qwen3.8‑Flash‑Next‑180B
+16 GPUs · CP 4
+2,593 111.1 TFLOPS · 11.2% MFU
+MiniMax‑M3.1‑Flash
+32 GPUs · CP 8
+1,475 258.0 TFLOPS · 26.1% MFU
+128K‑token sequences, the model’s maximum context length
+Muse‑Glimmer‑30B
+8 GPUs · CP 2
+2,302 490.1 TFLOPS · 49.5% MFU
+Figure 5 | Long-context training on H100 SXM GPUs. Bars give tokens per second per GPU, and labels give model TFLOPS
+per GPU, attention included, and MFU relative to the 989 TFLOPS dense BF16 peak. CP is the number of GPUs that share each
+sequence through context parallelism. All runs use BF16 computation with FP32 master weights and Adam states.
+7 Extensibility: FP8 and the Muon optimizer
+FP8 and Muon on NVIDIA H100 SXM
+bars: tokens/s per GPU · labels: TFLOPS per GPU and MFU, FP8 operations against the 1,979 TFLOPS dense FP8 peak, the others against the 989 TFLOPS dense BF16 peak
+0
+5,000
+10,000
+15,000
+20,000
+25,000
+tokens/s per GPU
+gpt‑oss‑20B pre‑training (MLPerf Training) · expert matrix multiplications in FP8
+AdamW
+8 GPUs
+19,757 452 TFLOPS · 36.1% MFU
+Muon
+8 GPUs
+18,587 425 TFLOPS · 34.0% MFU
+Figure 6 | FP8 matrix multiplications with AdamW and Muon: gpt-oss-20B MoE pre-training (MLPerf Training) on a single node
+with eight H100 SXM GPUs, a global batch size of 192 sequences of 8,192 tokens each, and gradient clipping at 1.0. Expert matrix
+multiplications run in FP8. Bars show tokens per second per GPU; labels indicate model TFLOPS per GPU and MFU, with FP8
+operations normalized to the 1,979 TFLOPS dense FP8 peak and all other operations to the 989 TFLOPS dense BF16 peak.
+NexTron’s RAM-centric architecture is agnostic to both layer arithmetic and the optimizer update rule.
+We
+demonstrate this on the gpt-oss-20B MoE pre-training benchmark of MLPerf Training (Mattson et al., 2020): a
+20B-parameter model with 32 experts per layer and four active per token (OpenAI, 2025), pre-trained on C4 (Raffel
+et al., 2020) with 8,192-token sequences, on a single node with eight H100 GPUs, a global batch size of 192 sequences
+and gradient clipping at 1.0 (Fig. 6). The expert matrix multiplications run in FP8 (Micikevicius et al., 2022), E4M3
+in the forward pass and E5M2 for activation gradients, with weight gradients in BF16. With AdamW (Loshchilov
+and Hutter, 2019) as the baseline optimizer, NexTron sustains 19,757 tokens per second per GPU and 452 TFLOPS
+per GPU (36.1% MFU), with FP8 operations counted against the 1,979 TFLOPS dense FP8 peak of the H100. With
+Muon (Jordan et al., 2024; Liu et al., 2025b) in place of AdamW, it sustains 18,587 tokens per second per GPU and 425
+TFLOPS per GPU (34.0% MFU): a step takes 10.58 s against 9.96 s, and the backward pass takes 7.60 s against 7.68 s.
+The 35B-A4B pre-training experiment in Section 5 also runs with Muon.
+8 Same-model comparison with Megatron and DeepSpeed
+We compare systems on the same model in tokens per second per GPU, a metric that does not depend on how
+each system counts FLOPs (Fig. 7). For Megatron Bridge, NVIDIA publishes H100 runs for four of the models listed
+in Table 1 (NVIDIA, 2026a,c,d,f); we take the fastest full-parameter run on each model page. For Megatron Core
+and DeepSpeed ZeRO-3, we report measurements from our prior benchmarking experiments on two of the models
+(Physion Labs, 2026b), conducted with ms-swift as the frontend (Zhao et al., 2024). We found no published H100
+throughput results for the other models.
+7
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+Same model, more tokens per second
+H100 SXM · tokens/s per GPU · NexTron computes in BF16 and keeps master weights and Adam states in FP32 · labels give NexTron’s speedup
+NexTron
+Megatron Bridge, as published by NVIDIA
+Megatron Core, measured
+DeepSpeed ZeRO‑3, measured
+2,884
+BF16
+8 GPUs
+1,784
+1.62×
+16 GPUs
+860
+3.35×
+16 GPUs
+579
+4.98×
+16 GPUs
+Qwen3.8‑27B
+6,805
+BF16
+8 GPUs
+1,028
+6.6×
+8 GPUs
+999
+6.8×
+16 GPUs
+318
+21.4×
+16 GPUs
+Gemma‑4‑26B‑A4B
+2,954
+BF16
+8 GPUs
+2,622
+1.13×
+FP8
+32 GPUs
+Muse‑Glimmer‑30B
+4,046
+BF16
+16 GPUs
+2,969
+1.36×
+64 GPUs
+Nemotron‑3‑Super‑120B
+Figure 7 | Tokens per second per GPU on the same models using H100 SXM GPUs. NexTron computes in BF16 with FP32 master
+weights and Adam states; labels indicate its speedup over each baseline, and the GPU count of each run is shown below its bar.
+Megatron Bridge values are the fastest full-parameter H100 runs NVIDIA publishes for each model; the Muse-Glimmer-30B run
+uses FP8 matrix multiplications. Megatron Core and DeepSpeed ZeRO-3 values come from our prior benchmarking experiments
+(Physion Labs, 2026b), under the conditions in Section C.
+NexTron outperforms every competing system on every model compared. Against Megatron Bridge, it processes
+1.62× the tokens per second per GPU on Qwen3.8-27B using half as many GPUs, 6.6× on Gemma-4-26B-A4B using the
+same number of GPUs and 1.36× on Nemotron-3-Super-120B using one-quarter as many GPUs. On Muse-Glimmer-
+30B, NVIDIA’s fastest run uses FP8 matrix multiplications on four times as many GPUs; NexTron, in BF16, achieves
+1.13× its throughput and 2.05× that of the fastest BF16 run. Against Megatron Core and DeepSpeed ZeRO-3, Nex-
+Tron is 3.35× and 4.98× faster on Qwen3.8-27B, and 6.8× and 21.4× faster on Gemma-4-26B-A4B. The gap is widest
+on Gemma-4-26B-A4B, a fine-grained MoE model whose low computational cost per token leaves GPU-resident
+backends bound by memory and communication: on the same eight GPUs, NVIDIA’s own recipe recomputes every
+activation and processes 1,028 tokens per second per GPU, whereas NexTron processes 6,805.
+The Megatron Bridge runs follow NVIDIA’s published recipes (Section C) with 10 to 100 steps; the Gemma-4-26B-
+A4B recipe is a fine-tuning recipe. The experimental conditions differ in two respects. Sequence length: Megatron
+Bridge trains on full 4,096-token sequences of mock or public data; NexTron trains on real SFT samples (mean
+lengths 661 to 1,534 tokens on Dolci and MedCalc, and ≈14K tokens on LongAlign-10k for Gemma-4-26B-A4B),
+packed into longer sequences, and attention is computed only within each sample, so its attention cost differs from
+that of a full 4,096-token sequence. Tokens per step: throughput varies with the number of tokens per step. Megatron
+Bridge processes 192 sequences (786,432 tokens) per step on Muse-Glimmer-30B, 32 (131,072 tokens) on Gemma-4-
+26B-A4B and 1,280 (5.24M tokens) on Nemotron-3-Super-120B; NexTron processes 640 samples (about 394K tokens)
+per step on Muse-Glimmer-30B, and 1,048,576 tokens per step on both Gemma-4-26B-A4B (about 75 samples) and
+Nemotron-3-Super-120B (about 1,730 samples). The Megatron Core and DeepSpeed ZeRO-3 runs use 16 GPUs and
+a multimodal SFT mix with sequences of up to 32K tokens. For every baseline, we use the fastest value its source
+reports. On LongAlign-10k samples with mean lengths ranging from 12.5K to 14.7K tokens, NexTron remains faster
+than every baseline on every model compared (Table 7).
+9 Convergence testing
+A faster engine is useful only if it preserves training quality. We evaluate NexTron in three respects: training loss
+compared with Megatron on identical data, the downstream quality of fine-tuned models, and the stability of a long
+pre-training run.
+8
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+9.1 Loss parity with Megatron
+a Qwen3.8‑27B
+same packed rows · 64K‑token rows
+NexTron · MI325X
+Megatron · H200
+Megatron · MI325X
+0.2
+0.3
+0.4
+0.5
+loss
+‑1%
+0
++1%
+difference from Megatron · H200
+NexTron: mean 0.11%, max 0.35%
+1
+5
+10
+15
+20
+step
+b Gemma‑4‑26B‑A4B
+same packed rows · 128K‑token rows · one epoch
+NexTron · MI325X
+Megatron · H200
+Megatron · MI325X
+0.5
+1
+1.5
+2
+loss
+‑1%
+0
++1%
+difference from Megatron · H200
+NexTron: mean 0.23%, max 0.79%
+1
+40
+80
+120
+162
+step
+Figure 8 | Loss of NexTron and Megatron on the same packed rows with the same optimizer settings, on one node with eight
+GPUs per run. Top: loss per step. Bottom: each run’s difference from Megatron on H200, as a percentage of its loss. On Gemma-
+4-26B-A4B, the Megatron run on MI325X ends early because of kernel bugs in Megatron on ROCm.
+We train Qwen3.8-27B and Gemma-4-26B-A4B starting from their released weights using NexTron and with Mega-
+tron Core 0.22 and Megatron Bridge (NVIDIA, 2026h) on the same packed rows: NexTron records the rows it trains
+on, and Megatron reads them in the same order. Both use Adam with 𝛽2 = 0.999, a constant learning rate of 10−5, no
+gradient clipping, loss averaged over tokens and, on Gemma-4-26B-A4B, no router auxiliary loss. Megatron runs on
+an H200 node and on an MI325X node, and NexTron on the MI325X node (Fig. 8). On Qwen3.8-27B, on 64K-token
+rows, NexTron’s loss differs from Megatron’s on H200 by 0.11% on average and by at most 0.35%, smaller than the
+difference between Megatron’s losses on the two GPU architectures (0.31% on average, at most 0.76%). With the
+learning rate set to zero, which isolates the forward computation, the two engines’ losses differ by at most 0.07%. On
+Gemma-4-26B-A4B, over one epoch of LongAlign-10k (Bai et al., 2024), comprising 162 steps of 128K-token rows,
+NexTron’s loss differs from Megatron’s on H200 by 0.23% on average and by at most 0.79%, and the mean loss over
+the epoch is 0.7611 for NexTron and 0.7615 for Megatron.
+9.2 Downstream quality after fine-tuning
+In our prior benchmarking experiments (Physion Labs, 2026b), we fine-tuned Qwen3.8-27B and Gemma-4-26B-A4B
+with NexTron, Megatron Core and DeepSpeed ZeRO-3 using the same frontend, ms-swift (Zhao et al., 2024), with
+identical hyperparameters: one epoch in BF16 on a multimodal SFT mix of long-context text, image and video data,
+sequences of up to 32,768 tokens, a learning rate of 10−5 with cosine decay and 3% warm-up, weight decay of 0.1
+and an effective batch size of 256, on two nodes of eight H100 GPUs. Figure 9 compares the final checkpoints on ten
+benchmarks covering knowledge, reasoning, mathematics, instruction following, image and video understanding
+and long contexts. Averaged across the ten benchmarks, the mean scores for Qwen3.8-27B and Gemma-4-26B-A4B
+trained with NexTron are 0.651 and 0.638, respectively, against 0.657 and 0.628 for Megatron Core and 0.626 and
+0.616 for DeepSpeed ZeRO-3. On every benchmark, NexTron’s score is within 0.044 of Megatron Core’s.
+9.3 Stability in pre-training
+Figure 10 shows a segment of our pre-training run with NexTron: 8,640 steps and 544B tokens. The loss falls from
+12.83 to 1.15. After the first 39B tokens, the gradient norm stays below 0.3 on all but three of the remaining 8,020
+steps, at step 1,839 (0.58) and steps 4,512 and 4,513 (0.51 and 0.40), and returns to 0.15 and 0.16 on steps 1,840 and
+4,514. Over the last 6,640 steps, the median gradient norm is 0.071 and its 99th percentile is 0.152.
+9
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+a Qwen3.8‑27B
+score of each baseline minus NexTron’s, after one epoch of SFT
+Megatron Core
+DeepSpeed ZeRO‑3
+NexTron
+−.10
+−.05
+0
++.05
++.10
+Average
+.651
+MMLU‑Pro
+.685
+GPQA‑Diamond
+.485
+MATH‑500
+.734
+IFEval (strict)
+.682
+MMMU‑Pro
+.634
+MathVista
+.631
+MMBench
+.875
+LongBench v2
+.354
+Video‑MME
+.711
+MVBench
+.720
+b Gemma‑4‑26B‑A4B
+score of each baseline minus NexTron’s, after one epoch of SFT
+Megatron Core
+DeepSpeed ZeRO‑3
+NexTron
+−.10
+−.05
+0
++.05
++.10
+Average
+.638
+MMLU‑Pro
+.673
+GPQA‑Diamond
+.465
+MATH‑500
+.694
+IFEval (strict)
+.839
+MMMU‑Pro
+.595
+MathVista
+.693
+MMBench
+.877
+LongBench v2
+.328
+Video‑MME
+.645
+MVBench
+.571
+Figure 9 | Benchmark scores after one epoch of SFT with each backend, from our prior benchmarking experiments (Physion
+Labs, 2026b). Dots give each baseline’s score minus NexTron’s; the column on the right gives NexTron’s score. Average is the
+mean over the ten benchmarks.
+Loss and gradient norm over a segment of our pre‑training workload
+8,640 steps · 544B tokens · one point per step
+1.0
+1.4
+1.8
+2.2
+2.6
+loss
+starts at 12.83
+1.15
+0.03
+0.1
+0.3
+1
+3
+10
+gradient norm
+step 1,839: 0.58
+steps 4,512–4,513: 0.51, 0.40
+first 39B tokens: 587 steps above 0.3
+• steps above 0.3: 3 of the 8,020 steps after the first 39B tokens
+0B
+100B
+200B
+300B
+400B
+500B
+tokens
+Figure 10 | Loss and gradient norm per step over a segment of our pre-training run with NexTron, plotted against the cumulative
+number of training tokens. The loss axis is truncated at 2.6. Red dots mark steps with a gradient norm above 0.3; circled dots
+mark those after the first 39B tokens.
+10 Online reinforcement learning
+NexTron can also serve as the policy-update backend for online RL. We first compare it with other RL stacks on the
+same model and GPUs, then run GRPO on eight models.
+Against veRL and Miles. In our prior benchmarking experiments (Physion Labs, 2026b), we trained Qwen3.8-27B
+with GRPO on image and video questions from ViRL39K and Video-R1 (Wang et al., 2025; Feng et al., 2025), on two
+nodes with eight H100 GPUs each, with the same settings for every system: 256 prompts per iteration with eight
+responses of up to 2,048 tokens each, one optimizer step per iteration, a learning rate of 10−6, a clipping threshold
+of 0.2, no KL penalty, gradient clipping at 1.0 and a sampling temperature of 1.0. Within veRL (Sheng et al., 2025),
+10
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+GRPO on Qwen3.8‑27B: same model, same 16 H100s
+seconds per iteration · 256 prompts × 8 responses · image and video questions · labels give NexTron’s speedup in iteration time
+policy update
+rollout generation
+log‑prob recomputation, sync and other
+veRL · NexTron
+80.4
+131.1
+Total: 239.6 s
+veRL · PyTorch FSDP2
+129.6
+131.5
+Total: 310.9 s 1.30×
+veRL · Megatron Core
+274.9
+135.7
+115.0
+Total: 525.6 s 2.19×
+Miles · Megatron Core
+299.3
+146.9
+333.9
+Total: 780.1 s 3.26×
+Figure 11 | GRPO on Qwen3.8-27B on two nodes with eight H100 SXM GPUs each, with identical settings for every system;
+baseline times from our prior benchmarking experiments (Physion Labs, 2026b). Seconds per iteration, split into the policy
+update, rollout generation, and log-probability recomputation, weight synchronization and other overheads. Within veRL, only
+the backend differs; Miles uses Megatron Core with SGLang rollouts. The number after each bar is the total time per iteration,
+followed by NexTron’s speedup.
+GRPO iteration time on H100
+seconds per iteration · NexTron policy update with vLLM rollouts · DAPO‑Math‑17k
+policy update
+NexTron
+rollout generation
+vLLM
+weight sync and other
+Gemma‑4‑26B‑A4B
+8 GPUs
+13.7
+27.7
+Total: 48.5 s
+Qwen3.8‑27B
+8 GPUs
+51.9
+51.5
+Total: 115.4 s
+Muse‑Glimmer‑30B
+8 GPUs
+44.7
+37.0
+Total: 92.2 s
+Nemotron‑3‑Super‑120B
+32 GPUs
+23.8
+37.9
+Total: 68.3 s
+MiMo‑V2.6‑Flash
+32 GPUs
+19.3
+67.0
+Total: 96.5 s
+GLM‑5.3‑Flash
+48 GPUs
+27.6
+87.4
+Total: 123.4 s
+MiniMax‑M3.1‑Flash
+64 GPUs
+26.9
+157.2
+Total: 192.4 s
+DeepSeek‑V4.1‑Flash
+96 GPUs
+33.5
+168.6
+Total: 210.0 s
+Figure 12 | GRPO iteration time on H100 SXM GPUs, split into the NexTron policy update, rollout generation with vLLM, and
+weight synchronization with other overheads; the number after each bar is the total time per iteration.
+which generates rollouts with vLLM, only the backend changes: NexTron, PyTorch FSDP2 (Zhao et al., 2023) or
+Megatron Core (NVIDIA, 2026h). Miles (RadixArk, 2025) runs Megatron Core with SGLang rollouts (Zheng et al.,
+2024). The baseline times are taken from those experiments. NexTron completes an iteration in 239.6 s, compared
+with 310.9 s for FSDP2, 525.6 s for Megatron Core and 780.1 s for Miles, corresponding to 1.30×, 2.19× and 3.26× the
+iteration throughput, respectively (Fig. 11). Rollout generation takes 131–136 s in every veRL configuration, so the
+gain comes from the backend. The policy update takes 80.4 s compared with 129.6, 274.9 and 299.3 s, 1.61–3.72×
+faster. Log-probability recomputation, weight synchronization and other overheads take 28.1 s against 49.8 and
+115.0 s within veRL: more tokens per pass means fewer passes for recomputation. Scores on ten benchmarks are
+comparable across all systems (Physion Labs, 2026b).
+Eight models. We train eight models listed in Table 1 with GRPO (Shao et al., 2024) on the 14,116 English problems
+from DAPO-Math-17k (Yu et al., 2025), rewarding the final boxed answer. In each iteration, vLLM 0.34 (Kwon et al.,
+2023) samples eight responses per prompt on the same GPUs, NexTron applies one optimizer step to all responses,
+and the updated weights are synchronized with vLLM. All runs share one recipe: a learning rate of 10−6, a clipping
+threshold of 0.2, no KL penalty, gradient clipping at 1.0 and a sampling temperature of 1.0, with BF16 computation
+and FP32 master weights and Adam states. The number of prompts per iteration scales with the GPU count, from
+64 on one node to 768 on 12 nodes.
+An iteration takes 48.5 s for Gemma-4-26B-A4B on 8 GPUs and 210.0 s for DeepSeek-V4.1-Flash on 96 GPUs (Fig. 12);
+Table 5 in Section B lists the time spent for each phase. The policy update takes 13.7–51.9 s at 1,851–7,110 tokens per
+11
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models
+second per GPU, 72–104% of the corresponding SFT throughput in Table 1, and weight synchronization takes 2.1–
+6.7 s. For the dense Qwen3.8-27B and Muse-Glimmer-30B, the policy update and generation take similar amounts of
+time. On the largest MoE models, generation dominates, taking 81.7% of the iteration for MiniMax-M3.1-Flash and
+80.3% for DeepSeek-V4.1-Flash, compared with 14.0% and 16.0%, respectively, for the policy update.
+11 Related Work
+GPU-resident training backends. Megatron-LM (Shoeybi et al., 2019) partitions models with tensor, pipeline and
+expert parallelism; NVIDIA reports H100 throughput for Megatron Core and Megatron Bridge, as well as in studies
+of MoE training at scale (Yan et al., 2026; NVIDIA, 2026g,h; Liu et al., 2025a). ZeRO (Rajbhandari et al., 2020) and
+PyTorch FSDP (Zhao et al., 2023) shard model states across data-parallel GPUs; TorchTitan (Liang et al., 2024) and
+LLM Foundry (MosaicML, 2024) build PyTorch-native training stacks on FSDP, and large-scale pre-training efforts
+for models such as Llama 3 (Grattafiori et al., 2024) and Nemotron-4 (NVIDIA, 2024b) use thousands of GPUs. All of
+these keep model states in GPU memory during the step.
+Host memory for model states. ZeRO-Offload (Ren et al., 2021) moves optimizer states and the optimizer step to
+the CPU. MegaTrain (Yuan et al., 2026) stores parameters and optimizer states in host memory and streams layers
+to a single GPU, training 100B+ parameter models at full precision on one device. NexTron builds a RAM-centric
+architecture around FP32 persistent model states, co-scheduling layer streaming and gradient synchronization. It
+supports both NVIDIA and AMD hardware and scales from 8 GPUs on a single node to 224 GPUs across 28 nodes.
+Precision of model states. Mixed-precision training keeps FP32 master weights because 16-bit weights discard
+small updates (Micikevicius et al., 2018), and training with BF16 weights converges worse (Zamirai et al., 2020). BF16
+has 8 significant bits, so a BF16 weight ignores any change smaller than 0.2–0.4% of its magnitude: at a fine-tuning
+learning rate of 10−5, an Adam step, of the order of the learning rate, cannot change any BF16 weight larger in
+magnitude than 0.005. NexTron keeps master weights and Adam states in FP32.
+Training frameworks. ms-swift (Zhao et al., 2024), veRL (Sheng et al., 2025) and Miles (RadixArk, 2025) orchestrate
+SFT and RL workflows on top of a backend engine. NexTron serves as such a backend.
+12 Conclusion
+The GPU memory wall in training is a placement problem, not a precision problem. NexTron moves every persistent
+model state off the GPU and leaves the GPU the work only the GPU can do. With BF16 computation and FP32
+master weights and Adam states, it reaches 54.9% MFU on NVIDIA H100 and 45.6% on AMD MI325X, trains a 2.8T-
+parameter model on 224 GPUs, scales nearly linearly to 224 GPUs, trains on sequences of one million tokens, and
+outpaces Megatron Bridge, Megatron Core and DeepSpeed ZeRO-3 by 1.13–21.4× on every model for which a direct
+comparison is available. In online RL, it completes GRPO iterations 1.3–3.3× faster than veRL and Miles on the same
+GPUs. Through this work, we hope to have shown that scaling intelligence is not just about acquiring more or better
+GPUs, but also about making better use of the ones we already have. We can train larger and more capable models
+without a proportional increase in cost, energy consumption, or environmental impact. Intelligence is expensive to
+scale. But how expensive it is depends on how well we compute.
+12
+PHYSION LABS
+NexTron: Next-Generation Training Engine for Frontier Models

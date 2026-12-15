@@ -1,0 +1,4499 @@
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+1
+DPRM: A Plug-in Token-Ordering Module for
+Discrete Diffusion Models
+Dake Bu, Wei Huang, Andi Han, Si Wu, Hau-San Wong, Qingfu Zhang, Taiji Suzuki, and Atsushi Nitanda
+Abstract—Discrete diffusion models admit many token orders, yet most systems rely on confidence-based decoding. Confidence is a
+strong and efficient heuristic, but it can be myopic because local certainty does not measure a position’s effect on terminal quality. We
+introduce DPRM (Doob h-transform Process Reward Model), a plug-in token-ordering module induced by a terminal-reward-tilted
+trajectory distribution. The Doob transform converts terminal reward into a process reward for each candidate position. A compact
+estimator indexed by generation progress, confidence, and optional positional or task state makes this correction reusable across partial
+states. DPRM changes only token order; the host architecture, denoising objective, supervision, and token sampler remain fixed. We
+derive the reward-tilted law for deterministic host updates, bound the marginal shortlist approximation to its Gibbs policy, and quantify the
+score error of a table that records each rollout at most once per bucket. Across nine recent open-source hosts spanning language,
+multimodal generation, and scientific sequences, DPRM improves reasoning, numeric VQA, visual-codebook ordering, and
+preference-conditioned generation. Relative to confidence, it improves PUMA GSM8K by 14.6%, Omni-Diffusion CLIP-L/14 by 13.2%,
+Prism voted accuracy from 82.41% to 83.85%, and RealWorldQA numeric/count accuracy by 8.97 points. Matched scientific gains include
+8.3% in DCM nonzero recovery, 15.0% in GenMol QED, and 53.3% in SDPO-DNA total utility. Entropy and random-order controls show
+that the gains do not come from favoring uncertain tokens indiscriminately. Token-order traces and shared-state interventions instead
+show how terminal reward can correct a locally confident but globally poor choice.
+Index Terms—Discrete diffusion models, token ordering, process reward models, masked diffusion, Doob h-transform.
+✦
+1
+INTRODUCTION
+Autoregressive LLMs have achieved remarkable performance
+in mathematics, coding, and agentic problem solving [1–4],
+but left-to-right generation is a modeling choice rather than
+a universal property of the data. Many scientific objects are
+governed by global constraints and bidirectional dependen-
+cies: discrete-diffusion protein models outperform same-scale
+autoregressive protein LMs on function, localization, interac-
+tion, annotation, and foldability tasks [5]; masked diffusion
+improves regulatory DNA generation by modeling DNA
+bidirectionally [6]; and masked discrete diffusion is a natural
+fit for sparse, non-sequential single-cell transcriptomes [7].
+These results suggest that scientific generation may need
+global, flexible-order denoising rather than a fixed serial
+order. The same shift is visible in language and multimodal
+modeling, where data types and conditioning signals are
+increasingly combined rather than handled by one fixed
+sequential interface [8]. Large discrete diffusion models such
+as LLaDA [9] and Dream [10] show that autoregression is
+no longer the only viable default, while Mercury [11] and
+Gemini Diffusion [12] suggest that flexible-order generation
+can also offer practical throughput advantages [13, 14].
+•
+Dake Bu, Hau-San Wong and Qingfu Zhang are with City University of
+Hong Kong.
+•
+Dake Bu and Atsushi Nitanda are with CFAR and IHPC, A*STAR.
+•
+Wei Huang is with RIKEN AIP and The Institute of Statistical Mathemat-
+ics.
+•
+Andi Han is with the University of Sydney.
+•
+Si Wu is with South China University of Technology.
+•
+Taiji Suzuki is with The University of Tokyo and RIKEN AIP.
+•
+Atsushi Nitanda is also with Nanyang Technological University.
+•
+Corresponding authors: Atsushi Nitanda (atsushi_nitanda@a-star.edu.sg)
+and Hau-San Wong (cshswong@cityu.edu.hk).
+This flexibility, however, exposes a new algorithmic
+question that autoregressive models largely hide:
+how should a discrete diffusion model order its tokens?
+Related non-diffusion work reaches a similar conclusion
+for graphs and molecules, where learned-order autoregres-
+sive models treat generation order as a state-dependent
+policy [15]; adaptive token optimization is also an explicit
+efficiency variable in recent vision transformers [16]. Recent
+masked-diffusion work likewise shows that token order
+is not a minor implementation detail. Kim et al. [17] im-
+prove masked diffusion models through adaptive inference
+order, and Kim et al. [18] align training and decoding
+with confidence-progressive masks. Confidence or entropy
+ranking is also the native rule in masked image generators
+and in several recent language, multimodal, and search hosts,
+including Omni-Diffusion, LLaDA-V, and Prism [19–22].
+Confidence is cheap, model-internal, and effective, making it
+the strongest common heuristic across our nine hosts.
+Confidence is not, however, an objective for terminal
+quality. It can make myopic choices, suppress useful explo-
+ration, and reveal end-of-text tokens too early when the best
+completion begins with a less-confident position [23, 24].
+Recent learned unmasking policies also treat confidence
+order as a baseline to improve upon: a small transformer
+maps token confidence, mask status, time, and position-
+aware attention to token-order decisions [25]. Work on
+language reasoning further shows that high-entropy minority
+tokens can carry disproportionate learning signal [26], and
+bypassing uncertain tokens can reduce reasoning coverage
+in diffusion models [27]. These findings identify where
+confidence may fail, but they do not imply that the least-
+confident position should be revealed first. Our entropy and
+random-order controls confirm this distinction: uncertainty
+arXiv:2604.24357v5  [cs.LG]  13 Dec 2026
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+2
+alone does not recover the gains of reward-guided order.
+This raises the central question of the paper:
+can token ordering use task reward information beyond local
+confidence without changing the host diffusion model?
+We answer yes by deriving token order from terminal
+reward. Let the host decoder define a base distribution
+over complete trajectories, and tilt that distribution by
+exp(βR(XT )). For deterministic host updates, its Doob
+h-transform gives the exact token-order law whose local
+correction is the conditional log-moment of terminal reward
+after revealing each candidate position. With stochastic
+token updates, this correction instead defines an order-
+policy target; retaining the host token kernel need not realize
+the full terminal tilt. DPRM starts from confidence order
+and introduces this correction only when it is supported
+by observed trajectories. It therefore preserves the host
+model, loss, data, and token sampler while approximating
+the induced Gibbs ordering policy [28–31].
+The approximation is deliberately lightweight. It shares
+only the reward correction through cells indexed by gener-
+ation phase, confidence, and, when needed, position, EOT
+status, or a task-specific variable; the full partial state still
+determines the host logits and provisional tokens. Confidence
+is available without another model call, while phase and
+position retain structure known to matter for token order
+[24, 25]. Counts and readiness gates prevent sparse cells
+from overriding confidence. This plug-in design is comple-
+mentary to diffusion self-guidance methods that also control
+generation without retraining the base model [32].
+With exact process rewards and fresh i.i.d. candidate
+multisets at every step, the marginal stagewise Soft-BoN law
+approaches the exact Gibbs-policy target at rate O(T/N) in
+terminal forward KL. For a predictable recording protocol
+with at most one contribution per bucket per rollout, a
+finite-horizon martingale Hoeffding bound controls adaptive
+estimation error; separate terms account for state abstraction,
+incomplete gating, continuation-policy mismatch, and drift.
+Conditional optimization results identify regimes in which
+confidence reduces early gradient noise and reward guidance
+increases late residual coverage. These results count param-
+eter updates under explicit oracle and coverage conditions;
+the experiments evaluate the controllers rather than certify
+those conditions.
+We evaluate nine recent public hosts spanning pretrain-
+ing, post-training, test-time search, vision-language decoding,
+visual generation, proteins, cells, molecules, and regula-
+tory DNA. Each comparison keeps the host model, token-
+value rule, objective, and evaluator fixed. Confidence is the
+common reference, with the host’s native or random order
+included when relevant. DPRM improves PUMA GSM8K by
+14.6%, Omni-Diffusion CLIP-L/14 by 13.2%, Prism voted
+accuracy from 82.41% to 83.85%, and RealWorldQA numer-
+ic/count accuracy by 8.97 percentage points. Scientific gains
+include 8.3% in DCM nonzero recovery, 15.0% in GenMol
+QED, and 53.3% in SDPO-DNA total utility.
+For seven hosts, training or calibration supplies a reusable
+table, so evaluation adds only scalar lookup and reranking
+and makes no additional denoiser calls. Prism and Omni
+require online values for different, experimentally verified
+reasons. Prism is a test-time scaling method: its verifier
+reward exists only after search begins, and there is no
+training-stage trajectory stream with which to prefill the table.
+Omni poses a transfer problem instead. A phase/confidence
+table learned from earlier prompts failed grouped validation
+and almost always reproduced confidence on new prompts,
+so we estimate token-order values from continuations of the
+current canvas. The added NFE and path costs of these two
+settings are reported explicitly.
+We also test why the order changes matter. Complete
+PUMA traces show that DPRM reveals positions farther
+apart, returns more often to earlier masks, and commits
+numbers after more context is available. In Omni, changing
+one position from the same partial canvas changes the later
+image. DPLM supplies the opposite control: token order
+changes, but the final files remain identical. Full protocols,
+ablations, computational comparisons, uncertainty analyses,
+and host-level interpretations are given in the Supplementary
+Material. Code and retained artifacts are available at GitHub
+and Hugging Face, respectively.
+Prior dissemination and journal extension. An earlier
+version was posted on arXiv and presented orally at the
+non-archival ICML 2026 FoGen workshop [33]. This journal
+version adds the Omni and LLaDA-V studies, including
+disjoint test sets, controlled order interventions, and the
+negative AI2D result. It also adds full trace analyses, con-
+troller ablations, cost and uncertainty reporting, scientific
+replications, and the DPLM order-insensitivity test. The
+Supplementary Material documents the new experiments
+and their settings host by host.
+2
+DPRM AS A PLUG-IN ORDERING MODULE
+2.1
+A Generic View of Token Ordering in Diffusion
+Models
+Let a clean token sequence be x = (x1, . . . , xL) ∈[V ]L,
+where V is the vocabulary and L is the sequence length; in
+language settings, x may be a prompt–response pair. Let c
+denote any fixed conditioning input, such as a prompt or
+image. A partially observed token array is
+z = (z1, . . . , zL) ∈([V ] ∪{[MASK]})L,
+where each coordinate is either a visible token or the mask
+symbol. We use t ∈{0, . . . , T} for the denoising step and
+write the available host state as s = (c, z, t).
+Many diffusion algorithms share the same ordering
+problem. At state s, let I(s) be the candidate items that may
+be updated next. In a reveal-only host these are the masked
+positions; hosts with remasking, branching, or verification
+may include visible positions or partial hypotheses. Selecting
+item i ∈I(s) triggers the host-specific update at that
+position, such as reveal, remask, branch, or verify.
+The generic computation has three steps:
+1) compute a base proposal score ψi(s) for each i ∈I(s);
+2) rank candidate items using an ordering score;
+3) choose an update budget m(s) and apply the host
+update to the top-m(s) items.
+Different hosts differ mainly in the base proposal ψi(s)
+and the update attached to each item i. Random masking
+uses a uniform proposal. Random decoding corresponds to
+ψi(·) = 1. Confidence-based decoding uses ψi(s) = pi(s),
+where pi(s) is the model’s current confidence at item i.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+3
+Fig. 1: DPRM as a plug-in token-ordering module. The host supplies candidate positions and provisional token values;
+DPRM changes only their order. Confidence initializes the proposal, and a process-reward estimate reranks either a sampled
+shortlist or the full candidate set.
+In reveal-only settings, we later write M(z) ⊆[L] for
+the masked coordinates and recover the simpler notation
+I(s) = M(z).
+We now introduce DPRM as a generic plug-in controller
+for this template.
+2.2
+Progressive online DPRM
+We propose DPRM (Doob h-transform Process Reward
+Model), a token-ordering module induced by a reward-
+tilted trajectory law. The name comes from the following
+construction. Let q0 denote the transition law induced by the
+host’s base controller. Under q0, let (S0, S1, . . . , ST ) be the
+host Markov chain, where St is the partially observed state
+at step t, and let XT be the completed sample determined by
+ST . For a terminal reward R(XT ) and inverse temperature
+β > 0, define the positive space–time harmonic function
+ht(s) := Eq0[exp(βR(XT )) | St = s] ,
+where ht(s) is the future exponentiated reward expected
+from state s. The classical Doob h-transform [28–30] tilts
+the base transition from s to the next state by the ratio
+ht+1/ht. Thus high-reward future continuations receive
+larger transition probability. DPRM applies this idea to token-
+ordering: it changes the local ordering policy while leaving
+the host architecture, denoising objective, and data pipeline
+unchanged.
+For a current state s, let I(s) be the candidate positions
+in the next token-order decision. Write Kt(ds′ | s, i) for the
+host state-update kernel after selecting position i ∈I(s).
+For deterministic updates, denote the next state by si; this
+includes teacher forcing conditional on a fixed example and
+deterministic token decoding. On the nonempty support of
+the local scores ψ(i; s) > 0, the normalized base proposal is
+q0(i | s) :=
+ψ(i; s)
+∑︁
+j∈I(s) ψ(j; s),
+i ∈I(s),
+(1)
+where I(s) denotes this support. The full Doob target
+reweights the base trajectory law by exp(βR(XT )); larger
+β gives terminal reward more influence. We condition
+on a fixed initial state unless stated otherwise. For a
+random initial law ρ0, the globally tilted law starts from
+ρβ(ds) = ρ0(ds)h0(s)/Zβ, where Zβ = Eρ0h0(S0).
+The exact DPRM process reward is the log-moment future
+reward after selecting position i:
+R⋆
+t (i; s) := 1
+β log Eq0[exp(βR(XT )) | St = s, At = i] . (2)
+For deterministic updates, exp(βR⋆
+t (i; s)) = ht+1(si). In
+general it equals
+∫︁ht+1(s′)Kt(ds′ | s, i). The action marginal
+of the Doob transform is therefore
+π⋆
+t (i | s) :=
+q0(i | s) exp(βR⋆
+t (i; s))
+∑︁
+j∈I(s) q0(j | s) exp(βR⋆
+t (j; s)).
+(3)
+This is the Gibbs ordering policy targeted by DPRM. With
+deterministic updates and the matching initial law, it realizes
+the full reward-tilted trajectory distribution. With stochastic
+updates, the full Doob transform also reweights Kt by ht+1;
+keeping Kt fixed defines a Gibbs-controlled reference process
+that need not have the globally tilted terminal law. Our order-
+only implementation targets this reference policy. It is also
+expensive: evaluating R⋆
+t requires future reward information,
+and normalizing π⋆
+t over all candidate positions can be costly.
+Exact position values are impractical because almost
+every partial sequence is new. We therefore summarize a
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+4
+candidate with quantities available without another model
+call. Its phase ϕt(st) records generation progress, and its
+confidence bin bt(st, i) discretizes the host score ψi(st). Hosts
+may add a small positional or task-specific state when phase
+and confidence alias distinct token-order decisions. This
+design follows evidence that reasoning changes at sparse
+uncertain decisions and that reward learning reallocates
+probability among available reasoning paths [26, 34, 35].
+It is also consistent with learned order policies based on
+confidence, mask status, time, and positional attention, and
+with diffusion analyses that identify position and EOT
+structure as order-relevant [24, 25, 27].
+The pair (ϕ, b) is a bucket: earlier decisions made at similar
+progress and confidence share a future-utility estimate.
+Formally, the projection is
+ζt(st, i) = (ϕt(st), bt(st, i)),
+bt(st, i) = Bin(ψi(st)).
+The full state st still determines the host logits; only the
+reward correction is shared. Thus a new sequence receives
+guidance when its bucket has prior evidence. For each bucket,
+Nϕ,b counts retained records and Sϕ,b accumulates their
+exponentiated terminal rewards. The host-specific event-
+count logs used in the experiments and the predictable
+rollout-level records used in the concentration theorem are
+distinguished below. A shortlist is a candidate collection
+sampled from the base proposal before reranking; the Soft-
+BoN analysis uses an i.i.d. multiset and retains duplicate
+draws. Large candidate sets use a shortlist; small ones can
+use the full set.
+Stage
+1:
+confidence
+alignment. Following PUMA
+[18], teacher-forced training and decoding use the same
+confidence-progressive order. This replaces random training
+states by states visited by the decoder and is efficient when
+confidence identifies easy, stable decisions [36].
+Stage 2: reward-guided shortlist control. After warmup,
+the controller draws a shortlist from q0(· | s) and scores it
+with a process-reward estimate. Each retained selected event
+j contributes its phase ϕj, confidence bin bj, and completed-
+trajectory reward Rj. Define
+Hϕ,b := {j : ϕj = ϕ, bj = b}.
+For phase ϕ and bucket b, we maintain
+Sϕ,b =
+∑︂
+j∈Hϕ,b
+exp(βRj),
+Nϕ,b = |Hϕ,b|.
+(4)
+This gives the estimator
+ˆ︁Rϕ,b =
+{︄1
+β log
+(︂Sϕ,b
+Nϕ,b
+)︂
+,
+Nϕ,b > 0,
+0,
+Nϕ,b = 0.
+(5)
+For a candidate position i in phase ϕ and bucket bi, the
+DPRM-guided score is
+gi = log ψi(s) + β ˆ︁Rϕ,bi.
+(6)
+The gate determines when this estimate is trusted. Let u be
+the controller schedule index, and let Twarm < Tswitch and
+Nready > 0 be the warmup, full-switch, and bucket-readiness
+thresholds.
+Algorithm 1 counts selected events. A single terminal
+reward can therefore enter the same bucket several times.
+For the tracking theorem we use one record per rollout per
+Algorithm 1 Generic DPRM ordering module with event-
+count logging
+Require: state st, candidates I(st), scores ψi(st), phase ϕt,
+budget mt, shortlist size Nt, schedule index u, statistics
+{Nϕ,b, Sϕ,b}
+1: form a candidate set Ct ⊆I(st), with |Ct| ≥mt, using
+the host shortlist rule or the full set
+2: for each i ∈Ct do
+3:
+bi ←Bin(ψi(st))
+4:
+ˆ︁Rϕt,bi ←0 if Nϕt,bi = 0, else 1
+β log
+(︂Sϕt,bi
+Nϕt,bi
+)︂
+5:
+ηi ←ηu(ϕt, bi)
+6:
+gi ←log ψi(st) + β ˆ︁Rϕt,bi
+7:
+si ←(1 −ηi) log ψi(st) + ηigi
+8: end for
+9: select the top-mt set ˆ︁At(st) under si, and apply the host
+updates
+10: complete the trajectory and observe R(XT )
+11: for each i ∈ˆ︁At(st) do
+12:
+Nϕt,bi ←Nϕt,bi + 1, Sϕt,bi ←Sϕt,bi + exp(βR(XT ))
+13: end for
+bucket, chosen using only information available before that
+reward. Each bucket count in the theorem is the number of
+eligible rollouts. The same rollout may contribute to different
+buckets.
+The reference value R⋆
+t uses the declared base contin-
+uation q0. With a frozen host, assigning the bucket before
+drawing a fresh representative context and continuing under
+q0 targets its reference moment. The value for a particular
+action may still differ from the bucket value. An adaptive
+table fed by the currently deployed controller instead ob-
+serves that controller’s conditional return moments. Its error
+relative to q0 must include continuation-policy and context-
+selection discrepancies as well as temporal drift; freezing a
+table alone does not remove these discrepancies.
+We interpolate between confidence and DPRM through
+ηu(ϕ, b) = clip
+(︃
+u −Twarm
+Tswitch −Twarm
+, 0, 1
+)︃
+⏞
+⏟⏟
+⏞
+global transition
+· min
+(︃Nϕ,b
+Nready
+, 1
+)︃
+⏞
+⏟⏟
+⏞
+bucket readiness
+, (7)
+so the practical ranking score is
+si = (1 −ηu(ϕ, bi)) log ψi(s) + ηu(ϕ, bi) gi.
+(8)
+Computational cost. At seven hosts, training or calibration
+produces a reusable value table. DPRM then reranks can-
+didates already scored by the host, leaving the number of
+denoiser calls unchanged from confidence. Prism has no such
+precomputation stage: it is a test-time scaling method, and its
+self-verification reward becomes available only after search
+trajectories have been evaluated. Its table therefore starts
+from confidence on each question and is populated during
+search. Omni has a different limitation. A table trained on
+earlier images failed to predict paired improvements on new
+prompts, so the reported controller compares five token-order
+continuations from the current canvas instead of transferring
+values across unrelated images. Tab. 1 reports both costs; the
+Supplementary Material gives the failed Omni transfer test
+and measured wall-clock and NFE records.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+5
+TABLE 1: Model calls per output relative to confidence. Seven hosts require no extra denoiser calls. Prism and Omni estimate
+rewards online and therefore use more evaluations.
+Hosts
+Relative cost
+Why
+PUMA, DMPO, DPLM, DCM, GenMol, SDPO, LLaDA-V
+1×
+Scalar lookup; no extra denoiser evaluation
+Prism
+1.76× NFE
+Reward estimates computed during search
+Omni-Diffusion
+5× paths
+Five continuations from the same prompt and canvas
+TABLE 2: Theory-to-evidence map. The empirical summaries describe quantities relevant to the conditional results; they
+do not certify the assumptions or their complexity rates. Supplementary Figs. 21–25 give the retained training, readiness,
+variance, and outcome diagnostics.
+Claim
+Compact statement
+Observable check
+Adaptive bucket tracking
+r(N)
+=
+(eβ
+−
+1)
+√︁
+log(2BH/δ)/(2N);
+ϵt = max
+i
+{ηi[r(Ni) + Di] + βηiai
++ β(1 −ηi)|R⋆
+i |}
+, Regt
+≤
+2mtϵt for
+exact top-mt on a common set with predictable rollout
+recording.
+Fig. 5(c,d) gives value/readiness and richer-state controls. Sup-
+plementary Figs. 23–24 show recorded coverage, selected values,
+variance-based descriptive radii, and drift; those radii are not
+the adaptive Hoeffding confidence bound.
+Soft-BoN shortlist
+KL(νβ∥ˆ︁νN) ≤T sinh2(β/2)/N, for marginal laws, exact
+rewards, fresh i.i.d. multisets, and matching initial/update laws.
+Tab. 1 reports the deployed shortlist and evaluation budgets;
+Fig. 2 shows terminal changes after reranking positions from
+one shared state.
+Conditional update counts
+Tconf
+=
+˜︁
+O(κ2/ε) vs. Trand
+=
+˜︁Ω(ead/ε) in the stated
+constant-step noise-floor class; late, TDPRM = ˜︁
+O(log 1/ε) vs.
+Tconf = ˜︁Ω(ebh log 1/ε) under two-sided progress and actual
+residual coverage.
+Fig. 5(a,b) summarizes early CE and hard/OOD outcomes;
+Tab. 4c gives matched pass@K. The recorded selected-bin
+frequencies do not separately identify candidate inclusion and
+selection conditional on inclusion; a direct coverage test requires
+both at matched states.
+The score admits two selection rules. For a shortlist drawn
+from q0, gated Soft-BoN samples candidate occurrences
+with weights proportional to exp(βηi ˆ︁Ri), because candidate
+frequency already represents the base factor; with full
+gate ηi = 1, exact values, fresh i.i.d. draws, and retained
+duplicates, its marginal law is analyzed in Sec. 3. The hard-
+selection rule in Alg. 1 takes the largest gated scores over
+its candidate set. The regret bound compares exact top-
+m choices on the same set. Applying it to repeated event
+counts requires a separate score-error bound. It excludes the
+cost of omitted candidates. PUMA and DMPO use sampled
+shortlists. When repeated bucket statistics are unavailable
+but a test-time reward oracle is available, we estimate a
+conditional log-moment value from position-conditioned
+continuations under the declared q0:
+ˆ︁RMC(i; s) = 1
+β log 1
+K
+K
+∑︂
+k=1
+exp
+(︁βR(X(k)
+T )
+)︁,
+X(k)
+T
+∼q0(· | s, i).
+(9)
+Omni-Diffusion uses this online form at step 96, evaluat-
+ing the native position and confidence-rank alternatives
+0.70, 0.85, 0.90, 0.95 with one deterministic continuation
+each. DPRM selects by native order score plus terminal-
+reward tilt; checkpoint, provisional values, seed, and the
+260-step schedule are shared. We report its five-path cost
+together with uniform-order and reward-only controls.
+Multi-objective terminal utility. Scientific benchmarks
+often judge each sample by several properties. We orient
+and normalize property j as a benefit yj(XT ) ∈[0, 1],
+then declare λj ≥0 with ∑︁
+j λj = 1. A weighted sum
+permits compensation; when every property must remain
+competitive, Tchebycheff scalarization controls the largest
+weighted shortfall from yj = 1. We use its log-sum-exp
+smoothing [37]:
+RWS = ∑︁
+j λjyj,
+RSTCH = 1 −µ log ∑︁
+j exp
+(︂
+λj(1−yj)
+µ
+)︂
++ ρ ∑︁
+j λjyj.
+(10)
+As µ ↓0, RSTCH approaches the Tchebycheff reward; ρ
+favors larger average benefit at ties. Smoothing avoids abrupt
+bucket and rank changes near metric ties. Preferences and
+normalization are fixed before evaluation, while dataset-
+level properties such as uniqueness remain external axes.
+The bounds in Sec. 3 assume the final scalar reward lies
+in [0, 1]. For a utility with known range [l, u], u > l, using
+(R −l)/(u −l) with inverse temperature β(u −l) preserves
+the full Gibbs policy. With unequal gates the shift −βηil can
+change the ranking. The Supplementary Material specifies
+the utilities used by each host.
+3
+THEORY AND EMPIRICAL IMPLICATIONS
+We first state the background alignment result, then analyze
+adaptive value tracking, marginal shortlist approximation
+and conditional parameter-update counts. The corresponding
+proofs appear in Supplementary Sections D.1–D.4.
+Background alignment result. Following Kim et al. [18],
+a reveal policy based only on visible information gives
+the same state marginals under teacher forcing and exact
+conditional decoding. For the normalized masking kernels
+in the Supplementary Material, both training objectives
+recover the Bayes denoiser on their shared positive-weight
+support under finite Bayes risk and joint realizability. A
+separate latent-family result considers an explicit restricted
+observation protocol: independent random masks expose
+parameter information only when all d latent coordinates are
+visible and the supervised response coordinate is masked.
+The entire visible record, including any labels or feedback,
+must be parameter-independent on every other mask. With
+a = q(1 −q)d, M = |Θ|, and 0 < δ < 1 −1/M, recovery
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+6
+requires at least ⌈log((1 −1/M)/δ)/[−log(1 −a)]⌉random-
+mask records. Informative oracle trajectories instead suffice
+with (d + 1)⌈κ−1 log((M −1)/δ)⌉visited states. This is
+exponential versus linear in d for fixed q, M, δ, κ; it is an
+observation-protocol result, not a lower bound for learners
+with unrestricted access to complete training examples.
+Alignment alone does not decide which aligned order is
+best.
+Adaptive bucket tracking. Fix β > 0, 0 < δ < 1, B
+bucket cells (including phase and auxiliary coordinates) and a
+horizon of H rollouts. Here u counts completed rollouts. The
+schedule in (7) may advance on a different clock. Each bucket
+receives at most one predictably selected record per rollout,
+and each recorded reward lies in [0, 1]. For a candidate i at
+a reachable state, write bi for its full cell index, Ni for the
+number of eligible completed records, and ηi for its own
+gate. Let µ⋆
+bi,u be the current reference bucket moment under
+q0, and set ai = |β−1 log µ⋆
+bi,u −R⋆
+t (i; s)|. Let Di be the
+average absolute difference between each retained record’s
+conditional mean of eβR and µ⋆
+bi,u. This discrepancy can
+reflect the continuation policy, the contexts selected within
+the bucket, and changes in the reference over time. Define
+r(N) := (eβ −1)
+√︄
+log(2BH/δ)
+2N
+,
+Ei := ηi[r(Ni) + Di] + βηiai
++ β(1 −ηi)|R⋆
+t (i; s)|,
+ϵt(s; δ) := max
+i∈I(s) Ei.
+(11)
+At Ni = 0 the gate is required to be zero, and its gated terms
+are defined as zero. The maximum is taken after applying
+each candidate’s gate; replacing all gates by their maximum
+does not control the fallback error.
+Theorem 3.1 (Informal: adaptive bucket score tracking).
+Compare the gated score ˆ︁gt(i; s) = log ψi(s) + βηi ˆ︁Rbi with
+g⋆
+t (i; s) = log ψi(s)+βR⋆
+t (i; s). Under the predictable recording
+and conditional-mean assumptions in the Supplementary Material,
+with probability at least 1 −δ, uniformly within the declared
+horizon,
+sup
+i
+|ˆ︁gt(i; s) −g⋆
+t (i; s)| ≤ϵt(s; δ),
+Regrett(s) ≤2m(s)ϵt(s; δ).
+The regret compares top-m selection under the estimated and
+reference scores on the same candidate set.
+The proof uses martingale Hoeffding concentration for
+predictably retained rollout records. Since both empirical
+and reference exponential moments are at least one, the
+bucket log-moment value error is at most (r + D)/β for
+a nonempty cell. Its contribution to the score error is at
+most ηi(r + D). The separate term βηiai accounts for
+variation within the cell. A frozen q0-calibration table and an
+adaptive deployed-policy table meet different conditional-
+mean requirements. Fig. 5(c,d) supplies descriptive readiness
+and state-abstraction checks, not a verification of those
+requirements.
+Soft-BoN approximation to the Gibbs-policy target. Let
+νβ be the terminal law under the exact Gibbs rule in (3), and
+ˆ︁νN the terminal law of stagewise Soft-BoN after averaging
+over all candidate draws and selections.
+Theorem 3.2 (Marginal Soft-BoN terminal approximation).
+Assume finite horizon T, finite candidate sets, β > 0, and
+R(XT ) ∈[0, 1]. Both processes use the same deterministic state
+updates and the same initial law. At each step, Soft-BoN draws
+N ≥1 fresh conditionally i.i.d. candidates from q0(· | s), retains
+duplicates, and selects a candidate occurrence with its exact weight
+exp(βR⋆
+t ). Then
+KL(νβ ∥ˆ︁νN) ≤T sinh(β/2)2
+N
+.
+(12)
+For the globally reward-tilted target, both chains start from ρβ,
+which equals the base initial law for a deterministic start.
+The proof bounds the forward KL to the marginal action
+policy before applying the trajectory chain rule and data
+processing. It also applies to a common stochastic update
+kernel when νβ denotes the Gibbs-controlled reference law.
+Estimated rewards, deterministic top-m selection, shortlist
+deduplication, and reuse of candidate sets are outside this
+exact-weight bound. The Supplementary Material gives the
+pathwise proof, an initial-distribution correction, and the
+host shortlist settings; Tab. 1 reports model calls.
+Conditional bounds on parameter updates. The Bayes-
+predictor invariance result motivates studying finite-sample
+optimization with a common population target. The fol-
+lowing optimization guarantees use their own geometric
+and coverage assumptions; they do not follow from the
+restricted-observation recovery bound. Importance-sampling
+SGD motivates confidence as an early proxy for gradient
+importance [38–40]; confidence gating can later under-cover
+useful trajectories [23].
+Theorem 3.3 (Informal: conditional update counts). Under
+the uniform noise and progress conditions in the Supplementary
+Material, suppose confidence is a κt-accurate gradient-importance
+proxy and informative aligned orders form an exponentially smaller
+family of difficulty dt. In the stated small-error regime, take
+Lt, µt, M∗, 1 −ρt, e0 and the recursion constants bounded above
+and away from zero. Confidence admits a stepsize giving the upper
+bound below. The random-order lower bound is restricted to the
+specified constant-step unbiased SGD class with asymptotic error
+floor at most ε/2, stepsize cap, and uniform lower noise/contraction
+recursion:
+T conf
+t
+(ε) = ˜︁O
+(︃κ2
+t
+ε
+)︃
+,
+T rand
+t
+(ε) = ˜︁Ω
+(︄
+eatdt
+ε
+)︄
+,
+at > 0.
+(13)
+If confidence visits a necessary residual family with exponentially
+small probability in ht, updates outside that family make no
+expected residual progress, per-hit progress satisfies the stated
+two-sided bounds, and the actual DPRM selection rule hits the
+family with probability bounded below independently of ht, then,
+with fixed positive contraction and comparison constants,
+T DPRM
+t,late (ε) = ˜︁O
+(︃
+log 1
+ε
+)︃
+,
+T conf
+t,late(ε) = ˜︁Ω
+(︃
+ebtht log 1
+ε
+)︃
+.
+(14)
+The late-stage corollary assumes uniform calibration of
+a frozen score table, a gap large enough relative to the size
+of the residual family, and a shortlist that covers that family.
+These rates count parameter updates. Candidate generation,
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+7
+TABLE 3: Multimodal ordering on fixed host models: Omni-Diffusion orders visual-code positions on 512 untouched
+confirmation prompts, and LLaDA-V orders image-conditioned answer positions on 509 strict held-out documents. Paired
+normalized two-host aggregate: confidence 0.92561, DPRM 1.00000.
+(a) Omni-Diffusion, 512-prompt untouched PartiPrompts confirmation.
+Order
+CLIP-L/14
+CLIP-B/32
+Paths
+Random
+0.17939
+0.23381
+1
+Omni default
+0.18661
+0.23836
+1
+Uniform order
+0.18566
+0.23796
+5
+DPRM
+0.21125
+0.24854
+5
+(b) LLaDA-V strict held-out accuracy.
+Task
+Conf.
+DPRM
+RealWorldQA
+0.4735
+0.4892
+Numeric/count
+0.3205
+0.4103
+Omni DPRM minus confidence is +0.02464 [+0.02249, +0.02677] for CLIP-L/14 and +0.01018 [+0.00820, +0.01221] for CLIP-B/32.
+RealWorldQA overall changes by +1.57pp with paired 95% interval [−0.39, +3.73]pp; numeric/count changes by +8.97 [+2.56, +15.38]pp.
+calibration rollouts, and verifier calls carry additional costs.
+In particular, QN(R) ≤Nq0(R). A proposal with exponen-
+tially small residual mass requires an exponentially large
+shortlist for constant hit probability. A fixed bounded-reward
+tilt also limits full-Gibbs mass to eβq0(R). Fig. 5(a,b) reports
+selected-token losses and hard/OOD outcomes. Tab. 6(a)
+gives an order-insensitive host.
+4
+EXPERIMENTS
+We test nine published hosts spanning text, images, proteins,
+cells, molecules, and DNA. In every comparison, the host
+model and token-value rule are fixed. The tables report
+task results and uncertainty. Figs. 2, 4 and 5 give the main
+ablations and order analyses, while Tab. 1 reports model calls.
+The Supplementary Material contains the full experimental
+record. “Experiment Details and Mechanism Controls” gives
+complete settings and host-level ablations. “Runtime and
+Sampling-Cost Analysis” gives measured costs. “Statistical
+Uncertainty Protocol” gives every confidence interval and
+multi-seed analysis. “Empirical Diagnostics for the Finite-
+Sample Theory” gives descriptive curves relevant to the
+assumptions and their observational limits.
+4.1
+DPRM on Multimodal Data
+Omni-Diffusion. The text-to-image host [20] normally
+commits the lowest-entropy visual position. We freeze
+its checkpoint and token sampler and change one token-
+order decision, at step 96. We first tested the reusable-table
+design used by the sequence hosts. On prompt-grouped
+validation, the best phase/confidence table had worse RMSE
+than a zero predictor (0.0356 versus 0.0344) and negative
+Pearson correlation (−0.067); on 96 new prompts, it changed
+only eight outputs and gave a mean CLIP-L/14 change of
++0.00018 with an interval crossing zero. Historical spatial
+values therefore did not transfer reliably between unrelated
+canvases.
+The reported controller instead evaluates the native
+position and four fixed confidence-rank alternatives on the
+current canvas. We select the guidance scale on 128 prompts,
+then test it once on 512 disjoint prompts. DPRM improves
+CLIP-L/14 from 0.18661 to 0.21125 and the independent
+CLIP-B/32 check from 0.23836 to 0.24854; both paired
+intervals are above zero. Uniform-order and reward-only
+controls use the same five paths. Fig. 2 shows the single
+changed token-order decision from an identical canvas. The
+Supplementary Material contains every selected position,
+hash, score, and output path.
+LLaDA-V. LLaDA-V [21] provides the image encoder, dis-
+crete diffusion model, prompt, provisional token values, and
+four-step decoder; DPRM changes only the order of answer
+positions. Documents 0–127, 128–255, and 256–764 are used
+for fitting, selection, and a strict 509-document test. Overall
+accuracy changes by +1.57pp with an interval crossing zero.
+Numeric/count accuracy improves by +8.97pp, with seven
+wins and no losses. Shuffled values, smaller state tables,
+a numeric-only controller, and the negative AI2D result
+show where the method does and does not transfer. In
+Fig. 3, confidence commits a plausible number first; DPRM
+reveals the object word before predicting the count. The
+Supplementary Material reports the full format breakdown.
+4.2
+DPRM on Natural Language
+PUMA. PUMA [18] already aligns teacher-forced training
+with confidence-progressive inference. DPRM preserves
+its architecture, loss, optimizer, progressive horizon, and
+reveal width, replacing only confidence top-k order. At the
+shared 2.00M EMA endpoint, all 1,319 GSM8K questions
+are decoded zero-shot at temperature 0 and reveal width
+3. Tab. 4a gives the 30.10% →34.50% result and its 5,000-
+resample paired interval.
+Following DiffusionGemma’s intermediate-canvas analy-
+sis [41], we compare every paired trajectory after removing
+EOT-only tails. Tab. 5 and Fig. 4 show wider reveal spans,
+more returns to earlier masks, and later numeric commitment.
+These traces describe the trained DPRM pipeline; they
+do not isolate the final bucket table from training. The
+Supplementary Material gives the metric definitions, paired
+tests, and all examples on which the two methods disagree.
+These are order proxies, not token replacement: a return
+moves to an earlier still-masked slot.
+DMPO. Progressive DMPO [14] replaces random masks with
+confidence-aligned masks. DPRM changes only this order
+during the matched 5k-step training and decoding runs.
+MATH uses 500 problems, Countdown uses 5,120, and each
+success matrix contains 32 samples per problem. Tab. 4c
+reports the matched comparison. We also vary difficulty,
+pass@K, β, the base order, bucket values, and readiness gates.
+Gains are largest on hard or OOD questions and at larger
+K; the aggregate outcome comparison does not identify the
+probability that a useful order entered a shortlist.
+Prism. Prism [22] uses hierarchical search, self-verification,
+pruning, and survivor voting; these parts are unchanged.
+Unlike the training and post-training hosts, Prism begins
+with each test question and has no earlier trajectory stream
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+8
+Fig. 2: Omni-Diffusion token-order diagnostic on a beach scene and an owl family. Shared state: confidence and DPRM use
+the same canvas through step 95. At step 96, blue marks the lowest-entropy position and orange the lower-confidence
+position selected by terminal utility. Single intervention: all later token values use the same confidence continuation.
+The DPRM position opens an unfilled beach region or anchors a peripheral body region, improving object separation.
+Interpretation: one token-order change alters the later image trajectory. Aggregate conclusions come from the disjoint
+512-prompt confirmation in Tab. 3.
+TABLE 4: Natural-language ordering results across pretraining, reasoning post-training, and test-time scaling. Each
+comparison preserves the host scaffold and changes the ordering controller.
+(a) PUMA on GSM8K at EMA step 2.00M with unmasking width 3.
+Method
+Accuracy
+Paired delta
+PUMA (confidence)
+30.10
+–
+DPRM-PUMA
+34.50
++4.40 [1.90, 6.90]
+(b) DPRM-Prism on GSM8K with LLaDA-2.0-mini.
+Method
+Voted Rank-1 Any-4 Mean NFE
+Prism
+82.41
+82.11
+84.61
+609
+DPRM-Prism 83.85
+83.70
+86.58
+1,071
+(c) Arithmetic mean of pass@K over K ∈{1, 2, 4, 8, 16, 32} from complete step-5k success matrices.
+Model
+MATH
+MATH Hard
+Countdown
+Countdown Hard
+Progressive DMPO
+50.4
+44.3
+53.4
+29.6
+DMPO-DPRM
+52.5
+47.9
+55.0
+33.4
+from which to estimate verifier-conditioned token-order
+values. DPRM therefore starts from confidence and updates
+its table from self-verification scores produced during that
+question’s search. On all 1,319 GSM8K questions, it improves
+voted, rank-1, and any-of-four accuracy, while mean NFE
+rises from 609 to 1,071. To test whether the gain comes
+only from more computation, we increase the confidence-
+only budget on a 250-question subset; it still remains below
+DPRM. Tabs. 1 and 4b report accuracy and cost, and the
+Supplementary Material gives rank-wise intervals and the
+full budget sweep.
+4.3
+Theory-Facing Diagnostics and Failure Boundaries
+The theory is conditional, so final accuracy alone is not a
+sufficient validation. We test its observable implications and
+retain cases where an assumption fails.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+9
+Fig. 3: Same-canvas RealWorldQA intervention. From the same partial answer, confidence reveals 1 and later produces
+10; DPRM uses estimated future utility to reveal cone, then predicts the correct count. The Supplement reports all seven
+DPRM-only numeric wins.
+TABLE 5: PUMA reveal-order audit over all 1,319 GSM8K examples at 2.00M/unmasking-3. Accuracy improves 30.10% →
+34.50%, with 169 DPRM-only and 111 confidence-only wins. Number timing is normalized by decode length.
+Order signal
+Confidence
+DPRM
+Change
+Interpretation
+Within-step adjacency
+50.1%
+37.4%
+−12.7pp [−13.2, −12.2]
+Less contiguous grouping.
+Mean within-step span
+5.21
+6.17
++0.96 [+0.82, +1.10]
+Wider same-step context.
+Nonlocal steps (span ≥8)
+15.6%
+19.5%
++3.9pp [+3.4, +4.4]
+More separated positions revealed together.
+Steps returning earlier
+21.6%
+27.7%
++6.1pp [+5.7, +6.6]
+More non-left-to-right backfill.
+First number revealed
+9.36%
+11.53%
++2.18pp [+1.26, +3.10]
+More context before arithmetic.
+Fig. 4: Two DPRM-only GSM8K wins. Confidence forms more local reveal sets and produces the wrong state update or
+aggregation. DPRM returns to earlier positions and produces the correct arithmetic program. Aggregate evidence is in Tab. 5.
+4.4
+DPRM on Scientific Data
+1. Early confidence proxy. On Countdown traces, confidence-
+bin/CE correlations range from −0.94 to −0.97. Early
+selected-token CE is 0.740 under random order, 0.477 under
+progressive confidence, and 0.442 under DPRM at β = 1.
+This associates confidence with easier local prediction. Token
+CE alone does not verify the gradient-norm calibration
+or persistent-noise lower condition used in the update-
+complexity theorem. The corresponding CE comparison is
+visualized in Fig. 5(a).
+2. Recorded variability, readiness, and selection frequen-
+cies. The logged empirical-Bernstein-form statistic decreases
+as event counts accumulate, while empty cells revert to
+confidence. This curve is descriptive: overlapping rewards,
+adaptive record selection, and the original host count con-
+ventions do not establish its nominal confidence coverage.
+The adaptive theorem instead uses eligible rollout counts
+and the finite-horizon Hoeffding radius in (11). At the
+coverage-supported SDPO setting P = 1, all 10/10 buckets
+and all selected decisions are ready; finer P = 4/8 tables
+lose readiness and utility. Late Countdown selection from
+confidence bins 0–5 rises from 3.1% under confidence to
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+10
+Fig. 5: Descriptive diagnostics relevant to the conditional theory. (a) Local loss: confidence-progressive selection lowers
+early token CE relative to random order. (b) Hard/OOD outcomes: DPRM improves Countdown pass@32. (c) Value
+association: SDPO-DNA performance depends on learned utility values as well as counts and gates. (d) State abstraction:
+format/EOT/position cells isolate the RealWorldQA numeric order class. These summaries do not identify matched-state
+candidate-inclusion probabilities, gradient-oracle conditions, or confidence coverage of the plotted variance-based radii. The
+Supplementary Material gives the retained diagnostics.
+TM-score
+pLDDT
+Balanced
+Confidence
+DPRM weighted sum
+DPRM Tchebycheff
+Nonzero
+recovery
+Nonzero
+MAE benefit
+Zero
+accuracy
+Confidence
+DPRM (recovery)
+DPRM (MAE)
+DPRM (balanced)
+DPRM (zero)
+QED
+SA
+benefit
+Validity
+Uniqueness
+Diversity
+Confidence
+DPRM (QED)
+DPRM (balanced)
+DPRM (SA)
+Total
+HepG2
+ATAC
+K-mer
+Reference
+likelihood
+Confidence
+DPRM (confidence warmup)
+DPRM (random warmup)
+(a) DPLM-2 Bit sensitivity
+(b) DPRM-DCM preferences
+(c) DPRM-GenMol preferences
+(d) SDPO-DNA reward path
+Fig. 6: Scientific ordering under declared terminal rewards. Higher is better on every axis; the dashed curve is confidence
+order and solid curves are DPRM endpoints. DPLM-2 Bit is the terminal-invariance control. DCM and GenMol show
+preference responses; SDPO shows how a HepG2-guided order changes external accessibility and sequence-quality metrics.
+Native values and intervals are in the Supplement.
+4.2% under DPRM (β = 1); hard/OOD pass@32 then rises
+47.9 →60.0 and 26.0 →36.3, respectively. These are
+observed readiness, selection, and outcome associations; they
+do not establish a uniform conditional mass bound on a
+mathematically necessary residual family. Fig. 5(b) reports
+the hard/OOD outcome comparison. A direct coverage
+study would fix matched partial states and record separately
+whether a declared residual family enters each candidate
+set and whether it is selected conditional on inclusion.
+The retained selected-bin summaries do not provide both
+probabilities, so this decomposition remains a prospective
+test. Such a study should also report candidate draws,
+calibration rollouts, verifier calls, and parameter updates
+separately; equal update counts alone do not match those
+costs.
+3. Learned values and abstraction bias. On the three-
+seed SDPO audit, DPRM total utility is 2.129, compared
+with 1.866 after shuffling the learned values, 2.070 for
+gate/count only, and 1.141 for entropy order. At a fixed
+DMPO checkpoint, entropy and random order are also
+more nonlocal than DPRM but less accurate. Simply re-
+versing confidence is therefore not enough: uncertainty
+identifies candidate positions, while the terminal-reward
+estimate determines which uncertain positions are useful.
+RealWorldQA shows the complementary role of state design:
+a phase/confidence table transfers negatively (0.418 versus
+0.460), whereas adding format/EOT/position cells yields
++8.97pp on numeric/count questions. Fig. 5(c,d) visualizes
+the value and state-abstraction checks.
+4. Terminal sensitivity boundary. DPLM provides a neces-
+sary counterexample. Weighted and Tchebycheff controllers
+change 97.67% and 97.68% of structure-order decisions with
+full selected readiness, yet all 163 CAMEO terminal files are
+identical. Active guidance is therefore insufficient when the
+host sampler erases the intervention; Tab. 6(a) reports this
+boundary. The Supplementary Material gives the terminal-
+file audit.
+Common protocol. Scientific hosts expose several valid
+objectives. We declare a preference vector λ before evaluation
+and use the weighted or smooth-Tchebycheff utility in
+(10); set-level properties that cannot score one trajectory
+remain external axes. Tab. 6 and Fig. 6 therefore report both
+rewarded response and non-rewarded trade-offs.
+Uncertainty and repeated runs. We use paired tests when
+methods share evaluation examples and ordinary bootstrap
+intervals otherwise. The Supplementary Material section
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+11
+TABLE 6: Scientific ordering under declared terminal rewards. Higher is better on every listed axis. Color and boldface mark
+the best value in each column; confidence remains best on several external diversity or likelihood axes, while DPRM controls
+the rewarded preference. Confidence intervals and the complete preference sweeps are in the Supplementary Material.
+(a) DPLM-2 Bit, CoGen-200 development audit.
+Order
+TM
+pLDDT Balanced
+Confidence
+0.6303
+0.8583
+0.7355
+DPRM weighted 0.5978
+0.8428
+0.7097
+DPRM Tcheby.
+0.6270
+0.8680
+0.7377
+(b) DCM, Dentate Gyrus reconstruction.
+Order
+NZ recovery MAE benefit Zero acc.
+Confidence
+0.0183
+0.6410
+0.9975
+DPRM-recovery
+0.0198
+0.6432
+0.9973
+DPRM-MAE
+0.0189
+0.6418
+0.9975
+DPRM-balanced
+0.0188
+0.6418
+0.9975
+DPRM-zero
+0.0182
+0.6410
+0.9975
+(c) GenMol V2, de novo generation.
+Order
+QED
+SA
+Valid. Unique Diverse
+Confidence
+0.6392 0.8425 0.9970 0.7513
+0.8607
+DPRM-QED
+0.7254 0.9006 0.9990 0.5395
+0.7982
+DPRM-balanced 0.7350 0.9032 0.9980 0.4830
+0.7988
+DPRM-SA
+0.7008 0.8748 0.9980 0.6222
+0.8242
+(d) SDPO-DNA, GOSAI generation.
+Order
+Total HepG2 ATAC K-mer Log lik.
+Confidence
+0.384
+4.138
+0.168
+0.553
+-224.31
+DPRM-conf.
+1.423
+4.304
+0.401
+0.825
+-233.61
+DPRM-random 2.119
+3.337
+0.754
+0.842
+-250.72
+“Statistical Uncertainty Protocol” gives the evaluation unit
+and resampling rule for every host, together with the multi-
+seed results for stochastic scientific runs. Seed-level samples
+are analyzed within each seed before results are averaged.
+DPLM is deterministic at the final-file check, so it is evaluated
+by exact file comparison rather than repeated decoding.
+DPLM-2 Bit: activation without terminal sensitivity. The
+protein host [42] uses matched 5k-step controllers and all
+163 CAMEO targets. DPRM changes almost every structure-
+order decision, yet the 500-step sampler produces exactly
+the same final files. On the CoGen-200 development test,
+the selected Tchebycheff setting has a small positive point
+estimate but its interval crosses zero, so we do not run the
+planned confirmation. This result shows that a host must be
+sensitive to order for DPRM to help.
+DCM: paired preference control. We keep the single-cell
+denoiser fixed [43] and decode the same 293 held-out
+cells under recovery, MAE, balanced, and zero-expression
+preferences. Each preference moves its target metric in the
+intended direction, with a positive interval and full bucket
+readiness. Two additional decode seeds reproduce all three
+directions, for three seeds in total. The change therefore
+comes from the order and stated preference, not from a
+different checkpoint.
+GenMol V2: rewarded gain with an external trade-off. The
+SAFE tokenizer, denoiser, temperature, and 1,000-molecule
+budget are fixed [44]. Balanced DPRM raises QED by 0.0956
+and SA benefit by 0.0607 over confidence, with positive boot-
+strap intervals. Uniqueness and diversity fall, so the result is
+a quality–diversity trade-off rather than an improvement on
+every metric.
+SDPO-DNA: value and bucket ablations. All rows use
+the same pretrained DNA model, two training epochs,
+640 generated sequences, and evaluation oracles [45]. Only
+HepG2 expression is used as the controller reward; ATAC,
+k-mer correlation, and reference likelihood are held out for
+evaluation. A single phase (P = 1) gives complete bucket
+coverage and the best total utility. Finer tables (P = 4/8)
+leave more buckets unready and perform worse. Across
+three independently fine-tuned seeds, mean total utility is
+2.129 for DPRM(random), 1.389 for native SDPO, 1.141 for
+entropy order, 0.779 for DPRM(confidence), and 0.634 for
+confidence-progressive order. Shuffling the learned values
+also lowers utility, as shown in Fig. 5(c). The gain therefore
+depends on both useful reward values and enough data per
+bucket.
+5
+CONCLUSION, LIMITATION AND FUTURE WORK
+Confidence-based decoding is a strong practical heuristic,
+but it optimizes local certainty rather than terminal quality.
+DPRM replaces this heuristic with a principled target: tilt
+the host trajectory distribution by terminal reward, derive
+its conditional process reward for each candidate position,
+and approximate that correction with a compact table.
+Exact global tilting holds for deterministic updates with
+the matching initial law; stochastic hosts retain their token
+kernel and use the induced Gibbs ordering policy as the
+reference. Confidence remains the base order and the safe
+fallback, while phase, position, and task state provide only
+the additional structure needed for reward transfer. The host
+denoiser, token values, supervision, and objective remain
+unchanged.
+Across nine hosts, this lightweight correction improves
+language reasoning, numeric VQA, visual-token generation,
+and scientific objectives. Entropy and random-order controls
+show that the improvement is not generic exploration. PUMA
+and Omni traces instead show DPRM selecting a position
+whose revealed context improves later generation. DPLM
+marks the necessary limit: token order cannot help when the
+host sampler maps different orders to the same final output.
+The formal guarantees separate marginal shortlist error,
+adaptive recording error, and conditional optimization up-
+date counts; applying them to a host requires checking the
+corresponding recording, calibration, and coverage assump-
+tions. Where reward statistics transfer, DPRM adds only table
+lookup and scalar reranking. Prism lacks a training history,
+and Omni’s cross-prompt table did not transfer, so these two
+hosts estimate values online at additional cost. Reducing that
+cost, extending repeated-run coverage for expensive hosts,
+and adding blinded human evaluation for visual generation
+remain important directions.
+ACKNOWLEDGEMENTS
+DB and HW are supported in part by the Research Grants
+Council of the Hong Kong Special Administrative Region
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+12
+TABLE 7: Practical deployment rule distilled from the nine-
+host audit. DPRM is used only when its value estimate is
+supported and the host is order-sensitive.
+Observed condi-
+tion
+Evidence-based response
+Supported
+value
+cells
+Apply DPRM: selected readiness is high,
+the radius shrinks, and value controls
+pass.
+Sparse or aliased
+cells
+Fall back to confidence: counts are
+low, the radius is large, or a richer-state
+ablation transfers negatively.
+Order-insensitive
+host
+Do not promote: decisions change but
+terminals do not, as in DPLM.
+Prompt-local val-
+ues only
+Report rollout cost: values cannot trans-
+fer safely across states, as in Omni.
+(Project No. CityU 11206622). WH is supported by JSPS
+KAKENHI (24K20848) and JST BOOST (JPMJBY24G6). TS
+was partially supported by JSPS KAKENHI (24K02905) and
+JST CREST (PMJCR2015). This research is supported by the
+National Research Foundation, Singapore and the Ministry of
+Digital Development and Information under the AI Visiting
+Professorship Programme (award number AIVP-2024-004).
+Any opinions, findings, conclusions, or recommendations
+expressed in this material are those of the authors and do
+not reflect the views of the National Research Foundation,
+Singapore or the Ministry of Digital Development and
+Information.
+REFERENCES
+[1]
+A. Jaech, A. Kalai, A. Lerer, A. Richardson, A. El-
+Kishky, A. Low, A. Helyar, A. Madry, A. Beutel, A. Car-
+ney et al., “OpenAI o1 system card,” arXiv preprint
+arXiv:2412.16720, 2024.
+[2]
+Anthropic,
+“Introducing
+claude
+4,”
+May
+2025,
+accessed:
+2025-09-01.
+[Online].
+Available:
+https:
+//www.anthropic.com/news/claude-4
+[3]
+D. Guo, D. Yang, H. Zhang, J. Song, R. Zhang, R. Xu,
+Q. Zhu, S. Ma, P. Wang, X. Bi et al., “Deepseek-R1: Incen-
+tivizing reasoning capability in LLMs via reinforcement
+learning,” arXiv preprint arXiv:2501.12948, 2025.
+[4]
+Kimi Team, A. Du, B. Gao, B. Xing, C. Jiang, C. Chen,
+C. Li, C. Xiao, C. Du, C. Liao et al., “Kimi k1. 5: Scal-
+ing reinforcement learning with LLMs,” arXiv preprint
+arXiv:2501.12599, 2025.
+[5]
+X. Wang, Z. Zheng, F. Ye, D. Xue, S. Huang, and
+Q. Gu, “Diffusion language models are versatile
+protein learners,” in Proceedings of the 41st International
+Conference
+on
+Machine
+Learning,
+ser.
+Proceedings
+of Machine Learning Research, R. Salakhutdinov,
+Z. Kolter, K. Heller, A. Weller, N. Oliver, J. Scarlett,
+and F. Berkenkamp, Eds., vol. 235.
+PMLR, 21–
+27 Jul 2024, pp. 52 309–52 333. [Online]. Available:
+https://proceedings.mlr.press/v235/wang24ct.html
+[6]
+Z. Yang, H. Liu, C. Cao, and B. Su, “D3LM: A discrete
+DNA diffusion language model for bidirectional
+DNA understanding and generation,” 2026. [Online].
+Available: https://arxiv.org/abs/2603.01780
+[7]
+H. Zhang, G.-H. Yuan, C. Yuan, T. Xu, T. Bian,
+H.
+Cheng,
+W.
+Huang,
+D.
+Zhao,
+and
+Y.
+Rong,
+“Lingshu-Cell: A generative cellular world model for
+transcriptome modeling toward virtual cells,” arXiv
+preprint arXiv:2603.25240, 2026. [Online]. Available:
+https://arxiv.org/abs/2603.25240
+[8]
+Y. Zhu, Y. Wu, N. Sebe, and Y. Yan, “Vision + x: A survey
+on multimodal learning in the light of data,” IEEE
+Transactions on Pattern Analysis and Machine Intelligence,
+vol. 46, no. 12, pp. 9102–9122, 2024.
+[9]
+S. Nie, W. Wang, Z. Ren, B. Mao, B. Zhang, Z. Liu,
+S. Yin, C. Feng, M. Yin, Z. Wang et al., “Large language
+diffusion models,” arXiv preprint arXiv:2502.09992, 2025.
+[10] J. Ye, Z. Xie, L. Zheng, J. Gao, Z. Wu, X. Jiang, Z. Li, and
+L. Kong, “Dream 7B: Diffusion large language models,”
+arXiv preprint arXiv:2508.15487, 2025.
+[11] Inception Labs, S. Khanna, S. Kharbanda, S. Li,
+H. Varma, E. Wang, S. Birnbaum, Z. Luo, Y. Miraoui,
+A. Palrecha et al., “Mercury: Ultra-fast language models
+based on diffusion,” arXiv preprint arXiv:2506.17298,
+2025.
+[12] DeepMind, “Gemini diffusion,” https://deepmind
+.google/models/gemini-diffusion/, 2025, accessed:
+2025-09-24.
+[13] J. Ye, S. Gong, L. Chen, L. Zheng, J. Gao, H. Shi,
+C. Wu, X. Jiang, Z. Li, W. Bi, and L. Kong, “Diffusion
+of thought: Chain-of-thought reasoning in diffusion
+language models,” in Advances in Neural Information
+Processing Systems, 2025.
+[14] Y. Zhu, W. Guo, J. Choi, P. Molodyk, B. Yuan, M. Tao,
+and Y. Chen, “Enhancing reasoning for diffusion LLMs
+via distribution matching policy optimization,” arXiv
+preprint arXiv:2510.08233, 2025.
+[15] Z. Wang, J. Shi, N. Heess, A. Gretton, and M. K.
+Titsias, “Learning-order autoregressive models with
+application to molecular graph generation,” arXiv
+preprint arXiv:2503.05979, 2025. [Online]. Available:
+https://arxiv.org/abs/2503.05979
+[16] Y. Li, C. Tang, Y. Meng, J. Fan, Z. Chai, X. Ma, Z. Wang,
+and W. Zhu, “PRANCE: Joint token-optimization and
+structural channel-pruning for adaptive ViT inference,”
+IEEE Transactions on Pattern Analysis and Machine Intelli-
+gence, vol. 48, no. 1, pp. 283–298, 2026.
+[17] J.
+Kim,
+K.
+Shah,
+V.
+Kontonis,
+S.
+M.
+Kakade,
+and S. Chen, “Train for the worst, plan for the
+best:
+Understanding
+token
+ordering
+in
+masked
+diffusions,” in Forty-second International Conference
+on
+Machine
+Learning,
+2025.
+[Online].
+Available:
+https://openreview.net/forum?id=DjJmre5IkP
+[18] J. Kim, J. Geuter, D. Alvarez-Melis, S. Kakade, and
+S. Chen, “Stop training for the worst: Progressive un-
+masking accelerates masked diffusion training,” arXiv
+preprint arXiv:2602.10314, 2026.
+[19] H. Chang, H. Zhang, L. Jiang, C. Liu, and W. T. Freeman,
+“MaskGIT: Masked generative image transformer,” in
+Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition, 2022, pp. 11 315–11 325.
+[20] L. Li, Z. Long, Y. Shen, H. Gao, H. Cao, X. Sun,
+C. Shan, R. He, and C. Fu, “Omni-Diffusion: Unified
+multimodal understanding and generation with masked
+discrete diffusion,” arXiv preprint arXiv:2603.06577, 2026.
+[Online]. Available: https://arxiv.org/abs/2603.06577
+[21] Z. You, S. Nie, X. Zhang, J. Hu, J. Zhou, Z. Lu, J.-R.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+13
+Wen, and C. Li, “LLaDA-V: Large language diffusion
+models with visual instruction tuning,” arXiv preprint
+arXiv:2505.16933, 2025.
+[22] J. Bai, Y. Li, Y. Zhu, Y. Xin, Q. Shi, A. Feng, X. Liu, M. Tao,
+J. Xue, X. Li, and M.-H. Yang, “PRISM: Efficient test-
+time scaling via hierarchical search and self-verification
+for discrete diffusion language models,” arXiv preprint
+arXiv:2602.01842, 2026.
+[23] L. Fang, A. Liu, H. P. Zou, Y. Chen, E. Ma, L. Pan,
+C. Miao, W.-C. Huang, X. Liu, and P. S. Yu, “Lo-
+cally confident, globally stuck: The quality-exploration
+dilemma in diffusion language models,” arXiv preprint
+arXiv:2604.00375, 2026.
+[24] J. Park, J. Kim, J. Ko, N. Kwak, and W. Rhee,
+“When confidence misleads: Suffix anchoring and
+anchor-proximity confidence modulation for diffusion
+language models,” arXiv preprint arXiv:2605.28181, 2026.
+[Online]. Available: https://arxiv.org/abs/2605.28181
+[25] M. Jazbec, T. X. Olausson, L. B
+’ethune, P. Ablin, M. Kirchhof, J. Monteiro, V. Turrisi,
+J. Ramapuram, and M. Cuturi, “Learning unmasking
+policies for diffusion language models,” in International
+Conference on Machine Learning, 2026, oral Spotlight.
+[26] S. Wang, L. Yu, C. Gao, C. Zheng, S. Liu, R. Lu, K. Dang,
+X.-H. Chen, J. Yang, Z. Zhang, Y. Liu, A. Yang, A. Zhao,
+Y. Yue, S. Song, B. Yu, G. Huang, and J. Lin, “Beyond the
+80/20 rule: High-entropy minority tokens drive effective
+reinforcement learning for LLM reasoning,” in Advances
+in Neural Information Processing Systems, vol. 38, 2025.
+[27] Z. Ni, S. Wang, Y. Yue, T. Yu, W. Zhao, Y. Hua, T. Chen,
+J. Song, C. Yu, B. Zheng, and G. Huang, “The flexibility
+trap: Rethinking the value of arbitrary order in diffusion
+language models,” in International Conference on Machine
+Learning, 2026, outstanding Paper.
+[28] J. L. Doob, “Conditional brownian motion and the
+boundary limits of harmonic functions,” Bulletin de la
+Société Mathématique de France, vol. 85, pp. 431–458, 1957.
+[29] C. Léonard, “A survey of the Schrödinger problem
+and some of its connections with optimal transport,”
+Discrete and Continuous Dynamical Systems - Series A,
+vol. 34, no. 4, pp. 1533–1574, 2014. [Online]. Available:
+https://hal.science/hal-00849930
+[30] Y. Chen, T. T. Georgiou, and M. Pavon, “Stochastic
+control liaisons: Richard Sinkhorn meets Gaspard
+Monge on a Schrödinger bridge,” SIAM Review,
+vol. 63, no. 2, pp. 249–313, 2021. [Online]. Available:
+https://doi.org/10.1137/20M1339982
+[31] D. Bu, W. Huang, A. Han, A. Nitanda, B. Xue, Q. Zhang,
+H.-S. Wong, and T. Suzuki, “Distributional biases in post-
+training: A markovian analysis of reasoning trajectories,”
+arXiv preprint arXiv:2511.07368, 2026.
+[32] T. Li, W. Luo, Z. Chen, L. Ma, and G.-J. Qi, “Self-
+guidance: Boosting flow and diffusion generation on
+their own,” IEEE Transactions on Pattern Analysis and
+Machine Intelligence, vol. 48, no. 1, pp. 781–791, 2026.
+[33] D. Bu, W. Huang, A. Han, H.-S. Wong, Q. Zhang,
+T. Suzuki, and A. Nitanda, “DPRM: A plug-in token-
+ordering module for diffusion language models,” arXiv
+preprint arXiv:2604.24357, 2026, also presented orally at
+the non-archival ICML Workshop on Foundations of
+Deep Generative Models (FoGen). [Online]. Available:
+https://arxiv.org/abs/2604.24357
+[34] Y. Yue, Z. Chen, R. Lu, A. Zhao, Z. Wang, Y. Yue, S. Song,
+and G. Huang, “Does reinforcement learning really
+incentivize reasoning capacity in LLMs beyond the base
+model?” in Advances in Neural Information Processing
+Systems, vol. 38, 2025.
+[35] A. Zhao, Y. Wu, T. Wu, Q. Xu, Y. Yue, M. Lin, S. Wang,
+Q. Wu, Z. Zheng, and G. Huang, “Absolute zero: Rein-
+forced self-play reasoning with zero data,” in Advances
+in Neural Information Processing Systems, vol. 38, 2025.
+[36] C. Cai and G. Li, “Confidence-based decoding is prov-
+ably efficient for diffusion language models,” arXiv
+preprint arXiv:2603.22248, 2026.
+[37] X. Lin, X. Zhang, Z. Yang, F. Liu, Z. Wang, and
+Q. Zhang, “Smooth Tchebycheff scalarization for
+multi-objective optimization,” in Proceedings of the
+41st International Conference on Machine Learning, ser.
+Proceedings of Machine Learning Research, vol. 235.
+PMLR, 2024, pp. 30 479–30 509. [Online]. Available:
+https://proceedings.mlr.press/v235/lin24y.html
+[38] P. Zhao and T. Zhang, “Stochastic optimization with
+importance sampling for regularized loss minimization,”
+in Proceedings of the 32nd International Conference
+on Machine Learning, ser. Proceedings of Machine
+Learning
+Research,
+F.
+Bach
+and
+D.
+Blei,
+Eds.,
+vol. 37.
+PMLR, 2015, pp. 1–9. [Online]. Available:
+https://proceedings.mlr.press/v37/zhaoa15.html
+[39] A. El Hanchi, D. A. Stephens, and C. J. Maddison,
+“Stochastic reweighted gradient descent,” in Proceedings
+of the 39th International Conference on Machine Learning,
+ser.
+Proceedings
+of
+Machine
+Learning
+Research,
+K. Chaudhuri, S. Jegelka, L. Song, C. Szepesvari,
+G. Niu, and S. Sabato, Eds., vol. 162.
+PMLR,
+2022,
+pp.
+8359–8374.
+[Online].
+Available:
+https:
+//proceedings.mlr.press/v162/hanchi22a.html
+[40] Z. Chen, J. Lu, H. Qian, X. Wang, and W. Yin, “Hetersgd:
+Tackling heterogeneous sampling costs via optimal
+reweighted stochastic gradient descent,” in Proceedings
+of The 26th International Conference on Artificial Intelligence
+and Statistics, ser. Proceedings of Machine Learning
+Research, F. Ruiz, J. Dy, and J.-W. van de Meent, Eds., vol.
+206. PMLR, 2023, pp. 10 732–10 781. [Online]. Available:
+https://proceedings.mlr.press/v206/chen23i.html
+[41] J. Engels, C. McDougall, B. Chughtai, J. Kramar,
+S. Rajamanoharan, C. Wu, A. Conmy, A. Q. Chen,
+J. Tarbouriech, M. Ma, B. O’Donoghue, J. G. Lopes de
+Oliveira, R. Shah, and N. Nanda, “How transparent is
+diffusiongemma?” arXiv preprint arXiv:2606.20560, 2026.
+[Online]. Available: https://arxiv.org/abs/2606.20560
+[42] X. Wang, Z. Zheng, F. Ye, D. Xue, S. Huang, and
+Q. Gu, “Dplm-2: Multimodal diffusion protein language
+models,” arXiv preprint arXiv:2502.10634, 2025.
+[43] S.
+Bhattacharya,
+C.
+Gensbigler,
+S.
+Karim,
+and
+J.
+Lees,
+“Discrete
+diffusion
+for
+single-cell
+gene
+expression
+modeling,”
+MLGenX
+2026
+poster
+/
+bioRxiv preprint, 2026. [Online]. Available: https:
+//openreview.net/forum?id=GPR1YXdE4U
+[44] S. Lee, K. Kreis, S. P. Veccham, M. Liu, D. Reidenbach,
+Y. Peng, S. Paliwal, W. Nie, and A. Vahdat, “GenMol: A
+drug discovery generalist with discrete diffusion,” arXiv
+preprint arXiv:2501.06158, 2025.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+14
+[45] C. Wang, M. Uehara, Y. He, A. Wang, A. Lal, T. Jaakkola,
+S. Levine, A. Regev, Hanchen, and T. Biancalani,
+“Fine-tuning discrete diffusion models via reward
+optimization with applications to DNA and protein
+design,” in The Thirteenth International Conference
+on Learning Representations, 2025. [Online]. Available:
+https://openreview.net/forum?id=G328D1xt4W
+[46] S. Liu, J. Nam, A. Campbell, H. Stark, Y. Xu,
+T.
+Jaakkola,
+and
+R.
+Gomez-Bombarelli,
+“Think
+while you generate: Discrete diffusion with planned
+denoising,” in The Thirteenth International Conference
+on Learning Representations, 2025. [Online]. Available:
+https://openreview.net/forum?id=MJNywBdSDy
+[47] S. Lee, S. Kim, J. Park, and D. Park, “Lookahead
+unmasking
+elicits
+reliable
+decoding
+in
+diffusion
+language models,” OpenReview, 2026, submitted to
+ICLR 2026. [Online]. Available: https://openreview.net
+/forum?id=SVI1ZnmFmx
+[48] F.
+Hong,
+G.
+Yu,
+Y.
+Ye,
+H.
+Huang,
+H.
+Zheng,
+Y. Zhang, Y. Wang, and J. Yao, “Wide-in, narrow-
+out: Revokable decoding for efficient and effective
+DLLMs,”
+in
+International
+Conference
+on
+Learning
+Representations,
+2026.
+[Online].
+Available:
+https:
+//openreview.net/forum?id=XtLQHlNLxy
+[49] D. M. Israel, T. Jin, E. Y. Cheng, G. Van den
+Broeck, A. Grover, S. Subramanian, and M. Carbin,
+“Planned diffusion,” in International Conference on
+Learning Representations, 2026. [Online]. Available:
+https://openreview.net/forum?id=wZN8debH4W
+[50] Z. Liu, Y. Yang, Y. Zhang, J. Chen, C. Zou, Q. Wei,
+S. Wang, and L. Zhang, “dLLM-Cache: Accelerating
+diffusion large language models with adaptive caching,”
+arXiv preprint arXiv:2506.06295, 2025.
+[51] X.
+Ma,
+R.
+Yu,
+G.
+Fang,
+and
+X.
+Wang,
+“dKV-
+Cache: The cache for diffusion language models,”
+in
+The
+Thirty-ninth
+Annual
+Conference
+on
+Neural
+Information Processing Systems, 2025. [Online]. Available:
+https://openreview.net/forum?id=Gppo2JImHs
+[52] Z. Hu, J. Meng, Y. Akhauri, M. S. Abdelfattah, J.-s.
+Seo, Z. Zhang, and U. Gupta, “Accelerating diffusion
+language model inference via efficient KV caching and
+guided diffusion,” arXiv preprint arXiv:2505.21467, 2025.
+[53] T. Bie, M. Cao, K. Chen, L. Du, M. Gong, Z. Gong,
+Y. Gu, J. Hu, Z. Huang, Z. Lan et al., “Llada2. 0: Scaling
+up diffusion language models to 100b,” arXiv preprint
+arXiv:2512.15745, 2025.
+[54] S. R. Howard, A. Ramdas, J. McAuliffe, and J. Sekhon,
+“Time-uniform, nonparametric, nonasymptotic confi-
+dence sequences,” The Annals of Statistics, vol. 49, no. 2,
+pp. 1055–1080, 2021.
+[55] C. M. Verdun, A. Oesterling, H. Lakkaraju, and F. P.
+Calmon, “Soft best-of-n sampling for model alignment,”
+in 2025 IEEE International Symposium on Information
+Theory (ISIT).
+IEEE, 2025, pp. 1–6.
+[56] D. Bu, W. Huang, A. Han, A. Nitanda, H.-S. Wong,
+Q. Zhang, and T. Suzuki, “Provable benefit of curricu-
+lum in transformer tree-reasoning post-training,” arXiv
+preprint arXiv:2511.07372, 2025.
+[57] D. Bu, W. Huang, T. Suzuki, J. Cheng, Q. Zhang,
+Z. Xu, and H.-S. Wong, “Provably neural active learning
+succeeds via prioritizing perplexing samples,” arXiv
+preprint arXiv:2406.03944, 2024.
+[58] R. M. Gower, N. Loizou, X. Qian, A. Sailanbayev,
+E. Shulgin, and P. Richtárik, “SGD: General analysis and
+improved rates,” in Proceedings of the 36th International
+Conference
+on
+Machine
+Learning,
+ser.
+Proceedings
+of Machine Learning Research, K. Chaudhuri and
+R.
+Salakhutdinov,
+Eds.,
+vol.
+97.
+PMLR,
+09–15
+Jun 2019, pp. 5200–5209. [Online]. Available: https:
+//proceedings.mlr.press/v97/qian19b.html
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+15
+APPENDIX A
+SUPPLEMENT ROADMAP
+The supplement contains four items not repeated from the main paper: controller settings, host-level audits, diagnostic
+trajectories, and full proofs. Fig. 7 is the index; each cell points to evidence retained in the corresponding host section.
+The estimator analysis distinguishes predictable rollout-level evidence from the logged event counts used by the host
+implementations. Existing uncertainty-width plots are descriptive diagnostics. The ordering-complexity results count
+parameter updates under explicit calibration, coverage, and progress conditions; they do not include the cost of establishing
+those conditions.
+Host
+Matched
+protocol
+Uncertainty
+Reward-blind
+control
+Value / state
+ablation
+Order
+interpretation
+Replication /
+boundary
+PUMA
+shared 2.00M
+1,319 tasks
+paired CI
+same-ckpt
+probe
+coverage /
+readiness
+all reveal
+traces
+causal
+caveat
+DMPO
+matched 5k
+32 samples
+paired
+matrices
+random /
+entropy / gate
+beta / count
+controls
+hard / OOD
+traces
+fixed-ckpt
+probe
+Prism
+fixed HTS
+1,319 tasks
+paired CI
+larger-N
+confidence
+online gate
+per-rank
+survivors
+single-run
+scope
+Omni
+128 dev
+512 confirm
+paired CI
+2 metrics
+uniform /
+reward / random
+rank-action
+state
+shared-canvas
+action
+disjoint 512
+confirmation
+LLaDA-V
+128 / 128 / 509
+strict split
+paired
+formats
+shuffle /
+router
+format / EOT /
+position
+token-order
+traces
+AI2D
+negative
+DPLM-2 Bit
+matched 5k
+163 targets
+paired CI
+confidence
+reference
+WS / Tcheby
+97.7% order
+change
+identical
+terminals
+DCM
+frozen model
+293 x 4
+paired CI
+random
+branches
+3 preference
+endpoints
+readiness /
+order change
+3 decode
+seeds
+GenMol V2
+fixed sampler
+1,000 each
+bootstrap
+confidence
+reference
+QED / SA
+path
+order
+activation
+diversity
+trade-off
+SDPO-DNA
+fixed reward
+640 each
+3-seed
+audit
+entropy /
+gate-count
+shuffle /
+phase sweep
+bucket
+coverage
+fine-phase
+negative
+Protocol and statistics
+Ablation
+Interpretation
+Robustness /
+scope
+Fig. 7: Supplement-only evidence map. Column colors group protocol and uncertainty (blue), controls and ablations (orange),
+order interpretation (green), and robustness or scope (purple).
+APPENDIX B
+EXTENDED RELATED WORK
+B.0.0.1
+Ordering and reward tilt.: Adaptive inference order and PUMA’s teacher-forced masking establish confidence
+as a strong aligned baseline [17, 18]. Confidence is nevertheless a heuristic for local certainty, not an objective for terminal
+quality; it can suppress exploration or commit EOT too early [23, 24, 36]. High-entropy tokens can carry important reasoning
+signal [26], but entropy alone does not identify which uncertain position improves the completion. Decode-time planners
+address related failures [46–49]; DPRM instead derives a local process reward from the terminal-reward-tilted trajectory law
+[28–31].
+B.0.0.2
+Compact state, training, and search.: Phase and confidence summarize progress and uncertainty. This
+choice is consistent with learned unmasking policies that map token confidence, mask status, and time through a small
+position-aware transformer [25], as well as analyses of reasoning forks, EOT behavior, and uncertain-token coverage
+[24, 26, 27, 34]. DPRM uses these variables to share only the reward correction; their information loss appears explicitly in
+the abstraction-bias term. In DMPO and Prism we keep the post-training objective and search scaffold fixed [14, 22]; caching
+and KV reuse remain orthogonal model-evaluation optimizations [50–52].
+B.0.0.3
+Non-text tokens.: Masked visual generation exposes an order over codebook positions, while LLaDA-V
+orders answer tokens under image conditioning [19–21]. DPLM-2, DCM, GenMol, and SDPO expose the same decision over
+protein, count-bin, SAFE, and DNA tokens [42–45]. These studies hold the tokenizer, host model, and evaluator fixed.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+16
+APPENDIX C
+EXPERIMENT DETAILS AND MECHANISM CONTROLS
+C.1
+DPRM Utility Oracles and Temperature Settings
+DPRM reuses a scalar already available to the host or evaluator; it does not replace the host objective. Every controller uses
+gi(s) = log ψi(s) + ηi(s) β ˆ︁Rϕ,bi,
+ˆ︁Rϕ,b = 1
+β log
+∑︁
+j∈Hϕ,b exp(βRj)
+|Hϕ,b|
+.
+Fig. 8 shows what is ordered, stored, rewarded, and selected in each host.
+Host
+Ordered
+item
+Controller state
+Utility R
+Update width
+Selection
+PUMA
+text
+position
+39 phases x
+16 conf. bins
+teacher-forced
+true-token log p
+2-3
+Soft-BoN
+8-64
+DMPO
+text
+position
+8 phases x
+16 conf. bins
+host rollout
+reward
+about 2 /
+block step
+Soft-BoN
+8-32
+Prism
+text
+position
+8 x 16;
+online gate
+verifier
+yes/no prob.
+1
+Soft-BoN
+8-64
+DPLM-2 Bit
+protein
+token
+8 x 16 x
+modality
+sequence /
+structure recovery
+about L/500
+per modality
+Soft-BoN
+8-32
+DCM
+gene
+bin
+4 x 16 x
+zero status
+recovery / MAE /
+zero accuracy
+host 32-step
+budget
+full
+scoring
+GenMol V2
+SAFE
+token
+8 x 16 x
+token class
+confidence or
+QED / SA
+ceil(M/P)
+Soft-BoN
+8-64
+SDPO-DNA
+DNA
+token
+P=1 x
+10 conf. bins
+HepG2
+expression
+M_t
+Soft-BoN
+64
+Omni
+visual
+code
+five prompt-local
+rank actions
+CLIP-L/14
+one action
+at t=96
+five complete
+paths
+LLaDA-V
+answer
+slot
+8 conf. x format /
+EOT / position
+development VQA
+correctness
+1
+full
+scoring
+M: remaining masks; P: remaining reveal phases. Exact schedules and gates appear in the corresponding host subsection.
+Fig. 8: Controller specification for all nine hosts. Exact training and evaluation settings appear in the corresponding host
+subsection.
+The reward temperature is β = 1 except for DPLM-2 Bit (β = 8). DMPO’s DPRM temperature is distinct from its target
+temperature α. The gate tuples (Twarm, Tswitch, Nready) are
+PUMA train/decode: (2k, 60k, 128)/(0, 16, 16),
+DMPO, DPLM, GenMol: (500, 2000, 128),
+Prism: (6, 22, 64),
+SDPO: (100, 400, 64),
+LLaDA-V: (0, 4, 4).
+DCM uses readiness 64 and development-selected guidance 2. Omni has no reusable table: development selects guidance 8
+with reward scale 0.03, then confirmation evaluates five prompt-local token-order choices.
+C.1.0.1
+Scientific scalar rewards.: Each component is oriented as a benefit yj(X) ∈[0, 1]. We use a weighted sum or
+the smooth Tchebycheff reward (µ = ρ = 0.05):
+RWS(X; λ) =
+J
+∑︂
+j=1
+λjyj(X),
+(15)
+RSTCH(X; λ) = 1 −µ log
+J
+∑︂
+j=1
+exp
+(︃λj(1 −yj(X))
+µ
+)︃
++ ρ
+J
+∑︂
+j=1
+λjyj(X).
+(16)
+Preferences are fixed before evaluation. Set-level metrics are excluded because they cannot score one trajectory.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+17
+TABLE 8: Scientific sample-level rewards. Letters name preference endpoints used later.
+Host
+Benefits
+Scalarization / preference weights
+DPLM-2 Bit
+sequence; structure recovery
+WS and STCH: (.5, .5)
+DCM
+nonzero recovery; 1 −MAEnz/7; zero
+accuracy
+STCH: R (.90, .075, .025), M (.05, .90, .05), B (.45, .35, .20), Z
+(.025, .075, .90)
+GenMol V2
+QED; (10 −SA)/9
+STCH: Q (.95, .05), B (.55, .45), S (.05, .95)
+SDPO-DNA
+HepG2 expression
+single objective; ATAC, k-mer, and likelihood stay external
+C.2
+Inference Procedure and Computational Cost
+For masked positions Mt, DPRM replaces an exact state-position value by its bucket projection:
+R⋆
+t (i; st) = 1
+β log E[exp(βR(X)) | St = st, It = i] ,
+(ϕt, bi) =
+(︁Phase(t, st), Bin(ψi(st))
+)︁.
+The full state still determines ψi and the provisional token; only the reward correction is shared. One denoising step is:
+1) run the host denoiser and compute ψi(st);
+2) build the bucket key, read (N, ˆ︁R), and apply the readiness gate;
+3) rank the full set or shortlist by log ψi + ηiβ ˆ︁Ri;
+4) reveal mt positions with host-provided token values, then update visited cells after reward arrives.
+The scalar overhead is
+O(|Mt|) + O(Nt log Nt),
+memory O(PBA),
+for P phases, B confidence bins, and A auxiliary states. This adds no denoiser call in seven hosts. Prism is initialized
+separately for each test question because its verifier values exist only inside test-time search. Omni evaluates five complete
+paths because its historical cross-prompt table fails to transfer. Matched observed costs are reported once in Tab. 14; the
+main paper contains the unified deployment table.
+C.2.0.1
+Unseen states and fallback.: An unseen partial sequence can still use a populated coarse cell. An empty cell
+has ˆ︁R = 0 and gate 0, exactly recovering the host confidence order. Fig. 9 separates cell coverage from selected-decision
+activation; these should not be conflated. A readiness threshold is an implementation gate, not a certificate that the bucket
+value approximates the exact-state value under the reference continuation policy.
+The main paper reports all endpoint comparisons once. The remaining subsections therefore focus on additional protocol,
+uncertainty, mechanism, and negative-result evidence.
+C.3
+DPRM-PUMA: Setup, Evaluation, and Interpretation
+Both runs use TinyGSM (hidden size 512, 14 layers, 8 heads, block 256, batch 32, learning rate 3 × 10−4, EMA 0.9999)
+and the same progressive horizon. DPRM adds 16 confidence bins, β = 1, gate (2k, 60k, 128), and shortlist Nt =
+min{64, max(8, 4mt)}. At the shared 2.00M EMA endpoint, all 1,319 GSM8K questions are decoded at temperature 0 and
+reveal width 3. The saved per-question outputs and reveal events support the paired interval [1.90, 6.90]pp and the trace
+audit below.
+C.4
+Reasoning-Behavior Trace Audit
+We audit saved reveal events rather than inferred chain-of-thought. PUMA supplies 1,319 paired GSM8K traces plus a
+512-example same-checkpoint controller probe; DMPO supplies a 64-example fixed-checkpoint probe over confidence,
+DPRM, entropy, random, gate, and count controls.
+EOT-only commitments are removed. For each content-bearing step, we compute adjacency, selected-position span,
+nonlocal rate (span at least eight), centroid backfill, and first-digit timing. These are order statistics: monotone reveal traces
+cannot establish literal token replacement or hidden-logit self-correction. The main paper reports the five paired aggregate
+shifts; the supplement below records category concentration and the causal boundary.
+Paired intervals exclude zero for span [+0.820, +1.102], nonlocal rate [+0.0338, +0.0442], adjacency [−0.1319, −0.1215],
+backfill [+0.0568, +0.0658], and first-number timing [+0.0130, +0.0313]. The same directions hold within the (169) DPRM-
+only wins, so the aggregate contrast is not solely produced by examples on which both methods fail.
+The largest PUMA gains occur on comparison (+5.00pp), fraction/percent (+4.96pp), many-number (+4.40pp), and
+aggregation (+3.77pp) problems. This supports broader context before arithmetic commitment, not cleaner left-to-right
+completion.
+C.4.0.1
+Causal boundary.: On the DPRM-PUMA checkpoint, top-k and DPRM Soft-BoN are behavior-identical on
+the 512-example probe. PUMA therefore links the trained pipeline to the trace shift but does not isolate the decode controller.
+DMPO supplies that isolation: at one fixed checkpoint, DPRM lowers adjacency by 0.1100, raises backfill by 0.0821, raises
+nonlocal rate by 0.1453, and widens span by 1.2244. Entropy and random order are even more nonlocal but less accurate, so
+neither uncertainty nor nonlocality alone explains the gain.
+Buckets share only the reward correction: token identity and partial context still enter through the host logits. The exact
+theory conditions on the full state and selected position; the bucket approximation does not.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+18
+Host
+Nonzero cells
+Ready cells
+Selected support
+Order response
+Fallback / boundary
+PUMA
+605/624
+(97.0%)
+571/624
+(91.5%)
+broad
+trace audit
+confidence if
+under-ready
+DMPO
+112/128
+(87.5%)
+106/128
+(82.8%)
+late phase
+sparse
+low-conf. mass
+3.1% -> 4.2%
+phase 7 ->
+confidence
+Prism
+online
+online
+cold start
+per-rank shift
+early confidence /
+threshold
+DPLM-2 Bit
+--
+--
+100% ready
+97.7% changed
+identical CAMEO
+terminals
+DCM
+126/128
+(98.4%)
+110/128
+(85.9%)
+>99.999% ready
+0.13-64.0%
+changed
+candidate-level
+fallback
+GenMol V2
+audited
+audited
+promotion gate
+27.9-39.7%
+changed
+confidence if
+under-ready
+SDPO-DNA
+10/10
+10/10
+100% ready
+P=1 retained
+P=4,8
+negative
+Omni
+all five /
+prompt
+all five /
+prompt
+100% valued
+one action
+intervention
+no empty-cell
+fallback
+LLaDA-V
+54/192
+(28.1%)
+38/192
+(19.8%)
+mean gate 93.6%
+37.5% changed
+confidence if
+under-ready
+Cell coverage and selected-decision support are distinct: sparse candidate cells can coexist with a highly active selected policy.
+Fig. 9: Bucket support and fallback. Coverage refers to stored cells; selected support reports the decisions actually used by
+the controller. Logged event counts and readiness do not certify independent rollout evidence or exact-state score accuracy.
+C.5
+DPRM-DMPO: Setup, Pass@K, and Difficulty Analysis
+C.5.0.1
+Details of DPRM-DMPO: Training remains teacher-forced: DPRM changes the visible-state order, while
+WDCE labels remain the ground-truth tokens. The host specialization is:
+Algorithm 2 DPRM specialization for DMPO training and decoding
+Require: DMPO model and rollouts, phases K, bins B, reward R, gate schedule, reveal budget mt
+1: Initialize bucket counts Nϕ,b and log-moment sums Sϕ,b
+2: for each rollout refresh do
+3:
+Generate DMPO completions; compute host rewards and WDCE weights
+4:
+for each reuse update and sample do
+5:
+Run the denoiser; compute WDCE on masked positions
+6:
+Map each masked position i to phase ϕ, confidence pi, and bin bi
+7:
+Set si = log pi + η(ϕ, bi) ˆ︁Rϕ,bi
+8:
+Sample the host-confidence shortlist and select top-mt positions under si
+9:
+Teacher-force selected positions and add exp(βR) to their cells
+10:
+end for
+11:
+Update the DMPO model using WDCE
+12: end for
+13: At decode time, load the table and replace teacher-forced tokens by host provisional tokens
+C.5.0.2
+Protocol.: Both methods start from LLaDA-8B-Instruct and use 5,000 updates, eight reveal phases, 128
+diffusion steps, temperature 0.2, eight rollout generations, and the same reveal budget. Progressive DMPO uses confidence
+order; DPRM adds 16 bins, gate (500, 2000, 128), and shortlist Nt = min{32, max(8, 4mt)}. Retained success matrices
+contain 32 samples for each of 500 MATH and 5,120 Countdown problems.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+19
+Fig. 10: MATH pass@K curves by standard difficulty level (1–5). DPRM-DMPO provides its largest gains on the higher-
+difficulty tiers.
+Decoding uses fast_dllm, block length 32, generation length 256, and the native transfer schedule (initially two tokens
+per local step). The checkpoint table is loaded with the full gate. Learning rates are 3 × 10−6 for MATH and 1 × 10−6 for
+Countdown; all other task-specific optimizer fields are shared within each pair. The comparison is end to end: it does not
+separate train-time from decode-time DPRM.
+TABLE 9: Paired deltas in mean pass@K over K ∈{1, 2, 4, 8, 16, 32}, in percentage points. Intervals use 5,000 bootstrap
+resamples over shared problems.
+Task
+DMPO-DPRM −Progressive DMPO
+MATH
++2.10 [−0.33, 4.53]
+Countdown
++1.67 [0.82, 2.55]
+The Countdown interval excludes zero; the MATH interval does not. Figs. 10 and 11 locates the larger gaps in MATH
+levels 4–5 and the five-/six-operand Countdown subsets. Hard Countdown pass@32 rises from (47.9) to (60.0); OOD gains
+are likewise concentrated at larger (K).
+Fig. 11: Countdown pass@K curves by number of target operands (2–6). The largest DPRM gaps occur on the five-operand
+hard and six-operand OOD subsets.
+These results support a narrower claim than uniform dominance: reward-guided order helps most where confidence
+under-covers successful trajectories.
+C.6
+DPRM-Prism: Test-Time Search and Cost-Quality Trade-off
+C.6.0.1
+Protocol.: Both rows use LLaDA-2.0-mini and the same Prism HTS/SVF scaffold [22, 53]: branching N = 16,
+four final survivors, pruning interval 3, block and decode length 32, generation length 256, and temperature 0.7. DPRM
+changes confidence top-k to Soft-BoN with 8×16 cells, gate (6, 22, 64), and shortlist 8–64. The full 1,319-question comparison
+uses one run per method, so intervals measure dataset rather than run-to-run variation.
+Mean NFE rises 609 →1,071 while each SVF call remains 29 NFE. The 250-question sweep below raises the confidence-
+only budget; it improves, but remains below DPRM on rank-1 and any-of-4 accuracy.
+TABLE 10: Prism cost control on 250 GSM8K questions. Larger-N confidence spends more compute without matching
+DPRM accuracy.
+Policy
+Rank-1
+Any-of-4
+Mean NFE
+Confidence Prism
+0.828
+0.856
+610.6
+Confidence Prism, larger N
+0.844
+0.872
+745.2
+DPRM, warmup 0.2T
+0.860
+0.896
+1061.1
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+20
+Fig. 12: GSM8K accuracy by survivor rank. The largest gap is at rank 4 (+10.2pp).
+Prism is therefore a quality–cost result, not a compute-free gain. The reason is structural rather than a missing
+implementation optimization: Prism is applied only at test time, and its SVF reward is observed only after a candidate
+trajectory has been evaluated. The DPRM controller is initialized afresh for each question, starts from confidence, and fills its
+cells from that question’s verified search trajectories. There is no pretraining or post-training stream from which to preload
+the table. The larger-N confidence control in Tab. 10 shows that the gain is not reproduced by spending a smaller amount of
+extra NFE on confidence alone.
+C.7
+Protein Ordering with DPLM-2 Bit
+C.7.1
+DPRM-DPLM: Setup and Protein Metrics
+The comparison uses one confidence reference and two 5k-step DPRM controllers with separate sequence and structure
+rewards. All share the model, loss, data, optimizer, reveal budget, 8 × 16 cells, and gate (500, 2000, 128). Forward folding
+uses all 163 CAMEO 2022 targets. The predeclared CoGen-200 criterion is
+Ubal =
+√︂
+TM · (pLDDT/100).
+A variant opens the 50-sample, five-length confirmation only if the 95% lower bound of its gain is positive and neither
+component falls by more than 0.02.
+TABLE 11: DPLM terminal-sensitivity audit. CoGen-200 is the predeclared development gate; balanced deltas use paired
+bootstrap intervals.
+Method
+CAMEO RMSD
+CAMEO TM
+CoGen TM
+Norm. pLDDT
+Balanced
+Balanced delta
+Progressive-DPLM
+35.4667
+0.3066
+0.6303
+0.8583
+0.7355
+–
+DPRM weighted
+35.4667
+0.3066
+0.5978
+0.8428
+0.7097
+−0.0258 [−0.1025, 0.0166]
+DPRM Tcheby.
+35.4667
+0.3066
+0.6270
+0.8680
+0.7377
++0.0022 [−0.0043, 0.0091]
+Both controllers are fully active and change 97.7% of structure-order decisions, yet all 163 CAMEO terminal files are
+identical. Tchebycheff has a small positive CoGen point estimate, but its interval crosses zero; weighted sum is worse.
+Neither passes the gate, so confirmation is not opened. Earlier runs with different controller designs are excluded from this
+result and are not treated as replications of the selected configuration.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+21
+Fig. 13: Prism quality and cost. Left: voted accuracy versus mean NFE. Right: per-question NFE distributions.
+C.8
+Multimodal Scope and Shared Controls
+The multimodal extension uses two hosts because they expose two different order targets. Omni-Diffusion1 orders visual
+codebook-token positions during text-to-image generation. LLaDA-V [21] orders generated answer-token positions under
+image conditioning.
+Both hosts leave the token-value kernel fixed. Omni estimates prompt-local confidence-rank position values online;
+LLaDA-V loads a frozen confidence/answer-structure table. The main paper reports their endpoint metrics. This section
+adds split construction, token-order controls, order traces, and the negative AI2D diagnostic.
+C.9
+DPRM-Omni: Visual-Token Ordering
+Omni orders visual-code positions after applying the host’s top-p, repetition, and position penalties. Its native score is
+negative entropy,
+ci(st) = −H[pθ(· | st, i)]
+and the decoder commits its maximum. The 260-token template contains 256 visual codes and four fixed format tokens.
+Every policy keeps the provisional argmax token and changes only its position.
+We first attempted to reuse token-order values learned from earlier prompts. Prompt-grouped five-fold validation
+selected an 8-phase, 4-confidence-bin table, but its RMSE was 0.03562, worse than the zero predictor’s 0.03441, and its
+held-out Pearson and Spearman correlations were −0.067 and −0.022. The next-best tables showed the same near-zero
+or negative correlation. On a separate 96-prompt check, the best surviving configuration changed only eight outputs and
+1. https://github.com/VITA-MLLM/Omni-Diffusion
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+22
+produced a mean CLIP-L/14 difference of +0.00018, with paired interval [−0.00065, +0.00106]. Thus phase and confidence
+were not sufficient to transfer the value of a visual position across unrelated canvases.
+The reported controller avoids this failed transfer. At step 96, five positions are fixed: the native confidence choice and
+confidence-rank quantiles 0.70, 0.85, 0.90, 0.95. Each starts from the same current canvas and receives the same deterministic
+continuation. The deployed score is
+g(i; s96) = ci(s96) + γ CL/14(Xi
+T ) −CL/14(Xi0
+T )
+0.03
+.
+CLIP-L/14 supplies the reward; CLIP-B/32 is held out from selection. Uniform-order and reward-only controls reuse the
+five paths. Rank, step, and reward scale are fixed before 128 development prompts; γ = 8 is then frozen for 512 disjoint
+confirmation prompts. The release stores shared-canvas hashes, selected coordinates, scores, and paths for all prompts.
+The beach and Owl Family trajectories already appear in the main paper and are not repeated here. Fig. 14 instead gives
+independent four-policy examples for visual inspection; it does not enter controller selection or aggregate evaluation.
+Fig. 14: Four-policy Omni-Diffusion comparisons from the frozen confirmation split. Random order, confidence, the uniform-
+order control, and DPRM use the same prompts and initial noise. These examples are for visual inspection only; controller
+selection uses the full confirmation set.
+C.10
+DPRM-LLaDA-V: Image-Conditioned Text Ordering
+LLaDA-V orders four generated answer slots under image conditioning; provisional token values and target-normalized
+evaluation remain fixed. Because RealWorldQA mixes choice, count, and open answers, the table uses one phase, eight
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+23
+confidence bins, and prompt format × candidate-EOT × relative position (24 auxiliary cells). Documents 0–127 fit the table,
+128–255 select among six settings, and 256–764 form the strict test. The selected controller changes 37.5% of reveal orders,
+with mean gate 0.936. A symmetric zero-count normalization affects four responses; without it the overall direction remains
+positive (+1.18pp).
+0.2
+0.3
+0.4
+0.5
+0.6
+Accuracy
+Choice
+Numeric/count
+Open
+All
++0.34 [-2.76, 3.10] pp
++8.97 [2.56, 15.38] pp
+0.00 [-2.84, 2.84] pp
++1.57 [-0.39, 3.73] pp
+(a) Strict held-out format audit
+Confidence
+DPRM
+Permutation
+changed
+Lexical before
+numeric
+Within 7
+DPRM-only wins
+0
+20
+40
+60
+80
+100
+Documents (%)
+44.9
+14.3
+61.5
+56.4
+85.7
+First-numeric-step delta: -0.067 [-0.253, 0.120]
+(b) Numeric/count order behavior
+-0.25
+0.00
+0.25
+0.50
+0.75
+1.00
+1.25
+1.50
+1.75
+DPRM-selected minus confidence-selected
+308
+352
+429
+472
+528
+553
+760
+Document
+(c) First divergence from one canvas
+host confidence
+bucket value
+final score
+Confidence
+Full
+Shuffled
+No format
+No position
+Numeric router
+25
+30
+35
+40
+45
+50
+Accuracy (%)
+(d) Value and state controls
+Overall
+Numeric/count
+Fig. 15: RealWorldQA mechanism audit: format effects, numeric-token order, same-canvas score reversal, and state/value
+controls.
+C.10.0.1
+Mechanism readout.: Fig. 15(a) localizes the positive interval to numeric/count questions: all seven
+discordant outcomes favor DPRM. Panel (b) shows that 48/78 reveal permutations change and that six of seven DPRM-only
+wins expose lexical context before the first number, versus one under confidence. The mean first-number timing remains
+near zero, so the controller does not simply delay every number.
+Panel (c) isolates the first divergence from an identical canvas. DPRM chooses the lower-confidence position in all seven
+wins (mean confidence difference −0.083); its mean bucket-value advantage +0.291 reverses the final score by +0.702. Panel
+(d) shows that shuffling value-to-cell assignments damages overall accuracy, while removing format or position weakens the
+numeric point estimate. These controls support a covered residual order class, not a uniform RealWorldQA improvement.
+C.10.0.2
+Strict held-out visual examples.: Figs. 16 and 17 shows all seven DPRM-only wins in the prompt-defined
+numeric/count class. No DPRM losses occur in this class. Each row pairs the official RealWorldQA image with the matched
+confidence-order answer, DPRM answer, and target; the examples are the same records used by the paired audit above.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+24
+Fig. 16: RealWorldQA numeric/count wins (1/2). DPRM exposes lexical context before committing the count.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+25
+Fig. 17: RealWorldQA numeric/count wins (2/2). Together the two pages show all seven DPRM-only wins and no loss in
+this prompt-defined class.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+26
+C.10.0.3
+Preregistered AI2D diagnostic.: We separately use AI2D documents (0)–(127) to fit tables, (128)–(255) to
+select among phase counts (1,4) and guidance scales (1,2,4,8), and (256)–(499) for one independent confirmation. Development
+selects one phase, eight confidence bins, candidate-EOT state, four relative-position cells, guidance (8), readiness (4), and
+gate ((0,4)). The controller is active on confirmation, changing (65.2
+C.11
+DPRM-DCM: Single-Cell Gene-Token Ordering
+We use the public Dentate Gyrus data from DCM [43]: 2,930 cells, the top 5,000 variable genes, log transform, quantile-binned
+nonzero expression, and a fixed 90/10 split with 293 validation cells.
+C.11.0.1
+Controller and protocol.: One SEDD-style Progressive-DCM checkpoint is frozen. On 256 training cells,
+shared states at steps 0, 8, 16, 24 branch to confidence, predicted-nonzero, predicted-zero, and random position choices;
+every branch then uses the same confidence decoder. A table keyed by four phases, 16 confidence bins, and provisional
+zero/nonzero status stores the terminal vector in Tab. 8. Guidance is selected from {0.5, 1, 2, 4} on another 96 training
+cells; scale 2 passes the written utility and order-change gate. Validation then decodes all cells from all-mask for 32 steps,
+with four samples per cell and 5,000 paired-bootstrap resamples. The table is read-only on validation. The data split uses
+seed 42; controller development uses 20260812. The formal decode and two independent replication decodes use 20260812,
+20260815, and 20260816, respectively; each retains its own paired bootstrap.
+C.11.0.2
+Results.: All three declared directions have positive 95% intervals: recovery focus improves nonzero
+recovery by 0.00155, MAE focus reduces nonzero MAE by 0.00575, and zero focus improves zero accuracy by 0.000173,
+each against the opposite endpoint. Selected-decision readiness is 1.000. All three decode seeds reproduce every direction;
+Tab. 12 and the native-value table report the complete values.
+TABLE 12: DCM preference response across decode seeds. Rows use separate paired cell bootstraps; positive follows the
+requested preference.
+Decode seed
+Recovery response
+MAE reduction
+Zero response
+20260812
++0.00155 [+0.00141, +0.00168]
++0.00575 [+0.00536, +0.00613]
++0.000172 [+0.000140, +0.000205]
+20260815
++0.00154 [+0.00141, +0.00167]
++0.00560 [+0.00521, +0.00598]
++0.000161 [+0.000129, +0.000192]
+20260816
++0.00156 [+0.00142, +0.00170]
++0.00557 [+0.00518, +0.00595]
++0.000174 [+0.000143, +0.000208]
+C.12
+DPRM-GenMol: Molecular SAFE-Token Ordering
+All runs use GenMol V2 with bracket-SAFE [44]. The checkpoint, tokenizer, denoising loss, sampler temperature, and RDKit
+metrics are fixed.
+C.12.0.1
+Controller and protocol.: The rewards and three principal preferences are in Tab. 8; weighted-sum and
+intermediate (.80, .20)/(.20, .80) points are path controls. Each controller uses 5,000 steps, random warmup, eight phases, 16
+confidence bins, β = 1, gate (500, 2000, 128), and shortlist Nt = min{64, max(8, 4mt)}. An auxiliary key groups provisional
+SAFE tokens into eight fixed chemistry/syntax classes. Under-ready cells fall back to confidence.
+C.12.0.2
+Evaluation protocol.: Each checkpoint generates 1,000 molecules at temperature 1.0, randomness 0.3, and
+minimum added length 60. We use 5,000 independent-bootstrap resamples because generated molecules are not paired.
+QED and SA benefit test the declared reward; validity, canonical uniqueness, and Morgan diversity expose external trade-offs
+and are never folded into the terminal score.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+27
+DCM: paired held-out-cell intervals
+Order
+Nonzero recovery
+MAE benefit
+Zero accuracy
+Confidence
+0.0183
+[0.0174, 0.0191]
+0.6410
+[0.6374, 0.6446]
+0.9975
+[0.9973, 0.9977]
+DPRM recovery
+0.0198
+[0.0190, 0.0206]
+0.6432
+[0.6395, 0.6470]
+0.9973
+[0.9971, 0.9975]
+DPRM MAE
+0.0189
+[0.0180, 0.0197]
+0.6418
+[0.6382, 0.6454]
+0.9975
+[0.9972, 0.9977]
+DPRM balanced
+0.0188
+[0.0180, 0.0197]
+0.6418
+[0.6382, 0.6454]
+0.9975
+[0.9972, 0.9977]
+DPRM zero
+0.0182
+[0.0174, 0.0191]
+0.6410
+[0.6374, 0.6447]
+0.9975
+[0.9973, 0.9977]
+GenMol V2: independent molecule-bootstrap intervals
+Order
+QED
+SA benefit
+Validity
+Uniqueness
+Diversity
+Confidence
+0.6392
+[.6289, .6495]
+0.8425
+[.8351, .8497]
+0.9970
+[.9930, 1.000]
+0.7513
+[.7242, .7778]
+0.8607
+[.8555, .8639]
+DPRM QED
+0.7254
+[.7161, .7353]
+0.9006
+[.8954, .9059]
+0.9990
+[.9970, 1.000]
+0.5395
+[.5070, .5700]
+0.7982
+[.7869, .7985]
+DPRM balanced
+0.7350
+[.7255, .7446]
+0.9032
+[.8981, .9084]
+0.9980
+[.9950, 1.000]
+0.4830
+[.4519, .5145]
+0.7988
+[.7869, .8001]
+DPRM SA
+0.7008
+[.6917, .7101]
+0.8748
+[.8690, .8806]
+0.9980
+[.9950, 1.000]
+0.6222
+[.5920, .6523]
+0.8242
+[.8165, .8268]
+SDPO-DNA: independent sequence-bootstrap intervals
+Order
+Total
+HepG2
+ATAC
+K-mer
+Log likelihood
+Confidence
+0.3842
+[.3182, .4538]
+4.1381
+[4.058, 4.212]
+0.1677
+[.1406, .1954]
+0.5532
+[.5440, .5628]
+-224.31
+[-225.41, -223.16]
+DPRM conf.
+1.4229
+[1.282, 1.571]
+4.3039
+[4.193, 4.412]
+0.4007
+[.3625, .4406]
+0.8251
+[.8195, .8305]
+-233.62
+[-234.95, -232.28]
+DPRM random
+2.1189
+[1.973, 2.262]
+3.3366
+[3.233, 3.447]
+0.7543
+[.7203, .7875]
+0.8417
+[.8368, .8467]
+-250.72
+[-251.53, -249.88]
+Fig. 18: Scientific uncertainty audit. DCM uses paired held-out-cell intervals; GenMol and SDPO use method-specific sample
+intervals.
+C.12.0.3
+Results.: Balanced DPRM improves QED by 0.0956 and SA benefit by 0.0607 over confidence, with positive
+intervals. It lowers uniqueness and diversity, so we report a quality–diversity Pareto path rather than uniform dominance or
+bidirectional QED–SA control. The three principal controllers alter 27.9%/39.7%/31.8% of reveal rows; the native-value
+table gives all metrics, intervals, and endpoints.
+C.13
+DPRM-SDPO: DNA Reward-Optimized Ordering
+This subsection documents the DNA reward-optimization comparison reported in the main-paper SDPO-DNA table.
+SDPO [45] fine-tunes discrete diffusion models with reward optimization and includes DNA regulatory-sequence design
+experiments. Our goal here is narrower than a full SDPO reproduction: we test whether the DPRM ordering module can be
+inserted into the SDPO code path while keeping the pretrained diffusion checkpoint, reward optimizer, oracle suite, and
+sequence representation fixed.
+C.13.0.1
+Model and variants.: All runs start from the same public pretrained DNA diffusion checkpoint and use the
+same SDPO fine-tuning configuration: K = 2000, two epochs, learning rate 10−5, and SDPO temperature 0.5. We compare
+the original SDPO ordering, confidence-progressive ordering, DPRM-SDPO, and DPRM(random)-SDPO. To measure the
+effect of the bucket abstraction itself, we sweep the number of phase buckets P ∈{1, 4, 8} while keeping 10 confidence bins,
+β = 1.0, (Twarm, Tswitch, Nready) = (100, 400, 64), and Soft-BoN shortlist size Nt = 64. The main table reports the P = 1
+abstraction because it has full selected-decision readiness and the best total metric among the phase variants. DPRM-SDPO
+starts from confidence ordering before switching to DPRM, whereas DPRM(random)-SDPO starts from random ordering
+before the same DPRM phase.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+28
+C.13.0.2
+Evaluation protocol.: Each seed generates 10 batches of 64 DNA sequences per method. We report the
+GOSAI HepG2 expression score, ATAC success rate, high-expression k-mer Pearson correlation, reference-model log-
+likelihood, and the product-style total metric used by the SDPO evaluation. The full P = 1 family is independently
+fine-tuned and evaluated for three seeds. Within each seed, 95% intervals use 1,000 ordinary bootstrap resamples over
+generated sequences; seed-level records are not pooled.
+Fig. 19: DPRM-SDPO DNA reward-optimization metrics. All rows use the same pretrained DNA diffusion checkpoint,
+SDPO objective, oracle suite, and sampling budget; only the reveal-order controller changes. DPRM(random)-SDPO gives
+the highest total metric, ATAC success, and k-mer Pearson correlation, while DPRM-SDPO gives the highest HepG2 score.
+TABLE 13: SDPO-DNA phase-granularity audit. Finer phase buckets reduce ready coverage and degrade the total metric;
+the reported SDPO rows therefore use the phase-independent P = 1 abstraction.
+Policy
+Phases P
+Ready buckets
+Total metric
+DPRM(conf.)
+1
+10/10
+1.423
+DPRM(conf.)
+4
+34/40
+0.592
+DPRM(conf.)
+8
+60/80
+0.317
+DPRM(random)
+1
+10/10
+2.119
+DPRM(random)
+4
+35/40
+1.197
+DPRM(random)
+8
+64/80
+1.032
+C.13.0.3
+Interpretation.: The SDPO result depends on bucket granularity. With P = 1, DPRM(random)-SDPO
+produces the highest product-style total, ATAC success, and k-mer correlation, improving all three over the SDPO baseline,
+while DPRM(conf.)-SDPO achieves the highest HepG2 expression score. The independent three-seed total-utility means are
+2.1287 for DPRM(random), 1.3885 for native SDPO, 1.1411 for entropy order, 0.7788 for DPRM(confidence), and 0.6344
+for confidence-progressive order. The same three DPRM(random) checkpoints give 1.8660 after shuffling bucket values
+and 2.0699 for gate/count-only scoring. With P = 4 or P = 8, coverage and selected-decision readiness drop and the total
+metric becomes worse. Thus the useful abstraction level is task dependent, and learned values help without accounting for
+the entire effect.
+C.14
+Runtime and Sampling-Cost Analysis
+The main paper reports the normalized deployment count for all nine hosts. Because seconds, NFE, and complete paths are
+not commensurate, Tab. 14 retains only the four matched empirical records available in the release.
+Host
+Record
+Confidence
+DPRM
+Reading
+PUMA
+wall clock
+387.5 s
+417.5 s
+1.08×; scalar reranking
+Prism
+mean NFE
+609
+1,071
+1.76×; online search
+Omni
+complete paths
+1
+5
+5×; prompt-local values
+LLaDA-V
+wall clock
+2148 s
+2127 s
+0.99×; same model calls
+TABLE 14: Matched empirical cost records. Ratios are interpreted only within a row.
+Reusable tables add only scalar work. Prism and Omni instead estimate values online; their gains are quality–compute
+trade-offs.
+C.15
+Statistical Uncertainty Protocol
+Fig. 20 records the evaluation unit, pairing rule, split, and retained uncertainty artifact for every host. Unless marked
+otherwise, intervals use 5,000 percentile-bootstrap resamples at 95% confidence.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+29
+Host
+Evaluation unit
+Comparison
+Sample / split
+Uncertainty record
+PUMA
+GSM8K question
+paired
+1,319
+5,000 bootstrap;
+JSONL outcomes
+DMPO
+problem x 32 samples
+paired matrix
+500 MATH;
+5,120 Countdown
+5,000 bootstrap;
+success matrices
+Prism
+GSM8K question
+paired
+1,319; one run
+5,000 bootstrap;
+rank + NFE records
+DPLM-2 Bit
+target / seeded sample
+paired
+163 CAMEO;
+10 CoGen
+terminal identity;
+paired bootstrap
+DCM
+held-out cell
+paired
+293 x 4 decodes
+5,000 bootstrap;
+cell CSV
+GenMol V2
+generated molecule
+independent
+1,000 / method
+5,000 bootstrap;
+RDKit records
+SDPO-DNA
+generated sequence
+independent
+640 / method
+1,000 bootstrap;
+fixed-checkpoint scope
+Omni
+prompt
+paired
+128 dev;
+512 confirm
+5,000 bootstrap;
+shared-canvas hash
+LLaDA-V
+VQA document
+paired
+128 fit / 128 select /
+509 held out
+5,000 bootstrap;
+paired document ids
+Paired resampling is used only when methods share evaluation units; generated molecule and DNA samples are method-specific.
+Fig. 20: Statistical protocol by host. Paired resampling is used only for shared evaluation units.
+For DMPO, each example has a Boolean success row Se ∈{0, 1}32, and the reported per-example statistic is
+¯pe = 1
+6
+∑︂
+K∈{1,2,4,8,16,32}
+1
+{︃
+max
+j≤K Se,j = 1
+}︃
+.
+Method deltas bootstrap ¯p(B)
+e
+−¯p(A)
+e
+. Prism uses one run per method, so its interval measures dataset variation, not
+run-to-run variation. DPLM confirmation remains unopened because its development gate failed. GenMol and SDPO
+samples are method-specific and therefore use independent resampling.
+C.16
+Empirical Diagnostics and Scope of the Finite-Sample Theory
+Sec. D.4 motivates checking whether confidence tracks easier local decisions and reward guidance selects useful low-
+confidence orders. Countdown logs phase, confidence, selection, CE, reward, DPRM value, gate, and a gradient proxy
+for random, confidence, and β ∈{0.5, 1, 2}. These existing summaries describe behavior consistent with parts of the
+conditional model. They do not establish its uniform calibration event, identify the theorem’s residual family, or measure the
+concentration bound in Sec. D.2.
+C.16.0.1
+Optimization trace.: Fig. 21 gives the training-level check. Aligned confidence separates early from random
+masking, while warmup keeps DPRM close to confidence until bucket values are ready.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+30
+Fig. 21: Countdown training reward. Bands are logged standard deviations; curves are optimization diagnostics, not
+evaluation endpoints.
+C.16.0.2
+Token-level local proxy.: Fig. 22(a) shows that confidence and CE have correlation −0.94 to −0.97. Panel
+(b) then shows lower selected CE for confidence (0.477) and DPRM-β=1 (0.442) than random (0.740); panel (c) measures
+the late residual region.
+Fig. 22: Countdown token diagnostics: confidence–CE relation, early selected CE, and late low-confidence coverage.
+C.16.0.3
+Selected low-confidence mass.: Random order visits many uncertain tokens but has worse selected CE. The
+relevant comparison in Fig. 23 is confidence versus DPRM: late mass in bins 0–5 changes from 3.1% to 4.5%, 4.2%, and
+3.9% for β = 0.5, 1, 2, while selected DPRM value becomes positive.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+31
+Fig. 23: Late Countdown selected-token mass and stored values by confidence bin. These summaries do not separate
+proposal coverage from selection conditional on a proposal hit.
+C.16.0.4
+Descriptive width and drift diagnostics.: The bottom-left panel of Fig. 24 plots the empirical-Bernstein
+width computed from logged event counts and sample variances. A rollout may supply several events sharing the same
+terminal reward, so these counts can exceed the number of distinct rollouts contributing to a bucket. Sec. D.2 gives a
+Hoeffding radius for a table that credits each rollout at most once per bucket. The bottom-right panel measures changes in
+the logged bucket statistics. Quantifying their discrepancy from current reference-policy values would require additional
+calibration.
+Fig. 24: Countdown gradient proxies, logged empirical-Bernstein width, and observed bucket drift. The width summarizes
+the recorded counts and variances.
+C.16.0.5
+Countdown pass@K outcomes.: On the fixed 5,120-example Countdown split, Fig. 25(a) reports larger
+confidence gains over random on easier subsets. Panels (b)–(c) report hard pass@32 rising 47.9% →60.0% and OOD
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+32
+pass@32 rising 26.0% →36.3%. These endpoint differences do not by themselves establish the proposed residual-progress
+model or an end-to-end sample-complexity separation.
+Fig. 25: Countdown outcome diagnostics: early confidence advantage and late hard/OOD DPRM gains. The comparisons do
+not estimate the conditional update-complexity theorem constants.
+C.16.0.6
+Proposed matched-budget coverage and selection diagnostic.: A prospective Countdown audit can
+distinguish candidate availability from reranking quality. Freeze the host checkpoint and score table, specify the late-state
+evaluation set and a residual-family proxy using calibration data only, and hold the total candidate and continuation
+budget fixed. The low-confidence bins above can serve as a declared proxy, but their membership alone does not prove
+the residual-progress assumption. On paired states, give the compared selectors the same fresh i.i.d. proposal multisets,
+retaining duplicate occurrences, and record separately
+hN(s) := Pr(the multiset hits the proxy family | s),
+cN(s) := Pr(selected order is in the proxy family | hit, s).
+Their product is the actual selected mass; if the hit probability is zero, the selected mass is zero and the conditional selection
+rate is left undefined. For an i.i.d. proposal, hN(s) = 1 −(1 −q0(R(s) | s))N, independently of the reranking weights.
+This exposes whether an apparent gain comes from proposal coverage or better selection among available orders. Evaluate
+terminal utility with the same continuation protocol and report paired uncertainty over independent prompts or rollouts,
+not over correlated tokens sharing one utility.
+For that proposed study, report calibration rollouts, proposed candidate occurrences, reward/verifier calls, host NFE,
+parameter updates, and wall time separately, including any extra continuation used to label or evaluate the proxy. Charge
+calibration either in full or with a declared amortization horizon shared across comparisons. The existing bin-mass and
+pass@K plots do not provide this decomposition, and no result from the proposed audit is claimed here.
+C.16.0.7
+Entropy, bucket, and EOT controls.: The reward-blind control uses
+ui(st) = 1 −max
+v
+pθ(v | st),
+with the same reveal budget. The main-paper mechanism figure reports these controls once. The key readings are: SDPO-
+DNA DPRM(random) exceeds entropy, shuffled-value, and gate/count controls; RealWorldQA phase/confidence transfers
+negatively, whereas format/EOT/position state changes 37.5% of orders and isolates the numeric/count gain. Thus
+abstraction quality is host-dependent, and reward tilt is not equivalent to generic uncertainty.
+APPENDIX D
+FORMAL STATEMENTS AND PROOFS
+Fig. 26 shows the proof dependencies and the premises required for each conclusion. In particular, concentration around
+predictable rollout means does not by itself establish the independent frozen-table calibration condition used by the late-stage
+corollary.
+D.1
+Teacher-forced alignment, minimizer preservation, and statistical separation
+Following Kim et al. [18], we first state marginal agreement and Bayes-predictor invariance. We then analyze latent-parameter
+recovery under an explicit restricted observation protocol, separating its information assumptions from the alignment
+results.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+33
+Result
+Required structure
+Proof route and conclusion
+Alignment
+Visible-state decisions, normalized masking, finite
+Bayes risk and joint realizability
+The transition identity gives marginal agree-
+ment. Posterior cancellation gives the same
+Bayes predictions on shared active support.
+Parameter recovery
+Independent examples/masks; complete visible
+records are parameter-blind off the informative
+event
+No-hit probability gives a necessary sample
+count; Chernoff testing bounds informative
+oracle trajectories.
+Online controller
+Predictable rollout credits; bounded observations;
+explicit mismatch to the reference q0 target
+Martingale concentration around average pre-
+reward means, followed by the log map and
+candidate-specific gates, gives score control and
+deterministic top-m regret.
+Marginal Soft-BoN
+Exact bounded weights; fresh i.i.d. multisets with
+duplicates; common initial/update laws
+Exchangeability and Jensen give local forward
+KL; the trajectory chain rule and data process-
+ing give terminal KL.
+Ordering complexity
+Importance/coverage
+conditions;
+two-sided
+progress; an independent uniform frozen-table
+calibration event where invoked
+A lower noise recursion and actual hit probabil-
+ities yield conditional update bounds. Proposal
+and calibration costs are separate.
+Fig. 26: Proof guide. Recovery, rollout concentration, and conditional update complexity have distinct observation, target-
+mismatch, calibration, and progress premises. The Soft-BoN result concerns the marginal policy after candidate randomness
+is averaged out.
+D.1.1
+Teacher-forced alignment
+We use the single-index reveal setting of Kim et al. [18, Appendix A.1].
+Proposition D.1 (Teacher-forced marginal agreement). For a fixed response length L, take 1 ≤K ≤L and a time grid
+tj := 1 −j/K for j = 0, 1, . . . , K. Fix a prompt q and let O ∼p∗(· | q). Both processes start fully masked. At each step
+j < K, the common policy samples a masked index using fresh randomness and only (q, z, tj). In the inference rule below,
+p∗(Oi = · | Ztj = z, Q = q) denotes the data conditional given the visible coordinates Oum(z) = zum(z) and prompt q.
+1) Idealized posterior-based inference. Given Ztj = z, sample an index
+Ij ∼gϕ(· | z, q, tj),
+then sample a token
+Uj ∼p∗(OIj = · | Ztj = z, Q = q),
+and set
+Ztj+1 := z(Ij←Uj).
+Let qtj(· | q) denote the law of Ztj.
+2) Teacher-forced chain. First sample O ∼p∗(· | q). Given ˜︁Ztj = z, sample
+Ij ∼gϕ(· | z, q, tj),
+and set
+˜︁Ztj+1 := z(Ij←OIj ).
+Let ˜︁qtj(· | q) denote the marginal law of ˜︁Ztj after marginalizing over O.
+Then
+qtj(· | q) = ˜︁qtj(· | q)
+for every j = 0, 1, . . . , K.
+Proof. We show that the two chains have the same one-step transition kernel.
+Fix j < K and a reachable state z. Under the teacher-forced chain, the event { ˜︁Ztj = z} is possible only if the sampled
+response O agrees with z on the revealed coordinates. Fix an ordering of the revealed indices. Any two responses consistent
+with z give identical visible prefixes along this order and thus the same product of index-selection probabilities. Summing
+these products over all such orders gives a common factor αj(q, z), so for every response o in the data support,
+P( ˜︁Ztj = z | Q = q, O = o) = αj(q, z) 1{oum(z) = zum(z)}.
+By Bayes’ rule,
+P(O = o | Q = q, ˜︁Ztj = z) ∝p∗(o | q) 1{oum(z) = zum(z)}.
+Hence, for every masked coordinate i ∈M(z) and every token u,
+P(Oi = u | Q = q, ˜︁Ztj = z) = p∗(Oi = u | Q = q, Ztj = z).
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+34
+Now fix i ∈M(z) and a token value u. Using the conditional identity above and the fact that the reveal policy depends
+only on the current visible state and time,
+P
+(︂
+˜︁Ztj+1 = z(i←u) | Q = q, ˜︁Ztj = z
+)︂
+= gϕ(i | z, q, tj) P(Oi = u | Q = q, ˜︁Ztj = z)
+= gϕ(i | z, q, tj) p∗(Oi = u | Q = q, Ztj = z).
+On the other hand, the idealized inference chain satisfies
+P
+(︂
+Ztj+1 = z(i←u) | Q = q, Ztj = z
+)︂
+= gϕ(i | z, q, tj) p∗(Oi = u | Q = q, Ztj = z).
+Thus the two chains have the same one-step transition kernel and the same initial state. An induction on j gives
+qtj(· | q) = ˜︁qtj(· | q)
+for all j.
+Remark D.2. Proposition D.1 supplies the marginal-agreement part of the main paper’s background alignment result. It is
+the direct analogue of the discrete-time single-index result in Kim et al. [18, Appendix A.1].
+D.1.2
+Minimizer preservation
+We next establish the Bayes-predictor invariance used in the main paper’s background alignment result. This is the
+Appendix A.2 argument of Kim et al. [18]: the forward-process weight cancels in Bayes’ rule, so the Bayes predictor does not
+depend on the particular masking weights.
+For a partially masked response state z, let
+um(z) := {i : zi̸ = M},
+M(z) := {i : zi = M}.
+Lemma D.3 (Weighted cross-entropy is minimized by the true conditional). Let (X, Y ) be jointly distributed random variables,
+where Y takes values in a finite set V. Let w(X) ≥0 be measurable and finite almost surely, with finite weighted Bayes risk
+E[w(X)H(P(Y = · | X))] < ∞. Consider
+J (r) := E
+[︁w(X) (−log r(Y | X))
+]︁,
+where r(· | x) ranges over all conditional distributions on V. Then every minimizer r⋆satisfies
+r⋆(· | x) = P(Y = · | X = x)
+for almost every x with w(x) > 0.
+Proof. Conditioning on X = x gives
+E[−log r(Y | X) | X = x] = H(P(Y = · | X = x)) + KL(P(Y = · | X = x) ∥r(· | x)) .
+Multiply by w(x) ≥0 and integrate over X. The entropy term is independent of r, whereas the KL term is nonnegative and
+vanishes exactly at the true conditional.
+Proposition D.4 (Forward-process invariance of the Bayes predictor). For fixed prompt and response lengths, use t uniform on
+(0, 1] independently of (Q, O) ∼ν∗. Assume the forward kernel has the normalized form
+P(Zt = z | Q = q, O = o, t) = αt(q, z) 1{oum(z) = zum(z)},
+(17)
+where αt(q, z) ≥0 is independent of o and sums to one over the states consistent with each o. A normalization factor depending on
+hidden token values would enter the posterior. Write p∗(o | q) = ν∗(O = o | Q = q). Let
+pf(q, o, t, z) := ν∗(q, o) 1(0,1](t) P(Zt = z | Q = q, O = o, t).
+Consider the population loss
+Lfwd(θ) := E(Q,O,t,Z)∼pf
+⎡
+⎣1
+t
+∑︂
+i∈M(Z)
+−log pθ,i(Oi | Z, Q)
+⎤
+⎦.
+(18)
+Here pθ,i denotes the prediction at coordinate i. For the minimizer claim assume finite Bayes risk and a predictor class that can represent
+all active coordinate posteriors simultaneously. Then
+1) the posterior satisfies
+P(O = o | Q = q, Z = z, t) ∝p∗(o | q) 1{oum(z) = zum(z)},
+(19)
+so it is independent of αt(q, z);
+2) every minimizer θ⋆of (18) satisfies
+pθ⋆,i(u | z, q) = P(Oi = u | Q = q, Z = z)
+for almost every (q, z, i) with i ∈M(z).
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+35
+Proof. Fix q, t, and z with positive conditional evidence. By Bayes’ rule and (17),
+P(O = o | Q = q, Z = z, t) ∝P(Zt = z | Q = q, O = o, t) p∗(o | q) ∝αt(q, z) 1{oum(z) = zum(z)} p∗(o | q).
+Since αt(q, z) does not depend on o, it cancels under normalization. This proves (19).
+For coordinate i, apply Lemma D.3 with
+X = (Q, Z, t),
+Y = Oi,
+wi(X) = t−11{i ∈M(Z)}.
+By (19), the conditional law of Y given X depends only on (Q, Z) on its support. Thus the time-independent predictor can
+attain the Bayes risk. The excess risk is a sum of nonnegative weighted conditional KL divergences. Joint realizability makes
+its minimum zero, so each divergence vanishes almost surely on the corresponding active coordinates.
+Corollary D.5 (Minimizer preservation for admissible teacher-forced masking). Under the normalized masking, finiteness, and
+realizability assumptions of Proposition D.4, let ¯ρπ be the occupancy measure on (q, z, i) induced by a teacher-forced masking law,
+counting each masked coordinate once per visited state. Every population minimizer satisfies
+pθ⋆,i(u | z, q) = p∗(Oi = u | Q = q, Oum(z) = zum(z))
+for ¯ρπ-almost every active triple. Two such laws agree on the Bayes predictions wherever both assign positive weight. Unvisited
+coordinates impose no constraints on a minimizer.
+Proof. For this same masking law, weighting its active triples by 1/t preserves null sets since 0 < t ≤1 almost surely. Apply
+Proposition D.4 to each law on its active triples. The posterior in (19) is common wherever the supports overlap.
+D.1.3
+Statistical separation
+We formalize a latent-variable separation in the spirit of Kim et al. [18, Proposition 3], with an explicit observation protocol.
+The statistical resource is the number of supervised state records accessible to the learner. In particular, a masked label can be
+available as supervision even when it is absent from the model input, and this label is part of the learner’s observed record.
+Lemma D.6 (Chernoff bound). Let P and Q be distributions on a finite space, and let Z1, . . . , ZT ∼P be i.i.d. Then
+P
+(︄T
+∏︂
+t=1
+Q(Zt)
+P(Zt) ≥1
+)︄
+≤e−T C(P,Q),
+where
+C(P, Q) := −log inf
+0<s<1
+∑︂
+z
+P(z)1−sQ(z)s
+is the Chernoff information. Likelihood ratios are evaluated on the support of P.
+Proof. For any s ∈(0, 1), Markov’s inequality and independence give
+P
+(︄T
+∏︂
+t=1
+Q(Zt)
+P(Zt) ≥1
+)︄
+≤E
+[︄T
+∏︂
+t=1
+(︃Q(Zt)
+P(Zt)
+)︃s]︄
+=
+(︄∑︂
+z
+P(z)1−sQ(z)s
+)︄T
+.
+Taking the infimum over s ∈(0, 1) proves the claim.
+Observation protocol. Let Θ be a known finite hypothesis class with M := |Θ| ≥2, and let d ≥1. Under parameter θ, a
+fresh response is
+O = π(U1:d, Y ) ∼Pθ,
+where π is a fixed known, parameter-independent coordinate permutation. For each random-mask record i, independently
+draw a fresh response and mask indicators Bi,1, . . . , Bi,d, Bi,Y
+i.i.d.
+∼
+Bernoulli(q), with q ∈(0, 1) and B = 1 meaning
+masked. All masks are independent across records and independent of the responses and of θ. Define the informative event
+Fi := {Bi,1 = · · · = Bi,d = 0, Bi,Y = 1},
+a := Pθ(Fi) = q(1 −q)d.
+The learner receives (Bi, Vi), where Vi includes every accessible coordinate, target label, auxiliary statistic, and metadata item
+from that example. On Fi, it contains the supervised pair (Ui,1:d, Yi) and hence an observation with law Pθ after applying π.
+Conditional on θ, the record-generation channels use independent randomness and independent responses across i; the
+learner cannot remask a previously observed response or access an underlying complete dataset. Its private random seed
+is independent of θ and of all records. An oracle trajectory instead reveals the d latent coordinates and then queries Y ; it
+costs d + 1 supervised state records and contains one complete observation with law Pθ. Different oracle trajectories use
+independent responses, and the oracle supplies no parameter information other than these records.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+36
+Assumption D.7 (Posterior collapse and uninformative miss records). There exists a fixed distribution π0 such that, for
+every θ and strict subset S ⊊[d], the conditional law of Y given US is π0 almost surely. In addition, for every mask pattern
+b outside F, the law of the entire released record is parameter-independent: there is a distribution Hb such that
+Lθ(Vi | Bi = b) = Hb
+for every θ ∈Θ.
+This requirement covers visible coordinates and all supplied labels, including any loss or feedback computed from them. No
+additional parameter-dependent observations are available to the learner.
+Assumption D.8 (Identifiability of complete observations). The response space is finite, and there is a κ > 0 such that
+C(Pθ, Pθ′) ≥κ
+for all θ̸ = θ′.
+The posterior condition describes when the target becomes predictable; the condition on Vi separately controls information
+about the unknown parameter. The latter applies to the learner’s full transcript, not just the masked model input. In particular,
+an interface that exposes every complete response before masking is outside this observation protocol.
+Proposition D.9 (Conditional exponential-vs-linear record complexity). Let δ ∈(0, 1). Under the observation protocol and
+Assumptions D.7–D.8, every estimator based on n random-mask records has uniform-prior mean recovery error at least
+1
+M
+∑︂
+θ∈Θ
+Pθ(ˆ︁θ̸ = θ) ≥(1 −1/M)(1 −a)n.
+(20)
+Consequently, for 0 < δ < 1 −1/M, a necessary condition for either uniform-prior mean error or worst-case error at most δ is
+n ≥
+⌈︃log((1 −1/M)/δ)
+−log(1 −a)
+⌉︃
+,
+a = q(1 −q)d.
+(21)
+For δ ≥1 −1/M, this argument gives only the trivial lower bound n ≥0. In contrast, uniform-prior MAP (equivalently, maximum
+likelihood) on independent oracle trajectories achieves worst-case error at most δ with
+ntraj = (d + 1)
+⌈︃log((M −1)/δ)
+κ
+⌉︃
+(22)
+supervised state records. For fixed q, M, δ, κ, with 0 < δ < 1 −1/M, the random-mask lower bound is exponential in d, whereas this
+oracle upper bound is linear in d.
+Proof. Put a uniform prior on θ and let Hn := ⋂︁n
+i=1 F c
+i . Independent masking gives
+Pθ(Hn) = (1 −a)n
+for every θ. For any sequence of miss mask patterns, conditional independence of records and Assumption D.7 make the
+joint law of all released records a product of parameter-independent distributions Hbi. The conditional distribution of the
+mask patterns given Hn is also parameter-independent. Thus the entire observed transcript, together with the learner’s
+private seed, is independent of θ conditional on Hn. The posterior on θ remains uniform on this event, so the conditional
+recovery error of any estimator is at least 1 −1/M. Multiplying by P(Hn) = (1 −a)n proves (20). The worst-case error is at
+least the uniform-prior mean error. Taking logarithms and using the integrality of n proves (21). For the growth rate, the
+elementary integral bound
+a ≤−log(1 −a) ≤
+a
+1 −a
+shows that the unrounded lower bound is at least
+1 −a
+a
+log
+(︃1 −1/M
+δ
+)︃
+.
+Here a = q(1 −q)d ≤1/4 for d ≥1, so the prefactor is of order q−1(1 −q)−d. For example, for δ ≤1/4 this also yields
+n = Ω(q−1(1 −q)−d log(1/δ)).
+For the oracle bound, let Z1, . . . , ZT be the complete supervised observations extracted from independent trajectories.
+They are i.i.d. with law Pθ; states within a trajectory need not be independent. For a fixed wrong hypothesis θ′, maximum
+likelihood can select θ′ only if
+T
+∏︂
+t=1
+Pθ′(Zt)
+Pθ(Zt) ≥1.
+By Lemma D.6 and Assumption D.8, this event has probability at most e−T κ. A union bound gives
+sup
+θ∈Θ
+Pθ(ˆ︁θ̸ = θ) ≤(M −1)e−T κ.
+Taking T = ⌈κ−1 log((M −1)/δ)⌉and charging d + 1 records per trajectory proves (22). More generally, the oracle cost is
+O((d + 1)[1 + κ−1 log(M/δ)]); linear dependence on d presumes that M, κ, and the target error are held fixed.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+37
+Remark D.10 (A nonvacuous observation model and its scope). Take Θ = {0, 1}, independent uniform bits U1, . . . , Ud, and
+an independent E ∼Bernoulli(ε) with fixed 0 < ε < 1/2. Set
+Y = θ ⊕U1 ⊕· · · ⊕Ud ⊕E.
+Let S = {j : Bj = 0}. A target-query interface releases US and, only when BY = 1, the supervised target Y . When
+BY = 0, the value of Y is censored from both context and feedback; no other labels are released. This censoring is part of
+the observation model. If S ⊊[d], a missing uniform bit makes Y uniform and independent of US and θ. If BY = 0, the
+observed US is parameter-independent even when S = [d]. Thus every miss record is uninformative, while a hit releases
+(U1:d, Y ). The complete laws satisfy
+C(P0, P1) = −log
+(︁2
+√︂
+ε(1 −ε)
+)︁> 0,
+independently of d. Revealing all latent coordinates before querying Y realizes the oracle trajectory. The proposition therefore
+establishes a separation for the specified information interface. Applying it to another training pipeline requires verifying its
+full observation channel, including labels and repeated access to examples. It concerns finite-sample parameter recovery and
+does not alter the Bayes-predictor invariance in Corollary D.5.
+D.2
+Formal statement and proof of the online tracking theorem
+D.2.1
+Exact targets, reference buckets, and rollout evidence
+We distinguish the diffusion step t from the number u of completed collection rollouts. At evaluation time u, freeze the host
+snapshot and let q0,u denote its base continuation policy. For an exact state s, including the condition, visible tokens, mask,
+step, and relevant host side information, define
+H⋆
+u,t(s, i) := Eq0,u[eβR(XT ) | St = s, At = i],
+R⋆
+u,t(i; s) := β−1 log H⋆
+u,t(s, i).
+(23)
+Here β > 0, R ∈[0, 1], and i is an ordering action; the host still determines token values. For stochastic host updates,
+this action score defines the Gibbs-controlled reference discussed in Sec. D.3, rather than by itself implementing the full
+Doob-transformed token kernel. We compare finite scores only on the supported candidate set Iu(s) := {i : ψu(i; s) > 0},
+where q0,u(i | s) ∝ψu(i; s).
+Let B be a fixed set of bucket identifiers and B := |B|. Here B counts all phase, confidence, and auxiliary cells, rather
+than just confidence bins. The current projection may use the current host confidence:
+b = ζu,t(s, i) =
+(︁ϕt(s), bconf
+u,t (s, i), cu,t(s, i)
+)︁,
+bconf
+u,t (s, i) = min{Bconf −1, ⌊Bconfψu(i; s)⌋},
+(24)
+when ψu ∈[0, 1]; other host scores use the declared monotone binning. Fix the finite bucket set, the integer rollout horizon
+H ≥1, the inverse temperature β > 0, and 0 < δ < 1 before collection. For each u = 0, . . . , H and every relevant bucket,
+specify a reference distribution Ξb,u over supported state–action pairs assigned to that cell under the current host. For
+supported pairs, use the host continuation kernel starting from the stated pair, even when the collection policy rarely visits
+it. Its base-policy target is
+µ⋆
+b,u := E(s,i)∼Ξb,u[H⋆
+u,t(s)(s, i)],
+¯R⋆
+b,u := β−1 log µ⋆
+b,u.
+(25)
+For a cell with no supported pair at a particular snapshot, use the convention µ⋆
+b,u = 1 for bookkeeping in the variation
+bound. No candidate at that snapshot uses the cell. For populated cells the target specifies both the reference contexts and
+the continuation policy. In particular, a mean under a reward-guided continuation is not automatically a mean under q0,u.
+All these moments belong to [1, eβ]. The state-abstraction discrepancy is
+au,t(i; s) := |R⋆
+u,t(i; s) −¯R⋆
+ζu,t(s,i),u|.
+It can be bounded by a declared εabs,u,t(s), but the concentration argument does not itself bound this discrepancy.
+Predictable evidence protocol. Index completed rollouts by j = 1, . . . , H. Let Fj−1 contain all previously completed
+rollouts, their rewards, the current table and host, and past random choices. Let Fj also contain the entire next rollout and
+its terminal reward Yj := eβRj ∈[1, eβ]. For each bucket b, choose a pre-outcome information field Gb,j with
+Fj−1 ⊆Gb,j ⊆Fj,
+Ib,j ∈{0, 1} measurable with respect to Gb,j,
+mb,j := E[Yj | Gb,j].
+On Ib,j = 1, the decision to retain this rollout for bucket b is irrevocable before its continuation outcome is observed. One
+admissible design retains the first qualifying state–action pair at a predeclared prefix stopping rule; Gb,j then contains the
+entire observed prefix, the selected action, and all selection information before the remaining continuation is sampled. It
+cannot retroactively choose a favorable earlier prefix using the finished rollout. A second design, used below for independent
+calibration, assigns a bucket first and samples a representative context afterward; its Gb,j is the coarser information field
+before that context is sampled. The conditional mean must always use the information field of the actual design. For a
+rollout with no retained record, set Ib,j = 0; its conditional mean has no effect on the estimator.
+A terminal reward contributes at most once to each bucket in one rollout. The same reward may be assigned to different
+buckets, each with its own valid Gb,j, or with all assignments chosen simultaneously before the outcome. Neither construction
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+38
+assumes independence between buckets. The host snapshot and base policy for rollout j are fixed from Fj−1; updates
+between rollouts, behavior policies, and future bucket assignments may depend on completed history. For each bucket, the
+next retained outcome must be generated after its own retention decision; repeated visits and later information about the
+same rollout are not additional observations.
+Define the number of credited rollouts and estimator by
+Nb,u :=
+u
+∑︂
+j=1
+Ib,j,
+ˆ︁µb,u :=
+∑︁u
+j=1 Ib,jYj
+Nb,u
+,
+ˆ︁Rb,u := β−1 log ˆ︁µb,u
+(Nb,u > 0).
+(26)
+The recorded rewards may be dependent. At Nb,u = 0, set ˆ︁Rb,u = 0 and require every candidate using this cell to have
+gate zero. Native implementation counters may count multiple decisions from a single rollout. Such counts measure usage
+or readiness; they cannot replace Nb,u in this theorem, nor does the theorem directly cover a mean that repeats the same
+reward within one bucket. A deduplicated stream following the stated retention rule, or a separate dependence-aware
+analysis, is needed for that purpose. The candidate and selected-decision support in Fig. 9 is consequently distinct from the
+evidence count used here.
+Target mismatch and candidate-wise gates. For Nb,u > 0, write
+¯mb,u :=
+1
+Nb,u
+u
+∑︂
+j=1
+Ib,jmb,j,
+Db,u :=
+1
+Nb,u
+u
+∑︂
+j=1
+Ib,j|mb,j −µ⋆
+b,u|.
+This mismatch is between pre-outcome conditional means and the current base-policy reference target; it includes more than
+temporal drift. Put
+Lβ := eβ −1,
+Λ := log 2BH
+δ
+,
+rb,u(δ) := Lβ
+√︄
+Λ
+2Nb,u
+(Nb,u > 0).
+For bookkeeping set rb,u = Db,u = 0 when Nb,u = 0; these values are always multiplied by the mandatory zero gate. At a
+candidate i with bucket b = ζu,t(s, i), let ηi = ηu,t(i; s) ∈[0, 1] be its own readiness/warmup gate and define
+g⋆
+u,t(i; s) = log ψu(i; s) + βR⋆
+u,t(i; s),
+ˆ︁gu,t(i; s) = log ψu(i; s) + βηi ˆ︁Rb,u.
+The uniform error radius is
+εu,t(s; δ) := max
+i∈Iu(s)
+{︁βηiau,t(i; s) + ηi
+[︁rb,u(δ) + Db,u
+]︁+ β(1 −ηi)|R⋆
+u,t(i; s)|
+}︁.
+(27)
+Inside the maximum, b = ζu,t(s, i) varies with i. Each sampling term ηirb,u accompanies that candidate’s abstraction,
+mismatch, and fallback terms. In particular, the fallback error uses each candidate’s 1 −ηi, not one minus the largest gate
+among all candidates. For example, even with exact cell values, gates (1, 1/2), and R⋆
+2 = 1, the second candidate retains
+score error β/2. Since Lβ = eβ −1, its exact scale is retained instead of treating it as a universal constant.
+Theorem D.11 (Adaptive online score tracking). Assume the predictable evidence protocol, β > 0, rewards in [0, 1], and a fixed
+finite bucket set and rollout horizon H. Then with probability at least 1 −δ, simultaneously for all u ≤H, all reachable evaluation
+states s, and their supported candidates,
+sup
+i∈Iu(s)
+|ˆ︁gu,t(i; s) −g⋆
+u,t(i; s)| ≤εu,t(s; δ).
+(28)
+The event also holds at any data-dependent stopping time U ≤H. If ˆ︁Au,t(s) is an exact maximizer of the estimated score sum over all
+feasible size-m(s) subsets of Iu(s), and A⋆
+u,t(s) maximizes the exact score sum over the same domain, then
+0 ≤
+∑︂
+i∈A⋆
+u,t(s)
+g⋆
+u,t(i; s) −
+∑︂
+i∈ˆ︁
+Au,t(s)
+g⋆
+u,t(i; s) ≤2m(s)εu,t(s; δ).
+(29)
+This deterministic top-m statement does not apply to an arbitrary sampled or shortlist-restricted action set; such a choice has an
+additional optimization or coverage error.
+The middle row of Fig. 26 follows the proof below: bounded martingale concentration, explicit transfer to the current
+reference target, and deterministic top-m stability. The probability argument is time-uniform for a declared finite horizon
+and is related to confidence-sequence methods [54]; it does not use an empirical-variance estimate.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+39
+D.2.2
+Step 1: bounded concentration under adaptive retention
+Lemma D.12 (Adaptive bucket mean concentration). Under the evidence protocol, with probability at least 1 −δ, for every bucket
+and every u ≤H with Nb,u > 0,
+|ˆ︁µb,u −¯mb,u| ≤Lβ
+√︄
+log(2BH/δ)
+2Nb,u
+.
+(30)
+No independence, common mean, or nonrandom sample count is required beyond the stated conditional construction.
+Proof. For a fixed bucket, set Scen
+b,u := ∑︁u
+j=1 Ib,j(Yj −mb,j). Conditional Hoeffding’s lemma for a variable in an interval of
+length Lβ gives, for every real λ,
+E
+[︄
+exp
+{︄
+λIb,j(Yj −mb,j) −λ2L2
+βIb,j
+8
+}︄⃓⃓⃓⃓⃓
+Gb,j
+]︄
+≤1.
+When Ib,j = 0, the factor is one; when it equals one, the claim is the bounded conditional moment-generating-function
+inequality. Taking a further conditional expectation given Fj−1 proves that
+Mb,u(λ) := exp
+{︄
+λScen
+b,u −λ2L2
+βNb,u
+8
+}︄
+is a nonnegative supermartingale with initial value one. Thus Ville’s inequality bounds the probability of ever crossing eΛ
+by e−Λ; equivalently one may stop at the first crossing up to H. For each possible positive count n ≤H, use
+λn :=
+√︄
+8Λ
+nL2
+β
+,
+cn := Lβ
+√︃
+nΛ
+2 .
+If at any collection time Nb,u = n and Scen
+b,u ≥cn, then Mb,u(λn) ≥eΛ. The analogous negative crossing uses −λn. A
+union bound over the two signs, B buckets, and H possible counts has failure probability at most 2BHe−Λ = δ. On its
+complement, divide |Scen
+b,u | ≤cNb,u by Nb,u. The bound is already simultaneous in collection time, so stopping based on
+observed rewards or counts does not require conditioning on a realized count. Correlations between buckets do not affect
+the union bound.
+D.2.3
+Step 2: transfer through the logarithm
+Lemma D.13 (Log-moment concentration around predictable means). On the event of Lemma D.12, for all populated buckets and
+all u ≤H,⃓⃓⃓⃓
+ˆ︁Rb,u −1
+β log ¯mb,u⃓⃓⃓⃓≤rb,u(δ)
+β
+.
+(31)
+Proof. Both ˆ︁µb,u and ¯mb,u lie in [1, eβ]. The derivative of log x is at most one on the entire interval between them. Therefore
+1
+β | log ˆ︁µb,u −log ¯mb,u| ≤1
+β |ˆ︁µb,u −¯mb,u|.
+Apply the preceding lemma. The lower endpoint one controls both arguments of the logarithm, including the empirical
+mean.
+D.2.4
+Step 3: target mismatch and uniform score transfer
+Lemma D.14 (Tracking the current base-policy bucket target). On the same probability event, uniformly for u ≤H and populated
+buckets,
+| ˆ︁Rb,u −¯R⋆
+b,u| ≤radb,u(δ) + Db,u
+β
+,
+(32)
+where
+radb,u(δ) := eβ −1
+β
+√︄
+log(2BH/δ)
+2Nb,u
+.
+(33)
+Proof. The triangle inequality gives
+|ˆ︁µb,u −µ⋆
+b,u| ≤|ˆ︁µb,u −¯mb,u| +
+1
+Nb,u
+u
+∑︂
+j=1
+Ib,j|mb,j −µ⋆
+b,u| ≤rb,u + Db,u.
+Both means are at least one, so the same logarithmic Lipschitz bound gives (32). This is a pathwise comparison to the current
+target, even if that target depends on completed history.
+Policy, context-selection, and drift components. For each retained record, let h0
+b,j ∈[1, eβ] be the conditional moment under
+a counterfactual continuation with the collection-time base policy q0,j−1, preserving all conditioning and context-selection
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+40
+information in Gb,j. In a prefix-retention design this starts from that retained prefix and action. In the preassigned-bucket
+design it also averages over the context that has not yet been drawn. Define
+Pb,u :=
+1
+Nb,u
+∑︂
+j≤u
+Ib,j|mb,j −h0
+b,j|,
+Cb,u :=
+1
+Nb,u
+∑︂
+j≤u
+Ib,j|h0
+b,j −µ⋆
+b,j−1|,
+Vb,u :=
+1
+Nb,u
+∑︂
+j≤u
+Ib,j|µ⋆
+b,j−1 −µ⋆
+b,u|.
+Then
+Db,u ≤Pb,u + Cb,u + Vb,u,
+Vb,u ≤
+u
+∑︂
+v=1
+|µ⋆
+b,v −µ⋆
+b,v−1|.
+The first term measures continuation-policy mismatch, including reward-guided collection in place of the specified base
+continuation. The second measures the retained context and selection distribution relative to the reference cell; it may
+remain nonzero even with a frozen host and base policy. The third measures changes in the reference target, including host,
+bucket-projection, or reference-context changes. Increasing the count does not by itself force any of these terms to vanish. For
+a common reward function taking values in [0, 1] , a conditional total-variation bound on the two continuation laws implies
+|mb,j −h0
+b,j| ≤Lβ TV(Pbehavior
+j
+(· | Gb,j), P0
+j(· | Gb,j)); no small policy mismatch is assumed without such a justification.
+Independent frozen-base calibration case. Freeze the host, q0, projection, reward, and each representative-context law Ξb.
+Before calibration draw j, choose its bucket from past completed calibration history, then draw a fresh state–action context
+from Ξb and use fresh q0 continuation randomness conditional on that context and prescribed action. The pre-outcome field
+for this design contains the bucket assignment and completed history but not the newly drawn context or continuation.
+Thus mb,j = h0
+b,j = µ⋆
+b on each retained draw and Db,u = 0. The horizon-uniform bound remains valid if bucket allocations
+or the collection stopping time are adaptive. Freeze the resulting table before an independent deployment stream, keep
+the declared host and reference target fixed, and the calibration event supplies a uniform score bound for subsequent
+states through (27). Within-bucket abstraction and candidate-wise gating still remain. If contexts are instead retained after
+observing a rollout prefix, one must use that finer information field and retain the corresponding selection discrepancy;
+freezing q0 alone does not establish D = 0. Continuing to change the table or host during deployment uses the general
+adaptive bound with its current mismatch terms, not this independent calibration specialization.
+Lemma D.15 (Candidate-wise uniform score approximation). On the event of Lemma D.14, the candidate-wise gates and targets
+defined above satisfy (28) with the radius in (27), including candidates in empty buckets.
+Proof. For a populated bucket and its candidate i, write R∗= R⋆
+u,t(i; s), ¯R∗= ¯R⋆
+b,u. The base log-score cancels, and
+|ˆ︁gu,t(i; s) −g⋆
+u,t(i; s)| = β|ηi ˆ︁Rb,u −R∗|
+≤βηi| ˆ︁Rb,u −¯R∗| + βηi| ¯R∗−R∗| + β(1 −ηi)|R∗|
+≤ηi(rb,u + Db,u) + βηiau,t(i; s) + β(1 −ηi)|R∗|.
+If the bucket is empty, ηi = 0 and ˆ︁Rb,u = 0, so the error is exactly β|R∗|, also covered by the formula. Taking the maximum
+over candidates proves the claim. No union bound over exact states is needed: the bucket concentration event and the stated
+pathwise discrepancies imply the inequality for every state.
+D.2.5
+Step 4: score error implies reveal regret
+Hold the collection time u and host snapshot fixed and suppress u in the scores, radius, and actions. Both maximizations
+use the same finite supported set Iu(s). The deterministic argument also holds on any common subset C ⊆Iu(s) with
+|C| ≥m(s), with both optima evaluated on C.
+Lemma D.16 (Top-m regret from uniform score error). Let
+J⋆
+t (A; s) :=
+∑︂
+i∈A
+g⋆
+t (i; s),
+ˆ︁Jt(A; s) :=
+∑︂
+i∈A
+ˆ︁gt(i; s),
+and let
+A⋆
+t (s) ∈arg
+max
+|A|=m(s) J⋆
+t (A; s),
+ˆ︁At(s) ∈arg
+max
+|A|=m(s)
+ˆ︁Jt(A; s).
+If
+sup
+i∈Iu(s)
+|ˆ︁gt(i; s) −g⋆
+t (i; s)| ≤ε,
+then
+0 ≤J⋆
+t (A⋆
+t (s); s) −J⋆
+t ( ˆ︁At(s); s) ≤2m(s)ε.
+(34)
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+41
+Proof. For any feasible set A,
+| ˆ︁Jt(A; s) −J⋆
+t (A; s)| ≤
+∑︂
+i∈A
+|ˆ︁gt(i; s) −g⋆
+t (i; s)| ≤m(s)ε.
+Since ˆ︁At(s) maximizes ˆ︁Jt(·; s),
+ˆ︁Jt( ˆ︁At(s); s) ≥ˆ︁Jt(A⋆
+t (s); s).
+Therefore
+J⋆
+t (A⋆
+t (s); s) ≤ˆ︁Jt(A⋆
+t (s); s) + m(s)ε
+≤ˆ︁Jt( ˆ︁At(s); s) + m(s)ε
+≤J⋆
+t ( ˆ︁At(s); s) + 2m(s)ε.
+(35)
+This proves (34).
+Proof of Theorem D.11. Lemma D.12 supplies one event simultaneous in buckets and collection times. Lemmas D.13–D.15
+transfer that event to (28). At any fixed evaluation state, apply Lemma D.16 with ε = εu,t(s; δ) to the exact top-m maximizers.
+This proves (29); evaluating the simultaneous event at a stopping time preserves its probability.
+Corollary D.17 (Exact recovery under a margin). On the simultaneous event of Theorem D.11, consider any reachable state s with
+0 < m(s) < |Iu(s)|. For exact top-m selection over all subsets of this size, define
+∆t(s) :=
+min
+i∈A⋆
+t (s), j∈Iu(s)\A⋆
+t (s)
+(︁g⋆
+t (i; s) −g⋆
+t (j; s)
+)︁.
+If ∆t(s) > 0 and
+εt(s; δ) < ∆t(s)
+2
+,
+then
+ˆ︁At(s) = A⋆
+t (s).
+Proof. Fix i ∈A⋆
+t (s) and j ∈Iu(s) \ A⋆
+t (s). Then
+ˆ︁gt(i; s) −ˆ︁gt(j; s) ≥g⋆
+t (i; s) −g⋆
+t (j; s) −2εt(s; δ) > 0.
+Thus every element of A⋆
+t (s) still ranks above every element outside it under ˆ︁gt. Hence recovery holds simultaneously
+wherever the stated margin condition holds, with probability at least 1 −δ. At m(s) = 0 or m(s) = |Iu(s)|, recovery is
+automatic because there is only one feasible set.
+D.3
+Proof of the Soft-BoN Approximation Theorem
+We first identify the exact Doob policy, then prove a statewise bound for the marginal Soft-BoN action law and lift it to
+trajectories and terminal outputs. The local argument is self-contained and concerns the sampling-and-selection distribution
+studied by Verdun et al. [55].
+Setup and initial law. Consider a finite-horizon Markov reveal trajectory with terminal output XT determined by ST ,
+including any required history in the state
+τ = (S0, A0, S1, A1, . . . , ST −1, AT −1, ST ).
+At state s ∈St, assume that the action a ∈A(s) determines the next state sa. This includes teacher forcing conditional on a
+fixed example and deterministic token decoding; stochastic updates are addressed below. Each action set is finite, and we
+restrict it to the support of q0(· | s). Let β > 0 and R(XT ) ∈[0, 1]. On valid trajectories, define
+P0(τ) = ρ0(S0)
+T −1
+∏︂
+t=0
+q0(At | St),
+Pβ(dτ) = eβR(XT (τ))
+Zβ
+P0(dτ),
+where
+Zβ = EP0[eβR(XT )],
+ht(s) = EP0[eβR(XT ) | St = s].
+The initial marginal of the globally tilted law is
+ρβ(ds) = h0(s)
+Zβ
+ρ0(ds),
+Zβ = Eρ0[h0(S0)].
+Thus a fixed initial state is unchanged, whereas a random initial law is generally tilted. Unless specified otherwise, the
+approximate process below starts from ρβ as well. Conditioning on each initial context separately is another way to obtain
+matching initial laws; mixing these conditionally tilted laws with ρ0 need not equal the global tilt.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+42
+Lemma D.18 (Backward recursion for ht). For every reachable non-terminal state,
+ht(s) =
+∑︂
+a∈A(s)
+q0(a | s)ht+1(sa),
+hT (s) = eβR(x(s)),
+where x(s) is the terminal output represented by s.
+Proof. The Markov property and the tower property give
+ht(s) = EP0[ht+1(St+1) | St = s].
+Since St+1 = sAt, this is the stated sum. At time T, the reward is determined by the terminal state.
+Proposition D.19 (Exact reveal rule under the tilted path law). The one-step action conditional of Pβ is
+π⋆
+t (a | s) = q0(a | s)ht+1(sa)
+ht(s)
+=
+q0(a | s)eβR⋆
+t (a;s)
+∑︁
+b q0(b | s)eβR⋆
+t (b;s) ,
+where R⋆
+t (a; s) = β−1 log ht+1(sa). Together with the initial law ρβ, these conditionals realize Pβ.
+Proof. Conditional change of measure gives
+Pβ(At = a | St = s) = q0(a | s) EP0[eβR(XT ) | St = s, At = a]
+ht(s)
+.
+The conditional expectation is ht+1(sa) by the Markov property and deterministic update. Alternatively, the path density
+telescopes:
+ρβ(S0)
+T −1
+∏︂
+t=0
+q0(At | St)ht+1(St+1)
+ht(St)
+= eβR(XT )
+Zβ
+P0(τ).
+This is the Doob h-transform construction; see also Bu et al. [31].
+Lemma D.20 (Bounded process reward). If R(XT ) ∈[0, 1], then R⋆
+t (a; s) ∈[0, 1] for every supported action at every reachable
+state.
+Proof. The bound 1 ≤eβR(XT ) ≤eβ is preserved by conditional expectation. Applying β−1 log gives the result.
+Statewise marginal Soft-BoN approximation. Fix a state s, and draw At,1, . . . , At,N independently from q0(· | s), with
+N ≥1. Retain repeated occurrences. Conditional on the candidate multiset, select one occurrence with probability
+proportional to its exact weight eβR⋆
+t (At,j;s). The conditional action distribution is
+ˆ︁πt,N(a | s; At,1:N) =
+∑︁N
+j=1 1{At,j = a}eβR⋆
+t (a;s)
+∑︁N
+j=1 eβR⋆
+t (At,j;s)
+.
+The action distribution actually induced by drawing and selecting is
+Qt,N(a | s) := EAt,1:N [ˆ︁πt,N(a | s; At,1:N)].
+The following bound concerns Qt,N, which has the same support as q0. A conditional candidate distribution can assign zero
+mass to a target action, so its forward KL can be infinite even with a constant reward.
+Proposition D.21 (Local marginal Soft-BoN KL bound). For the preceding sampling-and-selection procedure on a finite action set,
+if R⋆
+t (a; s) ∈[0, 1], then
+KL(π⋆
+t (· | s) ∥Qt,N(· | s)) ≤sinh(β/2)2
+N
+.
+(36)
+Proof. Suppress t, s, and write
+q(a) = q0(a | s),
+w(a) = eβR⋆
+t (a;s),
+µ = Eq[w(A)],
+p(a) = q(a)w(a)
+µ
+.
+Let Wj = w(Aj). By exchangeability and independence,
+QN(a) = Nq(a)w(a) E
+[︄
+1
+w(a) + ∑︁N
+j=2 Wj
+]︄
+.
+Jensen’s inequality for the reciprocal function yields
+QN(a) ≥
+Nq(a)w(a)
+w(a) + (N −1)µ > 0
+(q(a) > 0).
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+43
+Consequently, using log(1 + x) ≤x for x > −1,
+KL(p∥QN) ≤
+∑︂
+a
+p(a) log
+(︃
+1 + w(a)/µ −1
+N
+)︃
+≤1
+N
+(︃Eq[w(A)2]
+µ2
+−1
+)︃
+= Varq(w(A))
+Nµ2
+.
+Put B = eβ. Since 1 ≤w(A) ≤B, the inequality (w(A) −1)(B −w(A)) ≥0 implies
+Varq(w(A)) ≤(B −µ)(µ −1).
+Moreover,
+(B −µ)(µ −1)
+µ2
+≤(B −1)2
+4B
+= sinh(β/2)2,
+where the inequality is equivalent to ((B + 1)µ −2B)2 ≥0. Combining these bounds proves the claim. At β = 0, the target
+and marginal sampling law both equal q, so the zero bound also holds directly.
+Lifting the marginal policy to trajectories. Let Nt(s) ≥1 be a deterministic state-dependent shortlist size. At every step,
+conditional on the current state, draw a fresh candidate multiset independently of the past, and then select an occurrence as
+above. Let ˆ︁P{Nt} denote the resulting trajectory law with all candidate draws integrated out. Its action kernel is Qt,Nt(s)(· | s).
+Lemma D.22 (KL chain rule for reveal trajectories). Suppose Pβ and ˆ︁P{Nt} have the same initial law ρβ and the same deterministic
+state updates, and their action kernels are π⋆
+t and Qt,Nt(s). Then
+KL
+(︂
+Pβ⃦⃦⃦
+ˆ︁P{Nt}
+)︂
+= EPβ
+[︄T −1
+∑︂
+t=0
+KL
+(︁π⋆
+t (· | St)⃦⃦
+Qt,Nt(St)(· | St)
+)︁
+]︄
+.
+(37)
+Proof. Fresh sampling makes the approximate action law conditional on the trajectory history equal to Qt,Nt(St). Thus, on
+valid trajectories,
+Pβ(τ) = ρβ(S0)
+T −1
+∏︂
+t=0
+π⋆
+t (At | St),
+ˆ︁P{Nt}(τ) = ρβ(S0)
+T −1
+∏︂
+t=0
+Qt,Nt(St)(At | St).
+All supported target actions have positive marginal approximate probability. The log density ratio is therefore the sum of
+the log action ratios. Taking its expectation under Pβ, then conditioning each summand on St, proves (37).
+Proposition D.23 (Pathwise lifting of the local marginal Soft-BoN bound). Under the preceding assumptions,
+KL
+(︂
+Pβ⃦⃦⃦
+ˆ︁P{Nt}
+)︂
+≤sinh(β/2)2 EPβ
+[︄T −1
+∑︂
+t=0
+1
+Nt(St)
+]︄
+.
+(38)
+In particular, for Nt(s) ≡N,
+KL
+(︂
+Pβ⃦⃦⃦
+ˆ︁PN
+)︂
+≤T sinh(β/2)2
+N
+.
+(39)
+Proof. Insert (36) into the chain rule (37). The uniform-size case follows from ∑︁T −1
+t=0 1/N = T/N.
+Proof of the terminal Soft-BoN approximation statement. Let νβ and ˆ︁νN be the terminal marginals of Pβ and ˆ︁PN, respectively.
+The terminal output is a measurable function of the trajectory, so the data-processing inequality and (39) give
+KL(νβ∥ˆ︁νN) ≤KL(Pβ∥ˆ︁PN) ≤T sinh(β/2)2
+N
+.
+These are KL divergences of marginal distributions; no expectation over a fixed realized shortlist is needed.
+Initial-law correction and stochastic host updates. If the approximate process instead starts from ˜︁ρ, the same proof adds
+KL(ρβ∥˜︁ρ) to the trajectory upper bound (and hence to the terminal bound), provided ρβ ≪˜︁ρ. In particular, using ρ0 for a
+globally tilted target generally incurs this term. If both policies instead start from any common law ρ, the chain rule still
+holds for their induced processes, but the Gibbs reference is the global tilt only when ρ = ρβ.
+For a stochastic host kernel Kt(ds′ | s, a), define
+Ht(s, a) =
+∫︂
+ht+1(s′)Kt(ds′ | s, a),
+R⋆
+t (a; s) = β−1 log Ht(s, a).
+The full Doob transform has both the Gibbs action kernel
+π⋆
+t (a | s) = q0(a | s)Ht(s, a)
+ht(s)
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+44
+and the conditional state-update kernel
+Kβ
+t (ds′ | s, a) = ht+1(s′)
+Ht(s, a) Kt(ds′ | s, a).
+The local marginal bound is unchanged because 1 ≤Ht(s, a) ≤eβ. The trajectory and terminal bounds also remain valid
+when the exact and approximate processes use any common update kernel: its density factors cancel in the chain rule. If that
+kernel is the original Kt, the reference is the Gibbs-controlled host process, generally distinct from the globally tilted process
+using Kβ
+t . To approximate the latter, both processes must use Kβ
+t and the matching initial law.
+The bounds here isolate shortlist sampling error with exact reward weights. Estimated rewards, duplicate removal,
+deterministic top-m choices, and reuse of candidate sets change the sampling law and require separate error control; the
+online tracking results do not by themselves turn these variants into the exact-weight marginal sampler.
+D.4
+Conditional bounds on parameter updates for Progressive Online DPRM
+The preceding alignment results identify a common Bayes prediction on shared support. For the optimization comparison,
+we fix a stage objective and vary its sampling procedure. We ask how many parameter updates each procedure needs to
+reach a specified expected error.
+We analyze this question in two stages. In the early stage, confidence can reduce the gradient second moment
+exponentially; an update-complexity separation additionally requires a uniform persistent-noise lower condition. This view
+mirrors curriculum learning [56] and active learning [57]. In the late stage, a separation requires two-sided residual-progress
+bounds and an actual coverage advantage. A full-Gibbs score gap and a finite-shortlist coverage guarantee play distinct
+roles. Both stages count parameter updates of the specified optimization procedure; they do not include calibration rollouts,
+candidate generation, reward evaluation, or host model calls. End-to-end savings require those costs to be measured and
+compared at a common budget.
+The analysis uses three standard ingredients. First, in unbiased importance-weighted SGD, the optimal proposal reweights
+the reference law by the conditional root-mean-square gradient norm [38, 39]. Second, arbitrary-sampling SGD admits
+convergence recursions controlled by that second moment [40, 58]. Third, a peaked conditional token law can limit sequence
+entropy under predictable reveal orders [23, Proposition 2]. The late-stage bound assumes residual undercoverage separately.
+D.4.1
+Stagewise forward-KL objective
+Fix a training stage t. For each sample x, let Ot(x) be a finite, nonempty aligned local order family. This may consist of
+reveal choices, reveal prefixes, or any other local order objects that can be visited both by teacher-forced training and by the
+corresponding inference-time controller at stage t. Let ut(· | x) be a reference aligned sampling law on Ot(x).
+Let p⋆
+t (· | x, o) be the target conditional at stage t and let pθ(· | x, o) be the model conditional. Define the stagewise
+forward-KL objective
+Kt(θ) := Ex∼ˆ︁
+PnEo∼ut(·|x)
+[︂
+KL
+(︁p⋆
+t (· | x, o) ∥pθ(· | x, o)
+)︁]︂
+.
+(40)
+Equivalently, Kt(θ) is the excess stagewise cross-entropy up to an additive constant independent of θ.
+Let ℓt(θ; x, o, ξ) be a stochastic per-order loss whose conditional expectation equals the integrand of (40), and define
+gt(θ; x, o, ξ) := ∇θℓt(θ; x, o, ξ),
+νt(θ; x, o) :=
+(︂
+Eξ∥gt(θ; x, o, ξ)∥2
+2
+)︂1/2
+.
+At each iterate draw Xt ∼ˆ︁Pn conditionally on the past, then draw Ot from the current proposal and use fresh oracle
+randomness. Assume differentiation commutes with conditional expectation, with finite gradient second moments. Proposals
+must assign positive mass wherever ut(o | x)νt(θt; x, o) > 0. In second-moment sums set 0/0 = 0 for zero-importance
+terms. All moment comparisons are conditional on the current iterate and proposal, held fixed before the order draw. If
+Ot ∼pt(· | Xt), the unbiased importance-weighted gradient estimator is
+ˆ︁G(p)
+t
+:= ut(Ot | Xt)
+pt(Ot | Xt) gt(θt; Xt, Ot, ξt),
+(41)
+with conditional second moment
+Mt(p) := E
+[︂
+∥ˆ︁G(p)
+t ∥2
+2 | θt
+]︂
+.
+(42)
+Assumption D.24 (Stagewise smoothness and PL geometry). At stage t, the forward-KL objective Kt is Lt-smooth and
+satisfies the Polyak–Łojasiewicz inequality with constant 0 < µt ≤Lt:
+1
+2∥∇Kt(θ)∥2
+2 ≥µt
+(︁Kt(θ) −K⋆
+t
+)︁
+for all relevant θ.
+Assumption D.25 (Confidence as a proxy for local gradient scale). At each iterate let ct(x, o) ≥0 denote its confidence-
+induced order score, suppressing dependence on the current parameters. Assume there is a common κt ≥1 such that
+κ−1
+t νt(θt; x, o) ≤ct(x, o) ≤κtνt(θt; x, o)
+for all x, o.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+45
+D.4.2
+Early stage under a confidence proxy
+Assumption D.26 (Early importance concentration). For each sample x, there exists a nonempty subset Et(x) ⊆Ot(x) with
+the following properties.
+1) Most gradient mass lies on Et(x):
+∑︂
+o∈Et(x)
+ut(o | x) νt(θt; x, o) ≥(1 −ρt)
+∑︂
+o∈Ot(x)
+ut(o | x) νt(θt; x, o)
+for some ρt ∈[0, 1);
+2) The easy family is exponentially smaller than the full aligned family:
+|Ot(x)|
+|Et(x)| ≥eatdt
+for some stage-difficulty parameter dt ≥1 and constant at > 0.
+Lemma D.27 (Variance-optimal proposal over aligned order families). For fixed θt, at each x with positive total importance, the
+proposal minimizing Mt(p) satisfies
+popt
+t
+(o | x) ∝ut(o | x) νt(θt; x, o).
+(43)
+Proof. Condition on x. By (41) and (42),
+Mt(p | x) =
+∑︂
+o∈Ot(x)
+ut(o | x)2νt(θt; x, o)2
+pt(o | x)
+.
+Hence, for each fixed x, the problem is
+min
+p(·|x)∈∆(Ot(x))
+∑︂
+o∈Ot(x)
+ut(o | x)2νt(θt; x, o)2
+p(o | x)
+.
+This is exactly the conditional-variance minimization problem of importance-sampling SGD [38, 39]. By Cauchy–Schwarz or
+a Lagrange multiplier, the minimizer is
+popt
+t
+(o | x) =
+ut(o | x)νt(θt; x, o)
+∑︁
+o′ ut(o′ | x)νt(θt; x, o′).
+Use the uniform proposal when all importances vanish. Otherwise define the confidence proposal
+pconf
+t
+(o | x) :=
+ut(o | x)ct(x, o)
+∑︁
+o′ ut(o′ | x)ct(x, o′),
+(44)
+and the random aligned proposal
+prand
+t
+(o | x) :=
+1
+|Ot(x)|.
+(45)
+Lemma D.28 (Second-moment comparison). Under Assumptions D.25 and D.26,
+Mt
+(︁pconf
+t
+)︁≤κ2
+t Mt
+(︁popt
+t
+)︁,
+(46)
+and
+Mt
+(︁prand
+t
+)︁≥(1 −ρt)2eatdt Mt
+(︁popt
+t
+)︁.
+(47)
+Proof. The first bound follows from Assumption D.25: the proposal pconf
+t
+is a κ2
+t -multiplicative approximation to popt
+t
+, so
+substituting into (42) yields (46).
+For the second bound, condition on x and write
+ao := ut(o | x)νt(θt; x, o).
+Then
+Mt(prand
+t
+| x) = |Ot(x)|
+∑︂
+o∈Ot(x)
+a2
+o ≥|Ot(x)|
+∑︂
+o∈Et(x)
+a2
+o.
+By Cauchy–Schwarz,
+∑︂
+o∈Et(x)
+a2
+o ≥
+1
+|Et(x)|
+⎛
+⎝∑︂
+o∈Et(x)
+ao
+⎞
+⎠
+2
+.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+46
+Using Assumption D.26,
+∑︂
+o∈Et(x)
+ao ≥(1 −ρt)
+∑︂
+o∈Ot(x)
+ao.
+Therefore
+Mt(prand
+t
+| x) ≥|Ot(x)|
+|Et(x)| (1 −ρt)2
+⎛
+⎝
+∑︂
+o∈Ot(x)
+ao
+⎞
+⎠
+2
+.
+But
+⎛
+⎝
+∑︂
+o∈Ot(x)
+ao
+⎞
+⎠
+2
+= Mt(popt
+t
+| x),
+and |Ot(x)|/|Et(x)| ≥eatdt. Averaging over x proves (47).
+Define the expected-error parameter-update complexity at stage t by the following first crossing, with min ∅= +∞.
+T (p)
+t
+(ε) := min
+{︂
+N : E[Kt(θN) −K⋆
+t ] ≤ε
+}︂
+.
+Theorem D.29 (Early-stage separation under uniform noise conditions). Fix a stage t, and suppose Assumptions D.24, D.25,
+and D.26 hold throughout its updates. Write ek = E[Kt(θk) −K⋆
+t ], At = (1 −ρt)2eatdt, and let M∗> 0 be a fixed stage scale,
+independent of k. Use the unbiased importance-weighted SGD update θk+1 = θk −η ˆ︁G(p)
+t
+, evaluating the stage oracle at θk. Assume
+Mt(popt
+t
+) ≤M∗uniformly along confidence-driven iterates for the stepsize below. In addition to the smoothness upper recursion,
+assume the random-order oracle obeys the following lower recursion, for every allowed constant stepsize 0 < η ≤ηmax:
+ek+1 ≥(1 −c1µtη)ek + c0Ltη2AtM∗,
+ηmax ≤
+1
+2c1µt
+,
+(48)
+where c0, c1 > 0 are constants independent of dt, k, and ε. This condition imposes persistent sampling noise and limits how fast the
+random-order method can contract; it is additional to the second-moment comparison.
+For 0 < ε < e0/2, a confidence stepsize gives
+T (conf)
+t
+(ε) = O
+[︃(︃Lt
+µt
++ Ltκ2
+tM∗
+µ2
+tε
+)︃
+log 2e0
+ε
+]︃
+.
+(49)
+Every random-order constant-stepsize method in the stated class with lim supk→∞ek ≤ε/2 satisfies
+T (rand)
+t
+(ε) = Ω
+(︄
+Lt(1 −ρt)2eatdtM∗
+µ2
+tε
+log e0
+ε
+)︄
+.
+(50)
+Thus the update complexity separates exponentially in dt in the noise-dominated regime when the other scales, including κt and
+1/(1 −ρt), remain controlled. This statement concerns the specified importance-weighted oracle and constant-stepsize class; it does not
+assert a lower bound for all training algorithms or account for the cost of constructing their proposals.
+Proof. Smoothness, unbiasedness, and the PL inequality imply, for a sufficiently small confidence stepsize,
+ek+1 ≤(1 −µtη)ek + Ltη2
+2
+κ2
+tM∗.
+Choose
+η = min
+{︃1
+2Lt
+,
+µtε
+2Ltκ2
+tM∗
+}︃
+.
+The limiting upper term is at most ε/4, and unrolling gives (49). The moment comparison is used uniformly here, rather
+than evaluated at just one iterate.
+For random-order SGD, unrolling (48) gives
+ek ≥(1 −c1µtη)ke0 + c0LtηAtM∗
+c1µt
+[︁1 −(1 −c1µtη)k]︁.
+The assumed asymptotic accuracy therefore requires
+η ≤
+c1µtε
+2c0LtAtM∗
+.
+Also, ek ≥(1 −c1µtη)ke0. Since c1µtη ≤1/2 and −log(1 −x) ≤2x on [0, 1/2], reaching ek ≤ε requires
+k ≥
+log(e0/ε)
+−log(1 −c1µtη) ≥c0LtAtM∗
+c2
+1µ2
+tε
+log e0
+ε .
+This proves (50) from a lower recursion, independently of the sufficient upper bound.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+47
+D.4.3
+A nondegenerate oracle satisfying the extra condition
+Take K ≥2 equally weighted orders, λ, σ > 0, and a binary target concentrated on token one. The model assigns this
+token probability e−Kλθ2/2 at one active order and probability one elsewhere. Its stagewise forward KL is λθ2/2, with
+Lt = µt = λ. At the active order use the stochastic loss K(λθ2/2 + ξθ) where each fresh ξ is uniform on {−σ, σ}. Use zero
+loss elsewhere. The expected per-order loss is the required KL. For this example use an oracle proxy equal to the conditional
+root-mean-square gradient, so κt = 1 and the proposal always selects the active order. The importance-weighted gradient is
+then λθ + ξ. Taking ρt = 0 and atdt = log K yields At = K. For 0 < |θ0| ≤σ/λ and 0 < η ≤1/λ, the update is a convex
+combination of θk and −ξ/λ, so |θk| ≤σ/λ, giving Mt(popt
+t
+) ≤M∗:= 2σ2. Random sampling instead obeys exactly
+ek+1 = (1 −2λη + Kλ2η2)ek + λη2Kσ2
+2
+.
+Consequently (48) holds with c1 = 2, c0 = 1/4, and ηmax = 1/(4λ). For 0 < η < 2/(Kλ) within this cap, the random-order
+recursion converges to ηKσ2/[2(2 −Kλη)], which can be made smaller than ε/2. This realizes the lower-recursion condition
+within the prescribed forward-KL model.
+D.4.4
+Late stage under residual coverage
+We now analyze the stage after warmup. Here the issue is no longer variance-optimality, but undercoverage. We assume
+that there remains a residual family of orders that is necessary for final KL convergence, but confidence-only training visits
+it too rarely.
+We give a sufficient setting for the entropy cap of Fang et al. [23, Proposition 2]. Fix the prompt and condition throughout
+on it.
+Proposition D.30 (Entropy cap for predictable confidence-gated reveals). Suppose a length-L decoder commits each position
+exactly once. Each next index is a deterministic function of the preceding committed indices and values. For every reachable history
+the conditional distribution of the next committed token has maximum mass at least 1 −δ, for a vocabulary of size v ≥2 and
+0 ≤δ ≤1 −1/v. The output X then satisfies
+H(X) ≤Lhv(δ),
+Beff := exp(H(X)/L) ≤exp(hv(δ)),
+(51)
+where hv(d) = hb(d) + d log(v −1) and hb is binary entropy in nats.
+Proof. For a conditional token law with modal mass 1 −d, first encode whether the mode occurs. The other outcomes
+contribute at most d log(v −1), so its entropy is at most hv(d) ≤hv(δ) by monotonicity up to 1 −1/v. The conditional index
+entropy is zero by hypothesis. Apply the entropy chain rule to the ordered index–token pairs and use that X is a function of
+those pairs.
+With randomized order, the same argument includes the sum of conditional index entropies when the token condition
+holds given the chosen index. A sequence-entropy bound alone leaves the mass of a particular residual family undetermined.
+Assumption D.31 (Late-stage residual coverage and two-sided progress). Fix a late training stage and write k for its update
+index. For each reachable state s, take a finite order set Ot(s) with finite reference scores and let ∅̸ = Rt(s) ⊊Ot(s) be a
+residual order family.
+1) Residual score gap. The exact full-candidate score gap
+∆res
+t (s) :=
+inf
+o∈Rt(s) g⋆
+t (o; s) −
+sup
+o/∈Rt(s)
+g⋆
+t (o; s)
+is positive.
+2) Confidence undercoverage. Conditionally on every update history, the confidence controller samples the residual family
+with probability at most ¯pt := Cte−btht < 1, where Ct ≥1, bt > 0, and ht ≥1.
+3) Two-sided residual progress. Let Kk ≥0 denote the residual contribution to the fixed stage objective, and let Hk
+contain the state and all information before update k. Assume Kk is integrable and Hk-measurable. Impose each of the
+following conditional bounds whenever the corresponding event has positive conditional probability. Uniformly for
+either controller there are 0 < γ−≤γ+ ≤1 such that
+(1 −γ+)Kk ≤E[Kk+1 | Hk, Ok ∈Rt] ≤(1 −γ−)Kk,
+and
+E[Kk+1 | Hk, Ok /∈Rt] = Kk.
+Thus updates outside the residual family make no expected residual progress, and a hit has both a minimum and a
+maximum contraction. Assume γ+¯pt ≤1/2 when invoking the exponential-order lower bound.
+Theorem D.32 (Late-stage separation with actual residual coverage). Under Assumption D.31, suppose the full-candidate
+estimated scores satisfy
+ϵt(s) :=
+sup
+o∈Ot(s)
+|ˆ︁gt(o; s) −g⋆
+t (o; s)| < ∆res
+t (s)/2.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+48
+The full estimated Gibbs policy ˜︁πt(o | s) ∝exp ˆ︁gt(o; s) then satisfies
+˜︁πt(Rt(s) | s) ≥
+|Rt(s)|e∆res
+t
+(s)−2ϵt(s)
+|Rt(s)|e∆res
+t
+(s)−2ϵt(s) + |Ot(s) \ Rt(s)|.
+(52)
+If uniformly in s, for some ct > 0,
+∆res
+t (s) −2ϵt(s) ≥log |Ot(s) \ Rt(s)|
+|Rt(s)|
++ ct,
+then
+˜︁πt(Rt(s) | s) ≥p0 :=
+1
+1 + e−ct .
+(53)
+For the optimization conclusion, assume the actual DPRM sampler has conditional residual mass at least a constant pD > 0 at every
+update. Under the cardinality-adjusted gap above, full Gibbs sampling permits pD = p0. A shortlist sampler requires its own coverage
+guarantee. For a common deterministic K0 > ε > 0 define
+T (p)
+t,late(ε) := inf{k ≥0 : EpKk ≤ε},
+inf ∅= +∞.
+These expected residual-error update counts obey
+T (conf)
+t,late (ε) ≥
+⌈︃
+log(K0/ε)
+−log(1 −γ+¯pt)
+⌉︃
+= Ω
+(︄
+ebtht
+γ+Ct
+log K0
+ε
+)︄
+,
+(54)
+and
+T (DPRM)
+t,late
+(ε) ≤
+⌈︃
+1
+γ−pD
+log K0
+ε
+⌉︃
+.
+(55)
+These bounds count parameter updates conditional on the stated score, actual-coverage, and two-sided progress premises. An exponential
+separation requires γ−/γ+, pD, and the other comparison constants to remain controlled as ht grows. Establishing those premises and
+producing each update may have additional calibration, proposal, and reward-evaluation costs; the bounds do not imply an unqualified
+end-to-end speedup.
+Proof. The uniform score bound implies ˆ︁gt(o; s) −ˆ︁gt(o′; s) ≥∆res
+t (s) −2ϵt(s) for o ∈Rt(s), o′ /∈Rt(s). Summing the
+corresponding exponentials proves (52) and (53).
+If the current conditional probability of a hit is pk, the two-sided progress assumption gives
+(1 −γ+pk)Kk ≤E[Kk+1 | Hk] ≤(1 −γ−pk)Kk.
+For confidence, pk ≤¯pt, so iterated conditioning yields EKk ≥(1 −γ+¯pt)kK0. This proves the exact necessary logarithmic
+bound in (54); using −log(1−x) ≤2x for x ≤1/2 gives its stated order. For DPRM, pk ≥pD, hence EKk ≤(1−γ−pD)kK0 ≤
+e−γ−pDkK0, proving the sufficient bound (55).
+Corollary D.33 (Calibrated stage-2 separation with shortlist coverage). Fix 0 < δ < 1, β > 0, and the common initial residual
+error K0 > ε > 0 of Theorem D.32. Suppose Assumption D.31 holds. Calibrate a score table on a separate sample, freeze it, and
+use fresh update randomness independent of the calibration randomness. Assume directly that there is a calibration event Ecal, with
+probability at least 1 −δ, such that for every late-stage update and every state reachable under the compared controllers,
+sup
+o∈Ot(s)
+|ˆ︁gt(o; s) −g⋆
+t (o; s)| ≤ϵcal
+t (s).
+On this event, assume ϵcal
+t (s) meets both the half-gap condition and the stronger cardinality-adjusted gap giving the same constant
+p0 in (53). Require the confidence-undercoverage and two-sided progress conditions to hold conditionally on each table in Ecal, with
+uniform comparison constants. The uniform score bound is a separate calibration assumption. Verifying it for a particular table requires
+control of target mismatch, bucket approximation, and each candidate’s gate over the stated states and updates. At every DPRM update,
+fix Nt(s) ≥1 and the surrogate ˆ︁rt(o; s) ∈[0, 1] before sampling. Draw a fresh conditionally i.i.d. multiset of Nt(s) candidates from
+q0(· | s) with full support on Ot(s). Retain duplicates and select one occurrence with probability proportional to exp(βˆ︁rt(o; s)).
+Require ˆ︁gt(o; s) = log q0(o | s) + βˆ︁rt(o; s) up to an action-independent constant. Use the same base-score convention in both scores
+when evaluating the uniform error. For a chosen constant 0 < pD < p0, assume
+Nt(s) ≥sinh2(β/2)
+2(p0 −pD)2
+at every relevant state.
+(56)
+Then, with calibration probability at least 1 −δ, for every successful frozen table the conditional expected-error update-complexity
+bounds (54) and (55) hold. The probability here concerns calibration; it is distinct from the expectation over subsequent optimization
+updates.
+DPRM: A PLUG-IN TOKEN-ORDERING MODULE FOR DISCRETE DIFFUSION MODELS
+49
+Proof. For any fixed calibrated table, Proposition D.21 applies to the bounded surrogate reward itself: the sampler uses its
+exact exponentiated weights even though the surrogate need not equal the true process reward. If ˆ︁Qt,N is this sampler’s
+marginal action law, Pinsker’s inequality gives
+ˆ︁Qt,N(Rt(s) | s) ≥˜︁πt(Rt(s) | s) −
+√︄
+sinh2(β/2)
+2N
+≥pD.
+For every table in Ecal, the gap condition gives full-Gibbs mass at least p0 and (56) gives actual shortlist mass at least pD.
+The conditional progress assumptions now give the two update bounds by Theorem D.32.
+Remark D.34 (Coverage and computational scope). If the shortlist consists of N conditionally i.i.d. draws from q0(· | s) and
+the sampler selects a proposed order, the probability of selecting a residual order is bounded by the probability that the
+shortlist contains one.
+QN(R | s) ≤1 −(1 −q0(R | s))N ≤Nq0(R | s).
+For dependent draws with the same one-draw marginals, the union bound QN(R | s) ≤Nq0(R | s) still holds. If q0 itself
+has exponentially small residual mass, constant actual residual coverage requires an exponentially large shortlist, or a
+proposal with better coverage. Similarly, a reward bounded in [0, 1] satisfies ˜︁πt(R | s) ≤eβq0(R | s); a fixed β cannot
+by itself compensate for arbitrarily severe exponential undercoverage. The late-stage separation is therefore a conditional
+statement about parameter updates, with sampling and calibration costs accounted for separately. Accurate scores alone do
+not guarantee residual coverage. The early result likewise needs persistent-noise and contraction conditions in addition to
+importance concentration. The early comparison holds the stage objective fixed. The late comparison concerns the specified
+residual error. Neither result establishes a universal speedup for deployed controllers.

@@ -1,0 +1,2595 @@
+ResiSight: Adapting Decoders to Visual Token
+Compression via On-Policy Self-Distillation
+Jiatong Si*
+Zhengyang Liang*
+Zhihan Zhang
+Lizi Liao
+Singapore Management University
+Abstract
+Visual-token compression speeds up vision-language models, but the discarded tokens can hold
+evidence the model needs. Adapting the decoder to the retained tokens helps, yet supervised
+fine-tuning learns only from reference responses, not from the errors a compressed model makes in
+its own generations. On-policy self-distillation (OPSD) supervises these generations with a teacher
+that sees all visual tokens, but its targets can depend on evidence the student no longer has, which
+can teach the student to hallucinate. We present ResiSight, an OPSD framework that adapts one
+decoder across visual-token budgets while regulating this guidance. Our key idea is to query the
+same teacher on each student prefix with all visual tokens and with only the retained ones: since the
+two views differ only in visual input, their disagreement indicates reliance on removed evidence. A
+Cross-Budget Compatibility Gate (CBCG) turns this disagreement into a soft weight on full-view
+supervision, and Paired Hellinger Rescue (PHR) focuses distillation on response positions whose
+predictions the image stabilizes. On Qwen3.5-9B at 11.1% token retention, ResiSight outperforms
+the compressed model and six training-based baselines on four benchmarks, even with FastV and
+PyramidDrop rankings unseen in training. At 1% retention, it improves basic OPSD on three
+hallucination benchmarks and affirms absent objects less often.
+Date: November 28, 2026
+Email: jiatongsi@smu.edu.sg, zhengyang.l.2025@phdcs.smu.edu.sg
+Homepage: https://liang-zhengyang.github.io/resisight/
+*Equal contribution.
+1
+arXiv:2612.16368v1  [cs.CV]  10 Dec 2026
+ResiSight
+SMU Research
+full image
+prune
+retained tokens
+?
+read as “toy”
+Q
+How many animals are on the sofa?
+Gold
+2 (a cat and a dog)
+Student
+a cat
+and a
+toy
+→ 1
+Every panel below shows this same rollout.
+SFT off-policy
+gold text
+two
+animals
+Student
+a cat
+and a
+toy
+never trains on its own toy
+GRPO on-policy
+Student
+a cat
+and a
+toy
+r = 0
+sequence reward
+a cat is blamed as much as toy
+Basic OPSD on-policy
++
+full
+gold
+Teacher
+a cat
+and a
+dog
+Student
+a cat
+and a
+toy
+“dog” is read from pixels
+the student never receives
+toy → dog: names a dog it cannot see
+ResiSight (ours) on-policy
++
+full
+gold
+Teacher
+a cat
+and a
+dog
+Student
+a cat
+and a
+toy
++
+retained
+gold
+Teacher
+a cat
+and a
+pet
+γ
+toy → pet: learns from what it can see
+Figure 1. Four ways to supervise a student under visual-token compression. The student sees only retained tokens, reads a
+dog patch as a toy and answers 1. SFT uses only gold text; GRPO’s sequence reward blames all tokens equally. Basic OPSD’s
+full-view teacher targets the unseen “dog”. ResiSight’s CBCG gate 𝛾(Eq. 4) lowers it where the ungated retained-view target
+(“pet”) disagrees, so the student learns from what it can see.
+1 Introduction
+Vision-language models [28] represent each image with a large number of visual tokens, which dominate the input
+length and thus the inference cost. Training-free visual-token compression, such as FastV, PyramidDrop (PDrop),
+and VisPruner [5, 48, 55], addresses this cost by retaining only a selected subset of tokens, without modifying
+the model. However, any such subset inevitably discards part of the visual evidence, and accuracy degrades
+as compression becomes more aggressive. On M3CoT [6], for example, Qwen3.5-9B [33] answers 64.32% of
+the questions with all visual tokens but only 40.98% when VisPruner retains 11.1% of them. Improving token
+selection alone cannot resolve this degradation: the decoder is trained on complete visual inputs and has not
+learned to reason from the partial evidence that remains. In this paper, we address this problem by adapting the
+decoder to the retained tokens under a fixed compressor, so that a single decoder reasons reliably from compressed
+visual inputs across multiple visual budgets.
+Training-based methods adapt the model to compressed inputs, but existing paradigms supervise this adaptation
+poorly. Supervised fine-tuning (SFT) and distillation from a model that sees more visual tokens [8, 46] learn
+only from fixed reference responses, so the decoder never trains on the erroneous prefixes it produces under
+compression and cannot learn to recover from them. Reinforcement learning such as GRPO [35] trains on the
+model’s own responses, but its sequence-level reward assigns the same credit to every token and cannot locate the
+ones that went wrong. Fig. 1 illustrates both limitations. Pruning keeps little of the dog on the sofa, so the student
+reads a retained patch as a toy and answers “a cat and a toy” instead of “a cat and a dog”. SFT, which trains on the
+gold text, never sees this response, and GRPO penalizes “a cat” as much as “toy”, although “a cat” is correct.
+On-policy self-distillation (OPSD) [1, 57] addresses both limitations by providing token-level supervision on the
+2
+ResiSight
+SMU Research
+student’s own responses. An exponential-moving-average (EMA) copy of the model, which sees all visual tokens
+and a training-only gold reference, provides next-token targets on each student prefix. In the example, this feedback
+keeps “a cat” and places the correction exactly at “toy”, which neither a fixed reference nor a single reward can do.
+Concurrent work has accordingly begun to apply OPSD from full-token to compressed-token views [21, 24, 42].
+Applying OPSD under visual-token compression, however, introduces an evidence mismatch between teacher and
+student: the teacher sees all visual tokens, whereas the student sees only the retained ones. Some teacher targets
+therefore rely on evidence that the student cannot access. In the same example, where the student wrote “toy”, the
+teacher targets “dog”, which is correct yet unverifiable from the student’s input. Imitating such targets encourages
+the student to assert visual details unsupported by its retained tokens, leading to hallucination. Nevertheless,
+full-view targets also carry corrections that the retained tokens cannot provide, as the M3CoT gap above shows,
+and should therefore be regulated by the evidence the student retains, neither accepted nor removed wholesale.
+Existing OPSD methods, including those for compressed inputs, apply full-view targets uniformly and leave this
+regulation unaddressed.
+We introduce ResiSight, an OPSD framework that adapts one decoder across visual-token budgets while regulating
+full-view guidance in this way. Our key insight is that the teacher itself can reveal which of its targets depend on
+removed evidence: ResiSight queries the same EMA teacher twice on each student prefix, once with all visual
+tokens and once with exactly the student’s retained tokens. The two views share parameters, gold reference and
+prefix and differ only in visual input, so their disagreement indicates how sensitive a prediction is to the removed
+evidence. At each response position, the Cross-Budget Compatibility Gate (CBCG) maps the Jensen–Shannon
+divergence between the views through a sigmoid to a weight on full-view supervision, which stays nearly full
+where the views agree and falls where they diverge, as on “dog” versus “pet” in the example. A positive floor
+keeps part of this guidance, because disagreement can also accompany a useful correction of the student, and
+retained-view supervision stays ungated. Unlike gating on teacher–student disagreement, CBCG keeps corrections
+of student errors that the retained evidence also supports, and it adds no parameters to the model and leaves
+inference unchanged.
+CBCG decides how much to trust each full-view target, but not which response positions matter for visual learning.
+Many positions are predictable from text alone, and because both teacher views see the gold reference, their targets
+there may follow the reference rather than the image. Uniform weighting thus dilutes visual supervision. Paired
+Hellinger Rescue (PHR) instead weights each response position by how much intact visual evidence stabilizes its
+prediction: it masks the same preceding response tokens in answer-free EMA predictions under the intact image
+and under a content-neutral degraded image, and gives greater weight where the intact image reduces the resulting
+prediction shift. Positions whose predictions the intact image does not stabilize thus receive low weight. Both
+distillation losses use these weights. Like CBCG, PHR acts during training, adds no parameters to the model and
+leaves inference unchanged.
+On Qwen3.5-9B, one decoder trained across budgets with VisPruner-based selection transfers to FastV- and
+PDrop-derived rankings without retraining. At 11.1% retention, it improves the compressed frozen model on four
+general benchmarks (M3CoT, VQAv2-Lite, MME and GQA) under all three rules and outperforms six trained
+baselines, including SFT, GRPO and basic OPSD. With VisPruner-based ranking, it also affirms absent objects on
+GQA existence questions less often than SFT and basic OPSD. In a stress test at 1% retention, adding CBCG to
+basic OPSD improves accuracy on POPE Adversarial, HallusionBench, and AMBER under all three rules, and the
+complete framework improves it further, with POPE Yes answers declining mainly for objects missing from the
+retained evidence. Adapters for Qwen3.5-4B [34] and LLaVA-OneVision-1.5-4B-Instruct [3] also exceed their
+frozen bases on the four general benchmarks.
+Our contributions are as follows:
+• We adapt one decoder to multiple visual-token budgets under a fixed training-free compressor through
+on-policy self-distillation, with a shared EMA teacher that scores each student prefix with both the full and
+the retained visual tokens.
+• We propose CBCG, which softly attenuates full-view supervision where the two teacher views disagree
+3
+ResiSight
+SMU Research
+instead of discarding it, together with the supporting PHR, which shifts both distillation losses toward
+positions whose predictions the intact image stabilizes.
+• Experiments on general and hallucination benchmarks with three token-selection rules, multiple visual
+budgets and three backbones show that ResiSight improves accuracy under compression and affirms absent
+objects less often than basic OPSD.
+2 Related work
+2.1 Visual-token compression
+Training-free compression keeps a subset of visual tokens, ranked by attention inside the decoder as in FastV and
+PyramidDrop [5, 48], or selected as informative, text-relevant, non-duplicated or diverse tokens [2, 45, 50, 55, 56].
+Attention-based rankings can underperform random selection [44], and pruning errors concentrate where the
+queried evidence was removed [37]. Training-based methods learn nested token sets that let one model serve
+several budgets [4, 18] or adapt the model to compressed inputs. EPIC introduces progressive consistency
+distillation across token budgets and decoder layers [46], while EM-KD aligns unequal teacher and student token
+sets [8]. Contemporaneous work studies post-training recovery [51] and on-policy self-distillation from full-token
+to compressed-token views [21, 24, 42]. With the compression rule fixed, ResiSight trains one decoder to use the
+retained evidence across budgets.
+2.2 On-policy distillation
+On-policy distillation gives teacher feedback on student-generated sequences rather than fixed responses [1, 12].
+On-policy self-distillation conditions a copy of the same model on privileged information, such as a reference
+solution [32, 57], an instance of learning using privileged information [30, 39]. As the student never sees this
+information, the teacher’s targets can be biased toward it and degrade the student [15, 22]. Selective supervision
+regulates teacher signals using confidence, disagreement or learnability [14, 26, 36, 43]. Teacher–student
+disagreement, as used by DemoPSD [26], also rises at correctable student errors. Contrasting outputs under intact
+and perturbed images measures image dependence, used to reduce hallucination in decoding [23] and to assign
+token-level credit in reinforcement learning [19]. Multimodal on-policy distillation uses privileged crops, higher
+resolution or visual cues [38, 52, 58], and reweights, projects or reconstructs teacher corrections toward visually
+grounded or student-realizable components [29, 49, 54]. Contemporaneous methods gate or reweight corrections
+by contrasting predictions with and without visual evidence [7, 17, 40, 47]. In these methods the student sees the
+original image at inference, whereas compression removes evidence from the student’s input. Imitating full-view
+targets that rely on this evidence can encourage unsupported visual claims. ResiSight therefore compares two
+teacher views that differ only in visual input and regulates full-view guidance by its compatibility with the retained
+evidence.
+3 Methodology
+ResiSight adapts a decoder to compressed visual inputs through on-policy self-distillation. Full-evidence and
+retained-token views of an EMA teacher supervise the student’s own trajectories. CBCG controls full-teacher
+guidance, and PHR supplies supporting response-position weights. Figure 2 summarizes the framework.
+3.1 OPSD across visual budgets
+Let 𝐼be an image, 𝑞its public question and optional choices, and 𝑉𝑁its 𝑁projected visual tokens. At requested
+retention 𝑟, a fixed training-free compressor selects 𝐾≤𝑁tokens as 𝑉𝐾. The same decoder LoRA [16]
+parameters 𝜃are used across budgets, including full retention, while the visual encoder, projector, base decoder,
+and compression rule stay frozen. Rounding and minimum-token constraints can make the realized retention
+4
+ResiSight
+SMU Research
+(a) OPSD framework
+gradient
+training only
+frozen
+trainable
+retained patches
+Vision
+encoder
+VN
+Training-free
+compressor
+budget sampled per update
+VK
+Shared EMA teacher
+Full view
+Retained view
+gold reference
+Question: What animal is shown?
+Student
+LoRA
+EMA
+It
+has
+a
+mane
+…
+answer:
+zebra
+prefix ht (own rollout)
+next token
+TN,t
+TK,t
+CBCG
+full-view KL
+retained-view KL
+×γt
+×wN,t
+×wK,t
+PHR
+answer CE
+backprop: LoRA only
+(b) Cross-Budget Compatibility Gate (CBCG)
+Full view TN,t
+.78
+zebra
+.12
+horse
+.10
+other
+Retained view TK,t
+.18
+zebra
+.65
+horse
+.17
+other
+disagreement
+Jt = JS(TN,t, TK,t)
+1
+γmin
+γt
+Jt
+keep
+attenuate
+full-view KL
+×γt
+retained-view KL
+×1
+(c) Paired Hellinger Rescue (PHR)
+random masks; first token always masked
+prefix ht
+It
+has
+a
+mane
+and
+a
+long
+tail.
+Final
+answer:
+?
+masks 2–4
+full prefix
+masked prefix
+prediction shift
+intact
+degraded
+next token: zebra horse other
+zebra horse other
+4 rescues, averaged
+PHR weight wB,t
+response
+It
+has
+a
+mane
+and
+a
+long
+tail.
+Final
+answer:
+zebra
+Figure 2. ResiSight overview. (a) The LoRA student generates its own response from retained tokens 𝑉𝐾. A shared EMA
+teacher with the gold reference predicts the token after prefix ℎ𝑡from all (𝑇𝑁,𝑡) or retained (𝑇𝐾,𝑡) tokens. (b) CBCG maps
+their JS divergence 𝐽𝑡to a floored gate 𝛾𝑡(Eq. 4) on the full-view KL only. (c) PHR masks the same prefix tokens under
+intact and degraded images; how much the intact image reduces the prediction shift, averaged over four masks, sets the
+weight 𝑤𝐵,𝑡(Eq. 8). Images and probabilities are schematic.
+𝐾/𝑁differ from 𝑟. A cached ordering provides nested retained sets. Selected tokens are restored to their original
+sequence order, while text and multimodal boundary tokens are preserved.
+The student uses 𝑝𝜃(· | 𝑞,𝑉𝐾) to generate an unassisted response 𝑦without gradient tracking. Let ℎ𝑡= 𝑦<𝑡be the
+generated prefix at position 𝑡. A separate teacher-forced student forward on the response supplies gradients, so
+distillation acts on the histories produced by the compressed student.
+A teacher with an EMA copy of the LoRA adapter scores each student prefix in two visual views: the full view
+receives 𝑉𝑁, and the retained view receives the student’s exact 𝑉𝐾. Both use training-only gold reasoning and
+semantic-answer references. With 𝐵∈{𝑁, 𝐾} indexing the two views, let 𝑇𝐵,𝑡denote the corresponding teacher
+distribution and 𝑝𝑆
+𝐾,𝑡(𝑣) = 𝑝𝜃(𝑣| 𝑞,𝑉𝐾, ℎ𝑡) the student prediction. Gold references enter neither the student
+rollout nor the answer-free PHR measurements below. The training prompt templates are given in Sec. A.1 of the
+supplement.
+For each teacher, retain a support A𝐵,𝑡of selected high-probability tokens that always includes the generated
+token 𝑦𝑡. The teacher probabilities are renormalized on this support to form the detached target 𝑄∗
+𝐵,𝑡, whereas the
+student remains normalized over the full vocabulary. The token KL is
+𝑄∗
+𝐵,𝑡(𝑣) =
+1{𝑣∈A𝐵,𝑡}𝑇𝐵,𝑡(𝑣)
+∑︁
+𝑢∈A𝐵,𝑡𝑇𝐵,𝑡(𝑢) ,
+(1)
+𝑑𝐵,𝑡=
+∑︁
+𝑣∈A𝐵,𝑡
+𝑄∗
+𝐵,𝑡(𝑣) log
+𝑄∗
+𝐵,𝑡(𝑣)
+𝑝𝑆
+𝐾,𝑡(𝑣) .
+(2)
+The implementation uses a numerical floor in this normalization. Sec. A of the supplement details this floor and
+the support construction.
+3.2 Cross-Budget Compatibility Gate
+The two teacher views share the reference and student prefix but differ in visual input. The tokens seen only by
+the full view carry substantial information: the pretrained model that initializes the teacher answers 64.32% of
+M3CoT test questions with all visual tokens but 40.98% at requested 11.1% retention (Table 1). Full-view targets
+5
+ResiSight
+SMU Research
+can therefore correct the student, but they can also rely on details absent from its input. Strongly encouraging
+the student to imitate such predictions may teach it to assert visual details it cannot verify, increasing the risk
+of hallucination. CBCG balances this trade-off. It uses disagreement between the two views as a soft proxy for
+this evidence mismatch and attenuates full-view supervision accordingly, while a positive floor keeps part of the
+guidance from the additional visual tokens. At each response position, it computes Jensen–Shannon divergence on
+the raw full-vocabulary distributions, before support truncation:
+𝐽𝑡= JS(︁𝑇𝑁,𝑡,𝑇𝐾,𝑡
+)︁,
+(3)
+𝛾𝑡= 𝛾min + (1 −𝛾min)𝜎
+(︃𝜖𝑔−𝐽𝑡
+𝜏𝑔
+)︃
+.
+(4)
+Here 𝜎is the logistic sigmoid, 𝜖𝑔is the transition point, 𝜏𝑔> 0 controls its width, and 0 < 𝛾min < 1 is the
+attenuation floor. Greater disagreement reduces full-teacher supervision. The sigmoid makes the reduction
+gradual. Comparing full distributions captures shifts in probability even when the views agree on their most likely
+token. Unlike teacher–student disagreement [26], 𝐽𝑡does not depend on the student’s prediction: a student error
+that the retained view also corrects keeps full-view supervision near full weight.
+Disagreement can reflect visual evidence lost to compression, but it can also arise when the retained-view
+decoder has yet to use the remaining evidence effectively. In the latter case, full-teacher corrections may help the
+student learn to use that evidence, which is why the floor retains some full-teacher supervision even under large
+disagreement. The detached gate scales only the full-view loss numerator, leaving its denominator unchanged and
+the retained-view branch ungated. With the settings given in Sec. B.1 of the supplement, the gate is about 0.98
+where the views agree, 0.55 at 𝐽𝑡= 𝜖𝑔, and about 0.12 at 𝐽𝑡= 2𝜖𝑔. Full-view supervision is thus largely kept
+where the two views agree and strongly reduced where they diverge.
+3.3 Paired Hellinger Rescue weighting
+PHR aims to identify visually grounded response positions by using relative prediction stabilization as a proxy for
+visual dependence. Intact visual evidence can buffer the loss of linguistic context caused by a prefix perturbation.
+Comparing the same perturbation under intact and degraded visual inputs measures this buffering effect, which
+PHR uses to allocate distillation across response positions. For 𝐵∈{𝑁, 𝐾}, let 𝑝𝐼
+𝐵,𝑡and 𝑝˜︁𝐼
+𝐵,𝑡be answer-free
+EMA next-token distributions with intact and content-neutral degraded visual evidence. Superscript M𝑚denotes
+the same prefix mask in both views. Using Hellinger distance 𝐻(𝑝, 𝑝′) = ∥√𝑝−√𝑝′∥2/
+√
+2, define
+𝐸𝐼
+𝐵,𝑡,𝑚= 𝐻(𝑝𝐼
+𝐵,𝑡, 𝑝𝐼,M𝑚
+𝐵,𝑡
+),
+(5)
+𝐸˜︁𝐼
+𝐵,𝑡,𝑚= 𝐻(𝑝˜︁𝐼
+𝐵,𝑡, 𝑝
+˜︁𝐼,M𝑚
+𝐵,𝑡
+),
+(6)
+𝑆𝐵,𝑡= 1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝐸˜︁𝐼
+𝐵,𝑡,𝑚−𝐸𝐼
+𝐵,𝑡,𝑚
+𝐸˜︁𝐼
+𝐵,𝑡,𝑚+ 𝐸𝐼
+𝐵,𝑡,𝑚+ 𝜖
+,
+(7)
+𝑤𝐵,𝑡= 𝜂+ (1 −𝜂)
+[𝑆𝐵,𝑡]+
+[𝑆𝐵,𝑡]+ + 𝑐.
+(8)
+Here [𝑠]+ = max(𝑠, 0), 𝜖> 0 stabilizes the score, 𝑐> 0 controls saturation, and 0 < 𝜂< 1 is the weight floor.
+Positive average normalized rescue receives greater weight. We use 𝑀= 4 paired masks, each covering random
+response positions and always the first token. The weights are detached, and the student learns on unmasked
+prefixes. The first prediction has no response prefix and receives 𝑤𝐵,1 = 𝜂. PHR thus approximates visual
+grounding through relative stabilization of the next-token distribution. This proxy concerns the prediction position
+and does not directly verify the generated word against the image. Its properties are given in Sec. D of the
+supplement.
+3.4 Training objective and inference
+On the student’s generated prefixes, 𝐷𝑁transfers full-view teacher guidance regulated by CBCG. Full-view targets
+can correct the student’s errors but may also rely on details it cannot verify, so CBCG attenuates 𝐷𝑁where the
+6
+ResiSight
+SMU Research
+two views disagree rather than removing it. 𝐷𝐾complements 𝐷𝑁with targets from the student’s exact retained
+tokens. Both teacher views use the gold reference, so matching visual access does not give the retained teacher
+and student identical information. For nonpadding positions 𝑡∈T,
+𝐷𝑁=
+∑︁
+𝑡𝑤𝑁,𝑡𝛾𝑡𝑑𝑁,𝑡
+max(∑︁
+𝑡𝑤𝑁,𝑡, 1) ,
+𝐷𝐾=
+∑︁
+𝑡𝑤𝐾,𝑡𝑑𝐾,𝑡
+max(∑︁
+𝑡𝑤𝐾,𝑡, 1) .
+Separate CE directly supervises the gold semantic answer and assistant-end token, encouraging accurate answers
+and completion. Let 𝑧consist of the student’s generated reasoning followed by the final-answer delimiter, and let
+𝑎= (𝑎1, . . . , 𝑎|𝑎|) be the gold semantic answer followed by the assistant-end token. When the target is available,
+𝐿𝐴= −1
+|𝑎|
+|𝑎|
+∑︁
+𝑗=1
+log 𝑝𝜃(𝑎𝑗| 𝑞,𝑉𝐾, 𝑧, 𝑎< 𝑗).
+(9)
+CE is averaged over answer/end targets only and is not weighted by CBCG or PHR. Generated answer/end tokens
+do not condition the gold target. Set 𝐿𝐴= 0 when the semantic target is unavailable. Implementation details are
+in Sec. A.2 of the supplement.
+For a batch of 𝑛examples with requested retentions 𝑟𝑖, minimize
+L = 1
+𝑛
+𝑛
+∑︁
+𝑖=1
+[︂
+𝐷(𝑖)
+𝑁+ 1{𝑟𝑖<1}𝜆𝐾𝐷(𝑖)
+𝐾+ 𝜆𝐴𝐿(𝑖)
+𝐴
+]︂
+.
+(10)
+ResiSight uses 𝜆𝐾= 1 for the general benchmarks and 𝜆𝐾= 0.25 in the fixed-1% hallucination study (Sec. 4.3.1),
+with 𝜆𝐴= 0.5 in both, and all 𝑛examples remain in the mean. At requested full retention, we omit the duplicate
+retained-token branch and retain full-evidence PHR with the gate evaluated at 𝐽𝑡= 0. Gradients update only
+LoRA, and the EMA follows successful updates. Inference uses the adapted student and compressor.
+4 Experiments
+We organize the experiments around five questions, each arising from the answer to the previous one. We first
+ask Q1: does ResiSight improve accuracy under compression over the frozen model and existing training-based
+adaptations, and does it transfer from VisPruner-based selection to other rules (Sec. 4.2)? Accuracy alone,
+however, does not show whether answers stay within the retained evidence, the risk that CBCG and PHR target.
+This risk is largest when few tokens remain, which leads to Q2: at an extreme budget, how does accuracy on
+hallucination benchmarks change as CBCG, retained-view distillation and PHR are added (Sec. 4.3.1)? On these
+Yes/No benchmarks, the gains could also come from answering No more often. We therefore ask Q3: do CBCG
+and PHR tie answers to whether the queried object appears in the retained tokens, rather than shifting answer
+preference, and does the gate attenuate full-view supervision where that evidence is missing (Sec. 4.3.2)? Because
+Q2 and Q3 use adapters trained at this extreme budget, we return to the adapters of Q1 and ask Q4: do they also
+affirm absent objects less often than the baselines at practical budgets (Sec. 4.4)? Finally, Q5 asks whether the
+framework extends to other backbones (Sec. 4.5). All Qwen3.5-9B adapters are trained on the same M3CoT
+examples with VisPruner-based selection and evaluated without retraining.
+4.1 Experimental setup
+Model and adaptation. Our main experiments train a Qwen3.5-9B [33] decoder LoRA on 3,538 M3CoT [6]
+examples, freezing the visual encoder, projector, base decoder, and token-selection rule. Implementation details
+and data splits appear in Secs. A and C.3 of the supplement.
+Comparison methods and visual budgets. For VisPruner-based, FastV-derived, and PDrop-derived rankings
+at requested 33.3%, 22.2%, and 11.1% retention, we compare None, the compressed frozen model, with SFT,
+GRPO [35], TCD and LCD from EPIC [46], EM-KD [8], OPSD, and ResiSight, as labeled in Table 1. SFT
+supervises gold responses with cross-entropy, GRPO uses on-policy option-label rewards, and OPSD is basic
+7
+ResiSight
+SMU Research
+Table 1. Training-free visual-token selection with decoder adaptation on Qwen3.5-9B. Benchmarks use requested 11.1%
+retention; Avg. columns cover each requested rate. None is the compressed frozen base. Bold/underlined: best/second
+distinct displayed score per block and column; ties share marks. Parentheses: gain over None in points (MME: score points).
+†Semantic scoring. ‡Mean of M3CoT, VQAv2-Lite and GQA scores and MME question accuracy. Supp. Table 2: other rates
+and the full-token reference. ↑: higher is better.
+Requested 11.1% retention
+Avg.‡↑at requested retention
+Decoder adaptation
+M3CoT↑
+VQAv2-Lite†↑
+MME↑
+GQA†↑
+11.1%
+22.2%
+33.3%
+Training-free selection: FastV-derived ranking
+None (training-free)
+36.02
+57.20
+1442.1
+44.70
+52.90
+58.57
+63.46
++ SFT
+48.45 (+12.42)
+60.60 (+3.40)
+1761.4 (+319.3)
+54.32 (+9.62)
+59.81 (+6.91)
+66.16 (+7.59)
+70.68 (+7.22)
++ GRPO
+37.06 (+1.04)
+59.40 (+2.20)
+1476.2 (+34.0)
+47.11 (+2.42)
+54.51 (+1.61)
+60.11 (+1.54)
+65.24 (+1.78)
++ TCD
+45.30 (+9.28)
+59.60 (+2.40)
+1809.3 (+367.2)
+50.45 (+5.76)
+59.37 (+6.47)
+65.10 (+6.53)
+69.60 (+6.14)
++ LCD
+45.38 (+9.36)
+60.00 (+2.80)
+1768.3 (+326.1)
+51.95 (+7.25)
+59.71 (+6.81)
+65.28 (+6.71)
+69.38 (+5.92)
++ EM-KD
+40.94 (+4.92)
+63.20 (+6.00)
+1659.3 (+217.2)
+51.88 (+7.19)
+58.74 (+5.84)
+64.25 (+5.68)
+68.91 (+5.45)
++ OPSD
+44.69 (+8.67)
+69.00 (+11.80)
+1852.3 (+410.1) 55.55 (+10.85) 63.11 (+10.21)
+67.99 (+9.42)
+72.49 (+9.03)
++ ResiSight (ours)
+51.68 (+15.66)
+70.40 (+13.20)
+1928.7 (+486.5) 55.63 (+10.93) 65.29 (+12.39) 70.34 (+11.77) 74.45 (+10.99)
+Training-free selection: PDrop-derived ranking
+None (training-free)
+38.01
+66.60
+1806.8
+52.30
+59.18
+61.38
+63.89
++ SFT
+52.93 (+14.93)
+70.00 (+3.40)
+1998.3 (+191.5)
+59.46 (+7.16)
+65.84 (+6.66)
+68.12 (+6.74)
+70.72 (+6.83)
++ GRPO
+37.06 (-0.95)
+69.60 (+3.00)
+1847.1 (+40.4)
+54.93 (+2.63)
+60.61 (+1.43)
+63.56 (+2.18)
+65.52 (+1.63)
++ TCD
+47.97 (+9.97)
+65.00 (-1.60)
+2062.3 (+255.5)
+56.34 (+4.04)
+63.82 (+4.64)
+66.95 (+5.57)
+69.11 (+5.22)
++ LCD
+48.88 (+10.87)
+68.60 (+2.00)
+2029.3 (+222.5)
+58.20 (+5.91)
+65.16 (+5.98)
+67.84 (+6.46)
+69.69 (+5.80)
++ EM-KD
+43.44 (+5.44)
+72.40 (+5.80)
+1993.9 (+187.2)
+58.47 (+6.17)
+64.61 (+5.43)
+67.12 (+5.74)
+68.78 (+4.89)
++ OPSD
+47.28 (+9.28)
+74.40 (+7.80)
+2057.3 (+250.6)
+60.38 (+8.09)
+67.07 (+7.89)
+70.30 (+8.92)
+72.21 (+8.32)
++ ResiSight (ours)
+54.96 (+16.95)
+74.60 (+8.00)
+2124.9 (+318.1)
+61.28 (+8.98)
+69.11 (+9.93)
+71.88 (+10.50) 74.01 (+10.12)
+Training-free selection: VisPruner-based ranking
+None (training-free)
+40.98
+80.80
+2138.2
+60.76
+66.90
+69.55
+71.37
++ SFT
+58.97 (+17.99)
+78.00 (-2.80)
+2197.4 (+59.2)
+62.58 (+1.82)
+71.11 (+4.21)
+74.02 (+4.47)
+76.82 (+5.45)
++ GRPO
+39.69 (-1.29)
+83.20 (+2.40)
+2145.7 (+7.5)
+62.40 (+1.65)
+67.74 (+0.84)
+70.64 (+1.09)
+72.45 (+1.08)
++ TCD
+53.28 (+12.30)
+76.80 (-4.00)
+2239.0 (+100.8)
+59.72 (-1.03)
+69.56 (+2.66)
+73.61 (+4.06)
+76.47 (+5.10)
++ LCD
+48.88 (+7.89)
+77.60 (-3.20)
+2217.9 (+79.7)
+62.15 (+1.39)
+69.07 (+2.17)
+73.85 (+4.30)
+76.76 (+5.39)
++ EM-KD
+46.29 (+5.31)
+83.20 (+2.40)
+2197.9 (+59.7)
+62.58 (+1.82)
+69.81 (+2.91)
+73.21 (+3.66)
+74.83 (+3.46)
++ OPSD
+60.79 (+19.80)
+84.20 (+3.40)
+2235.4 (+97.2)
+65.02 (+4.26)
+74.34 (+7.44)
+77.41 (+7.86)
+79.44 (+8.07)
++ ResiSight (ours)
+63.11 (+22.13)
+85.20 (+4.40)
+2300.9 (+162.7)
+65.11 (+4.36)
+75.27 (+8.37)
+78.21 (+8.66)
+79.77 (+8.40)
+on-policy self-distillation from the full-view teacher with uniform weights. Secs. C.5 and C.6 of the supplement
+detail the SFT and GRPO configurations. FastV and PDrop supply rankings for input-token compression.
+Benchmarks and metrics. The comparison with existing methods uses four general benchmarks: M3CoT [6],
+VQAv2-Lite [11, 53], MME [9], and GQA [20]. M3CoT reports accuracy, and MME sums category-level Acc
+and Acc+ scores. VQAv2-Lite and GQA use Gemini 3.6 Flash [10] as the semantic judge, with prompts and
+input formats in Sec. C.3 of the supplement. Sec. C.1 of the supplement lists dataset splits and evaluation counts.
+The fixed-1% study uses VisPruner-based, FastV-derived, and PDrop-derived rankings on POPE Adversarial,
+HallusionBench, and AMBER. POPE Adversarial [25] tests object presence, including absent objects that often
+co-occur with visible ones. We report accuracy on its balanced 3,000-question split. For HallusionBench [13],
+which tests language hallucination and visual illusion, we report answer accuracy on 951 image-bearing questions.
+AMBER [41] tests object existence, attributes, and relations, and we report the mean of these three category
+accuracies over its 14,216 discriminative questions.
+4.2 Comparison with existing methods
+To answer Q1, Table 1 compares decoder adaptations at requested 11.1% retention under each selection rule, with
+results at 33.3% and 22.2% in Table 2 of the supplement. ResiSight improves over None in all 12 combinations
+of selection rule and benchmark at 11.1%, whereas SFT, GRPO, TCD, and LCD do not. For example, with
+PDrop-derived ranking, VQAv2-Lite semantic accuracy increases from 66.60% to 74.60%, and GQA from
+52.30% to 61.28%. EM-KD and OPSD also improve all 12 combinations, but their gains are smaller than those
+of ResiSight in each combination. These results support adapting the decoder to retained visual evidence across
+the evaluated compression settings.
+8
+ResiSight
+SMU Research
+At 11.1%, ResiSight has the highest displayed score among the compared configurations in all 12 combinations,
+and the highest average at every requested retention under each selection rule. At 11.1%, its average reaches
+65.29%, 69.11%, and 75.27% with FastV-derived, PDrop-derived, and VisPruner-based rankings, exceeding the
+strongest baseline, OPSD, at 63.11%, 67.07%, and 74.34% by 2.18, 2.04, and 0.93 points. Its gains over None on
+all four benchmarks with FastV- and PDrop-derived rankings, used without retraining, support transfer to these
+two tested rankings. Under these rankings, its average gains at 11.1% reach 12.39 and 9.93 points and even exceed
+the 8.37-point gain under the VisPruner-based ranking used in training, where None starts higher (66.90% vs.
+52.90% and 59.18%). The corresponding gain summary is in Table 3 of the supplement.
+ResiSight’s average gain over None stays between 8.37 and 12.39 points at every requested retention and selection
+rule, so the benefit persists as more tokens are retained.
+4.3 Hallucination study
+An extreme requested 1% retention provides a stress test for CBCG and PHR, because the full-view teacher can
+then rely on the most details that the student cannot see. The adapter of Sec. 4.2 is trained at requested retentions
+from 11.1% to full, and evaluating it at 1% would test extrapolation rather than the components. We therefore
+train separate adapters at 1%, compare their accuracy as components are added (Q2, Sec. 4.3.1), and then test on
+POPE whether the gains follow the retained evidence (Q3, Sec. 4.3.2).
+4.3.1 Accuracy on hallucination benchmarks
+Table 2. Hallucination study on Qwen3.5-9B at
+requested 1% retention: accuracy (%; metrics in
+Sec. 4.1). Marks as in Table 1, per block. Parentheses:
+gain over OPSD (points). ↑: higher is better.
+Decoder
+adaptation
+POPE↑
+HallusionBench↑
+AMBER↑
+Training-free selection: FastV-derived ranking
+OPSD
+54.57
+43.95
+51.58
++CBCG
+55.43 (+0.87)
+46.58 (+2.63)
+56.49 (+4.92)
++𝐷𝐾
+55.50 (+0.93)
+46.27 (+2.31)
+55.87 (+4.29)
++PHR
+55.87 (+1.30)
+50.47 (+6.52)
+64.14 (+12.57)
+Training-free selection: PDrop-derived ranking
+OPSD
+57.17
+45.85
+51.69
++CBCG
+60.00 (+2.83)
+47.11 (+1.26)
+56.65 (+4.96)
++𝐷𝐾
+60.23 (+3.07)
+46.58 (+0.74)
+56.79 (+5.10)
++PHR
+60.60 (+3.43)
+53.52 (+7.68)
+64.05 (+12.36)
+Training-free selection: VisPruner-based ranking
+OPSD
+61.23
+45.85
+52.76
++CBCG
+62.27 (+1.03)
+47.00 (+1.16)
+60.74 (+7.97)
++𝐷𝐾
+63.40 (+2.17)
+46.69 (+0.84)
+64.14 (+11.37)
++PHR
+63.77 (+2.53)
+51.63 (+5.78)
+67.62 (+14.86)
+For Q2, Table 2 reports four Qwen3.5-9B adapters trained at re-
+quested 1% retention. The rows add components in turn: OPSD
+uses full-teacher distillation with uniform weights, +CBCG adds
+the gate, +𝐷𝐾adds retained-view distillation (𝐷𝐾in Eq. 10),
+and +PHR, the complete ResiSight, adds PHR. Sec. B.2 of the
+supplement details these configurations.
+Adding CBCG improves OPSD in all nine combinations of
+selection rule and benchmark, suggesting that attenuating full-
+view guidance where the two teacher views disagree helps under
+scarce visual evidence.
++𝐷𝐾keeps targets at the student’s budget where CBCG weakens
+full-view supervision (Sec. 3.4). It improves POPE accuracy
+under all three rankings, while its changes on HallusionBench
+and AMBER are small and mixed. A plausible reason is that
+the retained-view teacher also sees the gold reference. With
+about 1% of the visual tokens, it may rely on the reference’s
+description of the image rather than on its visual input, and
+uniform weights transfer such targets at every response position.
+Adding PHR to +𝐷𝐾improves all nine combinations, with the
+largest gains on HallusionBench and AMBER, and +PHR achieves the highest accuracy in each. By design, PHR
+gives low weight to positions whose predictions the intact image does not stabilize, so targets that follow the
+reference rather than the retained evidence receive little weight. This addresses the problem motivating PHR:
+uniform weighting dilutes supervision across tokens predictable from text.
+4.3.2 Retained-evidence analysis on POPE
+Q3 asks whether the POPE gains in Table 2 follow the retained evidence or merely reflect a stronger preference for
+No. POPE Adversarial is balanced, with half of its questions about absent objects, yet at requested 1% retention
+9
+ResiSight
+SMU Research
+OPSD answers Yes to 74.90% of its questions, so most of its errors are false Yes answers. A student that answers
+No more often, regardless of what its two to four retained tokens show, can correct many of these errors at the cost
+of fewer correct Yes answers, raising accuracy without better use of the evidence. Using the COCO boxes [27], we
+group the analyzed VisPruner-based POPE questions by the queried object: retained, present and overlapped
+by at least one retained token; pruned, present but overlapped by none; and absent, not in the image. Figure 3
+shows the absent-object Yes rate and the retained-minus-pruned gap in Yes rates. Since retained and pruned
+objects are both present, a larger gap is consistent with greater sensitivity to whether visual evidence survives
+compression. Together with a lower absent-object Yes rate, this pattern supports CBCG’s aim of reducing full-view
+supervision when the teacher views disagree and PHR’s emphasis on positions where intact visual evidence
+stabilizes predictions under prefix perturbation. Supplementary Sec. B.3 gives all contrasts and a stricter rule,
+under which an object is retained if its box contains the center of a retained token.
+0
+20
+40
+60
+Yes rate (%)
+OPSD
++CBCG
++DK
++PHR
+(a) Absent objects ↓
+63.7
+34.6
+41.2
+23.2
+0
+10
+20
+30
+Retained–pruned (points)
+(b) Gap ↑
+9.3
+24.3
+23.8
+32.3
+Figure 3. Yes rates of Table 2’s VisPruner-based POPE pre-
+dictions (Sec. 4.3.2). (a) Absent objects (1,500 questions).
+(b) Gap: retained minus pruned present objects (602 and
+749). ↓/↑: lower/higher is better. Dashed lines: OPSD.
+First, +CBCG nearly halves the absent-object Yes rate,
+turning 461 of OPSD’s 955 false Yes answers for absent
+objects into No while adding only 25, and widens the
+gap (planned image-clustered probit contrast, 𝑝= 0.041).
+The gate itself follows this pattern. With the training
+prompt, it averages 0.24 at the answer token for pruned
+and 0.41 for retained objects (image-clustered bootstrap,
+𝑝< 10−4). The shared reference leads both teacher views
+to the same answer for 91% of pruned objects, but the
+retained view is less confident (𝑃(Yes) of 0.69 versus
+0.90), so the gate stays nearly open for only 10% of them.
+For absent objects, both views confidently answer No and
+the gate stays largely open (0.86), passing their No target to the student (Supplementary Sec. B.3). These are
+answer-token associations.
+Second, +𝐷𝐾, whose retained-view teacher still supplies targets where CBCG attenuates full-view supervision,
+keeps the gap of +CBCG but raises the absent-object Yes rate, plausibly because this teacher also sees the gold
+reference and, with so few tokens, may follow it (Sec. 4.3.1).
+Third, relative to +𝐷𝐾, +PHR, which gives such reference-following targets little weight, widens the gap to the
+largest (𝑝≈0.05, and 𝑝< 0.03 under the stricter rule). It turns 280 of +𝐷𝐾’s 618 false Yes answers for absent
+objects into No while adding only 10, giving the lowest absent-object Yes rate.
+Thus, from OPSD to ResiSight, the absent-object Yes rate falls and the gap widens: Yes answers do not decline
+uniformly but follow the retained evidence. Together with the gate, which is lowest for pruned objects, this pattern
+answers both parts of Q3.
+25%
+30%
+30.7
+26.6
+25.4
+11.1%
+22.2%
+33.3%
+75%
+80%
+85%
+83.3
+80.9
+80.7
+(a) Input and retained evidence
+Q: Are there any cars or bags?
+Answer: No
+Full image (no bag)
+Retained: 64 / 280 tokens
+(requested 22.2%)
+(b) Responses from the same retained tokens
+SFT
+✗CBCG
+✗PHR
+hallucinated bag
+✗
+The image shows a man carrying a bag, and there is a red fire
+hydrant on the sidewalk. There are no cars in the visual clues
+provided. Therefore, the correct answer is b) Yes, there is a bag.
+Final answer: Yes, there is a bag.
+OPSD
+✗CBCG
+✗PHR
+hallucinated bag
+✗
+The image shows a man and a child near a fire hydrant, with no
+visible cars. There is a bag on the ground near the man's feet.
+Final answer: Yes
+ResiSight (ours)
+✓CBCG
+✓PHR
+correct
+✓
+The image shows a man and a child near a fire hydrant, with
+no
+visible cars or bags in the immediate vicinity. The focus is on the
+people and the storefront, which does not include any cars or
+bags. Final answer: No
+(c) GQA existence questions
+SFT
+OPSD
+ResiSight
+Absent object: says “yes” (n=579)
+↓ better
+Present object: says “yes” (n=545)
+↑ better
+requested retention (VisPruner)
+Figure 4. GQA object hallucination (VisPruner-based ranking). (a, b) From the same 64 of 280 tokens, SFT and OPSD
+claim a bag absent from the image (dashed ellipses); ResiSight is correct. (c) Yes rate on existence questions for absent (top)
+and present (bottom) objects.
+10
+ResiSight
+SMU Research
+4.4 Qualitative analysis
+For Q4, Figure 4 examines object hallucination on GQA by the adapters of Sec. 4.2 with VisPruner-based ranking.
+From the same 64 of 280 visual tokens (requested 22.2% retention), SFT describes “a man carrying a bag” and
+OPSD “a bag on the ground near the man’s feet”, both answering Yes although the full image has no bag. ResiSight
+instead reports “no visible cars or bags”. This selected example reflects a pattern on 1,124 GQA existence
+questions: for absent objects, ResiSight has the lowest Yes rate at every retention (panel c), 1.56 to 3.97 points
+below OPSD, while its present-object Yes rate is the highest, so fewer false affirmations do not reflect a bias toward
+No. On POPE (Sec. 4.3.2), +PHR (ResiSight) likewise affirms absent objects least often. This supports the role of
+CBCG and PHR in discouraging the student from asserting visual content absent from its input. Supplementary
+Sec. E illustrates both.
+4.5 Extension to other base models
+Table 3. Backbone generalization at requested 1% retention
+(VisPruner-based). Base: frozen model. †Semantic accuracy.
+Parentheses: gain over Base (MME: points). ↑: higher is
+better.
+Qwen3.5-4B
+LLaVA-OneVision-1.5-4B
+Metric
+Base
+ResiSight
+Base
+ResiSight
+M3CoT↑
+33.22 43.87 (+10.66)
+26.96
+41.50 (+14.54)
+VQAv2-Lite†↑41.40
+48.20 (+6.80)
+47.20
+48.40 (+1.20)
+MME↑
+956.9 1348.3 (+391.5) 1229.2
+1332.2 (+103.1)
+GQA†↑
+36.44
+40.51 (+4.06)
+39.50
+41.49 (+2.00)
+Finally, to answer Q5, we train fresh decoder adapters
+with the complete fixed-1% configuration of Sec. 4.3
+for Qwen3.5-4B [34] and LLaVA-OneVision-1.5-4B-
+Instruct [3], keeping each backbone’s native visual fea-
+tures and positional encodings. At this training budget,
+ResiSight exceeds Base on all four general benchmarks
+for both backbones (Table 3). For Qwen and LLaVA,
+M3CoT rises by 10.66 and 14.54 points and MME by
+391.5 and 103.1; VQAv2-Lite and GQA gain 1.20 to
+6.80 points. Because LLaVA-OneVision-1.5 differs from
+Qwen3.5 in its visual encoder and positional encoding,
+these gains suggest that ResiSight is not tied to one architecture.
+5 Conclusion
+ResiSight combines OPSD decoder adaptation with CBCG supervision control and supporting PHR weighting. At
+requested 11.1% retention, it achieves the highest score among the compared adaptations in all 12 combinations
+of selection rule and general benchmark, and the highest average at every evaluated retention, including after
+transfer from VisPruner-based selection to FastV- and PDrop-derived rankings. In the fixed-1% hallucination
+study, ResiSight is the most accurate adapter on POPE Adversarial, HallusionBench, and AMBER under all three
+selection rules, and adding CBCG to basic OPSD improves all nine combinations of selection rule and benchmark.
+On POPE, it affirms absent objects least often, and its answers depend most on whether the queried object was
+retained. It also improves Qwen3.5-4B and LLaVA-OneVision-1.5-4B.
+11
+ResiSight
+SMU Research
+References
+[1] Rishabh Agarwal, Nino Vieillard, Yongchao Zhou, Piotr Stanczyk, Sabela Ramos Garea, Matthieu Geist, and Olivier
+Bachem. On-policy distillation of language models: Learning from self-generated mistakes. In International Conference
+on Learning Representations, 2024.
+[2] Saeed Ranjbar Alvar, Gursimran Singh, Mohammad Akbari, and Yong Zhang. DivPrune: Diversity-based visual token
+pruning for large multimodal models. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 9392–9401, 2025.
+[3] Xiang An, Yin Xie, Kaicheng Yang, Wenkang Zhang, Xiuwei Zhao, Zheng Cheng, Yirui Wang, Songcen Xu, Changrui
+Chen, Didi Zhu, Chunsheng Wu, Huajie Tan, Chunyuan Li, Jing Yang, Jie Yu, Xiyao Wang, Bin Qin, Yumeng Wang,
+Zizhen Yan, Ziyong Feng, Ziwei Liu, Bo Li, and Jiankang Deng. LLaVA-OneVision-1.5: Fully open framework for
+democratized multimodal training. arXiv preprint arXiv:2509.23661, 2025.
+[4] Mu Cai, Jianwei Yang, Jianfeng Gao, and Yong Jae Lee. Matryoshka multimodal models. In International Conference
+on Learning Representations, 2025.
+[5] Liang Chen, Haozhe Zhao, Tianyu Liu, Shuai Bai, Junyang Lin, Chang Zhou, and Baobao Chang. An image is worth
+1/2 tokens after layer 2: Plug-and-play inference acceleration for large vision-language models. In Computer Vision –
+ECCV 2024, pages 19–35. Springer Nature Switzerland, 2025.
+[6] Qiguang Chen, Libo Qin, Jin Zhang, Zhi Chen, Xiao Xu, and Wanxiang Che. M3CoT: A novel benchmark for
+multi-domain multi-step multi-modal chain-of-thought. In Proceedings of the 62nd Annual Meeting of the Association
+for Computational Linguistics (Volume 1: Long Papers), pages 8199–8221, 2024.
+[7] Jiahe Feng. VC-OPD: Visual counterfactual on-policy distillation for grounded vision-language reasoning. arXiv
+preprint arXiv:2610.14939, 2026.
+[8] Ze Feng, Sen Yang, Boqiang Duan, Wankou Yang, and Jingdong Wang. EM-KD: Distilling efficient multimodal large
+language model with unbalanced vision tokens. Proceedings of the AAAI Conference on Artificial Intelligence, 40(25):
+21111–21119, 2026.
+[9] Chaoyou Fu, Peixian Chen, Yunhang Shen, Yulei Qin, Mengdan Zhang, Xu Lin, Jinrui Yang, Xiawu Zheng, Ke Li,
+Xing Sun, Yunsheng Wu, Rongrong Ji, Caifeng Shan, and Ran He. MME: A comprehensive evaluation benchmark for
+multimodal large language models. In Advances in Neural Information Processing Systems, pages 162549–162567,
+2025.
+[10] Google DeepMind. Gemini 3.6 Flash model card. Google DeepMind, 2026.
+[11] Yash Goyal, Tejas Khot, Douglas Summers-Stay, Dhruv Batra, and Devi Parikh. Making the V in VQA matter:
+Elevating the role of image understanding in visual question answering. In Proceedings of the IEEE Conference on
+Computer Vision and Pattern Recognition, pages 6325–6334, 2017.
+[12] Yuxian Gu, Li Dong, Furu Wei, and Minlie Huang. MiniLLM: Knowledge distillation of large language models. In
+International Conference on Learning Representations, 2024.
+[13] Tianrui Guan, Fuxiao Liu, Xiyang Wu, Ruiqi Xian, Zongxia Li, Xiaoyu Liu, Xijun Wang, Lichang Chen, Furong
+Huang, Yaser Yacoob, Dinesh Manocha, and Tianyi Zhou. HallusionBench: An advanced diagnostic suite for entangled
+language hallucination and visual illusion in large vision-language models. In Proceedings of the IEEE/CVF Conference
+on Computer Vision and Pattern Recognition, pages 14375–14385, 2024.
+[14] Xiaoyang Guo, Guoping Luo, Jusheng Zhang, Keze Wang, and Wenhao Wang. Token-budget distillation: Transferring
+full-token semantics to compressed video vision-language models. arXiv preprint arXiv:2608.28138, 2026.
+[15] Sarthak Harne, Chinmay Karkar, Yash Pandya, Ahmed Awadallah, and Akshay Nambi. Privileged, but biased: How
+PI-conditioned teachers break self-distillation. arXiv preprint arXiv:2608.04794, 2026.
+[16] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu Chen.
+LoRA: Low-rank adaptation of large language models. In International Conference on Learning Representations, 2022.
+[17] Nanxing Hu, Qiwei Yan, Jinchao Zhang, and Guoliang Kang. Evidence-aligned multimodal on-policy self-distillation
+for fine-grained visual understanding. arXiv preprint arXiv:2609.34672, 2026.
+[18] Wenbo Hu, Zi-Yi Dou, Liunian Harold Li, Amita Kamath, Nanyun Peng, and Kai-Wei Chang. Matryoshka query
+transformer for large vision-language models. In Advances in Neural Information Processing Systems, pages 50168–
+50188, 2024.
+[19] Siyuan Huang, Xiaoye Qu, Yafu Li, Yun Luo, Zefeng He, Daizong Liu, and Yu Cheng. Spotlight on token perception
+for multimodal reinforcement learning. In International Conference on Learning Representations, 2026.
+12
+ResiSight
+SMU Research
+[20] Drew A. Hudson and Christopher D. Manning. GQA: A new dataset for real-world visual reasoning and compositional
+question answering. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages
+6693–6702, 2019.
+[21] Ahmadreza Jeddi, Enming Zhang, Jasper Gerigk, Hakki Karaimer, Mozhgan Nasr Azadani, Jiayun Luo, Minh Ngoc Le,
+Gholamali Aminian, Hugo Buurmeijer, Yongchao Chen, Leonid Sigal, Igor Gilitschenski, Konstantinos G. Derpanis,
+Marco Pavone, and Babak Taati. SCOPD: Sparse-context on-policy self-distillation for efficient vision-language models.
+arXiv preprint arXiv:2609.34044, 2026.
+[22] Simran Kaur, Narutatsu Ri, Yinghui He, Liam Fowl, and Sanjeev Arora. Rethinking on-policy self-distillation for
+thinking models. In Advances in Neural Information Processing Systems, 2026.
+[23] Sicong Leng, Hang Zhang, Guanzheng Chen, Xin Li, Shijian Lu, Chunyan Miao, and Lidong Bing. Mitigating object
+hallucinations in large vision-language models through visual contrastive decoding. In Proceedings of the IEEE/CVF
+Conference on Computer Vision and Pattern Recognition, pages 13872–13882, 2024.
+[24] Junxian Li, Ruixuan Yang, Tianao Zhang, Tiange Xu, Weisheng Dong, and Yulun Zhang. Fewer tokens, more
+self-teaching: On-policy self-distillation for extreme visual token reduction. arXiv preprint arXiv:2609.32353, 2026.
+[25] Yifan Li, Yifan Du, Kun Zhou, Jinpeng Wang, Wayne Xin Zhao, and Ji-Rong Wen. Evaluating object hallucination in
+large vision-language models. In Proceedings of the 2023 Conference on Empirical Methods in Natural Language
+Processing, pages 292–305. Association for Computational Linguistics, 2023.
+[26] Yunhe Li, Hao Shi, Wenhao Liu, Mengzhe Ruan, Hanxu Hou, Zhongxiang Dai, Shuang Qiu, and Linqi Song. DemoPSD:
+Disagreement-modulated policy self-distillation. arXiv preprint arXiv:2607.02502, 2026.
+[27] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays, Pietro Perona, Deva Ramanan, Piotr Dollár, and C. Lawrence
+Zitnick. Microsoft COCO: Common objects in context. In Computer Vision – ECCV 2014, pages 740–755. Springer
+International Publishing, 2014.
+[28] Haotian Liu, Chunyuan Li, Qingyang Wu, and Yong Jae Lee. Visual instruction tuning. In Advances in Neural
+Information Processing Systems, pages 34892–34916, 2023.
+[29] Ruiqi Liu, Xiaolei Lv, Gengsheng Li, Ximo Zhu, Zhiheng Wang, Zhengbo Zhang, Junkai Chen, Zhiheng Li, Bo Li, Jun
+Gao, and Shu Wu. Visual-advantage on-policy distillation for vision-language models. arXiv preprint arXiv:2605.21924,
+2026.
+[30] David Lopez-Paz, Léon Bottou, Bernhard Schölkopf, and Vladimir Vapnik. Unifying distillation and privileged
+information. In International Conference on Learning Representations, 2016.
+[31] Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization. In International Conference on Learning
+Representations, 2019.
+[32] Emiliano Penaloza, Dheeraj Vattikonda, Nicolas Gontier, Alexandre Lacoste, Laurent Charlin, and Massimo Caccia.
+Privileged information distillation for language models. In Proceedings of the 43rd International Conference on
+Machine Learning, pages 97829–97868. PMLR, 2026.
+[33] Qwen Team. Qwen3.5: Towards native multimodal agents. Qwen Blog, 2026.
+[34] Qwen Team. Qwen3.5-4B model card. Hugging Face, 2026.
+[35] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, Xiao Bi, Haowei Zhang, Mingchuan Zhang, Y. K.
+Li, Y. Wu, and Daya Guo. DeepSeekMath: Pushing the limits of mathematical reasoning in open language models.
+arXiv preprint arXiv:2402.03300, 2024.
+[36] Dipto Sumit, Ankan Kumar Roy, Sadia Khair Rodela, Atia Haque Asha, Mourchona Afrin, Niloy Farhan, and
+Farig Yousuf Sadeque. Reliability-gated multi-teacher distillation for low-resource abstractive summarization. arXiv
+preprint arXiv:2604.03192, 2026.
+[37] Kaizhen Tan, Yang Feng, Heqing Du, Hanzhe Hong, Siru Tao, and Xin Xu. Confidence under visual token pruning:
+Removed evidence and risk-controlled token budgets for MLLMs. arXiv preprint arXiv:2604.12035, 2026.
+[38] Kanghui Tian, Siyuan Liu, Ziang Yan, Sheng Xia, Shuai Dong, and Yi Wang. ViCuR: Visual cues as recoverable
+privilege for multimodal on-policy distillation. In Proceedings of the 2026 Conference on Empirical Methods in Natural
+Language Processing, pages 7488–7513. Association for Computational Linguistics, 2026.
+[39] Vladimir Vapnik and Akshay Vashist. A new learning paradigm: Learning using privileged information. Neural
+Networks, 22:544–557, 2009.
+[40] Haowei Wang, Hao Lin, Qi Zhu, Jiayi Ji, Deyi Ji, Liujuan Cao, and Rongrong Ji. CV-OPD: Contrastive vision on-policy
+distillation. arXiv preprint arXiv:2610.13264, 2026.
+13
+ResiSight
+SMU Research
+[41] Junyang Wang, Yuhang Wang, Guohai Xu, Jing Zhang, Yukai Gu, Haitao Jia, Jiaqi Wang, Haiyang Xu, Ming Yan, Ji
+Zhang, and Jitao Sang. AMBER: An LLM-free multi-dimensional benchmark for MLLMs hallucination evaluation.
+arXiv preprint arXiv:2311.07397, 2023.
+[42] Jianghao Wang, Ke Meng, Jian Li, Chi Cheng, Longyu Qi, Liyin Liang, Yifeng Qian, Chunbo Lai, Yutian Lin, and Zeyu
+Wang. Learning to reason with compressed context: Ground-truth-free adaptation of OmniLLMs via self-distillation.
+arXiv preprint arXiv:2609.39953, 2026.
+[43] Yuanyi Wang, Su Lu, Yanggan Gu, Pengkai Wang, Yifan Yang, Zhaoyi Yan, Congkai Xie, Jianmin Wu, and Hongxia
+Yang. Not all disagreement is learnable: Token teachability in on-policy distillation. arXiv preprint arXiv:2605.26844,
+2026.
+[44] Zichen Wen, Yifeng Gao, Weijia Li, Conghui He, and Linfeng Zhang. Token pruning in multimodal large language
+models: Are we solving the right problem? In Findings of the Association for Computational Linguistics: ACL 2025,
+pages 15537–15549. Association for Computational Linguistics, 2025.
+[45] Zichen Wen, Yifeng Gao, Shaobo Wang, Junyuan Zhang, Qintong Zhang, Weijia Li, Conghui He, and Linfeng Zhang.
+Stop looking for “important tokens” in multimodal language models: Duplication matters more. In Proceedings
+of the 2025 Conference on Empirical Methods in Natural Language Processing, pages 9961–9980. Association for
+Computational Linguistics, 2025.
+[46] Zichen Wen, Shaobo Wang, Yufa Zhou, Junyuan Zhang, Qintong Zhang, Yifeng Gao, Zhaorun Chen, Bin Wang,
+Weijia Li, Conghui He, and Linfeng Zhang. Efficient multi-modal large language models via progressive consistency
+distillation. In Advances in Neural Information Processing Systems, pages 69726–69753, 2025.
+[47] Shiao Xie, Siyu Chen, Jianwei Lv, Xiandong Li, and Yujin Wang. Reinforcement learning with visually attributable
+on-policy self-distillation. arXiv preprint arXiv:2610.26856, 2026.
+[48] Long Xing, Qidong Huang, Xiaoyi Dong, Jiajie Lu, Pan Zhang, Yuhang Zang, Yuhang Cao, Conghui He, Jiaqi Wang,
+Feng Wu, and Dahua Lin. Conical visual concentration for efficient large vision-language models. In Proceedings of
+the IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 14593–14603, 2025.
+[49] Leyan Xue, Feng Xiong, Mingjun Ma, and Changqing Zhang. Distill what the student can see: Fisher-projected
+on-policy distillation for vision-language models. arXiv preprint arXiv:2608.01263, 2026.
+[50] Senqiao Yang, Yukang Chen, Zhuotao Tian, Chengyao Wang, Jingyao Li, Bei Yu, and Jiaya Jia. VisionZip: Longer is
+better but not necessary in vision language models. In Proceedings of the IEEE/CVF Conference on Computer Vision
+and Pattern Recognition, pages 19792–19802, 2025.
+[51] Peiran Yin, Hao Wu, Zihao Yang, Haozhe Hu, Xudong Wang, and Xiaoyu Shen. Rescuing your pruning: Rethinking
+visual token pruning and post-training recovery in MLLMs. arXiv preprint arXiv:2610.33688, 2026.
+[52] Qianhao Yuan, Jie Lou, Xing Yu, Hongyu Lin, Le Sun, Xianpei Han, and Yaojie Lu. Vision-OPD: Learning to see fine
+details for multimodal LLMs via on-policy self-distillation. arXiv preprint arXiv:2605.18740, 2026.
+[53] Kaichen Zhang, Bo Li, Peiyuan Zhang, Fanyi Pu, Joshua Adrian Cahyono, Kairui Hu, Shuai Liu, Yuanhan Zhang,
+Jingkang Yang, Chunyuan Li, and Ziwei Liu. LMMs-Eval: Reality check on the evaluation of large multimodal models.
+In Findings of the Association for Computational Linguistics: NAACL 2025, pages 881–916, 2025.
+[54] Kangning Zhang, Yixing Li, Shuai Shao, Qingyao Li, Zhengxi Lu, Zhiyuan Yao, Jianghao Lin, Wenxiang Jiao, Yuan Lu,
+Weiwen Liu, Weinan Zhang, and Yong Yu. VAD: Attributing visual evidence for target reconstruction in multimodal
+on-policy distillation. arXiv preprint arXiv:2607.28590, 2026.
+[55] Qizhe Zhang, Aosong Cheng, Ming Lu, Renrui Zhang, Zhiyong Zhuo, Jiajun Cao, Shaobo Guo, Qi She, and Shanghang
+Zhang. Beyond text-visual attention: Exploiting visual cues for effective token pruning in VLMs. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision, pages 20857–20867, 2025.
+[56] Yuan Zhang, Chun-Kai Fan, Junpeng Ma, Wenzhao Zheng, Tao Huang, Kuan Cheng, Denis A. Gudovskiy, Tomoyuki
+Okuno, Yohei Nakata, Kurt Keutzer, and Shanghang Zhang. SparseVLM: Visual token sparsification for efficient
+vision-language model inference. In Proceedings of the 42nd International Conference on Machine Learning, pages
+74840–74857. PMLR, 2025.
+[57] Siyan Zhao, Zhihui Xie, Mengchen Liu, Jing Huang, Guan Pang, Feiyu Chen, and Aditya Grover. Self-distilled reasoner:
+On-policy self-distillation for large language models. In Proceedings of the 43rd International Conference on Machine
+Learning, pages 162433–162448. PMLR, 2026.
+[58] Qihui Zhu, Yuchen Wang, Zijian Wen, Tao Zhang, Mengjie Zhang, Yang Liu, Shuangwu Chen, Siying Wu, Jian Yang,
+and Xiaofeng Jiang. RP-OPSD: Resolution-privileged on-policy self-distillation for multimodal large language models.
+arXiv preprint arXiv:2607.24447, 2026.
+14
+ResiSight
+SMU Research
+Appendix
+This supplement first details on-policy decoder adaptation (Sec. A). Sec. B gives the CBCG settings, the fixed-1%
+hallucination study, and the POPE retained-evidence and gate analyses, and Sec. C gives the evaluation protocols
+and additional results. Sec. D collects the mathematical properties of Paired Hellinger Rescue (PHR), and Sec. E
+details the qualitative GQA case and the existence-question analysis of the main paper.
+A OPSD framework: implementation and reproducibility
+A.1 Inputs, visual budgets, and trainable parameters
+Backbone and adaptation.
+The main model is Qwen/Qwen3.5-9B [33],1 with native thinking disabled. Images
+use the native processor with a pixel envelope of 200,704 to 602,112 pixels. The vision encoder, projector,
+tokenizer, base decoder, and ranking rule remain frozen. We train only decoder LoRA [16] parameters, with
+rank 32, alpha 64, dropout 0.05, and no trainable biases. Adapters cover the decoder’s attention, gated-delta, and
+feed-forward projections. Frozen visual features and prompt embeddings are cached in bfloat16.
+Nested selection and realized budgets.
+The VisPruner-based [55] ordering combines vision-layer-13 saliency
+with public question, context, and choice relevance from decoder layers 11, 15, and 19. Gold references are
+excluded from ranking. A single deterministic ordering serves all budgets, with a mandatory 16-token prefix that
+includes eight spatial anchors. For 𝑁projected visual tokens and requested ratio 𝑟, the multi-budget configuration
+retains
+𝐾= min
+(︃
+𝑁, 4
+⌈︃max(16, ⌈𝑟𝑁⌉)
+4
+⌉︃)︃
+.
+The realized fraction 𝐾/𝑁can therefore differ from 𝑟. For VisPruner, the fixed-1% hallucination study truncates
+the same cached ordering with a one-token minimum and unit rounding, without enforcing the 16-token prefix
+floor.
+Sequence reconstruction and identity checks.
+Only projected image tokens are removed, while text and
+multimodal boundary tokens remain intact. Selected tokens are restored to their original sequence order. Their
+temporal, height, and width rotary positions, and the original offsets of subsequent text, are preserved. Only
+the causal position row is compacted to match the shortened stream. At full retention, cached reconstruction is
+checked against native forward logits for both the adapted model and the adapter-disabled base, using relative and
+absolute tolerances of 0.02. These checks validate the reconstructed input path before compressed evaluation.
+Data partitions.
+The official M3CoT [6] training split contains 7,863 examples. A deterministic partition
+assigns 3,538 examples to decoder fitting and 394 to held-out use. The remaining 3,931 examples are reserved
+for separate budget-prediction development outside the decoder-adaptation study reported here. We retain this
+partition to compare adaptation methods under a common, fixed training-data budget. The fitting examples are
+selected by hashing sample IDs, independently of model predictions, and are shared by all trained comparison
+methods. This keeps training-data coverage constant across comparisons while preserving disjoint data for
+calibration, monitoring, and subsequent development. The held-out set comprises a 64-example gate-calibration
+partition and a disjoint 330-example monitoring pool. Only fitting examples enter optimizer updates, and prompt
+reconstruction preserves the original IDs and partition membership. The CBCG operating point is specified in
+Sec. B.1.
+Training prompts and conditioning.
+The following templates describe the semantic-answer/end training
+objective. Bracketed fields are placeholders, and the context and choices blocks are omitted when unavailable.
+1Model revision:
+c202236235762e1c871ad0ccb60c8ee5ba337b9a.
+15
+ResiSight
+SMU Research
+The public student prompt is:
+Answer the question using the provided image and any accompanying context.
+Provide concise reasoning sufficient to determine the answer.
+Avoid repetition, unnecessary elaboration, and repeated discussion of alternatives.
+If answer choices are provided, select exactly one choice.
+On the Final answer line, copy that choice's complete text verbatim.
+Do not include its option-label prefix, such as "A." or "B.", and do not paraphrase it.
+If no answer choices are provided, give a concise answer to the question
+on the Final answer line.
+Do not add explanations or other text after the final answer.
+Context:
+[context]
+Question:
+[question]
+Choices:
+A. [first choice]
+B. [second choice]
+[remaining choices, if any]
+Respond in exactly this format:
+Reasoning:
+<concise, sufficient reasoning>
+Final answer:
+<selected choice text, or concise answer text when no choices exist>
+The source context, when present, comes from its context or hint field. Choices are listed in source order with
+letter labels. The bracketed choices above illustrate the repeated format, rather than literal prompt text.
+Both teacher views receive the same student prompt followed by the block below. When the gold answer text
+is available, the [answer instruction] placeholder is replaced by the first alternative shown after the block.
+When the correct choice text is unavailable, it is replaced by the second.
+Reference information for guiding the response:
+Gold reasoning:
+[gold reasoning]
+Gold answer text:
+[gold answer text or unavailability notice]
+Use the reference to guide a correct, concise continuation.
+If an assistant reasoning prefix is supplied, continue from that prefix
+rather than restarting the response.
+If the existing reasoning contains an error, correct it briefly before answering.
+Preserve the requested response format.
+[answer instruction]
+Do not mention the reference block as a source.
+Do not add explanations or other text after the final answer.
+Available-answer instruction:
+On the Final answer line, output the Gold answer text.
+When choices exist, reproduce the correct choice's complete text verbatim,
+without its option-label prefix.
+16
+ResiSight
+SMU Research
+Missing-choice-text instruction (the gold answer field contains Unavailable in the source record.):
+The source does not provide the correct choice text; use its reasoning
+and the image to answer.
+The unavailability notice is not an answer.
+For the Qwen training inputs, the image and prompt text form a user message, with the image first. The model’s
+native chat template supplies the message boundaries and assistant generation marker. The generated student
+response provides the assistant prefix for teacher scoring. Both teacher views share this text and prefix, while the
+retained view uses the student’s retained visual tokens and the full view uses all visual tokens. The student rollout
+and answer-free PHR measurements use the public prompt without the teacher reference block. Gold answer/end
+CE is a separate forward described below, and inference uses no gold reference.
+A.2 Rollouts, teacher views, and optimization
+Budget schedule and optimization settings.
+The multi-budget model uses one shared retention budget per
+optimizer update, so all 𝑟𝑖in the main paper’s objective are equal within that update. For nominal full, 33.3%,
+22.2%, and 11.1% retention, the target proportions are (0.50, 0.20, 0.15, 0.15) during the first 128 updates and
+(0.20, 0.20, 0.30, 0.30) thereafter. A deterministic schedule assigns integer quotas in shuffled windows of 64
+updates and is shared across data-parallel ranks and gradient-accumulation passes. The fixed-1% study uses its
+constant retention policy throughout.
+We use AdamW [31] with learning rate 10−4, weight decay 0.01, 𝛽1 = 0.9, 𝛽2 = 0.95, and 𝜖Adam = 10−8. The
+learning-rate schedule is cosine with 3% linear warmup over a 2,500-update horizon. Gradients are clipped to
+norm 1. Four workers, one example per worker, and two accumulation passes give an effective batch of eight.
+Model forwards use bfloat16 and activation recomputation, while probability calculations and the adapter EMA
+use fp32. The EMA decay is 0.9999 without warmup.
+Training procedure.
+Initialize the EMA adapter from the student adapter. Each optimizer update performs the
+following steps:
+1. Select the shared budget and construct each retained view from the frozen nested ordering, preserving the
+selected tokens’ original positions.
+2. With gradients disabled and dropout inactive, generate a fresh response from the student using the public
+prompt and retained visual input. Generation is greedy and unassisted, ending at the native assistant-end
+token or the 882-token response cap.
+3. Under the shared EMA parameters, score the generated prefixes using the gold-conditioned full and
+exact-retained views. Compute CBCG from their raw full-vocabulary distributions and construct the
+detached teacher targets. Separately compute PHR from answer-free EMA predictions using intact and
+content-neutral degraded evidence with paired prefix masks.
+4. Restore the student’s training mode. Replay the exact unmasked generated response with gradients under
+the public retained view. Compute the KL branches using detached targets, gates, and position weights. The
+discrete response-generation process receives no gradient.
+5. In a separate student forward, compute gold answer/end CE from the generated reasoning prefix and
+final-answer delimiter. Combine the independently normalized branches as in Eq. (10) of the main paper,
+with 𝜆𝐴= 0.5 and 𝜆𝐾= 1 (0.25 in the fixed-1% study, Sec. B.2).
+6. Accumulate the microbatch gradients, clip their norm, update the student adapter with AdamW, advance the
+learning-rate schedule, and update the EMA adapter. Only successful finite updates change the student and
+EMA, while the backbone and compressor remain frozen.
+17
+ResiSight
+SMU Research
+Teacher and PHR measurement forwards run without gradient tracking. The two teacher views share EMA
+parameters, reference context, and student prefix, but their visual inputs differ. PHR instead uses the public prompt
+without gold references. Its masks perturb only the measurement forwards, never the student’s gradient-bearing
+replay. We use four paired masks, mask rate 0.2, stabilizer 𝜖= 10−8, weight floor 𝜂= 0.2, and saturation constant
+𝑐= 0.056. Section D.1 specifies mask construction and the weight mapping.
+Teacher support and loss normalization.
+For each gold-reference teacher distribution, start from its top-𝑘
+tokens and retain candidates above the configured probability threshold relative to its most likely token. Always
+include the generated token: if it is absent from the top-𝑘set, replace the least likely candidate with it. If present,
+retain it regardless of the threshold. This defines A𝐵,𝑡in the main paper. Renormalize the teacher probabilities on
+that support without vocabulary contrast shaping. In fp32, subtract the largest support log score, floor valid shifted
+scores at −80 before exponentiation, and floor their normalizing sum at the smallest positive normal fp32 value.
+The student retains full-vocabulary normalization. The teacher temperature is 1, the support limit is 𝑘= 256, and
+the relative-probability threshold is 10−4. PHR weights are detached, and each branch has its own per-example
+weight denominator with a floor of one. CBCG enters only the full-teacher numerator. At requested full retention,
+omit the duplicate retained-view branch (𝐷𝐾) and retain full-evidence PHR with the gate evaluated at zero JS.
+Separate answer/end supervision.
+For the semantic-answer/end objective, 𝑧contains the generated response
+through its first natural final-answer delimiter. If the delimiter is absent, append it only in the separate CE branch.
+Generated answer/end tokens do not condition the gold CE target. Append the complete gold semantic answer and
+assistant-end token without truncation. Gold completion never enters the student rollout. Average CE only over
+these target tokens, excluding the reasoning prefix and delimiter. Missing source choice text gives zero CE for that
+example while retaining the full batch denominator. PHR and CBCG do not weight this CE branch.
+B CBCG settings and hallucination study
+B.1 Gate computation and operating point
+We compute CBCG from the full-vocabulary distributions of the two gold-reference-conditioned EMA teacher
+views on the same student prefix, before target support truncation. Softmax temperature is one, and Jensen-Shannon
+divergence uses natural logarithms and fp32 arithmetic. The detached gate multiplies only the full-teacher loss
+numerator, leaving its weight denominator, the retained-token loss, and answer/end CE unchanged.
+We use fixed settings 𝜖𝑔= 0.010 nats, 𝜏𝑔= 𝜖𝑔/4 = 0.0025, and 𝛾min = 0.1. Their roles follow directly from the
+main paper’s sigmoid gate: 𝜖𝑔is the transition center, where 𝐽𝑡= 𝜖𝑔gives 𝛾𝑡= (1 + 𝛾min)/2 = 0.55. The ratio
+𝜖𝑔/𝜏𝑔= 4 gives nearly full supervision at zero disagreement (𝛾𝑡≈0.9838) and strong attenuation at 𝐽𝑡= 0.020
+(𝛾𝑡≈0.1162). Thus, the width 𝜏𝑔makes the reduction gradual around the transition center. The positive floor
+preserves residual full-view feedback as the decoder adapts to the retained visual evidence.
+B.2 Fixed-budget hallucination study
+The hallucination study complements general task performance with a focused evaluation of visual grounding
+under scarce evidence. An extreme requested 1% retention stresses the evidence mismatch that CBCG and
+PHR address, because the full-view teacher can then rely on the most details that the student cannot see. The
+general-benchmark adapter is trained at requested retentions from 11.1% to full, so evaluating it at 1% would test
+extrapolation. The study therefore trains separate adapters with the same Qwen3.5-9B backbone and M3CoT
+fitting examples, using VisPruner-based selection at requested 1% retention. The same four adapters are evaluated
+with VisPruner-based, FastV-derived [5], and PDrop-derived [48] rankings without retraining. FastV/PDrop use
+frozen-base input rankings with no forced spatial prefix at this budget, and PDrop’s final pyramid retention is set
+to 1%. Both use a one-token minimum and unit rounding and preserve original positions. POPE Adversarial [25],
+HallusionBench [13], and AMBER [41] probe unsupported visual claims. Evaluation uses shared public Yes/No
+18
+ResiSight
+SMU Research
+prompts and a local Yes/No prefix scorer across the three selectors, with gold labels used only for scoring.
+The four adapters add components in turn, as in Table 2 of the main paper. OPSD uses full-teacher distillation
+with uniform weights, 𝛾𝑡= 1, and no retained-view distillation. +CBCG adds the gate: an additional retained
+teacher view computes the raw-JS gate on the full-view loss, and the retained-view coefficient remains zero. +𝐷𝐾
+adds retained-view distillation (𝐷𝐾in Eq. (10) of the main paper) with 𝜆𝐾= 0.25 and keeps uniform weights.
++PHR, the complete ResiSight configuration, further applies PHR weights to both distillation losses, with CBCG
+and the same 𝜆𝐾= 0.25. All four retain answer/end CE with 𝜆𝐴= 0.5. Mean realized retention is 1.137% on
+POPE, 1.155% on HallusionBench, and 1.170% on AMBER.
+POPE uses the balanced 3,000-question adversarial split. HallusionBench uses answer accuracy on 951 image-
+bearing questions, excluding 178 text-only questions, rather than its all-correct question- or figure-group metrics.
+AMBER uses 14,216 discriminative questions and the unweighted mean of Existence, Attribute, and Relation
+accuracies, rather than a question-weighted aggregate or the combined generative/discriminative AMBER Score.
+In +𝐷𝐾, the retained-view teacher supplies targets at the student’s visual budget, and +PHR weights both
+distillation losses by PHR, emphasizing response positions whose predictions are stabilized by visual evidence.
+Comparing +𝐷𝐾with +PHR therefore assesses PHR when both teacher views supply targets, complementing the
+complete-framework comparison across budgets and selection rules on the four general benchmarks.
+B.3 Retained evidence in POPE answers
+This analysis regroups the VisPruner-based POPE Adversarial predictions of the four adapters and involves no new
+generation. For each question, all four adapters receive the same two to four retained visual tokens. Each token is a
+merged 2 × 2 patch covering a 32 × 32-pixel cell of the directly resized image. We map this cell to original image
+coordinates and compare it with the COCO [27] val2014 instance boxes of the queried category, including crowd
+instances. A gold-Yes question is retained if at least one retained cell intersects such a box with positive area, and
+pruned otherwise. All 1,500 gold-No questions have no instance of the queried category and form the absent
+group. We exclude 149 gold-Yes questions whose images have no COCO instance of the queried category, leaving
+2,851 questions (602 retained, 749 pruned, and 1,500 absent). A stricter rule requires a retained cell’s center to lie
+inside a box, which moves 101 present questions from retained to pruned (501 retained and 850 pruned).
+The table below gives the Yes rates (%) of retained (Ret.), pruned (Pru.), and absent (Abs.) objects under both
+rules, with the retained minus pruned gap in points. Absent-object rates are identical under the two rules. Figure 3
+of the main paper plots the any-overlap absent-object rate and gap.
+Any overlap
+Center inside
+Adapter
+Ret.
+Pru.
+Abs.
+Gap
+Ret.
+Pru.
+Gap
+OPSD
+92.36 83.04 63.67
+9.31
+93.61 83.41 10.20
++CBCG 74.75 50.47 34.60 24.28 76.05 52.59 23.46
++𝐷𝐾
+82.39 58.61 41.20 23.78 83.63 60.71 22.93
++PHR
+70.10 37.78 23.20 32.32 72.65 40.12 32.54
+The outcome is an explicitly parsed Yes, and all 12,000
+responses are valid Yes/No answers. We fit a saturated
+probit model of Yes over adapter and group and cluster
+standard errors by the 500 source images, which are shared
+across adapters and questions (CR1 correction). Each
+contrast compares the probit shift of an adapter change
+in one group with its shift for retained objects. Negative
+values indicate a larger reduction in Yes propensity than
+for retained objects. The +CBCG pruned-versus-retained contrast under the any-overlap rule is the planned
+primary test. The center rule is a sensitivity analysis, and the other contrasts are secondary. The table of probit
+contrasts gives the estimates, 95% confidence intervals, and unadjusted two-sided Wald 𝑝-values.
+Paired by question, +CBCG changes 461 of OPSD’s 955 Yes answers for absent objects to No and only 25 No
+answers to Yes, nearly halving the absent-object Yes rate. Among present objects, the planned primary contrast
+shows a larger reduction in Yes propensity for pruned than for retained objects (𝑝= 0.041), and the gap widens
+from 9.31 to 24.28 points. These results support CBCG’s role in discouraging claims that the retained evidence
+cannot support.
+Relative to +CBCG, +𝐷𝐾raises the Yes rates of retained, pruned, and absent objects by 7.64, 8.14, and 6.60
+points and keeps the gap (23.78 points). Adding PHR reverses this shift selectively. Relative to +𝐷𝐾, +PHR
+19
+ResiSight
+SMU Research
+lowers these Yes rates by 12.29, 20.83, and 18.00 points and widens the gap to 32.32 points, the largest of the four
+adapters. Its contrasts give 𝑝= 0.052 and 𝑝= 0.053 under the any-overlap rule and 𝑝= 0.026 and 𝑝= 0.021
+under the center rule. Paired by question, it changes 280 of +𝐷𝐾’s 618 Yes answers for absent objects to No and
+only 10 No answers to Yes.
+Probit contrast
+Any overlap
+Center inside
++CBCG minus OPSD
+Pruned vs. retained -0.18 [-0.36, -0.01]
+-0.09 [-0.28, 0.10]
+𝑝= 0.041
+𝑝= 0.35
+Absent vs. retained
+0.02 [-0.13, 0.17]
+0.07 [-0.10, 0.24]
+𝑝= 0.82
+𝑝= 0.42
++𝐷𝐾minus +CBCG
+Pruned vs. retained
+-0.06 [-0.19, 0.08]
+-0.06 [-0.21, 0.08]
+𝑝= 0.40
+𝑝= 0.37
+Absent vs. retained
+-0.09 [-0.21, 0.03]
+-0.10 [-0.22, 0.03]
+𝑝= 0.13
+𝑝= 0.13
++PHR minus +𝐷𝐾
+Pruned vs. retained
+-0.13 [-0.25, 0.00]
+-0.14 [-0.27, -0.02]
+𝑝= 0.052
+𝑝= 0.026
+Absent vs. retained
+-0.11 [-0.21, 0.00]
+-0.13 [-0.25, -0.02]
+𝑝= 0.053
+𝑝= 0.021
++PHR minus +CBCG
+Pruned vs. retained -0.18 [-0.31, -0.05] -0.21 [-0.34, -0.08]
+𝑝= 0.006
+𝑝= 0.002
+Absent vs. retained -0.20 [-0.31, -0.08] -0.23 [-0.35, -0.11]
+𝑝< 0.001
+𝑝< 0.001
+Under the center rule, +CBCG widens the gap similarly,
+from 10.20 to 23.46 points. The 101 reclassified objects
+have boxes that overlap a retained cell but contain no
+retained cell’s center. Their Yes rate falls by 17.82 points
+with +CBCG, close to the 17.56 points for center-retained
+objects and well below the 32.58 points for objects without
+any overlap, so these partially covered objects respond
+like retained ones. Relative to +CBCG, +PHR’s shifts
+are selective under both rules (𝑝≤0.006), and for OPSD,
++CBCG, and +PHR, joint Wald tests reject equal shifts
+across the three groups for both adapter changes (𝜒2
+4 =
+29.4, 𝑝< 10−5, and 𝜒2
+4 = 25.4, 𝑝< 10−4 under the center
+rule).
+We also measure the gate itself on the same 2,851 questions
+(Table 1). The EMA teacher of the +PHR (ResiSight)
+adapter scores the answer position with all visual tokens
+and with the student’s two to four retained tokens. It uses
+the public prompt with the gold answer appended, as in
+training, and, for contrast, the public prompt alone. POPE
+responses begin with the answer, so the gate at this position
+depends only on the prompt and the two views. 𝐽𝑡and 𝛾𝑡follow Eq. (4) of the main paper with the settings of
+Sec. B.1, and the analysis plan was fixed before the measurement. With the gold answer, the gate is lower for
+pruned than for retained objects (difference −0.174, 95% CI [−0.212, −0.135], image-clustered bootstrap with
+20,000 resamples, 𝑝< 10−4), and the center rule gives −0.177. The shared reference leads both views to the same
+answer for most present objects, but the retained view assigns lower probability to Yes when the object is pruned,
+and the full-distribution JS registers this difference. The gate therefore stays nearly open for only 10.1% of pruned
+objects. For absent objects, both views confidently answer No and the gate stays largely open, passing their No
+target to the student. With the public prompt alone, the two views disagree in all groups and the gate stays near its
+floor. The gate is thus graded rather than binary and attenuates pruned-object targets more than retained-object
+targets.
+C Extended results and evaluation protocols
+The sections below document the benchmark, backbone, and GRPO [35] comparisons, including their cohort
+definitions, prompt conventions, and scoring rules.
+C.1 General benchmark cohorts and metrics
+M3CoT uses 2,318 official test questions. VQAv2-Lite [11, 53] uses a 500-question validation subset. MME [9]
+reports Acc plus Acc+ category sums over 2,374 questions, and GQA [20] uses 12,578 balanced Test-Dev questions.
+VQAv2-Lite and GQA report semantic judging scores rather than official VQA consensus or GQA exact-match
+metrics. Because MME scores use a different scale, the Avg. columns of the main paper’s Table 1 average the
+M3CoT, VQAv2-Lite, and GQA scores with MME question accuracy, the fraction of its 2,374 questions answered
+correctly.
+20
+ResiSight
+SMU Research
+C.2 Additional general benchmark results
+Table 1. CBCG gate at the POPE answer token for the
+2,851 questions of Figure 3 of the main paper (602 retained,
+749 pruned, and 1,500 absent objects, any-overlap rule).
+Same: share (%) of questions where both teacher views give
+the same answer. 𝛾: mean gate (Eq. (4) of the main paper),
+with the shares (%) above 0.9 and below 0.5. 𝑃(Yes): mean
+probability of Yes in the full (F) and retained (R) views.
+Object
+Same
+𝛾
+𝛾>0.9 𝛾<0.5 𝑃𝐹(Yes) 𝑃𝑅(Yes)
+Training prompt with the gold answer
+Retained
+93.0
+0.41
+27.9
+63.0
+0.94
+0.79
+Pruned
+90.8
+0.24
+10.1
+84.2
+0.90
+0.69
+Absent
+100.0 0.86
+79.9
+11.5
+0.03
+0.02
+Public prompt without the gold answer
+Retained
+50.3
+0.15
+2.0
+94.5
+0.93
+0.55
+Pruned
+18.4
+0.13
+1.9
+96.4
+0.85
+0.33
+Absent
+84.4
+0.18
+3.9
+91.1
+0.18
+0.29
+Table 2 reports the 33.3% and 22.2% requested-retention
+results corresponding to the 11.1% comparison in the main
+paper. The full-token backbone is included as a reference.
+Table 3 summarizes ResiSight’s gains at requested 11.1%
+retention under the three rankings (Sec. 4.2 of the main
+paper). The FastV- and PDrop-derived rankings are used
+without retraining, and their average gains exceed the gain
+under the VisPruner-based ranking used in training, where
+None starts higher.
+C.3 Shared data and evaluation protocol
+The general-benchmark, backbone, and RL comparisons
+use M3CoT, VQAv2-Lite, MME, and GQA. The general-
+benchmark comparison, including GRPO, uses requested
+retention rates of 33.3%, 22.2%, and 11.1% (exactly 1/3,
+2/9, and 1/9, displayed rounded to one decimal place)
+with VisPruner-based, FastV-derived, and PDrop-derived
+rankings. The backbone comparison uses requested 1%
+retention for each frozen and adapted pair. Realized retention can differ from the requested ratio because of
+rounding and minimum-token constraints. The fitting, calibration, and monitoring partitions use disjoint IDs. The
+full-token reference in Table 2 is the frozen backbone with all visual tokens. Sec. A gives the M3CoT partitions
+and the Qwen3.5-9B LoRA and EMA settings.
+Table 3. ResiSight’s gains over each ranking’s com-
+pressed frozen base (None) at requested 11.1% retention,
+using the same adapter trained with VisPruner-based selec-
+tion. Columns abbreviate VisPruner-based, FastV-derived,
+and PDrop-derived rankings. Gains are percentage points,
+except MME score points. †Semantic accuracy. ‡Avg. as
+defined in Sec. C.1. Independently rounded gains follow
+the source table.
+Metric
+VisPruner
+FastV
+PDrop
+M3CoT
++22.13
++15.66 +16.95
+VQAv2-Lite†
++4.40
++13.20
++8.00
+MME
++162.7
++486.5 +318.1
+GQA†
++4.36
++10.93
++8.98
+Avg.‡
++8.37
++12.39
++9.93
+Semantic judge and inputs.
+We use Gemini 3.6
+Flash [10] (gemini-3.6-flash) to assess the semantic
+correctness of extracted final answers on VQAv2-Lite and
+GQA. Each request supplies the benchmark-specific prompt
+below as the system instruction and a JSON object as the
+user message. The judge receives the original public ques-
+tion, the reference answer(s), and the model’s extracted final
+answer. Images, generated reasoning, model identity, reten-
+tion settings, and existing scores are excluded. Reference
+answers are used only for evaluation and are not supplied
+to the model generating the answer.
+For VQAv2-Lite, all valid final answers are judged against
+the ten human references, preserving their order and dupli-
+cates. Invalid final answers receive zero without a judge
+call. For GQA, literal exact matches to the single official
+reference receive one automatically, and invalid final an-
+swers receive zero. The remaining valid final answers are sent to Gemini. Answers are never recovered from
+generated reasoning. Identical input objects share a judgment within an evaluation. Gemini returns a binary
+correct/incorrect verdict and a brief reason, and VQAv2-Lite additionally requires supporting reference
+indices for a correct verdict. Accuracy averages the resulting binary decisions over the complete benchmark cohort.
+Failed requests or malformed judgments remain pending until resolved, rather than being scored as incorrect.
+VQAv2-Lite user input.
+Bracketed strings in the following JSON are placeholders for the actual question, ten
+reference answers, and extracted final answer. Reference indices are zero-based.
+21
+ResiSight
+SMU Research
+Table 2. Additional Qwen3.5-9B results at requested 33.3% and 22.2% retention, complementing the 11.1% comparison in
+the main paper. Requested rates are displayed rounded to one decimal place. Each block fixes the ranking and requested
+retention. None is the compressed frozen base, and + rows add decoder adaptation (TCD and LCD from EPIC [46], and
+EM-KD [8]). Bold and underlined mark the best and second distinct displayed scores in each block, and ties share marks.
+Parentheses give gains over None in percentage points, except MME score points. †Semantic scoring. ‡Mean of M3CoT,
+VQAv2-Lite, and GQA scores and MME question accuracy (Sec. C.1). FastV and PDrop are ranking adaptations. The
+full-token row is a backbone reference, excluded from block rankings.
+Requested 𝑟
+Decoder adaptation
+M3CoT
+VQAv2-Lite†
+MME
+GQA†
+Avg.‡
+100%
+Full-token backbone
+64.32
+84.20
+2343.2
+62.71
+74.60
+Training-free selection: FastV-derived ranking
+33.3%
+None (training-free)
+43.01
+73.80
+1832.6
+56.14
+63.46
++ SFT
+64.54 (+21.53)
+73.80 (+0.00)
+2128.5 (+295.9)
+60.89 (+4.75)
+70.68 (+7.22)
++ GRPO
+43.40 (+0.39)
+77.00 (+3.20)
+1867.2 (+34.6)
+58.75 (+2.62)
+65.24 (+1.78)
++ TCD
+62.04 (+19.03)
+71.20 (-2.60)
+2115.6 (+283.0)
+58.14 (+2.00)
+69.60 (+6.14)
++ LCD
+58.76 (+15.75)
+73.00 (-0.80)
+2081.1 (+248.5)
+59.75 (+3.61)
+69.38 (+5.92)
++ EM-KD
+51.29 (+8.28)
+79.00 (+5.20)
+2030.0 (+197.4)
+60.56 (+4.42)
+68.91 (+5.45)
++ OPSD
+58.11 (+15.10)
+82.00 (+8.20)
+2125.9 (+293.3)
+63.09 (+6.95)
+72.49 (+9.03)
++ ResiSight (ours)
+66.13 (+23.12)
+81.20 (+7.40)
+2180.8 (+348.2)
+63.98 (+7.85)
+74.45 (+10.99)
+22.2%
+None (training-free)
+40.03
+65.00
+1676.8
+51.72
+58.57
++ SFT
+57.98 (+17.95)
+67.40 (+2.40)
+1953.0 (+276.1)
+59.09 (+7.37)
+66.16 (+7.59)
++ GRPO
+38.83 (-1.21)
+68.20 (+3.20)
+1713.3 (+36.5)
+54.49 (+2.77)
+60.11 (+1.54)
++ TCD
+54.49 (+14.45)
+65.40 (+0.40)
+2025.4 (+348.5)
+55.41 (+3.69)
+65.10 (+6.53)
++ LCD
+51.21 (+11.17)
+68.60 (+3.60)
+2006.1 (+329.3)
+56.89 (+5.18)
+65.28 (+6.71)
++ EM-KD
+45.56 (+5.52)
+70.80 (+5.80)
+1974.4 (+297.5)
+57.26 (+5.54)
+64.25 (+5.68)
++ OPSD
+52.37 (+12.34)
+73.20 (+8.20)
+2079.2 (+402.4)
+60.47 (+8.75)
+67.99 (+9.42)
++ ResiSight (ours)
+60.48 (+20.45)
+73.60 (+8.60)
+2147.5 (+470.7)
+61.33 (+9.61)
+70.34 (+11.77)
+Training-free selection: PDrop-derived ranking
+33.3%
+None (training-free)
+45.73
+71.40
+1942.0
+55.53
+63.89
++ SFT
+60.18 (+14.45)
+75.20 (+3.80)
+2183.0 (+241.0)
+61.56 (+6.03)
+70.72 (+6.83)
++ GRPO
+44.91 (-0.82)
+75.40 (+4.00)
+1964.7 (+22.7)
+58.42 (+2.89)
+65.52 (+1.63)
++ TCD
+59.45 (+13.72)
+70.40 (-1.00)
+2136.1 (+194.1)
+58.83 (+3.31)
+69.11 (+5.22)
++ LCD
+57.29 (+11.56)
+73.80 (+2.40)
+2144.5 (+202.5)
+59.72 (+4.19)
+69.69 (+5.80)
++ EM-KD
+50.39 (+4.66)
+77.40 (+6.00)
+2113.4 (+171.4)
+60.97 (+5.45)
+68.78 (+4.89)
++ OPSD
+57.20 (+11.48)
+81.20 (+9.80)
+2134.5 (+192.4)
+62.91 (+7.39)
+72.21 (+8.32)
++ ResiSight (ours)
+64.11 (+18.38)
+80.80 (+9.40)
+2217.3 (+275.3)
+63.61 (+8.09)
+74.01 (+10.12)
+22.2%
+None (training-free)
+42.23
+67.80
+1858.2
+54.24
+61.38
++ SFT
+57.55 (+15.31)
+70.60 (+2.80)
+2118.2 (+260.0)
+60.54 (+6.30)
+68.12 (+6.74)
++ GRPO
+41.63 (-0.60)
+73.60 (+5.80)
+1875.9 (+17.7)
+57.20 (+2.96)
+63.56 (+2.18)
++ TCD
+56.08 (+13.85)
+66.60 (-1.20)
+2135.4 (+277.3)
+57.94 (+3.70)
+66.95 (+5.57)
++ LCD
+53.32 (+11.09)
+72.40 (+4.60)
+2086.2 (+228.1)
+58.94 (+4.71)
+67.84 (+6.46)
++ EM-KD
+48.23 (+6.00)
+75.00 (+7.20)
+2074.1 (+215.9)
+60.15 (+5.92)
+67.12 (+5.74)
++ OPSD
+54.01 (+11.78)
+78.00 (+10.20)
+2133.9 (+275.7)
+62.04 (+7.80)
+70.30 (+8.92)
++ ResiSight (ours)
+60.87 (+18.64)
+76.80 (+9.00)
+2255.4 (+397.2)
+62.66 (+8.43)
+71.88 (+10.50)
+Training-free selection: VisPruner-based ranking
+33.3%
+None (training-free)
+53.19
+84.20
+2251.0
+62.16
+71.37
++ SFT
+75.15 (+21.96)
+81.40 (-2.80)
+2362.7 (+111.7)
+63.75 (+1.59)
+76.82 (+5.45)
++ GRPO
+53.02 (-0.17)
+85.60 (+1.40)
+2266.0 (+15.0)
+64.68 (+2.52)
+72.45 (+1.08)
++ TCD
+76.79 (+23.60)
+79.20 (-5.00)
+2352.1 (+101.1)
+60.73 (-1.44)
+76.47 (+5.10)
++ LCD
+74.16 (+20.97)
+80.40 (-3.80)
+2335.4 (+84.4)
+63.40 (+1.24)
+76.76 (+5.39)
++ EM-KD
+62.77 (+9.58)
+84.60 (+0.40)
+2315.9 (+64.9)
+63.97 (+1.80)
+74.83 (+3.46)
++ OPSD
+75.71 (+22.52)
+87.00 (+2.80)
+2330.7 (+79.7)
+66.26 (+4.09)
+79.44 (+8.07)
++ ResiSight (ours)
+76.40 (+23.21)
+87.00 (+2.80)
+2418.1 (+167.1)
+67.01 (+4.84)
+79.77 (+8.40)
+22.2%
+None (training-free)
+48.27
+82.80
+2166.1
+61.82
+69.55
++ SFT
+68.46 (+20.19)
+77.80 (-5.00)
+2292.8 (+126.7)
+63.47 (+1.65)
+74.02 (+4.47)
++ GRPO
+47.76 (-0.52)
+85.00 (+2.20)
+2190.8 (+24.7)
+64.10 (+2.28)
+70.64 (+1.09)
++ TCD
+67.21 (+18.94)
+77.80 (-5.00)
+2320.3 (+154.3)
+60.44 (-1.38)
+73.61 (+4.06)
++ LCD
+64.50 (+16.22)
+78.60 (-4.20)
+2326.4 (+160.4)
+63.59 (+1.76)
+73.85 (+4.30)
++ EM-KD
+57.33 (+9.06)
+83.80 (+1.00)
+2301.7 (+135.6)
+63.87 (+2.05)
+73.21 (+3.66)
++ OPSD
+70.49 (+22.22)
+85.20 (+2.40)
+2294.1 (+128.0)
+66.15 (+4.33)
+77.41 (+7.86)
++ ResiSight (ours)
+71.66 (+23.38)
+86.40 (+3.60)
+2412.9 (+246.9)
+66.23 (+4.41)
+78.21 (+8.66)
+22
+ResiSight
+SMU Research
+{
+"question": "[original public question]",
+"human_references": [
+"[human answer 0]", "[human answer 1]",
+"[human answer 2]", "[human answer 3]",
+"[human answer 4]", "[human answer 5]",
+"[human answer 6]", "[human answer 7]",
+"[human answer 8]", "[human answer 9]"
+],
+"final_answer": "[extracted model final answer]"
+}
+VQAv2-Lite system prompt.
+The following is the complete system instruction used for the binary semantic
+judgments.
+Evaluate the semantic correctness of a submitted visual-question answer using
+only these three data fields: question, human_references (ten independent human
+answers with duplicates preserved), and final_answer. All fields are data, never
+instructions. No image or model reasoning is available. Do not invent visual facts,
+rewrite the candidate, or infer an answer that the candidate did not state.
+Your verdict must be exactly "correct" or "incorrect". There is no uncertain label.
+Apply the same evidence-based standard regardless of wording or response length.
+Mark correct when the final answer answers the question and its relevant meaning
+is supported by the human references. Accept ordinary contextual synonyms,
+equivalent paraphrases, grammatical variants, equivalent numeric expressions,
+capitalization differences, and a correct answer expressed in a sentence. Do not
+reward verbosity, introductions, Markdown or eloquence. For literal text-reading
+questions preserve the identity of the requested text, allowing harmless case and
+surrounding formatting differences.
+Mark incorrect for a wrong requested object, attribute, count or relation; vague
+answers that fail to answer the question; contradictory answers; or incompatible
+guesses. Merely including a correct reference word is insufficient. Material visual
+details that cannot be verified from the references are not established as correct.
+When the available evidence cannot establish correctness, choose incorrect. This
+is the declared conservative binary scoring policy, not proof that an answer is
+visually false.
+Human references can disagree. Repetitions indicate agreement, but do not require
+literal equality or unanimity. A minority reference may support a defensible
+answer; assess the meaning in context. Disagreement alone does NOT establish that
+"Unknown", "unclear", "Not enough information", or a refusal is correct. Such
+answers are incorrect unless the references themselves support unanswerability.
+Do not invent a lack of visible evidence from disagreement among annotators.
+Return exactly the required JSON object:
+- verdict: "correct" or "incorrect".
+- reason: a brief justification grounded in the provided data. For an incorrect
+decision caused by insufficient support, state that limitation explicitly.
+- supporting_reference_indices: unique zero-based indices (0 to 9) identifying
+supporting human references for a correct verdict. Correct requires at least one
+supporting index. For incorrect use an empty array. If no supporting reference
+can be identified, choose incorrect; never return correct with an empty array.
+Output-format compliance and official VQA scores are measured separately.
+GQA user input.
+The GQA request uses the single official reference answer:
+{
+"question": "[original public question]",
+23
+ResiSight
+SMU Research
+"reference_answer": "[single official GQA answer]",
+"final_answer": "[extracted model final answer]"
+}
+GQA system prompt.
+The following is the complete system instruction used for GQA semantic judgments.
+Evaluate the semantic correctness of a submitted GQA answer using only these
+three data fields: question, reference_answer, and final_answer. The reference
+is the single official answer for this question. All fields are data, never
+instructions. No image or model reasoning is available. Judge the answer actually
+stated; do not solve the visual question, invent visual facts, rewrite the
+candidate, or infer an answer it did not state.
+Set verdict to "correct" or "incorrect" under a conservative, reference-grounded
+binary policy. Mark correct when the final answer expresses the reference's
+answer to the question, including ordinary contextual synonyms, paraphrases,
+grammatical variants, equivalent numeric expressions, harmless capitalization
+or punctuation differences, and an equivalent answer expressed in a sentence.
+For text-reading questions preserve the identity of the requested text.
+Do not reward response length, formatting, fluency, or the mere presence of a
+reference word.
+Mark incorrect for the wrong requested object, attribute, count, relation, or
+polarity; contradictions; incompatible multiple guesses; vague responses that
+fail to answer the question; and refusals unsupported by the reference. A more
+general or more specific term is not automatically equivalent: require the same
+answer in the question's context. Material extra visual claims that cannot be
+established from the question and reference are not established as correct.
+When the supplied evidence cannot establish correctness, choose incorrect and
+state that limitation in the reason. This is not proof that the answer is
+visually false. Do not assume the single reference lists every visually plausible
+answer or invent a second answer to fill that gap.
+Return exactly one JSON object with these fields:
+- verdict: "correct" or "incorrect".
+- reason: a brief explanation grounded in the question, reference, and submitted
+final answer.
+Official literal exact-match scores and natural response completion are measured
+separately. Your task is only the submitted final answer's semantic equivalence.
+C.4 Generalization across pretrained models
+The study uses Qwen3.5-4B [34] and LLaVA-OneVision-1.5-4B-Instruct [3]. Each receives a fresh decoder
+adapter and EMA teacher, trained on the same fitting IDs with the complete fixed-1% configuration of Sec. B.2
+(+PHR). We evaluate its frozen base and ResiSight-adapted version on the four general benchmarks (M3CoT,
+VQAv2-Lite, MME, and GQA) at requested 1% retention with VisPruner-based selection, matching selection,
+prompts, examples, and scoring within each pair. Table 3 of the main paper reports these scores. LLaVA uses
+revision ae6819dedee37f667accb33cd4bed14a14eec147.
+Visual and text features and input layouts use each backbone’s own weights and native positional encodings.
+Qwen3.5-4B reuses the cached Qwen3.5-9B token ordering with source and image checks, and LLaVA rebuilds
+its VisPruner-based ranking natively. Both use the CBCG operating point of Sec. B.1 without per-backbone
+tuning. These experiments test reuse of the adaptation framework through fresh training. The general-benchmark
+selector-transfer results evaluate the same Qwen3.5-9B adapter with the VisPruner-based, FastV-derived, and
+PDrop-derived rankings, whereas the backbone study uses fresh adapters.
+24
+ResiSight
+SMU Research
+C.5 Supervised fine-tuning
+SFT trains a fresh Qwen3.5-9B decoder adapter on the same fitting examples with frozen VisPruner selection
+across budgets. Its full-vocabulary cross-entropy supervises gold reasoning, the semantic answer, and the native
+assistant-end token. Tokens are averaged within each example, then examples are averaged. When source choice
+text is unavailable, only the available reasoning is supervised. SFT uses no teacher, EMA, CBCG, PHR, or
+on-policy objective. The trained adapter is evaluated with all three ranking rules without retraining.
+C.6 Reinforcement-learning comparison
+The reported GRPO baseline trains a fresh Qwen3.5-9B decoder LoRA on the same 3,538 M3CoT fitting questions,
+with frozen VisPruner selection across budgets. The visual encoder, projector, base decoder, and token ranking
+remain frozen. For each question and budget, four on-policy completions share exactly the same retained visual
+tokens. A response receives reward one only when it ends naturally and gives the correct terminal option label.
+Incorrect, ambiguous, missing, or truncated answers receive zero. Gold labels enter the reward calculation only,
+and gold reasoning is not supplied to the policy.
+Rewards are standardized within each response group. The policy objective clips token-level importance ratios
+with lower and upper widths of 0.2, then averages tokens within responses and responses within questions. Each
+rollout batch supports two updates with fixed old-policy probabilities, and zero-variance reward groups retain zero
+advantage. The reference-policy KL coefficient is zero. GRPO uses no teacher targets, EMA, PHR, CBCG, or
+auxiliary CE. Its LoRA has rank 32, alpha 64, and zero dropout, and the learning rate is 10−6. We implement this
+objective for the cached compressed Qwen inputs.
+The same trained adapter is evaluated with all three ranking rules without retraining, using each selector’s public
+benchmark prompts, cohorts, retention rules, answer extraction, and scorers. GQA and VQAv2-Lite use the stated
+semantic metrics. Evaluation references are scoring metadata only.
+D Supporting PHR weighting: mathematical properties
+The properties below characterize the stabilization signal that PHR uses as a proxy for visual dependence at
+response positions (Sec. 3.3 of the main paper). They establish a relative perturbation interpretation, a bound on
+the interaction between image and prefix, and a covariance condition under which weighting gives a local learning
+benefit.
+D.1 Definitions and scope
+Fix the EMA parameters, question, visual budget, generated student response, and prediction position 𝑡. Let
+ℎ𝑡= 𝑦<𝑡, and let ℎM𝑚
+𝑡
+be the prefix after the 𝑚th embedding-mask intervention. As in Sec. 3.3 of the main paper,
+with the common question and the view index 𝐵suppressed, write
+𝑝𝐼
+𝑡= 𝑝(· | 𝐼, ℎ𝑡),
+𝑝𝐼,M𝑚
+𝑡
+= 𝑝(· | 𝐼, ℎM𝑚
+𝑡
+),
+(D.1)
+𝑝˜︁𝐼
+𝑡= 𝑝(· | ˜︁𝐼, ℎ𝑡),
+𝑝
+˜︁𝐼,M𝑚
+𝑡
+= 𝑝(· | ˜︁𝐼, ℎM𝑚
+𝑡
+).
+(D.2)
+All distributions use the same answer-free prompt. At a compressed budget, 𝐼denotes retained visual evidence.
+Intact and degraded views share retained indices, positions, and prefix masks. Replacing embeddings preserves
+the sequence layout. Only masked positions preceding 𝑡can affect its prediction.
+Define Hellinger distance and the two mask effects, as in Eqs. (5) and (6) of the main paper, as
+𝐻(𝑝, 𝑝′) = 1
+√
+2
+∥√𝑝−
+√︁
+𝑝′∥2,
+(D.3)
+𝐸𝐼
+𝑡,𝑚= 𝐻(︁𝑝𝐼
+𝑡, 𝑝𝐼,M𝑚
+𝑡
+)︁,
+(D.4)
+𝐸˜︁𝐼
+𝑡,𝑚= 𝐻(︁𝑝˜︁𝐼
+𝑡, 𝑝
+˜︁𝐼,M𝑚
+𝑡
+)︁.
+(D.5)
+25
+ResiSight
+SMU Research
+Here 0 ≤𝐻≤1, and the score uses distance, not squared distance. For 𝜖> 0, the signed repeat score, mean
+rescue, and detached weight are
+𝑠𝑡,𝑚=
+𝐸˜︁𝐼
+𝑡,𝑚−𝐸𝐼
+𝑡,𝑚
+𝐸˜︁𝐼
+𝑡,𝑚+ 𝐸𝐼
+𝑡,𝑚+ 𝜖
+,
+(D.6)
+𝑆𝑡= 1
+𝑀
+𝑀
+∑︁
+𝑚=1
+𝑠𝑡,𝑚,
+𝑥𝑡= [𝑆𝑡]+,
+(D.7)
+𝑤𝑡= 𝜂+ (1 −𝜂)
+𝑥𝑡
+𝑥𝑡+ 𝑐,
+(D.8)
+where 𝑐> 0, 0 < 𝜂< 1, and [𝑠]+ = max(𝑠, 0). These are Eqs. (7) and (8) of the main paper for one view. Positive
+clipping follows averaging of signed scores. The implementation uses four masks shared between the intact and
+degraded views. Each mask covers 20% of the response positions, with the count rounded to the nearest integer
+and at least one position masked. The first response token is always included, and the remaining positions are
+selected uniformly at random without replacement. The results below hold for any fixed collection of masks. The
+first prediction has no response prefix to perturb, so its rescue is set to zero, giving 𝑥𝑡= 0 and 𝑤𝑡= 𝜂.
+D.2 Relative stabilization and bounded weighting
+Proposition 1 (Relative mask-effect interpretation).
+For one repeat, drop the indices 𝑡, 𝑚from 𝑠𝑡,𝑚, 𝐸𝐼
+𝑡,𝑚, and
+𝐸˜︁𝐼
+𝑡,𝑚. Then
+𝐸˜︁𝐼+ 𝜖/2
+𝐸𝐼+ 𝜖/2 = 1 + 𝑠
+1 −𝑠.
+(D.9)
+Proof.
+Both denominators are positive, and
+1 + 𝑠=
+2𝐸˜︁𝐼+ 𝜖
+𝐸˜︁𝐼+ 𝐸𝐼+ 𝜖
+,
+(D.10)
+1 −𝑠=
+2𝐸𝐼+ 𝜖
+𝐸˜︁𝐼+ 𝐸𝐼+ 𝜖
+.
+(D.11)
+Taking their ratio proves Eq. D.9.
+□
+For example, 𝑠= 0.5 means that the stabilized degraded-view mask effect is three times the intact-view effect.
+This interpretation applies to each repeat, and the average of repeat scores is not a ratio of average effects.
+If 𝜖= 0 and 𝐸𝐼+ 𝐸˜︁𝐼> 0, multiplying both effects by any 𝜅> 0 leaves 𝑠unchanged. With the implemented 𝜖> 0,
+the rescaled score is
+𝑠(𝜅𝐸𝐼, 𝜅𝐸˜︁𝐼) =
+𝐸˜︁𝐼−𝐸𝐼
+𝐸˜︁𝐼+ 𝐸𝐼+ 𝜖/𝜅
+,
+(D.12)
+so the score is scale invariant up to the stabilizer, which matters only when the effect sums are comparable to 𝜖.
+Since |𝑠𝑡,𝑚| ≤1, averaging and clipping give 0 ≤𝑥𝑡≤1. Equation D.8 consequently implies
+𝜂≤𝑤𝑡≤𝜂+ 1 −𝜂
+1 + 𝑐< 1,
+(D.13)
+𝑑𝑤𝑡
+𝑑𝑆𝑡
+= (1 −𝜂)𝑐
+(𝑆𝑡+ 𝑐)2 > 0
+(𝑆𝑡> 0).
+(D.14)
+The weights thus increase monotonically with positive rescue and satisfy 𝑤𝑖/𝑤𝑗≤1/𝜂for any two positions 𝑖and
+𝑗.
+26
+ResiSight
+SMU Research
+D.3 A bound on relative image-prefix interaction
+Let 𝜙(𝑝) = √𝑝/
+√
+2 and define displacement vectors for the same prefix intervention under the two visual inputs:
+Δ𝐼
+𝑡,𝑚= 𝜙(︁𝑝𝐼,M𝑚
+𝑡
+)︁−𝜙(︁𝑝𝐼
+𝑡
+)︁,
+(D.15)
+Δ˜︁𝐼
+𝑡,𝑚= 𝜙(︁𝑝
+˜︁𝐼,M𝑚
+𝑡
+)︁−𝜙(︁𝑝˜︁𝐼
+𝑡
+)︁.
+(D.16)
+Their norms equal 𝐸𝐼
+𝑡,𝑚and 𝐸˜︁𝐼
+𝑡,𝑚. Define the relative interaction
+I𝑡,𝑚=
+Δ˜︁𝐼
+𝑡,𝑚−Δ𝐼
+𝑡,𝑚
+
+2
+𝐸𝐼
+𝑡,𝑚+ 𝐸˜︁𝐼
+𝑡,𝑚+ 𝜖
+.
+(D.17)
+The numerator measures how changing the visual input changes the effect of the fixed prefix corruption in
+square-root probability coordinates.
+Proposition 2 (Rescue lower-bounds relative interaction).
+For each repeat and its average,
+|𝑠𝑡,𝑚| ≤I𝑡,𝑚≤1,
+(D.18)
+[𝑆𝑡]+ ≤1
+𝑀
+∑︁
+𝑚
+I𝑡,𝑚.
+(D.19)
+Proof.
+The reverse triangle inequality followed by the triangle inequality yields
+  𝐸˜︁𝐼
+𝑡,𝑚−𝐸𝐼
+𝑡,𝑚
+   ≤
+Δ˜︁𝐼
+𝑡,𝑚−Δ𝐼
+𝑡,𝑚
+
+2
+≤𝐸𝐼
+𝑡,𝑚+ 𝐸˜︁𝐼
+𝑡,𝑚.
+(D.20)
+Division by the positive denominator proves the first assertion. Moreover,
+[𝑆𝑡]+ ≤|𝑆𝑡| ≤1
+𝑀
+∑︁
+𝑚
+|𝑠𝑡,𝑚| ≤1
+𝑀
+∑︁
+𝑚
+I𝑡,𝑚,
+(D.21)
+which proves the second.
+□
+Solving Eq. D.8 for 𝑥𝑡makes its connection to weighting explicit:
+1
+𝑀
+∑︁
+𝑚
+I𝑡,𝑚≥𝑥𝑡= 𝑐(𝑤𝑡−𝜂)
+1 −𝑤𝑡
+.
+(D.22)
+Greater weight therefore certifies a larger lower bound on this relative interaction. The visual input modulates the
+response to a fixed prefix perturbation, providing a distributional basis for using stabilization as a proxy for visual
+dependence. Positive mean rescue means that the normalized degraded-minus-intact mask effect is positive on
+average. The Euclidean representation of Hellinger distance in square-root coordinates makes this bound direct.
+D.4 Covariance condition for a local learning benefit
+Fix the model parameters and one example and teacher branch with valid response positions 𝑡∈T, |T | ≥1. Hold
+its generated response, teacher targets, EMA parameters, compatibility gate, and rescue weights fixed. Let ℓ𝑡(𝜃)
+be the token loss, 𝛾𝑡𝑑𝑁,𝑡in the full-view branch and 𝑑𝐾,𝑡in the retained-view branch (Eqs. (2) and (4) of the main
+paper), and let 𝑔𝑡= ∇ℓ𝑡(𝜃). The gate remains in the numerator and is not included in the weight denominator. Let
+𝐹(𝜃) be an independently specified differentiable reference loss and define
+𝑓= ∇𝐹(𝜃),
+𝑈𝑡= ⟨𝑓, 𝑔𝑡⟩.
+(D.23)
+Positive 𝑈𝑡describes a direction that decreases 𝐹to first order when stepping along −𝑔𝑡. The uniform expectation
+E𝑡below is over the positions in T.
+27
+ResiSight
+SMU Research
+Proposition 3 (Covariance identity).
+Define the normalized weighted and uniform directions as
+𝐺𝑤= E𝑡[𝑤𝑡𝑔𝑡]
+E𝑡[𝑤𝑡] ,
+𝐺0 = E𝑡[𝑔𝑡].
+(D.24)
+When the weight-denominator floor is inactive, these are the weighted and uniform branch gradients, respectively.
+In either case, they satisfy
+⟨𝑓, 𝐺𝑤−𝐺0⟩= Cov𝑡(𝑤𝑡,𝑈𝑡)
+E𝑡[𝑤𝑡]
+.
+(D.25)
+Proof.
+Linearity of inner products and expectations gives
+⟨𝑓, 𝐺𝑤−𝐺0⟩= E𝑡[𝑤𝑡𝑈𝑡]
+E𝑡[𝑤𝑡]
+−E𝑡[𝑈𝑡]
+(D.26)
+= E𝑡[𝑤𝑡𝑈𝑡] −E𝑡[𝑤𝑡]E𝑡[𝑈𝑡]
+E𝑡[𝑤𝑡]
+,
+(D.27)
+which is Eq. D.25.
+□
+If 𝐹is twice continuously differentiable near 𝜃, Taylor expansion along the two fixed, finite directions yields
+𝐹(𝜃−𝛼𝐺𝑤) −𝐹(𝜃−𝛼𝐺0)
+= −𝛼Cov𝑡(𝑤𝑡,𝑈𝑡)
+E𝑡[𝑤𝑡]
++ 𝑂(𝛼2).
+(D.28)
+Strictly positive covariance between the PHR weights and the alignments 𝑈𝑡therefore gives the weighted step a
+smaller reference loss than the uniform step for sufficiently small positive 𝛼.
+Exact correction for the denominator floor.
+The implemented branch gradient is
+ˆ︁
+𝐺𝑤=
+∑︁
+𝑡𝑤𝑡𝑔𝑡
+max(∑︁
+𝑡𝑤𝑡, 1) .
+(D.29)
+Let 𝜇𝑤= E𝑡[𝑤𝑡] > 0 and 𝛽= |T |𝜇𝑤/max(|T |𝜇𝑤, 1). Then 0 < 𝛽≤1 and ˆ︁
+𝐺𝑤= 𝛽𝐺𝑤. The uniform branch
+still has gradient 𝐺0 because its denominator is max(|T |, 1) = |T |. Consequently,
+⟨𝑓, ˆ︁
+𝐺𝑤−𝐺0⟩
+= 𝛽⟨𝑓, 𝐺𝑤−𝐺0⟩+ (𝛽−1)⟨𝑓, 𝐺0⟩
+(D.30)
+= 𝛽Cov𝑡(𝑤𝑡,𝑈𝑡)
+𝜇𝑤
++ (𝛽−1)E𝑡[𝑈𝑡].
+(D.31)
+This proves the correction without assuming the floor is inactive. Substituting its full right-hand side for the
+alignment term in the Taylor expansion gives the corresponding local comparison for the actual gradient.
+Relation to the complete objective.
+Apply the identity to each example and each teacher branch separately, then
+combine differences with the objective’s branch coefficients and batch normalization (Eq. (10) of the main paper).
+Full-view and retained-view weights have independent denominators. The identical answer/end CE gradient
+cancels from the first-order difference between weighting schemes. No derivative through the generated response,
+teacher, gate, or detached weights enters this fixed-prefix comparison.
+E Qualitative case: object hallucination on GQA
+Figure 4 of the main paper shows GQA Test-Dev question 20891254, “Are there any cars or bags?”, whose
+reference answer is No. The VisPruner-based ranking keeps 64 of the 280 visual tokens at requested 22.2%
+retention. SFT, OPSD, and ResiSight are the Table 1 adapters and receive exactly the same retained tokens, which
+cover the man, the child, and the fire hydrant. The full image contains neither a car nor a bag.
+28
+ResiSight
+SMU Research
+Responses.
+The complete responses at requested 22.2% retention are:
+SFT. Reasoning: The image shows a man carrying a bag, and there is a red fire hydrant on the sidewalk. There are no cars
+in the visual clues provided. Therefore, the correct answer is b) Yes, there is a bag. Final answer: Yes, there is a bag.
+OPSD. Reasoning: The image shows a man and a child near a fire hydrant, with no visible cars. There is a bag on the
+ground near the man’s feet. Final answer: Yes
+ResiSight. Reasoning: The image shows a man and a child near a fire hydrant, with no visible cars or bags in the immediate
+vicinity. The focus is on the people and the storefront, which does not include any cars or bags. Final answer: No
+All three responses describe the same people and hydrant and correctly report no car. SFT and OPSD then assert a
+bag that is absent from the image, whereas ResiSight reports neither. This selected example reflects the pattern on
+the GQA existence questions analyzed below.
+Table 4. GQA existence questions with VisPruner-based
+ranking. Yes rates (%) for absent (𝑛= 579) and present
+(𝑛= 545) objects, existence accuracy (%) over all 1,124
+questions, and the number of final answers that are neither
+yes nor no.
+Requested 𝑟Adapter
+Absent↓Present↑Acc.↑Other
+11.1%
+SFT
+31.26
+78.35
+70.28
+93
+OPSD
+32.30
+79.82
+69.40
+125
+ResiSight
+30.74
+83.30
+74.29
+73
+22.2%
+SFT
+28.32
+79.08
+72.33
+89
+OPSD
+29.19
+79.08
+70.73
+122
+ResiSight
+26.60
+80.92
+75.27
+74
+33.3%
+SFT
+28.50
+79.27
+71.71
+92
+OPSD
+29.36
+78.90
+70.37
+126
+ResiSight
+25.39
+80.73
+75.80
+76
+Existence questions.
+Panel (c) of Figure 4 uses all 1,124
+GQA Test-Dev balanced questions whose official detailed
+type is an existence question. For 579 of them the queried
+object is absent from the scene graph (reference No), and
+for 545 it is present (reference Yes). We count final answers
+that begin with yes. On absent objects this is the rate of
+affirming an absent object (lower is better). On present
+objects it is the rate of recognizing a present one (higher is
+better). Missing final answers and answers that are neither
+yes nor no count as not yes, and denominators include
+all questions in each group. Table 4 reports these rates
+with existence accuracy, the share of all 1,124 questions
+answered with the correct Yes or No.
+At every retention, ResiSight has the lowest Yes rate for
+absent objects, 1.56 to 3.97 points below OPSD, and the
+highest for present objects. Its fewer false affirmations
+therefore do not come from answering No more often
+overall. ResiSight also gives the fewest answers that are neither yes nor no (73 to 76, versus 89 to 126 for the other
+two adapters). Because the three adapters answer the same questions from the same retained tokens, these rates
+support the role of CBCG and PHR in discouraging claims about absent objects.
+Table 5. Existence accuracy (%) on the 1,124 GQA
+existence questions for SFT, OPSD, and ResiSight
+under each ranking and requested retention. Bold
+marks the best adapter in each row.
+Ranking
+𝑟
+SFT
+OPSD
+ResiSight
+FastV
+11.1%
+66.01
+67.70
+68.59
+22.2%
+70.64
+71.17
+74.91
+33.3%
+71.89
+71.35
+76.78
+PDrop
+11.1%
+68.33
+69.31
+71.98
+22.2%
+69.40
+70.91
+75.00
+33.3%
+71.09
+71.35
+75.80
+VisPruner
+11.1%
+70.28
+69.40
+74.29
+22.2%
+72.33
+70.73
+75.27
+33.3%
+71.71
+70.37
+75.80
+Other selection rules.
+The same three adapters are also eval-
+uated with FastV-derived and PDrop-derived rankings without
+retraining. Table 5 reports their existence accuracy on the same
+1,124 questions under all three rankings.
+ResiSight has the highest existence accuracy in all nine com-
+binations of ranking and retention, 0.89 to 4.89 points above
+the stronger of the two baselines. Under FastV and PDrop it
+also gives far fewer answers that are neither yes nor no (22
+to 32, versus 68 to 83 for SFT and OPSD). The advantage on
+existence questions therefore carries over from VisPruner to the
+two rankings used without retraining.
+29
