@@ -1,0 +1,2493 @@
+Track Action Model: Repurposing a 3D Point Tracker
+as a Generalizable Manipulation Policy
+Jini Yang1
+Chenglin Cui2
+Seungryong Kim1†
+Changjae Oh2†
+KAIST AI1
+Queen Mary University of London2
+Project page: https://cvlab-kaist.github.io/TAM
+Abstract
+We present Track Action Model (TAM), which repurposes a
+pretrained video-diffusion 3D point tracker into a manipu-
+lation policy. From a single RGB-D observation and an in-
+struction, TAM forecasts dense 3D scene motion anchored
+to the initial scene, and its action head reads these mo-
+tion latents at task-relevant points to predict a complete se-
+quence of robot poses and gripper commands. Trained only
+on synthetic data, TAM transfers zero-shot to real-world
+tasks with occlusion, distractors, and pouring, outperform-
+ing a video-generation pipeline and a simulation-trained
+VLM-based policy. With ten demonstrations, it learns new
+tasks and adapts to layouts where all baselines fail. Keep-
+ing dense track supervision during action learning improves
+both forecasting accuracy and task success. Our code and
+dataset will be publicly released.
+1. Introduction
+Generalization across environments and domains remains a
+central challenge in robotic manipulation [7, 13, 15, 23, 34].
+To perform an instruction, a robot must interpret its obser-
+vation to identify task-relevant scene elements and connect
+their initial spatial configuration to the motion and robot
+actions required to achieve the goal. Learning to connect
+scene understanding with appropriate behavior across envi-
+ronments requires demonstrations that pair diverse observa-
+tions with suitable robot actions, but acquiring such data at
+scale is difficult, motivating the transfer of knowledge from
+large-scale visual pretraining to robot control.
+Pretrained vision-language models support semantic un-
+derstanding and instruction grounding [5, 17], while video
+generation models can predict future interactions from an
+initial observation [8, 11, 20, 30].
+Recent efforts to ap-
+† Co-corresponding authors.
+ply these capabilities to robotic manipulation use these pre-
+dicted observations or their internal latents to guide action
+generation [11, 27], and joint prediction of future states and
+actions couples both learning objectives within a shared
+representation [30, 36]. However, using RGB prediction
+to guide action learning also involves modeling appearance
+alongside motion, while visual plausibility does not ensure
+the geometric or physical consistency required for execu-
+tion [1, 10]. This motivates a representation that explic-
+itly connects anticipated scene motion to the geometry from
+which the robot acts.
+3D point trajectories connect future motion to initial
+scene geometry without reconstructing future RGB ap-
+pearance, supporting geometric supervision and motion-
+conditioned action generation [12, 16, 19]. However, this
+does not by itself make the correspondence between initial
+geometry and future motion explicit in the action readout.
+We aim to pair motion latents with their initial geometry
+so that predicted actions reflect changes in scene layout.
+TrackCraft3R [25] offers a suitable foundation by trans-
+ferring the spatiotemporal priors of a pretrained video dif-
+fusion transformer to reference-anchored 3D tracking. Its
+attention connects initial RGB appearance and 3D geome-
+try to motion across an observed video, so its latents stay
+aligned with the initial scene.
+We introduce Track Action Model (TAM), which re-
+purposes this video diffusion-based 3D tracker [25] to
+jointly forecast scene motion and robot actions from an ini-
+tial RGB-D observation and a language instruction. TAM
+retains the reference-anchored structure, so its forecast mo-
+tion latents remain aligned with the initial scene. Our action
+head reads these latents together with the corresponding ini-
+tial 3D geometry and their spatial relationships to the robot,
+using the initial robot state to predict robot poses and grip-
+per commands. Both dense trajectories and a complete ac-
+tion sequence are decoded directly from the shared forecast
+latents in a single forward pass.
+Action supervision propagates through this readout into
+1
+arXiv:2612.22942v1  [cs.CV]  14 Dec 2026
+the shared forecast latents, which are jointly trained with
+dense track supervision. The track objective remains ac-
+tive throughout action learning, so the representation con-
+tinues to model scene motion as it is adapted for robot
+control. For manipulation pretraining, we use 40,000 syn-
+thetic demonstrations with precise, spatially and temporally
+aligned robot actions and dense 3D tracks. These paired
+targets connect the evolution of scene geometry with the
+corresponding robot actions, allowing both objectives to su-
+pervise the same interaction.
+We evaluate whether the learned connection between
+scene motion and robot behavior extends beyond the syn-
+thetic training environments. In zero-shot real-world tests,
+TAM handles occlusion and visual distractors while coor-
+dinating object transport and rotation. This ability to adapt
+behavior to the scene also extends to new tasks learned from
+only ten real-world demonstrations. TAM performs these
+tasks even in layouts very different from the demonstra-
+tions, with both predicted tracks and robot actions adapting
+to the changed object positions and orientations.
+Our contributions are as follows:
+• We introduce TAM, which turns a video diffusion-based
+3D tracker into a manipulation policy through joint mo-
+tion forecasting and action learning.
+• We propose a reference-based action readout that pairs
+motion latents with initial scene geometry and robot state.
+• We demonstrate zero-shot real-world transfer and few-
+shot spatial generalization. For pretraining, we generate
+40,000 synthetic demonstrations with aligned dense 3D
+tracks and actions.
+2. Related Works
+2.1. Generalizable Manipulation Policies
+Generalist manipulation policies combine visual and lan-
+guage pretraining with robot action learning to support gen-
+eralization across tasks and environments [5, 13]. Large
+robot datasets broaden the experience available for this
+learning [31], while synthetic training provides another
+route to diverse experience and real-world transfer [7, 24].
+Alongside data diversity, explicit geometry helps connect
+scene observations to spatial actions. SpatialVLA incor-
+porates 3D information into vision-language-action learn-
+ing [29], and DP3 extends diffusion-based policies [6] with
+point-cloud representations for generalization from limited
+demonstrations [39].
+2.2. Video Pretraining for Robot Control
+Video models connect anticipated scene evolution to robot
+behavior through either generated plans or learned predic-
+tive representations. Generated videos can be translated into
+actions through inverse dynamics [9], or through 3D motion
+extraction and downstream control, as in NovaFlow [20]
+and Dream2Flow [8]. VPP [11] and mimic-video [27] use
+internal video representations without full RGB reconstruc-
+tion. DreamZero [36] jointly predicts video and actions,
+while Fast-WAM [38] retains video supervision but omits
+future-video generation at inference.
+2.3. 3D Point Trajectories for Manipulation
+ATM [33], Track2Act [3], and Im2Flow2Act [35] use pre-
+dicted image point trajectories or object flow to guide robot
+manipulation.
+3D point trajectories provide a geometric
+interface between anticipated interactions and robot con-
+trol [37, 40]. This representation can supervise policy learn-
+ing, as in Pri4R [16] through privileged future point-track
+prediction, or condition action generation through predicted
+motion. 3PoinTr [12] compresses predicted tracks into plan
+tokens for a downstream policy, while µ0 [19] supplies rep-
+resentations from a frozen interaction-trace model to ac-
+tion experts. A related foundation comes from dense track-
+ing, where TrackCraft3R [25] repurposes a video diffusion
+transformer to follow initial scene points across observed
+frames.
+MotionForesight [2] uses a short history of ob-
+served frames to model subsequent 3D object motion.
+3. Method
+Given an initial RGB-D observation (I0, D0) and an in-
+struction ℓ, TAM forecasts dense scene motion and predicts
+robot actions from a shared representation. The initial robot
+state s0 additionally conditions action prediction. We back-
+project D0 into the pointmap P0 and express scene geome-
+try and robot poses in the coordinate frame of I0. Through-
+out this section, current geometry refers to the geometry in
+P0 at frame 0. The sequence contains K +1 frames indexed
+by k = 0, . . . , K, with frame 0 providing the reference for
+future predictions. These indices span the full task horizon
+and do not imply uniform temporal spacing.
+3.1. Preliminaries: 3D Tracking from Video Diffu-
+sion Models
+Video diffusion transformer (DiT) based 3D tracker [25] re-
+purposes a pretrained video DiT for feed-forward dense 3D
+tracking. Given an input sequence {(Ik, Pk)}K
+k=0, let Tk
+denote the concatenation of Ergb(Ik) and Epm(Pk). The
+reference latents are formed by repeating T0 from the first
+frame across all K +1 frames. The anchor latents comprise
+T0 and the future-frame latents T1, . . . , TK supplied by the
+input video and paired point maps.
+Temporal RoPE assigns each reference copy the index of
+its target frame k, aligning it with the corresponding anchor
+latent Tk. Spatiotemporal attention in the video DiT then
+associates the initial scene content with appearance and ge-
+ometry in the future frames. The backbone jointly processes
+2
+“Put the cucumber
+ in the box”
+(a) TAM Architecture
+Video 
+DiT
+Track Head
+Dense 3D Track
+Action Head
+Action Output
+Forecast motion latents
+…
+…
+Copy
+c
+Language Cross-attn
+x 2
+(b) Action Head
+…
+Gripper state
+…
+Prompt
+Action tokens
+q0
+qK
+0
+1
+K
+K-1
+2
+…
+…
+0
+1
+K
+…
+0, 1, …, K
+Current 
+Geometry
+Future 
+Spatial Information
+Point tokens
+f0
+f1
+fK
+…
+…
+…
+…
+…
+…
+h0
+h1
+hK
+Mask Head
+Grounded Point Tokenizer
+Point Cross-attn 
+Temporal Self-attn
+FFN
+…
+…
+…
+Gripper
+Head
+Rotation
+Head
+Position
+Head
+Input
+Action Output
+Anchor latents
+Reference latents
+Figure 1. Overview of Track Action Model (TAM). (a) TAM adapts a video DiT-based pretrained 3D tracker using the initial scene
+latent T0 as a reference and learnable latents ˜︁Tk in place of future observations. Conditioned on the instruction, it forecasts motion latents
+Zk shared by the track and action heads. (b) The action head pairs these motion latents with initial geometry at corresponding object,
+destination, and gripper points to construct point tokens. Action queries conditioned on the instruction and initial robot state aggregate
+these tokens through point cross-attention and temporal self-attention to predict TCP poses and gripper commands.
+the reference and anchor latents to produce
+{Zk}K
+k=0 = Fθ(T0, T1, . . . , TK) .
+(1)
+Each Zk encodes displacement and visibility informa-
+tion for the initial scene points at frame k, preserving
+their reference spatial correspondence. The track head de-
+codes {Zk}K
+k=0 into displacement and visibility sequences.
+Adding the decoded displacements to P0 yields dense 3D
+trajectories that follow the same initial scene points across
+the sequence.
+3.2. Language-Conditioned Motion Forecasting
+We repurpose this reference-anchored 3D tracker for robot
+manipulation by using its internal motion representation for
+action prediction. To do so, we first adapt the tracker to
+forecast task-conditioned motion from a single initial RGB-
+D observation, as illustrated in Figure 1(a).
+Forecasting from the initial scene.
+TrackCraft3R [25]
+constructs its future-frame anchor latents T1, . . . , TK from
+the input video, but TAM receives only (I0, P0).
+We
+therefore replace these anchor latents with learnable fu-
+ture latents ˜︁T1, . . . , ˜︁TK, while retaining the reference latents
+formed from T0. These learnable latents serve as trainable
+inputs to the video DiT, which forecasts motion from the
+appearance and geometry encoded in T0.
+To forecast the motion needed to carry out ℓ, we encode
+the instruction as L = Etxt(ℓ) and condition the video DiT
+through language cross-attention. We initialize the forecast-
+ing backbone ˜︁Fθ from TrackCraft3R and obtain
+{Zk}K
+k=0 = ˜︁Fθ
+(︂
+T0, ˜︁T1, . . . , ˜︁TK, L
+)︂
+.
+(2)
+The resulting {Zk}K
+k=0 encode the scene motion predicted
+for carrying out ℓfrom the initial observation.
+Shared representations for motion and action.
+The
+forecast describes the anticipated interaction through the
+motion of points throughout the initial scene. Reference
+correspondence keeps these future motion latents associated
+with the geometry in P0, providing a common spatial basis
+for trajectory and action prediction. The original track head
+decodes future scene motion from {Zk}K
+k=0 as dense 3D
+displacements relative to P0. The action head extends this
+reference-based formulation to robot control by combining
+the shared forecast latents with the pointmap component of
+T0 and the coordinates in P0. Together with s0, these in-
+puts provide the motion and geometric context for predict-
+ing tool center point (TCP) motion and gripper actuation.
+3.3. Motion-Conditioned Action Decoding
+Reference-aligned point tokens.
+Figure 1(b) illustrates
+how the action head combines the forecast latents with cur-
+rent geometry and the initial robot state to construct point
+3
+tokens, aggregate them through attention, and predict robot
+actions. To generate actions with {Zk}K
+k=0, the action head
+must interpret the forecast relative to current geometry and
+the initial robot state s0. To focus this readout on the task
+specified by ℓ, a mask head reads {Zk}K
+k=0 and predicts ob-
+ject, destination, and gripper masks for the initial scene. A
+grounded point tokenizer uses these masks to select points
+from P0 and establish their reference locations. Each se-
+lected point i has a 3D position xi in P0 and a group label
+ci ∈{obj, dst, grp}.
+For each point i, the tokenizer samples Zk[i] at its refer-
+ence location. We refer to this sampled latent as future spa-
+tial information, which encodes the predicted displacement
+and visibility of the point at frame k. The tokenizer also
+samples the pointmap component of T0 at the same refer-
+ence location and computes the offsets of xi from the initial
+TCP position in s0 and the center of group ci. These inputs
+provide current geometry that describes the point in relation
+to the robot and its group. The tokenizer combines current
+geometry and future spatial information through a learned
+projection and adds a group embedding eci to produce the
+point token fk,i. The group embedding distinguishes the
+roles of object, destination, and gripper points. For each
+point i, current geometry remains fixed across prediction
+frames, while future spatial information varies with k.
+Motion-conditioned attention.
+We denote the point to-
+kens at frame k by fk. To convert them into an action, we
+construct a task-conditioned action query qk. We first con-
+dition a learnable action token on the initial robot state s0.
+The token then attends to the language latents L through
+language cross-attention to form qk, combining the instruc-
+tion with the initial robot state.
+Each qk reads fk through point cross-attention:
+qk ←qk + CrossAttn(qk, fk) .
+(3)
+The point tokens provide keys and values, allowing the
+query to aggregate future spatial information and current
+geometry using the robot and instruction context encoded in
+qk. Self-attention across the action queries then integrates
+information from different prediction frames, giving each
+action access to the progression of the full interaction. The
+resulting action latent hk is used to predict the TCP pose
+and gripper command at frame k.
+Reference-based action prediction.
+A learned scorer
+uses hk and fk to assign normalized weights to the initial
+scene points. We compute the weighted average of their 3D
+positions and add an offset predicted from hk to obtain the
+TCP target position. This follows the reference-based pre-
+diction used for tracking.
+Separate rotation and gripper heads read the same hk.
+The rotation head predicts how the TCP should rotate from
+its initial orientation R0. It outputs a six-dimensional repre-
+sentation of this change and converts it into a relative rota-
+40K
+Episodes
+18K
+Scenes
+2.1K
+Houses
+407
+Objects
+58
+Categories
+Figure 2. Synthetic training data. Representative scenes with
+ground-truth 3D tracks of object and robot surfaces, aligned with
+TCP poses and gripper commands.
+tion matrix ∆Rk. The gripper head predicts a closure logit
+from hk. The orientation and gripper outputs are
+ˆRk = ∆RkR0,
+ˆgk = sigmoid(GripperHead(hk)) .
+(4)
+Here, ˆgk is the probability of closing the gripper at frame
+k. Together, the three heads produce ˆak = (ˆpk, ˆRk, ˆgk),
+where ˆpk denotes the predicted TCP position.
+3.4. Joint Track and Action Learning
+We jointly train the shared forecast to describe scene mo-
+tion and support the robot actions associated with that mo-
+tion. The training objective combines aligned trajectory and
+action targets with supervision for task grounding:
+L = λtrkLtrk + λactLact
++ λgroundLground.
+(5)
+The track objective Ltrk supervises the displacement and
+visibility outputs of the track head. The action objective
+Lact supervises the TCP position, orientation, and gripper
+outputs. The grounding objective Lground supervises the
+task masks and language grounding used to select relevant
+scene points. Loss definitions and weights are in Supp. B.
+Track and action supervision both update the shared
+forecasting representation through {Zk}K
+k=0. The track ob-
+jective constrains these latents to represent the motion of
+the initial scene points, while the action objective adapts
+them to the TCP pose and gripper predictions required for
+control. Joint optimization therefore trains the motion rep-
+resentation for both dense trajectory prediction and action
+prediction.
+3.5. Synthetic Training Data
+To support joint track and action training, we generate syn-
+thetic manipulation episodes in MuJoCo [32], pairing dense
+3D scene trajectories with robot actions from the same exe-
+cution. Using MolmoSpaces [18] assets and a Franka FR3
+equipped with a Robotiq 2F-85 gripper, we collect 40K suc-
+cessful episodes across 18K scenes and 2.1K houses, with
+407 objects from 58 categories. Across these scenes, we
+vary object layouts and sample a single external camera
+4
+Mean episode score (%)
+0
+20
+40
+60
+80
+100
+70
+30
+20
+100
+45
+0
+80
+70
+5
+90
+N/E
+15
+Occlusion
+Grounding
+Thin objects
+Pouring
+Pick-and-place
+TAM
+MolmoBot
+NovaFlow
+(iv) Pouring  Pour almonds into the target
+(iii) Thin objects  Two positions, varied orientations
+(i) Occlusion  Swapped cup and bowl positions
+(ii) Grounding  Blue cup as distractor
+(a) Evaluation Suites
+(b) Zero-Shot Results
+Figure 3. Zero-shot real-world evaluation. All methods are evaluated without training on real-world demonstrations of the test tasks.
+(a) Experimental setups for each suite. (b) Mean episode scores (%) over 10 trials per method per suite, with partial successes receiving
+half credit. For the pouring task, MolmoBot [7] is not evaluated, as its manipulation training data do not include pouring. Success and
+partial-success criteria are in Supp. D.
+viewpoint, subject to the target object, destination, and grip-
+per being visible in the initial frame.
+For each generated episode, we take the first RGB-D ob-
+servation (I0, D0) as the reference and follow the surface
+point at every valid depth pixel throughout the execution.
+The resulting trajectories cover objects, the robot and grip-
+per, and static scene geometry. We compute these trajec-
+tories directly from simulator states and align them with
+robot actions in a common spatial and temporal reference.
+Language descriptions, segmentation, and point visibility
+accompany the RGB-D observations to support task condi-
+tioning and grounding. Figure 2 shows examples of these
+aligned annotations across diverse scenes. Generation and
+annotation details are in Supp. A.
+4. Experiments
+4.1. Experimental Setup
+We adapt TAM for manipulation using only the synthetic
+demonstrations described above, starting from the pre-
+trained TrackCraft3R [25] checkpoint. During this adap-
+tation, we jointly train the action head and additional LoRA
+adapters with rank 128 in the video DiT, keeping the base
+DiT weights, pretrained TrackCraft3R LoRA weights, en-
+coders, and track head frozen.
+The resulting model is evaluated directly for zero-shot
+real-world manipulation and transfer in SimplerEnv, and
+further adapted with real demonstrations for few-shot eval-
+uation on unseen tasks.
+For real-world experiments, we use a 7-DoF Franka
+Emika Panda arm with a Robotiq 2F-85 two-finger grip-
+per and a side-view RGB-D camera. Images from a wrist-
+mounted camera are additionally provided to baselines that
+require them. Across these settings, TAM predicts a com-
+plete action sequence from the initial RGB-D observation,
+instruction, and robot state, and executes it open loop. Fur-
+ther implementation and robot setup details are in Supp. B
+and Supp. C.
+4.2. Zero-Shot Real-World Manipulation
+Evaluation conditions.
+As we train TAM on syn-
+thetic manipulation demonstrations and evaluate whether
+it can interpret new real-world scenes and execute task-
+appropriate actions from an initial RGB-D observation. For
+this evaluation, we design challenging suites beyond basic
+pick-and-place. Figure 3(a) illustrates the four evaluation
+suites:
+(i) Manipulating objects when both targets and destina-
+tions are partially occluded.
+(ii) Selecting the correct target and destination among
+distractors with similar colors or shapes.
+(iii) Manipulating thin objects whose placements require
+different grasp orientations.
+(iv) Coordinating grasping, transport, and the direction
+and timing of object rotation during pouring.
+Together, these conditions test whether scene information is
+reflected in the interaction.
+Baselines and evaluation protocol.
+We compare with
+NovaFlow [20], which combines video generation and ac-
+tion planning in a modular pipeline without task-specific
+training, and MolmoBot [7], a VLM-based policy trained
+on 1.7 million synthetic expert trajectories. We evaluate
+both baselines with their best available configurations for
+our test setup. MolmoBot uses external and wrist RGB cam-
+eras with closed-loop execution, while NovaFlow and TAM
+use a single RGB-D view with open-loop execution. Evalu-
+ation details and qualitative comparisons are in Supp. D.
+Instruction-dependent
+target
+selection.
+Figure
+3(b)
+shows that TAM achieves the highest score in each suite,
+with the largest gains in grounding and occlusion.
+In
+grounding, TAM scores 100 compared with 45 for Mol-
+moBot. MolmoBot performs well with unambiguous tar-
+gets but repeatedly grasps the red block when instructed
+to select another block in distractor scenes.
+TAM more
+consistently selects the instructed object and destination in
+new scenes, connecting scene understanding to appropriate
+grasping and placement actions.
+5
+Training demonstrations
+Representative evaluation layouts
+(a) Open Toolbox
+10-Similar
+10-Diverse
+Demo
+Mod.
+Large
+(b) Build Bridge
+10-Similar
+10-Diverse
+Demo
+OOD
+(10-Similar)
+OOD
+(10-Diverse)
+Figure 4. Few-shot training and evaluation setups. The two left columns show four representative demonstrations per training condition,
+10-Similar and 10-Diverse. The right columns show representative evaluation layouts. In (a) Open Toolbox, orange arrows indicate the lid
+opening direction. In (b) Build Bridge, green boxes indicate the target bar pose, specifying both position and orientation.
+Table 1. Few-shot real-world performance. Both training conditions use 10 demonstrations. Demo denotes layouts matching the
+demonstrations. For Open Toolbox, Mod. and Large denote moderate and large pose shifts. Build Bridge uses different OOD layouts
+for 10-Similar and 10-Diverse, with much more challenging layouts in 10-Diverse. Entries report full successes out of five trials. Partial
+success counts are shown separately in parentheses (P). Shading reflects full success rates. Bold indicates the highest full success count in
+each column, including ties.
+Method
+Open Toolbox
+Build Bridge
+10-Similar
+10-Diverse
+10-Similar
+10-Diverse
+Demo
+Mod.
+Large
+Demo
+Mod.
+Large
+Demo
+OOD
+Demo
+OOD
+DP [6]
+5/5
+0/5
+0/5
+2/5
+0/5 (1P)
+0/5
+3/5
+0/5
+0/5
+0/5
+DP3 [39]
+5/5
+0/5
+0/5
+5/5
+0/5
+0/5
+2/5
+0/5
+0/5
+0/5
+3PoinTr [12]
+5/5
+0/5
+0/5
+2/5
+0/5 (1P)
+0/5
+3/5
+1/5
+0/5
+0/5
+µ0 [19]
+5/5
+1/5 (1P)
+0/5
+4/5 (1P)
+3/5
+0/5
+5/5
+0/5
+0/5
+0/5
+π0.5 [13]
+5/5
+1/5
+0/5
+5/5
+2/5
+0/5
+5/5
+2/5
+5/5
+0/5
+TAM
+5/5
+4/5
+1/5 (2P)
+5/5
+5/5
+4/5 (1P)
+5/5
+5/5
+5/5
+2/5
+From predicted motion to complete execution.
+No-
+vaFlow fails at multiple stages of its modular pipeline. Hal-
+lucinations alter targets or destinations in generated videos,
+while occlusion and inconsistent motion can prevent reli-
+able 3D flow extraction. Even when grasping succeeds in
+pouring, immediate tilting spills almonds before the con-
+tainer reaches the destination, yielding at most partial suc-
+cess. TAM jointly predicts scene motion and the complete
+action sequence from shared latents, learning transport and
+rotation as parts of the same interaction.
+4.3. Few-Shot Adaptation and Generalization
+The zero-shot evaluations examine transfer to new envi-
+ronments for tasks included in manipulation pretraining.
+We next evaluate whether TAM can learn a new task from
+limited demonstrations and adapt its execution to different
+scene configurations. For methods requiring track super-
+vision, we extract pseudo 3D tracks from the demonstra-
+tions using TrackEverything [14] and retain only reliable
+tracks for training. Demonstration sets, fine-tuning proce-
+dures, execution comparisons, and failure cases are detailed
+in Supp. E.
+Tasks.
+We consider two tasks absent from manipulation
+pretraining, illustrated in Figure 4(left). (a) Open Toolbox
+involves a hinged opening motion that requires the robot to
+adjust both its handle grasp and opening trajectory accord-
+ing to the toolbox pose. (b) Build Bridge requires placing a
+long bar across two blocks. The robot must adapt its grasp
+to the bar pose and determine a placement position and ori-
+entation that allow the bar to rest on both blocks. These
+tasks test whether the learned behavior generalizes to new
+scene configurations through appropriate changes in grasp-
+ing and subsequent motion.
+Demonstrations and baselines.
+For each task, we collect
+two training sets containing ten demonstrations each. The
+10-Similar set uses similar initial configurations, while the
+10-Diverse set varies object positions, orientations, and ar-
+rangements. We evaluate both training conditions on Demo
+6
+Table 2. Few-shot trajectory prediction errors (cm, ↓). Center denotes final center position error, and bold indicates column minima.
+FDE and Center are evaluated at the last predicted step of each method against pseudo-GT at the same time. The shorter horizon of µ0 (70
+to 85% of the demonstration on average) leaves the demonstrated final state unevaluated. † To enable task-specific trajectory adaptation,
+we additionally fine-tune the trace expert layers of µ0, beyond its standard action-expert-only fine-tuning.
+Method
+Open Toolbox
+Build Bridge
+ADE
+FDE
+DTW
+Center
+ADE
+FDE
+DTW
+Center
+3PoinTr [12]
+6.5
+11.6
+2.3
+11.2
+10.2
+15.7
+7.6
+13.3
+µ†
+0 [19]
+5.5
+15.5
+1.4
+15.5
+5.2
+11.4
+3.6
+9.4
+TAM
+2.9
+4.9
+1.3
+4.3
+5.6
+9.9
+4.2
+7.4
+and OOD configurations.
+We compare with the image-
+based policy DP [6] and the depth-based policy DP3 [39].
+We also include 3PoinTr [12] and µ0 [19], which use 3D
+point tracks, and π0.5 [13], a pretrained vision-language-
+action model designed for generalizable manipulation.
+Adapting a hinged interaction.
+For Open Toolbox, we
+evaluate Demo, Mod., and Large configurations. Mod. re-
+quires adjustments to the handle grasp, while Large also
+requires substantial changes to the opening trajectory. As
+shown in Table 1, all methods achieve full scores on Demo
+after training on 10-Similar. However, their performance
+differs when the toolbox pose changes. The strongest base-
+line performance on Mod. comes from µ0 and π0.5, but
+all baselines score zero on Large. Training on 10-Diverse
+improves performance on Mod. for some methods, but all
+baselines still fail on Large. DP and 3PoinTr even perform
+worse on Demo with 10-Diverse, indicating difficulty learn-
+ing the task from the more varied demonstrations. TAM
+adapts both its grasp and opening trajectory to the changed
+toolbox pose, achieving full success in 4/5 trials on Large
+with 10-Diverse, with one partial success. Even with 10-
+Similar, it achieves one full success and two partial suc-
+cesses in five trials.
+Adapting object-to-object placement.
+Build Bridge ad-
+ditionally requires relating the manipulated object to a des-
+tination defined by two separate blocks. With 10-Similar,
+TAM achieves full success in 5/5 trials on both Demo and
+OOD, while baseline performance decreases substantially
+when the bar placement changes. For 10-Diverse, several
+baselines struggle even on Demo. In the more challenging
+OOD configurations used for 10-Diverse, TAM succeeds in
+2/5 trials while all baselines fail. TAM adjusts both the pre-
+dicted motion and robot actions to the changed layout in
+successful executions, supporting spatial generalization of
+the newly learned task.
+4.4. Motion Forecasting on New Tasks
+Evaluation protocol and baselines.
+We assess spatial
+generalization of predicted trajectories on the same two
+tasks using models trained with 10-Diverse and ten OOD
+demonstrations excluded from training.
+As in few-shot
+training, we extract reliable 3D tracks and use them as
+TAM
+μ0
+3PoinTr
+(a) Open Toolbox
+(b) Build Bridge
+Figure 5. Few-shot trajectory visualization. Reference (pseudo-
+GT) trajectories and positions are shown in green. In (b), we addi-
+tionally visualize the final object pose for Build Bridge, obtained
+by Kabsch alignment between uniformly sampled initial object
+points and their predicted final positions.
+pseudo ground truth. We report average displacement error
+(ADE), final displacement error (FDE), dynamic time warp-
+ing (DTW), and final object center error. ADE and DTW
+measure trajectory agreement, while FDE and center error
+measure the accuracy of the predicted terminal positions at
+the point and object levels, respectively. Metric details are
+in Supp. F.
+We compare with 3PoinTr and µ0, which also use 3D
+motion representations for action generation. For µ0, we
+additionally train the Trace Expert Layers for track predic-
+tion.
+Forecasting the interaction outcome.
+As shown in Ta-
+ble 2, TAM achieves the lowest FDE and final object center
+error on both tasks, indicating more accurate forecasts of
+final object positions across different scene configurations.
+In the examples visualized in Figure 5, the trajectories pre-
+dicted by TAM align most closely with the reference trajec-
+tories. Together with the execution results, these findings
+support spatial generalization in both predicted scene mo-
+tion and robot actions.
+4.5. Ablation of Joint Learning
+Training strategies.
+To evaluate joint track and action
+supervision of the shared 3D tracker latents, we compare
+three training strategies using the same architecture and
+7
+Table 3. Training-strategy ablation. Each strategy is evaluated
+over 20 trials, with five trials per setting. Setting labels indicate
+block color →destination bowl color.
+Setting
+Action-only
+2-stage
+Joint (TAM)
+Red →Blue
+3/5
+5/5
+5/5
+Red →Red
+0/5
+5/5
+5/5
+White →Blue
+1/5
+1/5
+4/5
+Blue →Blue
+1/5
+0/5
+5/5
+Overall
+5/20 (25%)
+11/20 (55%)
+19/20 (95%)
+7
+11
+15
+19
+23
+5k
+8k
+10k
+Training iteration
+Object ADE
+17.08
+21.47
+12.09
+10.39
+8.68
+(a) Grounding under Ambiguity
+Action-only
+2-stage
+TAM
+“Place the red block in the blue bowl.”
+“Place the white block in the blue bowl.”
+(b) Joint vs. Two-Stage Training
+2-stage
+TAM
+Figure 6. Joint training ablation. (a) Action-only confuses red
+and blue bowls (top), and both Action-only and 2-stage fail to lo-
+calize the white block (bottom). (b) Object ADE (↓) on 400 held-
+out synthetic samples, comparing action loss alone (2-stage) with
+joint losses (TAM) from a shared 5k checkpoint.
+synthetic demonstration dataset.
+Action-only trains with
+the action objective without dense track supervision. The
+2-stage variant first learns motion forecasting and then up-
+dates the shared representation using only the action objec-
+tive. Joint keeps both objectives active during action learn-
+ing. We evaluate these variants on the zero-shot grounding
+conditions illustrated in Figure 3(a)(ii). Training schedules
+and additional ablations on the action head design are in
+Supp. G and Supp. I, respectively.
+Grounding and execution.
+Table 3 reports success rates
+of 25%, 55%, and 95% for Action-only, 2-stage, and Joint,
+respectively. Action-only frequently fails to distinguish the
+instructed destination. In Figure 6(a), its destination mask
+activates both bowls despite the instruction specifying one
+color. The 2-stage variant improves destination selection
+in these simpler conditions, but remains vulnerable to dis-
+tractors and low-contrast targets. Figure 6(b) further shows
+Table 4. Zero-shot evaluation on SimplerEnv WidowX. Suc-
+cess rates (%) per task, with average success and grasp rates. No
+method is fine-tuned on benchmark data. Bold, underlined, and
+italicized values indicate the best, second-best, and third-best re-
+sults, respectively.
+Method
+Input
+Spoon Carrot Stack Eggplant Succ. Grasp
+Trained on in-domain real data (OXE [26] incl. Bridge)
+RT-1-X [4]
+RGB
+0.0
+4.2
+0.0
+0.0
+1.1
+11.5
+OpenVLA [17]
+RGB
+0.0
+0.0
+0.0
+4.1
+1.0
+14.6
+Octo-Base [31]
+RGB
+12.5
+8.3
+0.0
+43.1
+16.0
+46.5
+Octo-Small [31]
+RGB
+47.2
+9.7
+4.2
+56.9
+30.0
+58.4
+RoboVLM [22]
+RGB
+20.8
+25.0
+8.3
+0.0
+13.5
+19.8
+SpatialVLA [29]
+RGB
+20.8
+20.8
+25.0
+70.8
+34.4
+51.1
+Pretrained modular pipeline
+SoFar [28]
+RGB-D
+58.3
+66.7
+70.8
+37.5
+58.3
+74.0
+Trained on out-of-domain synthetic data (FR3)
+MolmoBot-Img† [7]
+RGB
+0.0
+45.8
+0.0
+0.0
+11.5
+–
+TAM
+RGB-D
+29.2
+79.2
+4.2
+16.7
+32.3
+72.9
+†Evaluated on SIMPLER-DROID with its training robot (FR3) and ex-
+cluded from ranking.
+that forecasting accuracy decreases during the action-only
+stage of 2-stage training, while it improves under Joint.
+These results support retaining track supervision during ac-
+tion learning to preserve forecasting accuracy and improve
+execution beyond motion pretraining alone.
+4.6. Zero-Shot Transfer on SimplerEnv
+After
+manipulation
+training
+exclusively
+on
+synthetic
+demonstrations from a Franka FR3 with a Robotiq grip-
+per, TAM transfers zero-shot to the WidowX in Sim-
+plerEnv [21]. Training does not include manipulating car-
+rots or eggplants, placing objects in baskets or on towels,
+or stacking. Table 4 reports an average task success rate of
+32.3%, competitive with the compared policies trained on
+Bridge data. TAM achieves an average grasp rate of 72.9%,
+the highest among the compared learned policies, and a task
+success rate of 79.2% on Carrot→Plate. Evaluation details
+are provided in Supp. H.
+5. Conclusion
+We presented Track Action Model (TAM), which repur-
+poses a pretrained 3D tracker for joint motion forecasting
+and robot action prediction. Its action head connects shared
+motion latents to initial scene geometry and robot state
+through reference correspondence.
+Experiments demon-
+strate zero-shot synthetic-to-real transfer and spatial gener-
+alization of both forecasts and actions on new tasks learned
+from ten real-world demonstrations. Ablations support re-
+taining track supervision to preserve forecasting accuracy
+and improve execution.
+Limitations.
+TAM requires RGB-D input to ground pre-
+dictions in 3D geometry and currently executes open-loop,
+leaving closed-loop replanning for future work.
+8
+6. Acknowledgments
+The authors acknowledge the computational resources pro-
+vided by the Isambard-AI National AI Research Resource
+(AIRR), operated by the University of Bristol and funded by
+the UK Government through UK Research and Innovation
+(UKRI) and the Science and Technology Facilities Council
+(STFC) [ST/AIRR/I-A-I/1023]. We also acknowledge the
+EuroHPC Joint Undertaking (EuroHPC JU) for awarding
+access to the JUPITER supercomputer (Project ID: EHPC-
+DEV-2026D09-037), hosted by the J¨ulich Supercomputing
+Centre (JSC), Germany.
+References
+[1] Hritik Bansal, Clark Peng, Yonatan Bitton, Roman Golden-
+berg, Aditya Grover, and Kai-Wei Chang. Videophy-2: A
+challenging action-centric physical commonsense evaluation
+in video generation. In International Conference on Learn-
+ing Representations, pages 118456–118470, 2026.
+[2] Homanga Bharadhwaj and Yash Jangir.
+Motionforesight:
+Re-purposing video models for future 3d scene-flow predic-
+tion. arXiv preprint arXiv:2607.16192, 2026.
+[3] Homanga Bharadhwaj, Roozbeh Mottaghi, Abhinav Gupta,
+and Shubham Tulsiani. Track2act: Predicting point tracks
+from internet videos enables generalizable robot manipula-
+tion. In European Conference on Computer Vision, pages
+306–324. Springer, 2024.
+[4] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Joseph Dabis, Chelsea Finn, Keerthana Gopalakr-
+ishnan, Karol Hausman, Alex Herzog, Jasmine Hsu, et al.
+Rt-1: Robotics transformer for real-world control at scale.
+arXiv preprint arXiv:2212.06817, 2022.
+[5] Anthony Brohan, Noah Brown, Justice Carbajal, Yevgen
+Chebotar, Xi Chen, Krzysztof Choromanski, Tianli Ding,
+Danny Driess, Avinava Dubey, Chelsea Finn, et al. Rt-2:
+Vision-language-action models transfer web knowledge to
+robotic control. arXiv preprint arXiv:2307.15818, 2023.
+[6] Cheng Chi, Zhenjia Xu, Siyuan Feng, Eric Cousineau, Yilun
+Du, Benjamin Burchfiel, Russ Tedrake, and Shuran Song.
+Diffusion policy: Visuomotor policy learning via action dif-
+fusion. The International Journal of Robotics Research, 44
+(10-11):1684–1704, 2025.
+[7] Abhay Deshpande, Maya Guru, Rose Hendrix, Snehal
+Jauhri, Ainaz Eftekhar, Rohun Tripathi, Max Argus, Jordi
+Salvador, Haoquan Fang, Matthew Wallingford, et al. Mol-
+mob0t: Large-scale simulation enables zero-shot manipula-
+tion. arXiv preprint arXiv:2603.16861, 2026.
+[8] Karthik Dharmarajan, Wenlong Huang, Jiajun Wu, Li Fei-
+Fei, and Ruohan Zhang. Dream2flow: Bridging video gen-
+eration and open-world manipulation with 3d object flow. In
+2026 IEEE International Conference on Robotics and Au-
+tomation (ICRA), pages 4951–4958. IEEE, 2026.
+[9] Yilun Du, Sherry Yang, Bo Dai, Hanjun Dai, Ofir Nachum,
+Josh Tenenbaum, Dale Schuurmans, and Pieter Abbeel.
+Learning universal policies via text-guided video genera-
+tion.
+Advances in neural information processing systems,
+36:9156–9172, 2023.
+[10] Jisang Han, Seonghu Jeon, Jaewoo Jung, Ren´e Zurbr¨ugg,
+Honggyu An, Tifanny Portela, Marco Hutter, Marc Polle-
+feys, Seungryong Kim, and Sunghwan Hong.
+Geomet-
+ric action model for robot policy learning. arXiv preprint
+arXiv:2606.17046, 2026.
+[11] Yucheng Hu, Yanjiang Guo, Pengchao Wang, Xiaoyu Chen,
+Yen-Jen Wang, Jianke Zhang, Koushil Sreenath, Chaochao
+Lu, and Jianyu Chen. Video prediction policy: A general-
+ist robot policy with predictive visual representations. arXiv
+preprint arXiv:2412.14803, 2024.
+[12] Adam Hung, Bardienus Pieter Duisterhof, and Jeffrey Ich-
+nowski.
+3pointr:
+3d point tracks for learning manipu-
+lation from unconstrained human videos.
+arXiv preprint
+arXiv:2603.08485, 2026.
+[13] Physical Intelligence, Kevin Black, Noah Brown, James
+Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+Michael Equi, Chelsea Finn, Niccolo Fusai, et al. π0.5: a
+vision-language-action model with open-world generaliza-
+tion. arXiv preprint arXiv:2504.16054, 2025.
+[14] Ayush Jain, Sreeharsha Paruchuri, Ishita Gupta, Fan Zhang,
+Tanner Schmidt, Jakob Engel, Katerina Fragkiadaki, and
+Adam W Harley.
+Trackeverything: Long horizon dense
+tracking via de-duplicating 3d scene representations. arXiv
+preprint arXiv:2609.30222, 2026.
+[15] Alexander Khazatsky,
+Karl Pertsch,
+Suraj Nair,
+Ash-
+win Balakrishna, Sudeep Dasari, Siddharth Karamcheti,
+Soroush Nasiriany, Mohan Kumar Srirama, Lawrence Yun-
+liang Chen, Kirsty Ellis, et al.
+Droid:
+A large-scale
+in-the-wild robot manipulation dataset.
+arXiv preprint
+arXiv:2403.12945, 2024.
+[16] Jisoo Kim, Jungbin Cho, Sanghyeok Chu, Ananya Bal, Jin-
+hyung Kim, Gunhee Lee, Sihaeng Lee, Seung Hwan Kim,
+Bohyung Han, Hyunmin Lee, et al. Pri4r: Learning world
+dynamics for vision-language-action models with privileged
+4d representation. arXiv preprint arXiv:2603.01549, 2026.
+[17] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao,
+Ashwin Balakrishna, Suraj Nair, Rafael Rafailov, Ethan
+Foster, Grace Lam, Pannag Sanketi, et al.
+Openvla: An
+open-source vision-language-action model. arXiv preprint
+arXiv:2406.09246, 2024.
+[18] Yejin Kim, Wilbert Pumacay, Omar Rayyan, Max Argus,
+Winson Han, Eli VanderBilt, Jordi Salvador, Abhay Desh-
+pande, Rose Hendrix, Snehal Jauhri, et al. Molmospaces: A
+large-scale open ecosystem for robot navigation and manip-
+ulation. arXiv preprint arXiv:2602.11337, 2026.
+[19] Seungjae Lee, Yoonkyo Jung, Jusuk Lee, Jonghun Shin,
+Amir Hossein Shahidzadeh, Yao-Chih Lee, H Jin Kim,
+Jia-Bin Huang,
+and Furong Huang.
+µ0:
+A scal-
+able 3d interaction-trace world model.
+arXiv preprint
+arXiv:2606.13769, 2026.
+[20] Hongyu Li, Lingfeng Sun, Yafei Hu, Duy Ta, Jennifer Barry,
+George Konidaris, and Jiahui Fu. Novaflow: Zero-shot ma-
+nipulation via actionable flow from generated videos.
+In
+2026 IEEE International Conference on Robotics and Au-
+tomation (ICRA), pages 17177–17184. IEEE, 2026.
+[21] Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier
+Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa Lunawat,
+9
+Isabel Sieh, Sean Kirmani, et al.
+Evaluating real-world
+robot manipulation policies in simulation.
+arXiv preprint
+arXiv:2405.05941, 2024.
+[22] Xinghang Li, Peiyan Li, Minghuan Liu, Dong Wang, Jirong
+Liu, Bingyi Kang, Xiao Ma, Tao Kong, Hanbo Zhang, and
+Huaping Liu.
+Towards generalist robot policies:
+What
+matters in building vision-language-action models.
+arXiv
+preprint arXiv:2412.14058, 3(7):8, 2024.
+[23] Fanqi Lin, Yingdong Hu, Pingyue Sheng, Chuan Wen, Ji-
+acheng You, and Yang Gao.
+Data scaling laws in imita-
+tion learning for robotic manipulation. In International Con-
+ference on Learning Representations, pages 54877–54910,
+2025.
+[24] Ajay Mandlekar, Soroush Nasiriany, Bowen Wen, Iretiayo
+Akinola, Yashraj Narang, Linxi Fan, Yuke Zhu, and Di-
+eter Fox. Mimicgen: A data generation system for scalable
+robot learning using human demonstrations. arXiv preprint
+arXiv:2310.17596, 2023.
+[25] Jisu Nam, Jahyeok Koo, Soowon Son, Jaewoo Jung, Hong-
+gyu An, Junhwa Hur, and Seungryong Kim. Trackcraft3r:
+Repurposing video diffusion transformers for dense 3d track-
+ing. arXiv preprint arXiv:2605.12587, 2026.
+[26] Abby O’Neill, Abdul Rehman, Abhiram Maddukuri, Ab-
+hishek Gupta, Abhishek Padalkar, Abraham Lee, Acorn Poo-
+ley, Agrim Gupta, Ajay Mandlekar, Ajinkya Jain, et al. Open
+x-embodiment: Robotic learning datasets and rt-x models:
+Open x-embodiment collaboration 0. In 2024 IEEE Inter-
+national Conference on Robotics and Automation (ICRA),
+pages 6892–6903. IEEE, 2024.
+[27] Jonas
+Pai,
+Liam
+Achenbach,
+Victoriano
+Montesinos,
+Benedek Forrai, Oier Mees, and Elvis Nava. mimic-video:
+Video-action models for generalizable robot control beyond
+vlas. arXiv preprint arXiv:2512.15692, 2025.
+[28] Zekun Qi, Wenyao Zhang, Yufei Ding, Runpei Dong, Xin-
+qiang Yu, Jingwen Li, Lingyun Xu, Baoyu Li, Xialin He,
+Guofan Fan, et al. Sofar: Language-grounded orientation
+bridges spatial reasoning and object manipulation. Advances
+in neural information processing systems, 38:76367–76412,
+2026.
+[29] Delin Qu, Haoming Song, Qizhi Chen, Yuanqi Yao, Xinyi
+Ye, Yan Ding, Zhigang Wang, JiaYuan Gu, Bin Zhao,
+Dong Wang, et al. Spatialvla: Exploring spatial represen-
+tations for visual-language-action model.
+arXiv preprint
+arXiv:2501.15830, 2025.
+[30] Yichao Shen, Fangyun Wei, Zhiying Du, Yaobo Liang,
+Yan Lu, Jiaolong Yang, Nanning Zheng, and Baining Guo.
+Videovla: Video generators can be generalizable robot ma-
+nipulators. Advances in neural information processing sys-
+tems, 38:95597–95621, 2026.
+[31] Octo Model Team, Dibya Ghosh, Homer Walke, Karl
+Pertsch, Kevin Black, Oier Mees, Sudeep Dasari, Joey
+Hejna,
+Tobias Kreiman,
+Charles Xu,
+et al.
+Octo:
+An open-source generalist robot policy.
+arXiv preprint
+arXiv:2405.12213, 2024.
+[32] Emanuel Todorov, Tom Erez, and Yuval Tassa. Mujoco: A
+physics engine for model-based control. In 2012 IEEE/RSJ
+international conference on intelligent robots and systems,
+pages 5026–5033. IEEE, 2012.
+[33] Chuan Wen, Xingyu Lin, John So, Kai Chen, Qi Dou, Yang
+Gao, and Pieter Abbeel. Any-point trajectory modeling for
+policy learning. arXiv preprint arXiv:2401.00025, 2023.
+[34] Annie Xie, Lisa Lee, Ted Xiao, and Chelsea Finn. Decom-
+posing the generalization gap in imitation learning for visual
+robotic manipulation. In 2024 IEEE International Confer-
+ence on Robotics and Automation (ICRA), pages 3153–3160.
+IEEE, 2024.
+[35] Mengda Xu, Zhenjia Xu, Yinghao Xu, Cheng Chi, Gor-
+don Wetzstein, Manuela Veloso, and Shuran Song.
+Flow
+as the cross-domain manipulation interface. arXiv preprint
+arXiv:2407.15208, 2024.
+[36] Seonghyeon Ye, Yunhao Ge, Kaiyuan Zheng, Shenyuan
+Gao,
+Sihyun
+Yu,
+George
+Kurian,
+Suneel
+Indupuru,
+You Liang Tan, Chuning Zhu, Jiannan Xiang, et al. World
+action models are zero-shot policies.
+arXiv preprint
+arXiv:2602.15922, 2026.
+[37] Chengbo Yuan, Chuan Wen, Tong Zhang, and Yang Gao.
+General flow as foundation affordance for scalable robot
+learning. arXiv preprint arXiv:2401.11439, 2024.
+[38] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao.
+Fast-wam: Do world action models need test-time future
+imagination? arXiv preprint arXiv:2603.16666, 2026.
+[39] Yanjie Ze, Gu Zhang, Kangning Zhang, Chenyuan Hu,
+Muhan Wang, and Huazhe Xu. 3d diffusion policy: Gen-
+eralizable visuomotor policy learning via simple 3d repre-
+sentations. arXiv preprint arXiv:2403.03954, 2024.
+[40] Hongyan Zhi, Peihao Chen, Siyuan Zhou, Yubo Dong,
+Quanxi Wu, Lei Han, and Mingkui Tan.
+3dflowaction:
+Learning cross-embodiment manipulation from 3d flow
+world model. arXiv preprint arXiv:2506.06199, 2025.
+10
+Track Action Model: Repurposing a 3D Point Tracker
+as a Generalizable Manipulation Policy
+Supplementary Material
+Overview
+This supplementary material provides details of synthetic data generation, model implementation, and experimental proto-
+cols, together with additional benchmark results, ablations, and qualitative analyses.
+The document is organized as follows:
+• Section A: Synthetic data generation and aligned track–action annotations.
+• Section B: Model implementation, training objectives, and optimization.
+• Section C: Robot hardware, camera configurations, and wrist-view alignment.
+• Section D: Zero-shot evaluation protocols, baseline configurations, and failure analysis.
+• Section E: Few-shot demonstration sets, adaptation procedures, and success criteria.
+• Section F: Motion forecasting evaluation, pseudo ground truth, trajectory metrics, and comparisons over matched predic-
+tion intervals.
+• Section G: Training-strategy ablations and forecasting accuracy during action learning.
+• Section H: Cross-embodiment evaluation on SimplerEnv.
+• Section I: Action-head ablations and task-dependent geometric cues.
+• Section J: LIBERO-Spatial and LIBERO-PRO evaluation, including inference protocols and timing.
+• Section K: Additional 2D and 3D visualizations of predicted scene tracks and TCP plans.
+1
+40,792
+Episodes
+18,048
+Scenes
+2,115
+Houses
+407
+Objects
+58
+Categories
+Dataset scale
+Scene diversity
+Different tasks, objects, layouts, backgrounds, and camera viewpoints
+Aligned track and action supervision
+Grasp
+Transport
+Rotate
+GT 3D tracks + TCP pose
+GT 3D tracks + TCP pose
+GT 3D tracks + TCP pose
+Figure 7. Synthetic manipulation data and aligned supervision. (top) Dataset scale. (middle) Six example scenes illustrating diversity
+in environments, objects, and layouts across pick-and-place and pouring episodes. (bottom) RGB observations, dense 3D tracks, and
+TCP poses at matched timestamps from a pouring episode. Track annotations cover the manipulated object, destination, gripper, and
+background. The tracks and robot actions are obtained from the same simulated execution and aligned in time and in a shared camera
+coordinate frame.
+2
+Table 5. Synthetic manipulation dataset statistics.
+Statistic
+Count
+Successful episodes
+40,792
+Scenes
+18,048
+Houses
+2,115
+Objects
+407
+Object categories
+58
+A. Synthetic Data Generation
+Generation pipeline.
+We generate synthetic manipu-
+lation demonstrations in MuJoCo [23] using Molmo-
+Spaces [10] assets. A Franka FR3 equipped with a Robotiq
+2F-85 gripper executes IK-based scripted demonstrations
+under varied object layouts and camera viewpoints. We re-
+tain successful episodes based on checks of the simulated
+task outcome. RGB images, depth maps, and segmenta-
+tion maps are generated with the built-in MuJoCo OpenGL
+renderer using headless EGL. Dense trajectories are com-
+puted from the corresponding simulation states and aligned
+with the recorded robot actions. Table 5 summarizes the
+dataset. Figure 7 shows the dataset scale, representative
+scenes, and aligned dense tracks and robot actions from a
+pouring episode.
+Dense point correspondence.
+For every pixel with valid
+depth in frame 0, we record its associated simulation body
+and its position in that body’s local coordinate frame. This
+includes points on the robot and scene objects. The posi-
+tion of a reference point at time t is obtained from the body
+transform:
+p(t) = Rbody(t)plocal + tbody(t),
+(6)
+where plocal is the stored local position. The body rotation
+and translation are expressed in the initial camera frame.
+This construction preserves the identity of each reference
+point throughout the episode, including when it becomes
+occluded.
+Visibility annotation.
+A reference point is labeled visible
+when its projection lies inside the image, its depth agrees
+with the rendered depth, and the segmentation at the pro-
+jected location matches its associated body. The depth dif-
+ference must be smaller than max(0.005 m, 0.01z), where
+z is the point depth in camera coordinates. The segmenta-
+tion check allows a one-pixel tolerance.
+Language and grounding annotations.
+For pick-and-
+place, we construct instructions from fixed templates con-
+taining the target object, placement relation, and destina-
+tion. Object and destination names are taken from asset
+metadata or manually assigned for primitive objects and fix-
+tures. The data loader prepends “The robot should” before
+text encoding.
+Grounding supervision is derived from the initial-frame
+segmentation, which stores a MuJoCo body ID at each
+pixel. The object and destination masks group the corre-
+sponding bodies with their descendants under the same root.
+For shelf and cubby placements, the destination mask cov-
+ers the placement surface. The gripper mask includes the
+gripper base and finger links, excluding the robot arm.
+Temporal
+sampling
+and
+alignment.
+Episodes
+are
+recorded at 15 frames per second. Training uses K+1 = 22
+prediction slots, comprising the initial observation and 21
+future slots spanning the interaction.
+These slots corre-
+spond to the frames indexed by k in the main paper and
+do not represent consecutive video frames. For episodes
+containing grasp and release events, the events are assigned
+to slots 8 and 17, respectively, using zero-based indexing.
+We sample uniformly within the intervals between event
+boundaries, so the complete sequence need not have
+uniform temporal spacing. Tracks and robot actions use the
+same sampled timestamps and are expressed in the initial
+camera frame.
+B. Implementation Details
+Initialization and trainable parameters.
+We initialize
+TAM from the official TrackCraft3R [19] checkpoint. The
+pretrained backbone and its rank-1024 tracker LoRA [4] re-
+main frozen, with the tracker LoRA kept active. We add
+trainable rank-128 LoRA parameters to the attention query,
+key, value, and output projections and to the two feed-
+forward projections. This adapts 300 linear layers across
+30 transformer blocks.
+The DiT and task heads contain
+2.99B parameters in total, of which 175.4M are trainable.
+All three VAEs, the umT5 text encoder, and the pretrained
+track head remain frozen. The input resolution is 480×832,
+corresponding to a latent resolution of 60 × 104.
+Forecasting inputs.
+The backbone receives the encoded
+initial RGB-D observation, learnable future latents, and lan-
+guage conditioning. TAM directly regresses the forecast
+representation from these inputs in a single forward pass.
+Reference-aligned point tokens.
+We select up to 256
+points from each of the object, destination, and gripper
+groups.
+For each selected point and prediction slot, the
+tokenizer concatenates a 32-dimensional track and visibil-
+ity latent, a 16-dimensional initial pointmap latent, two 3-
+dimensional offsets, and a 3-dimensional upward direction.
+The offsets describe the point relative to the initial TCP po-
+sition and its group center. The upward direction is ex-
+pressed in the initial camera frame. An MLP projects the
+resulting 57-dimensional input to a 256-dimensional point
+token, and a learned group embedding distinguishes object,
+destination, and gripper points.
+Action queries and decoder.
+We use one learned action
+query for each of the 22 prediction slots. Each query is
+conditioned on the initial TCP position, its 6-dimensional
+3
+rotation representation, the upward direction in camera co-
+ordinates, and the initial gripper state. The gripper state
+contains the joint position indicating gripper opening and
+the binary open/close command applied at the initial ob-
+servation.
+Each query also receives a shape cue sum-
+marizing the initial object’s orientation and extent. Lan-
+guage cross-attention incorporates instruction embeddings
+from the frozen umT5 encoder. The language conditioning
+branch uses zero initialization.
+The decoder contains two blocks with hidden dimen-
+sion 256 and four attention heads. Each block applies point
+cross-attention, temporal self-attention, and a feed-forward
+network. The position head combines an attention-weighted
+average of initial point coordinates with a predicted offset.
+The rotation head predicts a 6-dimensional relative rotation,
+which is composed with the initial TCP orientation. The
+gripper head produces a closure logit.
+Joint training objective.
+The joint objective is
+L = 300Lfocus
+track + Lvis + 0.5Lmask
++ 0.1Lattn + 0.1Laction.
+(7)
+Here, Lfocus
+track supervises dense point motion with additional
+temporal weighting around grasp and release.
+Visibility
+is supervised with binary cross-entropy. Lmask and Lattn
+supervise the task masks and language grounding through
+attention, respectively. The main paper groups the track
+and visibility terms under Ltrk, and the mask and attention
+terms under Lground. The equation above specifies the indi-
+vidual loss weights.
+The action objective is a weighted average over predic-
+tion slots:
+Laction =
+∑︁K
+k=0 wk (Lpos,k + Lrot,k + 0.5Lgrip,k)
+∑︁K
+k=0 wk
+. (8)
+Lpos,k applies Smooth-L1 loss with β = 2 to the Eu-
+clidean distance between the predicted and ground-truth
+TCP positions, expressed in centimeters. The rotation loss
+is Lrot,k = 10θ2
+k, where θk is the geodesic rotation er-
+ror in radians. When gripper symmetry is enabled, we use
+the smaller error obtained from the original target orienta-
+tion and its 180◦rotation about the gripper approach axis.
+Lgrip,k uses binary cross-entropy with logits against the bi-
+nary open/close command. For clips containing grasp and
+release events at slots g and r, the slot weights are
+w0 = 0,
+wk = 0.3 + exp
+(︃
+−(k −g)2
+18
+)︃
++ exp
+(︃
+−(k −r)2
+18
+)︃
+,
+1 ≤k ≤K.
+(9)
+These weights emphasize actions near grasp and release
+while retaining supervision throughout the interaction.
+Wrist camera
+External RGB-D camera 1
+Wrist camera
+External RGB-D camera 2
+White-table setup
+Black-table setup
+Figure 8. Real-world robot setup. (left) The white-table setup for
+zero-shot evaluation. (right) The black-table setup for few-shot ex-
+periments. External RGB-D cameras 1 and 2 provide observations
+for the respective settings. The wrist camera is used only by meth-
+ods that take wrist observations, while TAM uses a single external
+RGB-D view.
+They are separate from the temporal weighting of the track
+objective.
+Training schedule and head fitting.
+We first train motion
+forecasting for 5,000 steps. We then cache the resulting la-
+tents and fit the action head for 20 epochs with the backbone
+fixed. Joint training subsequently updates the shared repre-
+sentation and task heads for another 10,000 steps, giving a
+15,000-step backbone training schedule. The intermediate
+head-fitting epochs are separate from this step count.
+During frozen-backbone head fitting, we use
+Lhead = Laction + 3Lpreserve,
+(10)
+where Lpreserve regularizes the head against changes from
+fixed reference action predictions. This term applies to head
+fitting and is not part of the joint backbone objective in
+Eq. 7.
+Optimization.
+We use AdamW with zero weight decay.
+The learning rates are 10−5 for the new backbone LoRA
+parameters and 10−4 for the task heads. Backbone train-
+ing uses eight GH200 GPUs across two nodes, with four
+GPUs per node. The global batch size is eight clips, with
+one gradient accumulation step. We use the final checkpoint
+of each prescribed training schedule.
+C. Robot Setup
+Hardware.
+Real-world experiments use a Franka Emika
+Panda robotic arm, while synthetic demonstrations use a
+Franka FR3. Both robots are equipped with a Robotiq 2F-
+85 gripper. Intel RealSense D435i cameras provide the ex-
+ternal RGB-D observations and wrist view. External camera
+1 is used for zero-shot experiments, while external camera
+2 is used for few-shot experiments. The same wrist-camera
+setup is used in both settings. Figure 8 shows the zero-shot
+(left) and few-shot (right) setups, with the external RGB-D
+and wrist cameras labeled.
+4
+MolmoBot reference
+Our wrist-camera setup
+Figure 9. Wrist-camera view. (left) The reference view repro-
+duced from MolmoBot [2]. (right) Our wrist-camera view, posi-
+tioned to show both gripper fingers and the space between them,
+with framing matched as closely as possible to the reference.
+Camera inputs.
+We position the wrist camera to show
+both gripper fingers and the space between them, with fram-
+ing as close as possible to MolmoBot’s reference view [2].
+Figure 9 compares the reference view (left) with our wrist-
+camera view (right). We use this wrist-camera configuration
+for all experiments and demonstration collection involving
+wrist observations. Wrist RGB observations are provided
+only to models that use wrist-camera inputs. TAM uses a
+single initial RGB-D observation from the corresponding
+external camera and does not use the wrist view.
+Camera calibration.
+For the few-shot setups, we esti-
+mate the camera-to-base transform from 21 poses of a
+flange-mounted ArUco marker using the Daniilidis hand-
+eye calibration method. The median reprojection errors are
+1.2 pixels for Build Bridge and 0.77 pixels for Open Tool-
+box.
+Plan preparation.
+Predicted TCP poses are transformed
+from camera coordinates into the robot base frame. For
+the few-shot executions, we interpolate positions linearly
+and rotations using spherical linear interpolation, produc-
+ing 99 target poses at intervals of 0.192 s. Joint configura-
+tions along the interpolated trajectory are computed using
+damped least-squares inverse kinematics with damping co-
+efficient 10−3. TAM executes the resulting plan open-loop
+without visual replanning.
+D. Zero-Shot Real-World Evaluation
+Evaluation conditions.
+We evaluate task types included
+in synthetic manipulation training under new real-world vi-
+sual and spatial conditions. The evaluation covers four con-
+ditions.
+1. Manipulation with partially occluded targets and desti-
+nations.
+2. Instruction-dependent target and destination selection
+among distractors.
+3. Thin-object manipulation requiring changes in grasp ori-
+entation.
+4. Pouring, including grasping, transport, and object rota-
+tion.
+We conduct ten trials per method in each evaluated suite.
+Initial configurations vary across the ten trials within each
+suite. All evaluated methods use the same initial configura-
+tion for each corresponding trial. MolmoBot is not evalu-
+ated on pouring because this task is absent from its released
+Franka training data.
+Scoring and partial outcomes.
+We assign scores of 1,
+0.5, and 0 to success, partial success, and failure, respec-
+tively, and report the mean episode score multiplied by
+100. A successful pick-and-place execution moves the in-
+structed object to the instructed destination without sub-
+stantially disrupting the surrounding scene. Partial credit
+is assigned when an execution manipulates the instructed
+target but does not complete the task cleanly because of
+substantial scene disruption. Examples include lifting the
+tablecloth together with the target or destabilizing occluding
+cups through contact. This criterion applies to the ground-
+ing, occlusion, and thin-object suites.
+For example, MolmoBot’s partial-credit grounding trial
+involved repeated unsuccessful grasp attempts that dis-
+placed the tablecloth. It subsequently lifted the instructed
+block together with the cloth without completing the re-
+quired pick-and-place.
+NovaFlow’s partial-credit thin-
+object trial similarly grasped the tablecloth together with
+the target. For pouring, success requires pouring almonds
+into the target plate without spillage, while executions that
+spill almonds outside the plate receive partial credit.
+The zero-shot grounding suite and the training-strategy
+ablation use separate trial sets. The latter reports binary suc-
+cess rather than partial-credit scores.
+Baseline
+configurations.
+We
+use
+the
+released
+No-
+vaFlow [12] and MolmoBot [2] models. We configure their
+inputs and execution procedures for our setup and provide
+the candidate-selection and execution support described be-
+low.
+NovaFlow.
+We follow NovaFlow’s pipeline and released
+settings as closely as possible for our robot setup, using off-
+the-shelf models for prompt expansion, video generation,
+tracking, segmentation, and grasp generation. We capture a
+640×480 external RGB-D observation with the arm moved
+away from the workspace. Following NovaFlow, we write
+the prompt in Chinese and specify manipulation by a visible
+human hand, a stationary camera, and an unobstructed view
+of the target object. Gemini 3.1 Pro Preview [22] expands
+the prompt with scene details, and we use its first response
+without manual revision. Wan2.1-I2V-14B-720P [24] gen-
+erates four video candidates with seeds 42 to 45, each con-
+taining 41 frames at 1280×720 resolution. Generation uses
+40 sampling steps, guidance scale 5.0, and shift 5. We re-
+place FlashAttention with PyTorch scaled dot-product at-
+tention on our ARM-based system.
+For each trial, we manually select the candidate that best
+follows the instruction and preserves the observed scene.
+We extract 3D point trajectories using TAPIP3D [28], with
+MegaSaM [14] and Depth Anything ViT-L [25] provid-
+5
+Initial observation
+Selected generated video
+Initial RGB
+Object contact
+Transport
+Final state
+Recovered plan
+Successful robot execution
+Flow / robot plan
+Grasp
+Transport
+Placement
+Figure 10. NovaFlow in an uncluttered scene. The task is to place a blue cup on a red plate. The same initial RGB observation and
+instruction are used to generate four video candidates with different seeds. Two to three candidates show plausible contact, transport,
+and final placement. These candidates are processed through 3D flow extraction and planning, with occluded tracks included, and one
+resulting plan is selected for execution. We show the initial observation, selected generated-video frames, recovered flow and robot plan,
+and successful execution. Across five trials, plans are obtained in all five and execution succeeds in four.
+ing depth estimation. GroundingDINO [16] and SAM2.1
+Hiera-Large [21] identify the instructed object in the initial
+frame using a short English description. Tracks originating
+inside this mask provide the object flow. We first retain only
+tracks visible throughout the generated video and retry with
+occluded tracks enabled when too few tracks remain for
+planning. GraspGen [18] generates grasp candidates from
+the object point cloud. We filter these candidates for scene
+collisions, grasp orientation, and table clearance, then prop-
+agate the selected grasp using rigid object motion estimated
+from the tracks to construct the robot trajectory. Plans use
+12 slots spaced 1.5 s apart and are executed open-loop.
+In addition to manual video selection and occluded-track
+retries, the uncluttered-scene evaluation below allows plan-
+ning from multiple plausible video candidates. These ad-
+justments give the baseline additional opportunities to ob-
+tain an executable plan.
+MolmoBot.
+MolmoBot retains external and wrist RGB
+observations with closed-loop execution. We retain its re-
+leased model inference settings. We reduce execution speed
+and limit joint velocity to mitigate abrupt motions. We al-
+low additional attempts after interruptions triggered by the
+fingertip-height limit or a controller reflex. These recovery
+attempts remain part of the same trial. This additional retry
+support is provided only to MolmoBot.
+Uncluttered-scene evaluation.
+We additionally evaluate
+NovaFlow in five trials of placing a blue cup on a red plate in
+an uncluttered scene. For each trial, we generate four video
+candidates from the same initial observation and instruc-
+tion using different seeds. Two to three candidates show
+plausible contact, transport, and final placement. We pro-
+cess these candidates through flow extraction and planning
+with occluded tracks enabled, then select one plan for ex-
+ecution. Plans are obtained in all five trials, and four exe-
+cutions succeed. The remaining trial stops with a Cartesian
+reflex. Figure 10 shows the initial observation, generated-
+video frames, recovered flow and robot plan, and execution
+from one successful trial.
+Observed failure patterns.
+NovaFlow failures occur at
+several stages of the pipeline. Generated videos can dupli-
+cate objects or change the instructed target or destination.
+Occlusion and inconsistent object motion can prevent us-
+able 3D flow extraction. Thin-object examples also expose
+cases in which a visually plausible interaction cannot be
+converted into a feasible robot plan. Even when grasping
+succeeds, pouring can fail because the container tilts during
+transport before reaching the destination. NovaFlow pro-
+duces no fully successful pours in the evaluated trials.
+MolmoBot repeatedly selects the red block in some trials
+instructing it to manipulate another block. Other observed
+failures involve collisions with occluding objects and con-
+tact with the table during grasping.
+TAM executes its predicted action sequence without vi-
+sual replanning. If a grasp fails, the remaining plan is exe-
+cuted without adapting to the resulting scene state.
+6
+E. Few-Shot Adaptation
+Tasks and demonstration sets.
+Open Toolbox requires
+grasping a handle and opening a hinged lid. Changes in the
+toolbox pose affect both the grasp and the opening trajec-
+tory. Build Bridge requires grasping a long bar and placing
+it across two separate blocks, adapting both grasping and
+placement to the scene.
+For each task, we collect two sets of ten real-world
+demonstrations.
+The 10-Similar set contains similar ini-
+tial configurations, while 10-Diverse varies object positions,
+orientations, and arrangements. Task adaptation uses only
+the ten demonstrations in the corresponding set, without
+mixing in synthetic episodes. Methods requiring track su-
+pervision use reliable pseudo tracks extracted with Track-
+Everything [7]. The filtering procedure is described in Sec-
+tion F.
+Evaluation configurations.
+Demo uses layouts matching
+the demonstrations. For Open Toolbox, Mod. and Large
+introduce moderate and large pose shifts. Large shifts re-
+quire changes to the opening trajectory as well as the handle
+grasp. Build Bridge uses separate OOD configurations for
+the two training conditions. The 10-Diverse OOD config-
+urations introduce substantially larger changes in the posi-
+tions and orientations of the bar and blocks. The two OOD
+conditions therefore represent different evaluation difficul-
+ties.
+Within each training and evaluation condition, all
+methods are evaluated on the same set of initial configu-
+rations.
+TAM adaptation.
+We initialize adaptation from the
+15,000-step synthetic-training checkpoint and use the same
+three-stage procedure for both tasks.
+1. Motion adaptation. We train for 300 steps with the ac-
+tion objective disabled, using a global batch size of eight
+clips across two nodes.
+2. Head fitting. We cache the adapted latents and fit the
+action head with the backbone fixed, initializing from the
+pretrained TAM head. The ten-demonstration dataset is
+repeated 50 times, and the head is trained for six epochs
+with language conditioning.
+3. Joint adaptation. We resume joint training for 200 steps,
+retaining the action coefficient of 0.1 in Eq. 7.
+During Open Toolbox adaptation, the mask head remains
+frozen at its synthetic-training weights.
+Checkpoint and evaluation protocol.
+We use the final
+checkpoint of each training stage or baseline schedule.
+Offline prediction evaluations on demonstrations excluded
+from training are used for diagnostic checks, not checkpoint
+selection. The task-success counts in the main paper come
+from separate physical robot executions.
+DP.
+We train the LeRobot diffusion policy [1] with a
+CNN–UNet action model. Each camera uses an ImageNet-
+initialized ResNet18. Images are letterboxed to 256 × 256
+and randomly cropped to 224 × 224 during training. The
+data rates are 15 fps for Open Toolbox and 20 fps for Build
+Bridge. The policy uses two observation steps, an action
+horizon of 16, and an execution horizon of eight. We use
+100 DDPM inference steps and train for 50,000 steps with
+batch size 64 on one GPU. The learning rate is 10−4 with
+cosine scheduling.
+DP3.
+We use the official DP3 [27] implementation. Point
+clouds are expressed in the robot base frame, cropped, and
+subsampled to 1,024 points by farthest-point sampling. The
+state and action dimensions are 8 and 7, respectively. The
+policy uses two observation steps, an action horizon of 16,
+an execution horizon of eight, and ten DDIM inference
+steps. We train for 3,000 epochs with learning rate 10−4
+and batch size 128 on one GPU.
+3PoinTr.
+We follow the released 3PoinTr [5] implementa-
+tion, training the track model and policy in two stages from
+random initialization. The initial point cloud contains 2,048
+points with robot regions excluded, and TrackEverything
+supplies the corresponding track supervision.
+The track model is trained for 4,500 epochs with learning
+rate 2 × 10−4, weight decay 10−4, batch size 50, and seed
+42. During policy training, the track backbone is frozen
+and its output tokens are detached. The four-query pooling
+module remains trainable together with the policy. The pol-
+icy uses point-cloud information, frozen track representa-
+tions, and proprioception, with a flow-matching action head
+using ten inference steps. It is trained for 6,000 epochs with
+learning rate 10−4, weight decay 0.01, and seed 123. Policy
+training uses three GPUs with batch size 50 per GPU.
+µ0.
+For the policy comparison, we initialize from the re-
+leased µ0 [11] model, keep its trace model frozen, and train
+only the action expert. The inputs include an external RGB
+image letterboxed to 256 × 256, a wrist RGB image, and an
+8-dimensional state. The 7-dimensional action contains the
+TCP change to the next frame and the gripper command.
+We use data sampled at 5 fps, action chunks of length 16,
+and percentile-based action normalization to [−1, 1]. The
+action expert is trained for 3,000 steps with learning rate
+10−4 and a global batch size of 64 across four GPUs.
+π0.5.
+We initialize from the released π0.5 [6] base check-
+point provided by LeRobot and fully fine-tune the model,
+including the vision encoder and language backbone. The
+external and wrist images are mapped to the base and wrist
+camera inputs. The data rates are 15 fps for Open Toolbox
+and 20 fps for Build Bridge. We use action chunks of length
+50, quantile normalization, and bfloat16 training.
+Training runs for 5,000 steps with global batch size
+32 across four GPUs.
+AdamW uses peak learning rate
+2.5 × 10−5, weight decay 0.01, betas (0.9, 0.95), and gra-
+dient clipping at 1.0. We retain the LeRobot schedule with
+1,000 warmup steps and cosine decay toward 2.5 × 10−6
+over a nominal 30,000-step schedule.
+No method uses held-out data for early stopping. After
+7
+training on 10-Similar, all five baselines reach 5/5 on the
+Open Toolbox Demo layout, which indicates that they are
+adequately trained on the demonstrated configurations.
+Success criteria.
+Each condition contains five physical
+trials. We report full-success counts and list partial suc-
+cesses separately.
+For Open Toolbox, success requires
+opening the lid sufficiently to reveal the contents. Grasping
+the handle without opening the lid to this extent receives
+partial credit. For Build Bridge, success requires the bar
+to remain supported across both blocks. A placement sup-
+ported by only one block receives partial credit. Executions
+that do not meet either condition are failures.
+Qualitative comparisons.
+Successful TAM executions
+adjust the grasp and subsequent motion to the new lay-
+out.
+Representative baseline failures continue toward a
+demonstrated location or direction after the object place-
+ment changes, sometimes reaching into an empty region.
+These examples complement the success counts by show-
+ing whether the learned movement changes with the scene.
+F. Motion Forecasting Evaluation
+We evaluate spatial generalization in predicted scene mo-
+tion on the same tasks as the few-shot execution evaluation.
+F.1. Evaluation Protocol
+Data and models.
+We evaluate TAM, 3PoinTr, and µ0
+adapted with 10-Diverse on ten OOD demonstrations per
+task, none of which are used for training. For µ0, we ad-
+ditionally fine-tune the Trace Expert Layers from the re-
+leased model for 1,500 steps with batch size 16 on one
+GPU. The trace supervision is constructed from TrackEv-
+erything pseudo 3D trajectories extracted from the same
+training demonstrations. This training is separate from the
+action-expert training used in the policy comparison.
+Reference trajectories and evaluation points.
+We use
+reliable TrackEverything trajectories as pseudo ground
+truth. Candidate tracks must satisfy the following condi-
+tions.
+• The visibility probability exceeds 0.5 in at least 60% of
+the frames.
+• Among frames with both a visible track and valid sen-
+sor depth, at least 80% have a depth discrepancy below
+max(0.02 m, 0.03z), where z denotes depth.
+• Displacement between successive tracking strides does
+not exceed 8 cm.
+• For Open Toolbox handles, the median rigid-alignment
+residual of the handle points is below 1 cm.
+We exclude gripper query points and episodes whose final
+TrackEverything object center differs by more than 10 cm
+from the object position in the robot-record-based episode
+export. These filters use reference data rather than model
+predictions.
+Evaluation points lie within the initial object mask,
+are initially visible, and have valid trajectory coordinates
+throughout the episode. We erode the mask by seven pixels
+for Build Bridge and three pixels for Open Toolbox, remove
+points more than 30 cm from the median initial 3D position,
+and select 12 points by 3D farthest-point sampling. Pre-
+dicted points are matched to the nearest TrackEverything
+reference point within four pixels in the initial image.
+Temporal correspondence.
+We map each model’s pre-
+diction steps to demonstration timestamps according to its
+output representation.
+• TAM predicts 22 slots. Each slot is associated with the
+timestamp whose recorded TCP position is nearest to the
+predicted TCP position at that slot.
+• µ0 predicts 32 path-based trace samples. Each sample is
+associated with a TrackEverything timestamp by match-
+ing the corresponding ground-truth trace point to the ref-
+erence trajectory while preserving temporal order.
+• 3PoinTr predicts ten keyframes, which are mapped to uni-
+formly spaced timestamps on the TrackEverything frame
+grid, following its training construction.
+At each timestamp, we use the nearest reference frame and
+evaluate only points visible in the reference. These corre-
+spondences are used for trajectory evaluation and do not im-
+pose a fixed execution timing on the policy.
+F.2. Metrics and Evaluation Intervals
+Metrics.
+ADE averages Euclidean point errors over the
+evaluated prediction steps, excluding the initial step. FDE
+measures the mean point error at the final evaluated times-
+tamp, while Center measures the distance between the pre-
+dicted and reference object centers at that timestamp. For
+Open Toolbox, the evaluated geometry corresponds to the
+handle.
+DTW aligns each predicted 3D point sequence with its
+reference trajectory over the evaluated interval. We use up
+to 100 uniformly sampled reference frames, retaining visi-
+ble observations. The local cost is 3D Euclidean distance,
+with diagonal, horizontal, and vertical transitions. The ac-
+cumulated cost is divided by the alignment-path length and
+averaged over points. All errors are reported in centimeters
+and averaged over ten episodes per task.
+Interpretation.
+Each demonstration provides one refer-
+ence trajectory, although different motions may accomplish
+the same task. Changes in lift height or approach path can
+therefore increase path errors without necessarily implying
+task failure. ADE depends on both spatial accuracy and
+the specified temporal correspondence. DTW reduces sen-
+sitivity to motion timing but still penalizes spatial path dif-
+ferences. FDE and Center complement these measures by
+assessing endpoint accuracy independently of the interme-
+diate path. Center alone does not assess object orientation
+or placement stability, so trajectory metrics are interpreted
+8
+Table 6. Motion forecasting over a common evaluation interval (cm, ↓). We use the same predictions and ten evaluation episodes per
+task as Table 2 of the main paper. While the main-paper table evaluates each method over its native prediction interval, here all methods are
+evaluated only up to the end of the µ0 prediction in each episode. TAM and 3PoinTr predictions are truncated to this interval, with linear
+interpolation at its endpoint, and all four metrics are recomputed. The µ0 results remain unchanged apart from rounding. Bold indicates
+the lowest error in each column.
+Method
+Open Toolbox
+Build Bridge
+ADE
+FDE
+DTW
+Center
+ADE
+FDE
+DTW
+Center
+3PoinTr [5]
+4.61
+9.89
+0.72
+9.77
+8.59
+16.83
+5.77
+14.75
+µ0 [11]
+5.47
+15.50
+1.44
+15.48
+5.21
+11.36
+3.56
+9.38
+TAM
+1.84
+4.12
+0.52
+3.83
+4.65
+9.31
+3.40
+7.06
+together with execution results. The estimated reference tra-
+jectories also limit the interpretation of small numerical dif-
+ferences.
+Prediction intervals.
+TAM and 3PoinTr predict through
+the demonstrated interaction. For µ0, trace conversion with
+the interval setting of 0.05 produces approximately 38 to
+48 future samples, while the training targets retain the first
+32. Its prediction therefore covers approximately 70 to 85%
+of demonstration time, averaging around 83% for Build
+Bridge and 75% for Open Toolbox. In the main-paper eval-
+uation, each method is evaluated over its own prediction
+interval. FDE and Center consequently refer to the fore-
+cast endpoint, which does not necessarily coincide with task
+completion.
+F.3. Forecasting Results
+Comparison over a common interval.
+We additionally
+evaluate all methods up to the same endpoint in each
+episode, defined by the end of the µ0 prediction. For TAM
+and 3PoinTr, we linearly interpolate between the predic-
+tions surrounding this timestamp and include the interpo-
+lated position as the final prediction. We recompute all four
+metrics from the same predictions and evaluation episodes
+used in Table 2 of the main paper, retaining each method’s
+temporal correspondence and prediction sampling.
+The
+main-paper table evaluates each method over its own pre-
+diction interval, while Table 6 uses the shared interval. This
+changes the reported TAM and 3PoinTr errors, while the µ0
+values are unchanged apart from rounding.
+Table 6 shows that TAM achieves the lowest errors
+across all four metrics on both tasks over the common in-
+terval. For Build Bridge, its ADE decreases from 5.63 to
+4.65 cm and DTW from 4.24 to 3.40 cm when restricted to
+this interval. Both are lower than the corresponding µ0 er-
+rors of 5.21 and 3.56 cm. This change in relative ranking
+shows that prediction coverage affects the path-error com-
+parison. Together with the lower FDE and Center errors,
+these results support TAM’s ability to adapt predicted mo-
+tion and endpoint positions to unseen scene configurations.
+Pose visualization and execution.
+Figure 5 of the main
+paper visualizes the predicted trajectories, with final object
+poses additionally shown for Build Bridge. These poses
+are obtained by Kabsch alignment between corresponding
+initial and predicted object points. This visualization relates
+the predicted motion and final placement to the initial scene
+geometry.
+Together with the strongest few-shot execution results,
+these findings support spatial generalization in both scene-
+motion prediction and robot action generation. The fore-
+casting and execution evaluations use separate episodes and
+provide complementary evidence. Trajectory errors assess
+agreement with demonstrated motion, while real-robot tri-
+als establish whether the predicted actions complete the
+task.
+G. Joint Learning Ablation
+Training strategies.
+All variants start from TrackCraft3R
+and use the same model architecture and synthetic manip-
+ulation data. The pretrained backbone and tracker LoRA
+remain frozen, while the new shared LoRA and task heads
+are trainable. Mask and attention-grounding supervision are
+identical across the strategies, with coefficients 0.5 and 0.1,
+respectively.
+• Action-only uses action and grounding supervision
+throughout manipulation training. It omits track and vis-
+ibility supervision. The optimizer is restarted at 5,000
+steps to match the training-stage boundary.
+• 2-stage first learns motion forecasting for 5,000 steps. Af-
+ter head fitting, it updates the shared representation and
+action head using action and grounding supervision with-
+out retaining motion supervision.
+• Joint shares the 5,000-step motion checkpoint with 2-
+stage and retains the joint objective in Eq. 7 during sub-
+sequent action learning.
+The manipulation-training data order and amount are
+matched across the schedules. Training continues to 15,000
+steps, while the main-paper learning curves show the inter-
+val through 10,000 steps. The comparison with Action-only
+evaluates the contribution of motion supervision during ma-
+9
+Table 7. Forecasting changes during action learning. Rela-
+tive changes in ADE from 8,000 to 10,000 training steps on 400
+held-out synthetic samples. Negative values indicate reduced er-
+ror. Changes are rounded to the nearest percent.
+Strategy
+Object
+Gripper
+Arm
+2-stage
++26%
++14%
++19%
+Joint
+−16%
+−7%
+−6%
+nipulation training. The comparison with 2-stage evaluates
+whether retaining that supervision during action learning
+provides a benefit beyond motion pretraining.
+Grounding and execution.
+We evaluate twenty physical
+trials, with five trials in each of four conditions. These are
+red block to blue bowl, red block to red bowl, white block
+to blue bowl, and blue block to blue bowl with a blue cup
+distractor. Success requires completing the instructed pick-
+and-place. Partial outcomes are counted as failures in this
+binary evaluation. Action-only, 2-stage, and Joint succeed
+in 5, 11, and 19 trials, respectively.
+Action-only frequently fails to distinguish the instructed
+destination, and its destination mask can activate both bowls
+despite a color-specific instruction. The 2-stage variant im-
+proves destination selection but remains vulnerable to the
+cup distractor and low-contrast white targets.
+Forecasting during action learning.
+We evaluate Joint
+and 2-stage on the same 400 held-out synthetic samples
+after their shared 5,000-step checkpoint. Object, gripper,
+and robot-arm ADE are measured separately. Table 7 sum-
+marizes the changes between 8,000 and 10,000 steps, com-
+plementing the learning curves from the shared 5,000-step
+checkpoint in the main paper.
+Over this interval, forecasting errors decrease under Joint
+and increase under 2-stage across all three regions. Together
+with the execution results, this supports retaining motion
+supervision while adapting the shared representation for ac-
+tion prediction.
+H. SimplerEnv Evaluation
+Environment and episodes.
+We evaluate TAM on the
+ManiSkill3 Bridge digital-twin environment with the Wid-
+owX embodiment in SimplerEnv [13]. The evaluation in-
+cludes the Spoon, Carrot, Stack, and Eggplant tasks. Each
+task contains 24 episodes using the seeds and episode iden-
+tifiers from the official evaluation script.
+Task success
+is determined by the environment’s success signal.
+No
+benchmark-specific training is performed.
+Inputs
+and
+instructions.
+TAM
+receives
+simulator-
+provided RGB-D observations and camera calibration. Im-
+ages with width 640 are padded to width 832 rather than
+resized horizontally. The resulting input resolution is 480×
+832. We express the task instruction using the training tem-
+plate Pick up X and place it in or on Y, with the task-specific
+object and destination. These instructions differ from the
+original benchmark wording.
+Action execution.
+TAM predicts TCP poses and gripper
+commands for 22 prediction slots from the initial observa-
+tion. The predicted poses serve as execution keyframes and
+are followed open-loop.
+Predicted TCP poses are trans-
+formed into the robot base frame. The controller receives
+end-effector delta commands comprising translation and
+XYZ Euler rotation at 5 Hz. Each control step is limited to
+3 cm of translation and 0.25 rad of rotation. Execution ad-
+vances to the next keyframe when the TCP is within 1.5 cm
+of the target position or after six control steps. The gripper
+command changes at keyframe arrival and is held for two
+control steps.
+Transfer conditions and results.
+Synthetic manipulation
+training uses a Franka FR3 with a Robotiq gripper, while
+evaluation uses WidowX. Carrots and eggplants are not ma-
+nipulated during training, baskets and towels are not used
+as placement targets, and stacking is absent from the train-
+ing tasks. Across the four tasks, TAM achieves an average
+success rate of 32.3% and an average grasp rate of 72.9%.
+Carrot-to-Plate reaches 79.2% success.
+The main table distinguishes policies trained on Bridge
+data, the modular SoFar pipeline, and models trained on
+out-of-domain synthetic data. The MolmoBot-Img entry is
+separately reported on SIMPLER-DROID with FR3 and is
+marked accordingly. It is not a WidowX evaluation under
+our rollout setup.
+I. Action Head Ablations
+Evaluation protocol.
+We evaluate TCP predictions on the
+same 400 held-out synthetic samples used for the forecast-
+ing evaluation in Section G. All learned variants, including
+the complete head, use the same training data, 15,000-step
+schedule, head-fitting procedure, and evaluation episodes.
+We report TCP position errors at grasp and placement, tra-
+jectory position error, and TCP rotation error at grasp. Po-
+sition errors are reported in centimeters and rotation errors
+in degrees. These are prediction errors rather than physical
+task-success rates.
+Variants.
+We compare the complete head with four vari-
+ants:
+• Without direct motion readout removes track and visibil-
+ity latents from the point tokens. Mask-based point selec-
+tion and initial geometry remain, testing the contribution
+of directly reading forecast latents.
+• Without point geometry removes the initial pointmap la-
+tents and geometric descriptors from the point tokens.
+The initial point coordinates remain available to the
+reference-based position output, and all other inputs are
+unchanged.
+• Direct position regression replaces the weighted combi-
+nation of initial point positions and a predicted offset with
+10
+Table 8. Action head ablations. Lower errors are better. Bold indicates the lowest error among learned variants. The oracle uses ground-
+truth gripper tracks without training or learned residual correction and is reported separately as a reference. Dashes indicate quantities not
+evaluated.
+Variant
+Grasp position
+(cm) ↓
+Placement position
+(cm) ↓
+Trajectory position
+(cm) ↓
+Grasp rotation
+(◦) ↓
+w/o direct motion readout
+7.48
+7.80
+9.05
+19.1
+w/o point geometry
+4.62
+4.78
+7.21
+19.7
+Direct position regression
+8.20
+7.02
+7.96
+18.8
+Kabsch + residual
+7.65
+6.85
+8.52
+38.3
+TAM (full)
+4.21
+4.04
+5.79
+14.9
+Kabsch oracle (GT tracks, no training)
+1.2
+—
+—
+4.0
+Initial RGB
+Object
+Destination
+Gripper
+Open Toolbox
+Build Bridge
+Figure 11. Task-dependent geometric cues. Initial observations and predicted object, destination, and gripper masks. Purple boxes
+highlight the destination predictions. (top) For Open Toolbox, destination responses are weak and overlap the handle, without identifying a
+separate placement region. (bottom) For Build Bridge, the destination mask covers both supporting blocks. These examples illustrate how
+the point groups accommodate interactions beyond placing one object at a separate destination.
+direct TCP position regression.
+• Kabsch + residual reconstructs TCP poses from de-
+coded gripper tracks using Kabsch alignment and applies
+a learned residual correction. This tests reconstruction
+from explicit tracks against the learned latent readout.
+Motion and geometry readout.
+Table 8 shows that the
+complete head achieves the lowest error among the learned
+variants across all four metrics. Removing direct motion
+readout produces the largest placement and trajectory er-
+rors, indicating that forecast latents contribute information
+beyond the retained geometry and mask-based point selec-
+tion. Removing point geometry also increases all four er-
+rors. Direct position regression produces the largest grasp-
+position error, supporting the use of initial point positions
+as spatial references for TCP prediction.
+Latent readout and track reconstruction.
+Kabsch re-
+construction with a learned residual has a grasp-rotation er-
+ror of 38.3◦, compared with 14.9◦for the complete head. To
+test whether accurate gripper tracks can support TCP pose
+reconstruction, we additionally apply Kabsch to ground-
+truth tracks without training or learned residual correction.
+This oracle achieves a grasp-position error of 1.2 cm and a
+grasp-rotation error of 4.0◦. Thus, accurate tracks support
+pose reconstruction in this evaluation, while the learned la-
+tent readout performs better than the tested reconstruction
+approach using predicted tracks.
+I.1. Task-Dependent Geometric Cues
+Figure 11 illustrates how the point groups provide geomet-
+ric context beyond pick-and-place.
+Open Toolbox requires a hinged opening motion without
+a separate placement destination. In Figure 11(top), desti-
+nation probabilities are low, leaving only a small number of
+points above the selection threshold. These points lie on the
+11
+Table 9. LIBERO-Spatial and LIBERO-PRO. Success rates (%)
+over 500 episodes per condition. Benchmark-specific training uses
+only LIBERO-Spatial data. TAM and GAM use RGB and depth
+observations, while the other baselines use RGB. Avg. is the mean
+over the four PRO perturbations. Bold indicates the highest score
+in each column.
+Method
+Spatial
+LIBERO-PRO
+Lan. Object Position Task Avg.
+OpenVLA [9]
+84.2
+62.4
+86.2
+0.0
+46.8 48.9
+µ0 [11]
+94.0
+77.8
+85.8
+6.4
+31.4 50.4
+FastWAM [26]
+96.8
+67.0
+95.6
+0.0
+30.6 48.3
+FasterWAM [17]
+97.4
+95.0
+95.2
+7.0
+39.0 59.1
+GAM [3]
+97.8
+95.8
+96.4
+4.0
+0.0
+49.1
+TAM
+98.0
+75.0
+94.2
+50.8
+31.6 62.9
+handle also selected by the object mask.
+In Figure 11(bottom), the destination mask covers both
+supporting blocks, providing geometry for a destination de-
+fined by two objects. These examples show that the des-
+tination group can overlap the manipulated region or span
+multiple objects, without requiring a fixed pick-and-place
+structure with a separate destination object.
+J. LIBERO and LIBERO-PRO Evaluation
+Evaluation setup.
+We evaluate TAM on LIBERO-
+Spatial [15] and its corresponding LIBERO-PRO [29] per-
+turbations in language, objects, positions, and tasks. We
+focus on LIBERO-Spatial to test whether learned inter-
+actions transfer to changes in object layout.
+The Posi-
+tion condition exchanges object locations. For the com-
+parison in Table 9, benchmark-specific training uses only
+LIBERO-Spatial demonstrations, with no additional train-
+ing on PRO conditions. Each evaluation condition contains
+500 episodes. TAM uses the benchmark’s 256 × 256 RGB
+observations and simulator-provided depth, formatted on a
+480 × 832 input canvas. GAM also uses depth, while the
+other baselines use RGB observations.
+TAM adaptation.
+We initialize TAM from the 15,000-
+step synthetic-training checkpoint and adapt it using all 500
+LIBERO-Spatial demonstrations, comprising 50 demon-
+strations for each of ten tasks. Training runs for 1,500 steps
+with a configured global batch size of eight clips across
+eight GH200 GPUs.
+We update the rank-128 attention
+LoRA parameters, learnable future latents, mask head, and
+action head, while keeping the base DiT weights, pretrained
+tracker LoRA, VAEs, and umT5 text encoder frozen. We
+use AdamW with a constant learning rate of 10−4, reduced
+to 3 × 10−5 for the action head, gradient clipping at 1.0,
+and no warmup. Motion forecasting and action prediction
+are trained jointly.
+Training annotations.
+We use the original instructions
+stored in the LIBERO demonstrations. As in Pri4R [8], we
+use simulator geometry to construct dense 3D point-track
+supervision. These trajectory annotations are used only for
+training. At inference, TAM uses the initial RGB-D obser-
+vation, instruction, and robot state. Each valid initial depth
+pixel is back-projected into 3D, attached to its associated
+body, and propagated through the demonstration using that
+body’s poses. Visibility requires agreement with the ren-
+dered depth and segmentation. For training mask annota-
+tions, the destination body is identified from the instruc-
+tion’s placement phrase, and the manipulated object is se-
+lected as the remaining scene-object body with the largest
+displacement between the initial and final frames. Gripper
+masks are obtained from the gripper links.
+Baseline
+training.
+OpenVLA
+[9]
+uses
+its
+official
+LIBERO-Spatial checkpoint. Our result of 84.2% is close
+to its reported performance of 84.7 ± 0.9%. GAM [3] uses
+its released LIBERO-Spatial checkpoint and evaluation
+code.
+FastWAM [26] and FasterWAM [17] follow their
+released training recipes, with the training data restricted
+to Spatial instead of all four LIBERO suites.
+For µ0,
+we adapt its released training code for RoboCasa [20] to
+LIBERO-Spatial, keeping the pretrained trace model frozen
+and training only the action expert. We use a global batch
+size of 256, 1,000 warmup steps, and 9,700 training steps.
+Inference protocol.
+We retain the baselines’ released
+action-execution schedules. FastWAM and FasterWAM use
+ten denoising steps and replan every ten environment steps.
+µ0 executes eight actions from each 16-step chunk before
+replanning, while OpenVLA predicts and executes one ac-
+tion per step. TAM predicts the full action sequence once
+per episode.
+Generalization under perturbations.
+Table 9 shows that
+TAM achieves the highest success rate on the standard Spa-
+tial suite and the highest average across the four PRO per-
+turbations. The strongest advantage appears under Position.
+Although several baselines approach TAM on the standard
+suite, their success rates fall to at most 7.0% when object
+positions are exchanged, compared with 50.8% for TAM.
+GAM also uses depth and achieves 4.0% under Position,
+so depth input alone does not account for the gap. This
+result complements the real-world few-shot evaluation by
+showing that TAM can perform learned interactions under
+changed scene layouts.
+Some baselines achieve higher scores on Language, Ob-
+ject, and Task, while TAM’s Object score is within 2.2 per-
+centage points of the best method. Language and Task per-
+turbations remain more challenging, and the overall advan-
+tage is driven primarily by performance under spatial rear-
+rangement.
+Inference time.
+All timings are measured on a single
+NVIDIA GH200.
+TAM predicts the full horizon in one
+12
+Figure 12. Additional track and action predictions. 2D and 3D visualizations of predicted scene tracks and TCP plans for zero-shot and
+few-shot real-world tasks. Both outputs are decoded from shared motion latents conditioned on the initial observation and task instruction.
+model call taking 4.9 s, comparable to the cumulative model
+inference time per episode of µ0, FastWAM, and Faster-
+WAM, which ranges from 4.4 to 6.0 s. TAM has a longer
+delay before the first action, while these closed-loop base-
+lines require at most 0.6 s per model call.
+K. Additional Qualitative Results
+Figure 12 presents additional scene-track and TCP-plan
+predictions for zero-shot and few-shot real-world tasks.
+Both outputs are predicted from the same initial observa-
+tion through the shared motion representation. The visual-
+izations complement the execution results by showing the
+anticipated scene motion and corresponding robot plans in
+relation to the initial scene geometry.
