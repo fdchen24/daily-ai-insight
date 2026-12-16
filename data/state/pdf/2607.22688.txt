@@ -1,0 +1,827 @@
+Co-Harness: Co-Evolving Harnesses and Model
+Weights for LLM Agents
+Zhengyu Chen1,†, Teng Xiao2,†, Huaisheng Zhu1, Yige Yuan4, Luan Zhang1, Zheqi Lv3, Jingang Wang1
+1Meituan,
+2Allen Institute for AI,
+3Cornell University,
+4Independent
+chencsmat@gmail.com
+†Equal contribution.
+Abstract.
+Post-training tool-using agents involves both learning model parameters and designing
+the runtime harness that generates their interaction trajectories. When the harness remains fixed,
+model updates can change agent behavior without corresponding adjustments to prompts, tools,
+skills, middleware, and memory. We introduce Co-Harness, a framework that alternates harness
+optimization with model post-training. An LLM-based HarnessCritic analyzes failed trajectories and
+proposes local harness edits, which are retained after validation. The model is then fine-tuned on
+quality-filtered trajectories collected under the updated harness, and the resulting model guides the
+next round of harness search. We evaluate Co-Harness on repository-level coding benchmarks SWE-
+bench Verified and SWE-bench Pro, and on tool-integrated mathematical reasoning benchmarks
+AIME24, AIME25, and HMMT25. Performance improves over two joint rounds across the evaluated
+model–benchmark pairs. A separate 200+ hour case study with model weights fixed documents
+automated runtime repair, execution-efficiency changes, and ensemble exploration. Co-Harness
+incorporates adaptation of the trajectory-generating runtime into the model-training process.
+1
+Introduction
+Co-evolve Agent Harness and Weights
+Agent 
+Harness
+Agent 
+Weights
+• Fewer failures & 
+High-quality responses
+• Richer training trajectories 
+for SFT with evolved harness
+• Distills improved harness  
+in model weights by SFT
+• Provide better harness 
+with updated models
+• High-quality training Rollouts
+• Better harness by better models 
+• Harness and model co-evolution
+Figure 1: Co-evolution of the harness and model. Harness
+improvements enable useful training trajectories; model updates
+change the behavior and failures that guide subsequent harness
+optimization.
+Post-training an agent is not only about
+training model weights, but also about
+designing the runtime system around the
+model.
+In practice, an agent consists
+of two coupled components: model pa-
+rameters and the Harness that elicits,
+executes, verifies, and records its behav-
+ior. The Harness includes prompts, tools,
+reusable skills, middleware, retry logic,
+context management, and memory. Cur-
+rent post-training pipelines treat these
+components asymmetrically. The model
+is updated through supervised fine-tuning,
+reinforcement learning, or preference op-
+timization, while the Harness is usually
+hand-designed and fixed. This creates a
+mismatch: the Harness determines the trajectories used for training, yet it is not improved from failures
+observed during training. A bad tool schema, missing retry hook, short turn limit, or underspecified prompt
+can prevent useful trajectories from being generated. As models become more capable in software engineering
+and tool-use settings, the fixed Harness becomes an important bottleneck for automating AI R&D [1].
+Existing work addresses both sides of this problem, often separately.
+Agent post-training learns from
+interaction trajectories, while harness optimization revises the system around the model using execution
+feedback. Recent examples include Meta-Harness, Agentic Harness Engineering, and AEvo [2–4]. Their
+1
+arXiv:2607.22688v2  [cs.AI]  14 Dec 2026
+Model Alignment
+Harness Critic
+Task Set
+Problems / Benchmarks
+math / coding /
+reasoning tasks
+Agent Rollouts
+failure taxonomy
+timeout/schema mismatch/memory overflow/…
+Reasoning /
+Planning
+Action /
+Tool Call
+Error Trace
+Agent System
+Harness Φ
+Prompt · Tools · Skills 
+Hooks · Strategy · Memory
+Model θ
+Parameters
+ωt+1 = arg maxω
+!
+(x,ε)→Dt log pω(ε | x)
+At = C
+!
+F→
+t , ωt
+"
+ωt+1 = Apply (ωt, AggregateDi! (At))
+Dt = {(xi, ωi) : R (xi; εt, ϑt) = 1}
+Pass Trace
+…
+Final 
+Answer
+Figure 2: Information flow through the two update paths. Failed training trajectories guide harness
+edits. After validation, the same model generates fresh trajectories under the accepted harness for filtering
+and SFT.
+editable runtime structures motivate treating the harness as an optimization variable. However, the optimized
+Harness is still wrapped around a fixed model. It improves how the current model runs at inference time, but
+it is not part of the post-training loop that produces trajectories, filters them, and updates the next model.
+This motivates our question: can harness evolution be coupled with model post-training, so that the system
+that generates training data improves together with the model trained on that data?
+We propose Co-Harness, a simple dual-loop recipe for agent post-training. As shown in Figure 2, each
+round starts from a model θt and a Harness ϕt. The agent first collects rollouts on a task set. An LLM-based
+HarnessCritic examines failed trajectories to distinguish model errors from harness issues such as ambiguous
+prompts, tool schema errors, missing skills, or middleware mismatches. For harness issues, it proposes local
+edits. We accept an edit only if it improves reward on targeted validation tasks without lowering reward on
+regression-check tasks. The current model collects fresh trajectories under the accepted harness ϕ⋆
+t . We use
+the filtered trajectories to fine-tune the next model θt+1. The updated model starts the next round, where
+it may expose new harness-level bottlenecks. The key idea is that the harness should not be treated as a
+fixed data-generation environment. The intended feedback is that runtime repair improves the trajectories
+available for learning, while model updates change the failures that guide subsequent repair:
+Better harness →better trajectories →stronger model →better harness →. . .
+This makes the harness a learnable part of the post-training system, rather than a static scaffold around the
+model. Our contributions are:
+• We formulate agent post-training as a joint optimization problem over the model and its harness. Co-
+Harness alternates between improving the harness from failures and training the model on trajectories
+generated by the improved harness.
+• We introduce HarnessCritic, a failure-driven procedure for harness. Given failed trajectories, HarnessCritic
+diagnoses harness-level failures and proposes edits across prompts, tools, skills, middleware, and memory
+policies. Validation determines which edits are retained.
+• We report performance gains over two joint rounds in repository-level coding and tool-integrated
+reasoning. A separate 200+ hour run with model weights fixed documents automated runtime repair,
+execution-efficiency changes, and ensemble exploration.
+2
+2
+Related Work
+Agent post-training.
+AgentTuning learns from interaction trajectories, while SWE-smith and R2E-Gym
+provide tasks and executable environments for training software agents [5–7]. SWE-Lego combines real and
+synthetic tasks with filtered trajectories for SFT [8]. SWE-Master separates source tasks, rollout filtering,
+and SFT/RL stages [9]; DeepSWE uses an R2E-Gym training subset excluding repositories shared with
+Verified [10]. STaR and ReST iterate between generating supervision and updating the model [11, 12]; ReTool
+and ToRL study learning with executable tools [13, 14]. Co-Harness uses quality-filtered trajectories for SFT,
+but also revises the runtime that produces those trajectories. It couples runtime repair with model training
+through the trajectories collected for SFT.
+Harness optimization.
+DSPy, MIPRO, TextGrad, and GEPA optimize language-model programs or
+their textual components using feedback [15–18]. ExpeL and ACE retain experience in reusable textual
+contexts [19, 20], while ADAS searches over agent implementations [21]. SWE-agent demonstrates the
+importance of the agent–computer interface for coding [22]. More directly, Meta-Harness searches harness
+code using source, scores, and execution traces [2]; Agentic Harness Engineering structures editable components
+and diagnostic evidence [3]; AEvo revises the procedure or context governing agentic evolution [4]. These
+works motivate an editable runtime. Co-Harness connects accepted runtime edits to new training trajectories,
+then resumes harness search with the updated model.
+3
+Method
+Co-Harness alternates harness improvement and model improvement. The working hypothesis is that runtime
+repair changes the supervision available to the model, while model updates change which runtime failures
+are useful to address next. The framework is summarized in Figure 2; Algorithm 4 gives the step-by-step
+execution of one joint round.
+3.1
+Problem Formulation
+Let πθ be a language model and Hϕ its runtime harness. We represent the harness as
+ϕ = (P, T, S, W, M),
+(1)
+where P specifies prompts, T tool interfaces, S reusable skills, W middleware, and M memory policies.
+Middleware includes runtime strategies, execution control, interception hooks, and context management;
+Hooks and Strategy in Figure 2 both belong to W. An episode on task x produces a trajectory τ ∼pθ,ϕ(τ | x)
+and an outcome v(x, τ) from a task verifier. The expected task reward is
+J(θ, ϕ) = Ex∼X, τ∼pθ,ϕ(·|x)[v(x, τ)].
+(2)
+The joint objective is maxθ,ϕ J(θ, ϕ). We pursue this objective through alternating harness search and
+supervised model updates. Harness candidates require costly rollouts, outcomes are sparse, and model
+updates change the trajectory distribution under which a harness was selected.
+A harness edit changes more than a final answer. It changes the observations the model sees, the actions it
+can execute, and which episodes survive long enough to produce supervision. Co-Harness therefore alternates
+a harness update with a model update, using task verification to connect the two.
+3.2
+Alternating Optimization
+We distinguish initialization from joint optimization. Starting with model θ0 and human-designed harness
+ϕH, an initial harness-only pass produces ϕ0. The evaluated pair (θ0, ϕ0) is R0; no model training has yet
+3
+Table 3: Stage definitions. Each joint round updates the harness before collecting SFT trajectories. The
+initial Human→R0 search is separate from the harness update inside R1.
+Stage
+Evaluated pair
+Operations since the preceding stage
+Human
+(θ0, ϕH)
+Human-authored starting harness; no updates.
+R0
+(θ0, ϕ0)
+Initial harness-only search; model fixed.
+R1
+(θ1, ϕ1)
+Search with θ0 to obtain ϕ1; collect D0 with (θ0, ϕ1); SFT to obtain θ1.
+R2
+(θ2, ϕ2)
+Search with θ1 to obtain ϕ2; collect D1 with (θ1, ϕ2); SFT to obtain θ2.
+Algorithm 4 One joint round of Co-Harness
+Require: Model θt, harness ϕt, training tasks, training-side validation subsets, inner budget K
+1: ϕ ←ϕt
+2: for k = 1, . . . , K do
+3:
+Collect failures F−from training tasks under (θt, ϕ)
+4:
+At ←C(F−, ϕ); ∆←AggregateDiffs(At)
+5:
+Validate candidate ˜︁ϕ = Apply(ϕ, ∆) against ϕ
+6:
+if targeted performance improves and regression checks pass then
+7:
+Commit candidate and set ϕ ←˜︁ϕ
+8:
+else
+9:
+Reject candidate and retain ϕ
+10:
+end if
+11: end for
+12: Set ϕ⋆
+t ←ϕ and collect fresh training rollouts under (θt, ϕ⋆
+t )
+13: Retain trajectories with q(x, τ) = 1 to form Dt
+14: Train θt+1 ←SFT(θt; Dt)
+15: Set ϕt+1 ←ϕ⋆
+t
+16: return (θt+1, ϕt+1)
+occurred. For joint round t + 1, the input is (θt, ϕt):
+ϕ⋆
+t = HarnessUpdate(θt, ϕt),
+(3)
+Dt = {(x, τ) : τ ∼pθt,ϕ⋆
+t (· | x), q(x, τ) = 1},
+(4)
+θt+1 = SFT(θt; Dt).
+(5)
+We set ϕt+1 ←ϕ⋆
+t . The indicator q records whether a training trajectory passes the verifier or satisfies the
+task-specific quality criteria. The outcome v measures task performance. The general schedule can stop
+when no candidate passes validation or gains remain below a threshold for consecutive rounds. Our main
+experiments run two joint rounds, denoted R1 and R2.
+To measure the change at each step, we evaluate three pairs in a joint round. The starting pair (θt, ϕt) and
+the pre-SFT pair (θt, ϕt+1) share the same weights. The pre-SFT pair and the post-SFT pair (θt+1, ϕt+1)
+share the same harness. The latter pair defines the round endpoint in Table 3. A harness edit can change
+the training trajectories even when the pre-SFT score on held-out tasks stays the same. We report the
+intermediate checkpoints for Qwen3-32B on SWE-bench Verified in Section 5.2.
+3.3
+Harness Update
+HarnessCritic, denoted C, receives failed trajectories and the active harness configuration. Its output is the
+attribution set At = C(F−, ϕ), containing one structured record per failure. The local ϕ is updated during the
+transition from t to t + 1, starting from ϕt. Each record contains a root-cause label, the implicated harness
+component, severity, evidence from the trace, and a proposed edit. The actionable labels cover prompt
+4
+ambiguity, tool-interface errors, missing skills, middleware mismatches, and memory failures. A separate
+model-side label permits abstention: an incorrect derivation or an incorrect patch does not automatically
+justify editing the harness. Appendices C and G give the taxonomy, initial TIR configuration, and attribution
+interface.
+The attribution interface separates trace evidence from the proposed intervention. For example, repeated tool
+calls can reflect a rejected argument schema, a middleware policy that leaves an unproductive loop running,
+or a model-side reasoning error. The trace evidence identifies the event to explain; the component label and
+field path locate a candidate change. Its old and new values specify the intervention to validate. Records
+labeled agent error are excluded from patch generation.
+HarnessCritic proposes failure diagnoses for validation. We rank candidate edits by recurrence, severity, and
+consistency of the proposed field path, then combine compatible suggestions with AggregateDiffs(At). Each
+candidate records the affected field or code region and its prior value, making the intervention inspectable and
+reversible. Concrete candidates include correcting a tool schema, changing a retry hook, or adjusting output
+truncation. Recurrence and severity prioritize the search, and validation determines which candidates are
+retained. When several edits are combined, validation measures their joint effect at the configuration level.
+The acceptance rule compares a candidate to the current harness with the model fixed. On validation subsets
+targeting the failure and checking other behaviors, respectively, it requires
+∆Jtarget > 0,
+∆Jcheck ≥0.
+(6)
+Accepted candidates enter a versioned registry for subsequent use and comparison; rejected candidates leave
+the current harness unchanged. Here, ∆J denotes the candidate-minus-current empirical reward on the
+corresponding validation subset. The regression check is scoped to that subset; final performance is measured
+separately on held-out evaluation tasks.
+3.4
+Model Update
+With ϕ⋆
+t fixed, the current task model generates fresh rollouts on training tasks. We use verified or quality-
+filtered trajectories for SFT (Section 4.1). A trajectory includes the interaction context, model actions, tool
+observations, and verified outcome. The SFT objective applies to model response tokens conditioned on the
+interaction context. In shorthand, the update optimizes
+L(θ; Dt) = −
+∑︂
+(x,τ)∈Dt
+log pθ,ϕ⋆
+t (τ | x),
+(7)
+where the model likelihood applies to generated decisions rather than to the external tool transition itself.
+The purpose is to internalize behavior enabled by the improved harness. The resulting model may expose
+new runtime bottlenecks, motivating the next harness update. Whether the resulting model can retain that
+behavior under a different harness is a separate transfer question, not guaranteed by the training objective.
+In particular, executable infrastructure such as process cleanup remains part of the harness; SFT can learn
+response and tool-use behavior, not replace that infrastructure.
+4
+Experiments
+We evaluate Co-Harness on repository-level coding and tool-integrated reasoning (TIR). The main results
+report the final scores of each model–harness pair; Section 5 examines how that capability develops across
+rounds, model scales, and harness revisions.
+4.1
+Experimental Setup
+Models and stages.
+We use Qwen3-8B and Qwen3-32B [23] as task models in both domains. GLM-5.3
+serves as HarnessCritic. It proposes diagnoses and runtime edits, while the current Qwen3 model generates
+5
+Table 5: Coding results by model scale. Resolved tasks (%). †: published single-attempt results;
+unmarked: our aggregate evaluations. Bold identifies Co-Harness; underlining marks the highest reported
+score within each benchmark’s 8B/32B group. Harnesses and budgets differ across systems. Full round-wise
+results: Table 12.
+Model / Method
+Harness
+Resolved
+(a) SWE-bench Verified
+Closed-source references
+Claude 3.7 Sonnet†S
+SWE-agent
+58.2
+Larger open-weight references
+Qwen3-235B-A22B†S
+OpenHands
+34.4
+Open-weight dense models: 8B
+SWE-Lego-Qwen3-8B†L
+OpenHands
+42.2
+Qwen3-8B (Human)
+Human-designed
+5.0
+Co-Harness-8B (Ours)
+Co-evolved
+43.0
+Open-weight dense models: 32B
+SWE-Lego-Qwen3-32B†L
+OpenHands
+52.6
+DeepSWE-Preview-32B†E
+R2E-Gym
+42.2
+SWE-Master-32B-RL†M
+R2E-Gym
+61.4
+Qwen3-32B (Human)
+Human-designed
+12.9
+Co-Harness-32B (Ours)
+Co-evolved
+61.8
+(b) SWE-bench Pro
+Public split: 731 tasks
+Closed-source references
+GPT-5 (high)†P
+SWE-agent
+41.8
+Claude Sonnet 4.5†P
+SWE-agent
+43.6
+Larger open-weight references
+GPT-OSS-120B†P
+SWE-agent
+16.2
+Kimi K2 Instruct†P
+SWE-agent
+27.7
+Open-weight dense models: 8B
+Qwen3-8B (Human)
+Human-designed
+0.2
+Co-Harness-8B (Ours)
+Co-evolved
+18.1
+Open-weight dense models: 32B
+Qwen3-32B (Human)
+Human-designed
+3.4
+Co-Harness-32B (Ours)
+Co-evolved
+30.6
+S: Yang et al. [6]; L: Tao et al. [8]; E: Luo et al. [10]; M: Song et al. [9]; P: Deng et al. [24]. Human uses the initial harness and
+weights. Co-Harness uses R2. S: historical scores compiled in SWE-smith. L: Git-hacking-prevented scores. P: Pro paper v2, not
+the later 642-task dataset V2. No multi-candidate TTS scores are included. Protocols: Appendix A.1.
+the trajectories used for SFT. The critic thus influences training through the harness that the task model
+encounters. We evaluate the initial human-designed harness (Human), the first optimized harness with the
+original weights (R0), and the endpoints of two joint rounds (R1 and R2). Table 3 and Appendix B give
+the evaluated pairs and scores.
+Training tasks and held-out evaluation.
+We draw coding tasks from SWE-smith and R2E-Gym [6, 7]
+and mathematical problems from Nemotron-Math [26]. Failed training rollouts guide diagnosis. We use
+training tasks for candidate selection, regression checks, and SFT data collection. We hold out evaluation
+instances from all of these steps. For coding, this split is by issue, so training and evaluation may involve the
+same repository. Appendix A details the selection protocol for each fixed-weight study.
+Coding tasks and metric.
+The initial coding harness lets the agent navigate a repository, edit files, and
+run shell commands. Executable tests verify the resulting patch for trajectory filtering. Harness edits can
+6
+Table 6: TIR results by model scale. Accuracy (%). †: published results; unmarked: our evaluations.
+Bold identifies Co-Harness; underlining marks the highest reported score per task among the listed models in
+each dense 8B or 32B group, not a matched-protocol ranking. Tools denotes code-interpreter access. Full
+round-wise results: Table 13.
+Model / Method
+Tools
+AIME24
+AIME25
+HMMT25
+Closed-source references
+Gemini-2.5-Flash-Thinking-0520†D
+No
+82.3
+72.0
+64.2
+o3-mini (medium)†D
+No
+79.6
+76.7
+53.3
+Other open-weight scales / MoE
+DeepSeek-R1-0528 (671B)†D
+No
+91.4
+87.5
+79.4
+Qwen3-235B-A22B (Thinking)†D
+No
+85.7
+81.5
+62.5
+Open-weight dense models: 8B
+DeepSeek-R1-0528-Qwen3-8B†D
+No
+86.0
+76.3
+61.5
+Qwen3-8B (Human)
+Yes
+59.3
+51.3
+34.7
+Co-Harness-8B (Ours)
+Yes
+86.7
+78.3
+62.9
+Open-weight dense models: 32B
+ReTool-Qwen-32B†R
+Yes
+67.0
+49.3
+—
+ReTool-R1-32B†R
+Yes
+72.5
+54.3
+—
+Qwen3-32B (Human)
+Yes
+72.0
+61.3
+46.7
+Co-Harness-32B (Ours)
+Yes
+87.3
+86.3
+77.0
+D: DeepSeek-AI [25]; R: Feng et al. [13]. Human uses the initial harness and weights. Co-Harness uses R2. D includes transcribed
+closed-model references. ReTool-Qwen/R1 use Qwen2.5-Instruct/DeepSeek-R1-Distill backbones. Qwen3-235B is the original
+Thinking model; 235B/22B denotes MoE total/active size. Protocols and missing entries: Appendix A.1.
+change how the agent uses these tools, while the benchmark definitions and scoring logic remain fixed. We
+report the percentage of issues resolved on SWE-bench Verified and the 731-task public split of SWE-bench
+Pro [24, 27, 28].
+TIR tasks and metric.
+Agents interleave reasoning with Python execution, and a verifier checks the
+final answer. The initial harness dispatches calls to a sandboxed subprocess with a 30-second timeout and
+allows up to 15 turns (Appendix G). Each joint round uses K = 5 inner harness-search iterations followed by
+SFT. We evaluate on AIME24, AIME25, and HMMT25, each with 30 problems. We estimate pass@1 by
+averaging 32 single-attempt outcomes per problem and weight the six model–benchmark pairs equally in TIR
+summaries. The separate fixed-weight case study also evaluates a six-trajectory majority vote (Section 5.3).
+Reporting scope.
+Results are point estimates for the evaluated model–harness configurations. TIR pass@1
+averages repeated single-attempt outcomes from each configuration. Uncertainty reporting and published
+baseline protocols are detailed in Appendices A and A.1.
+4.2
+Main Results across Coding and TIR
+Coding.
+Table 5 reports final Verified scores of 43.0% and 61.8%, and Pro scores of 18.1% and 30.6%,
+for 8B and 32B. On Verified, the 32B score is numerically higher than the listed 32B references, exceeding
+SWE-Lego by 9.2 pp and SWE-Master by 0.4 pp. SWE-Lego and DeepSWE provide same-backbone references;
+historical larger-model systems contextualize the absolute scores. Pro references range from GPT-OSS-120B
+and Kimi K2 to GPT-5 and Claude Sonnet 4.5.
+TIR.
+In Table 6, the 8B scores of 86.7%, 78.3%, and 62.9% are the highest among the listed 8B models,
+exceeding DeepSeek’s Qwen3-8B distillation by 0.7, 2.0, and 1.4 pp. The 32B scores exceed the stronger
+7
+Human
+R0
+R1
+R2
+0
+20
+40
+60
+Resolved tasks (%)
+43.0
+18.1
+(a) Coding: Qwen3-8B
+Verified
+Pro
+Human
+R0
+R1
+R2
+61.8
+30.6
+(b) Coding: Qwen3-32B
+Verified
+Pro
+Human
+R0
+R1
+R2
+0
+20
+40
+60
+80
+100
+Pass@1 (%)
+86.7
+78.3
+62.9
+(c) TIR: Qwen3-8B
+AIME24
+AIME25
+HMMT25
+Human
+R0
+R1
+R2
+87.3
+86.3
+77.0
+(d) TIR: Qwen3-32B
+AIME24
+AIME25
+HMMT25
+Figure 7: Continued gains across both task families. Columns show model sizes; rows show Coding and
+TIR with their respective metrics. Human→R0 updates only the harness; R1 and R2 each add a harness
+update and SFT. Endpoint labels report R2 scores.
+ReTool-R1-32B reference by 14.8 pp on AIME24 and 32.0 pp on AIME25; ReTool uses a different backbone
+and does not report HMMT25. The 32B results also exceed the original Qwen3-235B-A22B Thinking reference
+on all three tasks, while full-size DeepSeek-R1-0528 scores higher on each benchmark.
+The reference results use the harnesses and inference budgets specified in their source publications (Ap-
+pendix A.1). Section 5 examines the stage-wise improvements within Co-Harness.
+5
+Analysis and Discussion
+5.1
+Gains across Optimization Rounds
+Figure 7 shows the complete progression for both task families. All ten model–benchmark pairs improve after
+the initial harness-only update and after each joint round. On Coding, R0→R2 gains are 34.6 and 42.6 pp on
+Verified and 17.3 and 25.8 pp on Pro for 8B and 32B, respectively. Mean TIR accuracy rises from 58.5% at
+R0 to 73.5% at R1 and 79.8% at R2, a cumulative gain of 21.2 pp over R0 and 25.5 pp over Human.
+The second joint round adds 11.4 and 19.6 pp on Verified, compared with 3.8 and 3.0 pp on Pro. Across TIR
+pairs, it adds 6.3 pp on average, accounting for 29.5% of the joint-round gain. Nine of ten pairs have a smaller
+second-round increment than first-round increment; the exception is 8B AIME25 (11.6 versus 9.8 pp). Thus,
+the reported scores increase after another round in both domains, but the increment varies substantially
+(Table 14).
+8
+Model scale and task.
+The 32B model achieves higher final scores on every benchmark, yet the 8B model
+gains more from R0 to R2 on AIME24 (23.4 versus 10.6 pp). On HMMT25, the larger model gains more
+(27.2 versus 23.3 pp). On AIME25, both gain 21.4 pp. Across TIR tasks, the mean gains are 22.7 pp for 8B
+and 19.7 pp for 32B.
+5.2
+When to Update the Harness
+We compare three training schedules for Qwen3-32B on SWE-bench Verified. All start from the same R0
+pair, which resolves 19.2% of tasks after an initial harness-only gain of 6.3 pp over Human. Table 8 reports
+the score immediately before and after each SFT stage.
+Table 8: Training schedules for Qwen3-32B on held-out SWE-bench Verified. Scores give the
+percentage of tasks resolved. All schedules start at R0 (19.2%). ∆search measures the change from the start
+of a stage to the pre-SFT checkpoint, and ∆SFT measures the subsequent change through SFT, both in
+percentage points. A dash indicates that the schedule skips search.
+Schedule
+SFT stage
+Start
+Before SFT
+After SFT
+∆search
+∆SFT
+Co-Harness
+1 of 2
+19.2
+19.2
+42.2
+0.0
++23.0
+2 of 2
+42.2
+46.8
+61.8
++4.6
++15.0
+Fixed R0
+1 of 2
+19.2
+19.2
+21.4
+—
++2.2
+2 of 2
+21.4
+21.4
+22.8
+—
++1.4
+Harness-first
+1 of 1
+19.2
+42.2
+56.4
++23.0
++14.2
+When do gains appear?
+In the first joint round, the held-out score stays at 19.2% through harness search
+and rises to 42.2% after SFT. In the second round, search with the R1 weights fixed raises the score to 46.8%
+(+4.6 pp). Training with that harness brings it to 61.8% (+15.0 pp). These increments locate the gains in
+time. The SFT step also depends on the preceding search because the accepted harness shapes the training
+data.
+Freezing the R0 harness.
+We use the same training task list for Co-Harness and a control that keeps the
+R0 harness fixed for both SFT stages. The control generates fresh second-round trajectories with its own
+first-round model. Despite identical pre-SFT scores in round one, the schedules differ by 20.8 pp after the
+first SFT stage (42.2% versus 21.4%). The gap widens by a further 18.2 pp in round two, reaching 39.0 pp at
+the end. Thus, over half of the final gap was already present before search resumed with the updated weights.
+Completing harness search before training.
+The harness-first schedule keeps the initial weights fixed
+throughout search, collects trajectories with the final selected harness, and performs one SFT stage. It reaches
+42.2% before training and 56.4% afterward. Co-Harness finishes 5.4 pp higher. Before the final SFT stage,
+Co-Harness has already trained once and scores 46.8%, while harness-first still uses the initial weights. These
+schedules differ in both the timing of search and the number of SFT stages. We cannot verify that rollout
+counts, training tokens, or total compute were equal across runs.
+What changes during trajectory collection?
+The initial search targeted failures common across training
+tasks. Collection before the first SFT stage focused on difficult tasks that the current model could plausibly
+solve. It recovered verified trajectories for some tasks that earlier rollouts had missed. Training-side resolution
+rates were 10.2% during the initial search and 16.8% during collection. Because the task pools differed, the
+6.6 pp difference cannot quantify how many additional successes the harness enabled. One hypothesis is that
+learning from these trajectories changes which failures the next search encounters.
+9
+Human
+Edit
+reflection
+Stall + test
+feedback
+Runtime
+control (R0)
+10
+12
+14
+16
+18
+20
+22
+Resolved tasks (%)
+12.9
+15.4
+16.4
+19.2
+Full-all: 12.1
+(a) Coding: Qwen3-32B
+First complete
+3.78 h
+Batched + reasoning
+1.11 h
+Ensemble vote
+2.29 h
+0
+20
+40
+60
+80
+Case accuracy (%)
+59.6
+61.5
+63.3
+(b) TIR: Qwen3-8B
+Figure 9: Fixed-weight search in coding and TIR. The left panel shows held-out Verified results for
+Qwen3-32B configurations selected or explored on SWE-smith. Runtime control is the R0 harness. The right
+panel shows AIME24 results for Qwen3-8B configurations explored on Nemotron-Math. The star denotes a
+six-trajectory vote. Appendices E and F give the configuration records.
+Baseline
+opt1 env-detail
+opt2 repo-map
+opt3 edit-reflect
+opt4 test-hint
+opt5 long-CoT
+full-all
+combined-v1
+efficient-tools
+targeted-replan
+streamlined-steps
+progress-stall
+faster-stall
+edit-fail-detect
+submit-verify
+bounded-thought
+multi-stall +err
+v2-keyword-test
+v3-analog-bug
+v4-TDD
+v5-dual-search
+Runtime intervention
+v6-import-cov
+v7-full-prompt
+v8-read-test
+v9-no-tier3
+v10-inject-test
+v11-api-hint
+Experiment (optimization lever)
+10
+12.9
+15.4
+16.4
+19.2
+21
+Resolve rate (%)
+Phase 0
+Baseline
+Phase 1
+Single Lever
+Phase 2
+Combination
+Phase 3
+Exploration
+Combination: +1.0 pp
++2.8 pp
+Qwen3-32B × SWE-bench Verified: Autonomous harness evolution
+Best so far
+Per experiment
+Keep
+Discard
+Phase best
+Final best
+Baseline
+12.9%
+opt3: single best
+15.4% | +2.5 pp
+full-all
+12.1% | −0.8 pp
+combined-v1
+15.8% | +2.9 pp
+faster-stall
+15.6% | +2.7 pp
+bounded-thought
+12.2% | −0.7 pp
+multi-stall+err
+16.4% | +3.5 pp
+Runtime: best
+19.2% | +6.3 pp
++6.3 pp
+Figure 10: Held-out performance of 28 Qwen3-32B harness configurations. We made retention
+decisions on SWE-smith training tasks and then scored the configurations separately on SWE-bench Verified.
+The staircase shows the retrospective running maximum on Verified. The selected R0 harness resolves 19.2%
+of tasks, up from 12.9% with the initial harness. Table 18 lists all configurations.
+5.3
+What Changes during Harness Evolution?
+Figure 9 summarizes two searches with model weights fixed. We selected configurations on training tasks and
+evaluated them separately on held-out benchmarks.
+Coding interventions.
+The initial harness allows the model to navigate, edit, and test a repository. Edit
+reflection alone reaches 15.4% on Verified, but combining all the initial interventions yields 12.1%, below
+the 12.9% baseline. A configuration combining stall handling with test-error analysis reaches 16.4%. The
+selected R0 configuration also checks patch scope, gates submission, and issues a soft hint after three similar
+probes at a sequence-similarity threshold of 0.85. These changes target repeated actions and premature
+submission. The 19.2% score measures the bundle, so the contribution of any one check remains unresolved.
+10
+Supplementary LongCat results [29] appear in Appendix D.
+TIR runtime and accuracy.
+The 200+ hour Qwen3-8B study covers the full search over 22 versions. We
+selected configurations on Nemotron-Math training problems and reserved AIME24 for reporting. An initial
+crash and a later incomplete run leave no comparable accuracy baseline for backend repair. From the first
+completed run (v3) to v15, accuracy rises from 59.6% to 61.5% (+1.9 pp) and runtime falls from 3.78 to 1.11
+hours. The 3.4× runtime ratio reflects a combination of batching, restored reasoning on follow-up turns, and
+a larger turn limit. A six-trajectory majority vote reaches 63.3% in 2.29 hours, within the 3.33-hour budget.
+This voting result uses a different aggregation rule from the pass@1 scores in Table 6.
+Scope of the edits.
+The search can change tool feedback, episode control, and execution policies. Bench-
+mark definitions and scoring logic remain outside the editable harness. The recorded changes address runtime
+failures, but their performance on held-out instances alone cannot establish that every edit transfers to other
+benchmarks.
+6
+Conclusion
+Co-Harness alternates failure-driven harness repair with supervised learning from trajectories collected
+under the updated runtime. Across repository-level coding and mathematical TIR, the evaluated Qwen3
+model–harness pairs improve over both joint rounds, with gains that vary by task and model size. Fixed-model
+cases document runtime recovery, execution-efficiency changes, and rollback after regressions. Co-Harness
+incorporates runtime adaptation into post-training, allowing each model update to learn from trajectories
+generated by the revised harness.
+Limitations.
+Our evaluation covers a limited set of models and benchmarks, and the findings may not
+generalize to other model families, task domains, or deployment conditions. The method also requires repeated
+trajectory generation and validation, which can incur substantial computational cost. Performance depends
+on the quality of the underlying models, training data, and evaluation feedback. HarnessCritic depends on
+a capable model and repeated validation rollouts. Broader evaluation is needed to characterize robustness,
+efficiency, and reliability in practical applications.
+AI use statement
+Generative AI tools assisted with manuscript editing, LaTeX and figure/table code, literature discovery,
+feedback on methodology presentation, and structured review. They did not generate the reported experimental
+measurements.
+Ethics Statement
+Co-Harness adapts the runtime of tool-using agents, including code execution and control policies. Such
+changes can introduce unintended behavior, expose sensitive information through execution traces, or weaken
+safeguards even when benchmark performance improves. Evaluation gains therefore should not be interpreted
+as evidence of safe deployment. Deployment should enforce execution isolation, access controls, and resource
+limits outside the editable harness, with human review of changes affecting security boundaries. Trajectories
+used for diagnosis or training should be checked for credentials, personal information, and restrictions on
+data reuse. Our evaluation is limited to the reported benchmark settings and does not establish safety in
+production environments.
+11
+Reproducibility statement
+Sections 3.2 and 3.3 specify the update order and acceptance rule. Section 4.1 and Appendix A describe the
+training sources, held-out evaluation, and metrics. Table 8 reports intermediate scores for the three schedules,
+and Appendices E and F document the fixed-weight searches.
