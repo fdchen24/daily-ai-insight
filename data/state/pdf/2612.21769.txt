@@ -1,0 +1,989 @@
+Pull-Push Vector Quantization:
+Learning Every Code without Auxiliary Losses
+Joowon Kim1,2‡∗, Jung Hyun Lee2∗, Joonsuk Park1,3, Eunho Yang2,4†, Jeonghoon Kim1,2†
+1NAVER Cloud, 2KAIST, 3University of Richmond, 4AITRICS
+Autoregressive (AR) image generators represent images as sequences of discrete tokens produced by a vector-
+quantized (VQ) tokenizer. Its nearest-code assignment passes no gradient to the codebook, so training requires
+auxiliary codebook and commitment losses that pull codes and encoder features toward each other. However,
+these losses minimize a distance in the encoder space, not the reconstruction loss. We find that the codebook
+loss gradient is poorly aligned with its reconstruction gradient, while the commitment loss gradient opposes it
+for most encoder features. We propose Pull-Push Vector Quantization (PPVQ), which passes the reconstruc-
+tion gradient to every code through a Gaussian kernel on its distance to the encoder feature. The gradient
+pulls a code toward the encoder feature when selecting that code would lower the loss and pushes it away
+otherwise. This pull-push gradient replaces the auxiliary losses, so PPVQ trains the whole tokenizer with the
+reconstruction loss alone and keeps every code in use. On ImageNet 256 × 256, replacing only the quantizer
+of FVQ [4] and IBQ [24] with PPVQ lowers rFID at every codebook size we test, and class-conditional AR
+models trained on PPVQ tokens reach lower gFID. When the tokenizer and the generator are trained jointly
+with GEAR [17], PPVQ lowers gFID by 18–30% relative to IBQ. Overall, PPVQ offers a way to train VQ
+tokenizers in which the reconstruction loss is the only training signal for every code.
+Email: kjwispro@kaist.ac.kr, onliwad101@kaist.ac.kr, park@joonsuk.org,
+eunhoy@kaist.ac.kr, jeonghoon.samuel@gmail.com
+1
+Introduction
+Autoregressive (AR) models have made remarkable progress in image generation by representing images as sequences
+of discrete tokens and generating them through next-token prediction [10; 25; 27]. Recent unified multimodal models
+also use discrete visual tokens, which let a language model process and generate images through the same next-
+token prediction [5; 7]. At the core of this approach is a vector-quantized (VQ) tokenizer, where an encoder maps
+image patches to feature vectors, and a vector quantizer replaces each feature vector with its nearest code in a learned
+codebook [10; 29]. The codebook thus defines the visual vocabulary used by AR models, so the quality of the tokenizer
+is fundamental to generation performance.
+A VQ tokenizer is trained to minimize reconstruction loss, where the decoder reconstructs the image from the codes
+selected from the codebook for the encoder features. Since the nearest-code assignment is non-differentiable, most prior
+work relies on the straight-through estimator [2], which copies gradients from the decoder input to the encoder output.
+Notably, this approach allows the reconstruction loss to update the encoder and the decoder, but not the codebook.
+Codebook learning therefore requires the auxiliary losses: the codebook loss and the commitment loss (Fig. 1b). The
+codebook loss moves each selected code toward its assigned encoder features, while the commitment loss pulls each
+encoder feature toward its selected code. By keeping encoder features and their corresponding codes close, these losses
+help the VQ tokenizer recover from low codebook utilization early in training. Fixed-grid quantizers such as FSQ [20]
+need no auxiliary losses, but their codes cannot adapt to the data (Fig. 1a). IBQ [24] passes the reconstruction gradient
+to every code through a softmax but still uses these auxiliary losses for codebook utilization.
+In practice, however, these auxiliary losses are poorly aligned with reconstruction loss minimization and can even
+hinder it. They minimize a distance in the encoder space, not the reconstruction loss. To quantify this effect, we
+compare the gradients of these auxiliary losses with those of the reconstruction loss in each model we tested. The
+codebook loss gradient has no consistent direction relative to the reconstruction gradient, with a mean cosine similarity
+close to zero (0.08–0.16), and the commitment loss gradient points against it for most encoder features. Applying the
+∗Equal contribution.
+†Corresponding authors.
+‡Work done during an internship at NAVER Cloud.
+1
+arXiv:2612.21769v2  [cs.AI]  15 Dec 2026
+(c) PPVQ (Ours) 
+Pull (𝑠!,# < 0) 
+𝑧! 
+Push (𝑠!,# > 0) 
+(a) Fixed Grid 
+e.g., FSQ 
+𝑧! 
+𝐿!"# → encoder, decoder only 
+(b) Learnable Codebook e.g., VQ-VAE, FVQ 
+𝑧! 
+𝐿!"# → encoder, decoder only 
+𝐿#$%" + 𝐿#$&&'( → selected code ⇄  𝑧' 
+𝐿!"# → encoder, decoder and every code 
+𝑠!,# =
+$%!"#
+$&$,& −∑
+$%!"#
+$&$,' 𝑝!,'
+(
+')*
+,  relative loss of code k 
+code (updated) 
+encoder feature 𝑧! 
+auxiliary gradient 
+code (not updated) 
+reconstruction gradient 
+Figure 1 Comparison of vector quantization methods. (a) With a fixed grid, the codes are not trained, and the reconstruction loss
+trains only the encoder and decoder. (b) With a learnable codebook, the reconstruction loss trains only the encoder and decoder, and
+auxiliary losses update the selected code. (c) PPVQ trains the encoder, the decoder, and every code with the reconstruction loss
+alone. Loss-decreasing codes are pulled toward the encoder feature z, and loss-increasing codes are pushed away.
+codebook loss update to the codes raises the reconstruction loss on most images, and so does adding the commitment
+loss update to the encoder update. These findings suggest that jointly minimizing auxiliary and reconstruction losses
+can lead to suboptimal VQ tokenizer training. Simply removing these losses is not a solution either, because codebook
+utilization then remains low (19.8% for IBQ, Sec. 5.2).
+To this end, we propose Pull-Push Vector Quantization (PPVQ), which jointly optimizes the encoder and codebook
+using the reconstruction loss alone, without auxiliary losses (Fig. 1c). PPVQ computes Gaussian kernels between each
+encoder feature and all codes and selects the code with the highest kernel value. By treating these kernel values as
+unnormalized probabilities and letting gradients flow through the normalized probability of the selected code, PPVQ
+passes the reconstruction gradient to the encoder and every code. More importantly, this gradient establishes a pull-
+push relationship between encoder features and codes. A code is pulled toward an encoder feature if selecting it
+yields a greater reduction in reconstruction loss than using the probability-weighted sum of all codes, and pushed away
+otherwise. Each encoder feature is updated in the direction opposite to the sum of the pull-push updates of all codes.
+To isolate the effect of the quantizer, we apply PPVQ to FVQ [4] and IBQ [24], recent VQ tokenizers with strong
+performance and high codebook utilization, and change only the assignment rule and the losses. We then train class-
+conditional AR models on each tokenizer with the same recipe on ImageNet at 256 × 256. PPVQ lowers rFID on both
+backbones without any auxiliary loss while keeping every code in use, and on the FVQ backbone it does so with both
+16K and 262K codes. AR models trained on PPVQ tokens also reach lower gFID, from 2.958 to 2.825 with the FVQ
+tokenizer and from 2.563 to 2.488 with IBQ. Recent work trains the tokenizer and the generator end to end, so that
+the tokenizer’s latents become easier for the generator to learn [6; 16; 17]. When we apply PPVQ in this setting with
+GEAR [17], gFID is 18–30% lower than with the IBQ tokenizer.
+Our contributions are as follows.
+• We propose PPVQ, which trains the codebook on the reconstruction loss without per-code auxiliary losses by
+sending the reconstruction gradient to every code. We derive its pull-push gradient in closed form.
+• We show that the codebook loss gradient is poorly aligned with the reconstruction gradient and that the commit-
+ment loss gradient opposes it, so both auxiliary losses work against the reconstruction loss.
+• On ImageNet 256 × 256, PPVQ improves both reconstruction and generation quality over the FVQ and IBQ
+tokenizers, and the improvement in generation quality is larger when the tokenizer and the AR generator are
+trained end to end.
+2
+2
+Background and Motivation
+2.1
+Preliminaries: Vector Quantization
+Let E and D be the encoder and decoder, and let C = {Ck}K
+k=1 denote the codebook. Given an image x, the encoder
+produces N feature vectors z = {zi}N
+i=1, where zi ∈Rd. Each feature vector is then quantized to its nearest code
+Cki ∈Rd,
+ki = arg min
+k
+∥zi −Ck∥2,
+zq,i = Cki.
+(1)
+The decoder reconstructs the image from zq = {zq,i}N
+i=1. Since the arg min operator is non-differentiable, the straight-
+through estimator [2] sets the decoder input to ˆz = {ˆzi}N
+i=1 with ˆzi = zi + sg[zq,i −zi], where sg[·] denotes the
+stop-gradient operation. The forward pass then uses zq,i, and the backward pass copies the gradient at the decoder
+input to zi. The reconstruction loss Lrec(x, D(ˆz)) therefore updates E and D but not C, leaving the codes without a
+direct training signal.
+To address this issue, auxiliary losses are introduced to give the codebook a training signal and to keep the encoder
+features close to their codes [29]. The codebook loss Lcodebook = ∥sg[z] −zq∥2 moves each selected code toward
+its assigned encoder features. Meanwhile, the commitment loss Lcommit = ∥z −sg[zq]∥2 pulls each encoder feature
+toward its selected code. The training objective is
+min
+E, C, D Lrec
+(︁
+x, D(ˆz)
+)︁
+⏞
+⏟⏟
+⏞
+E, D
++ ∥sg[z] −zq∥2
+⏞
+⏟⏟
+⏞
+C
++ β∥z −sg[zq]∥2
+⏞
+⏟⏟
+⏞
+E
+,
+(2)
+where the annotation under each term shows which parameters receive its gradients.
+Since the codebook C is optimized through the codebook loss, not jointly with E through the reconstruction loss, each
+code is pulled toward its assigned encoder features whether or not this move lowers the reconstruction loss. Conse-
+quently, the learned codebook may be suboptimal for reconstruction. For VQ, FVQ [4], and IBQ [24], we compare
+the auxiliary loss gradients with the corresponding reconstruction gradients (Sec. 2.2) and evaluate how updates driven
+solely by each auxiliary loss affect the reconstruction loss (Sec. 2.3).
+2.2
+Gradient Misalignment of Auxiliary Losses
+The codebook loss gradient Gcode
+k
+and the commitment loss gradient gcommit
+i
+are
+Gcode
+k
+= ∂Lcodebook
+∂Ck
+∝
+∑︂
+i: ki=k
+(Ck −zi),
+gcommit
+i
+= β ∂Lcommit
+∂zi
+= 2β (zi −Cki),
+(3)
+so a step along −Gcode
+k
+moves each selected code toward the mean of its assigned encoder features. Let grec
+i
+=
+∂Lrec/∂zq,i denote the reconstruction gradient with respect to the decoder input of encoder feature i. The straight-
+through estimator passes this gradient directly to zi, while preventing it from reaching the codebook (Sec. 2.1). Since
+the decoder inputs are the selected codes, we can estimate how each code affects the reconstruction loss by summing
+grec
+i
+over its assigned encoder features. We define this sum as the reconstruction-gradient proxy of code Ck,
+Grec
+k
+:=
+∑︂
+i: ki=k
+grec
+i
+=
+∑︂
+i: ki=k
+∂Lrec
+∂zq,i
+,
+(4)
+which is exact under fixed assignments but never reaches the codebook in training.
+The auxiliary losses minimize distances in the encoder space, whereas the reconstruction loss measures the image error
+after decoding, so their gradients need not lower the reconstruction loss. To quantify this misalignment, we measure
+cos(Gcode
+k
+, Grec
+k ) for each selected code and cos(gcommit
+i
+, grec
+i
+) for each encoder feature (Fig. 2), using 1,000 ImageNet
+training images at several training checkpoints for each method.
+3
+−1
+0
+1
+VQ
+FVQ
+IBQ
+Codebook loss
+−1
+0
+1
+Commitment loss
+Cosine similarity with reconstruction gradient
+Figure 2 Cosine similarities between the auxiliary gradients
+and the reconstruction gradients. Dots show the mean and bars
+the 10th to 90th percentiles. VQ denotes the LlamaGen tokenizer
+(VQ-16) [25]. FVQ applies a shared projector to update all codes,
+and IBQ propagates gradients to all codes through a dot-product-
+based softmax and adds an entropy penalty.
+For the codebook loss, the mean cosine similarity over
+codes is close to zero (0.08–0.16) across the three mod-
+els with narrow 90% bootstrap confidence intervals.
+Moving codes toward their assigned encoder features
+is therefore poorly aligned with lowering the recon-
+struction loss. For the commitment loss, the mean co-
+sine similarities computed for an image are predomi-
+nantly negative across all three models (one-sided sign
+test, p < 0.001), so its updates tend to oppose the re-
+construction gradient. Together, these findings suggest
+that the auxiliary losses are poorly aligned with the
+reconstruction objective and can even conflict with it.
+Both tests are detailed in the appendix.
+2.3
+Auxiliary Loss Updates Hinder Reconstruction
+The cosine similarities in Sec. 2.2 compare directions only. We therefore also measure how each auxiliary loss update
+changes the reconstruction loss itself, in isolation from the other gradients and on the same images and checkpoints.
+For the codebook, we compute the codebook loss gradients Gcode = {Gcode
+k
+}K
+k=1 and then update the codebook C by a
+step of size λ along −Gcode, keeping the encoder and decoder fixed. To quantify how frequently this update increases
+reconstruction loss, we measure the percentage of images for which it increases,
+Rcodebook = Pr
+[︁
+Lrec(C −λ Gcode) −Lrec(C) > 0
+]︁
+× 100%.
+(5)
+For the encoder, we examine whether the commitment loss update interferes with reconstruction loss minimization. We
+compare two updates of the encoder features z with the same step size λ, one along the reconstruction gradients grec =
+{grec
+i
+}N
+i=1 alone and one that also adds the commitment loss gradients gcommit = {gcommit
+i
+}N
+i=1. Since encoder features
+affect reconstruction through their selected codes, the updated encoder features are reassigned to their nearest codes.
+We measure the percentage of images for which adding the commitment loss gradients gives a higher reconstruction
+loss,
+∆Lrec = Lrec
+(︁
+z −λ(grec + gcommit)
+)︁
+−Lrec
+(︁
+z −λ grec)︁
+,
+Rencoder = Pr
+[︁
+∆Lrec > 0
+]︁
+× 100%.
+(6)
+0
+50
+100
+VQ
+FVQ
+IBQ
+PPVQ
+65
+95
+93
+0
+Codebook
+0
+50
+100
+84
+71
+78
+0
+Encoder
+Images with increased rec (%)
+Figure 3 Effects of the auxiliary losses on the reconstruction
+loss. Percentage of images whose reconstruction loss increases
+when the codes move along the codebook loss gradient (left,
+Rcodebook) and when the commitment loss gradient is added
+to the encoder update (right, Rencoder). PPVQ has no auxiliary
+losses, so both values are 0. Error bars are 95% bootstrap confi-
+dence intervals over images from several training checkpoints.
+As shown in Fig. 3 (left), codebook loss updates increase
+the reconstruction loss for the majority of images. In VQ
+and FVQ, the codes receive no reconstruction gradients,
+so the codebook is trained entirely by auxiliary losses.
+In contrast, updating the codes along the negative recon-
+struction gradients −Grec, where Grec = {Grec
+k }K
+k=1, re-
+duces the reconstruction loss for 94–99% of images.
+On the encoder side, incorporating the commitment-loss
+gradients results in a higher reconstruction loss than us-
+ing the reconstruction gradients alone for 71–84% of im-
+ages (Fig. 3, right). Together, these results demonstrate
+that auxiliary-loss updates frequently hinder reconstruc-
+tion loss minimization, either by increasing the recon-
+struction loss through codebook updates or by reducing
+the improvement from encoder updates. The misalign-
+ment observed in Sec. 2.2 thus carries over to the recon-
+struction loss itself.
+4
+3
+Method
+Section 2 shows that the auxiliary losses used for codebook learning are poorly aligned with the reconstruction loss.
+Nevertheless, existing VQ tokenizers rely on these losses to keep encoder features and their corresponding codes close,
+thereby helping overcome initially low codebook utilization. We propose Pull-Push Vector Quantization (PPVQ),
+which removes these losses and lets the reconstruction loss itself bring encoder features and codes together (Fig. 1c).
+3.1
+Pull-Push Vector Quantization (PPVQ)
+PPVQ computes Gaussian kernels between each encoder feature zi and all codes {Ck}K
+k=1 and normalizes the kernel
+values to obtain the probability of assigning zi to each code Ck,
+pi,k =
+exp
+(︁
+−τ
+2∥zi −Ck∥2)︁
+∑︁K
+j=1 exp
+(︁
+−τ
+2∥zi −Cj∥2)︁,
+pi = {pi,k}K
+k=1
+(7)
+where pi ∈[0, 1]K and τ > 0 controls the sharpness of the assignment distribution. In the forward pass, PPVQ selects
+the code with the highest assignment probability,
+ri = OneHot
+(︁
+arg max
+k
+pi,k
+)︁
+,
+zq,i = r⊤
+i C,
+(8)
+where ri = {ri,k}K
+k=1 ∈{0, 1}K is a one-hot vector indicating the selected code. Since pi,k increases as the distance
+between zi and Ck decreases, PPVQ selects the nearest code Cki, as in standard VQ (Sec. 2.1), so that ri,ki = 1 and
+ri,k = 0 for all k̸ = ki.
+In the backward pass, the arg max and OneHot operators are non-differentiable, preventing gradients from propagating
+from ri to pi. To enable gradient-based optimization, we apply a straight-through estimator from ri to pi, which copies
+the gradient with respect to each ri,k to pi,k,
+∂Lrec
+∂pi,k
+= ∂Lrec
+∂ri,k
+,
+k = 1, . . . , K.
+(9)
+The assignment probabilities pi are differentiable functions of the encoder feature zi and all codes {Ck}K
+k=1 in the
+forward pass, and Eq. (9) provides their gradients from those of the one-hot assignments ri,k in the backward pass.
+The reconstruction gradient thus propagates to both the encoder and the entire codebook. Unlike the conventional
+VQ objective in Eq. (2), PPVQ requires neither the codebook loss nor the commitment loss. It also does not require
+the entropy loss that some tokenizers introduce to improve codebook utilization [24]. Consequently, PPVQ jointly
+optimizes the encoder, the codebook, and the decoder using the reconstruction loss alone, without any auxiliary losses:
+min
+E, C, D Lrec
+(︁
+x, D(zq)
+)︁
+⏞
+⏟⏟
+⏞
+E, C, D
+.
+(10)
+3.2
+Reconstruction-Driven Pull-Push Dynamics
+PPVQ not only enables reconstruction-driven codebook learning but also encourages encoder features and codes to
+form clusters that minimize reconstruction loss. We theoretically show that PPVQ induces pull-push dynamics between
+encoder features and codes, in which each code is pulled toward or pushed away from an encoder feature according
+to its contribution to reconstruction loss minimization. In turn, each encoder feature is updated through the combined
+attractive and repulsive contributions of all codes. The following proposition formalizes these dynamics.
+Proposition 1 Consider a single encoder feature zi and a codebook C = {Ck}K
+k=1. For each k = 1, . . . , K,
+∂Lrec
+∂Ck
+=ri,k
+∂Lrec
+∂zq,i
++
+τpi,k
+⎛
+⎝∂Lrec
+∂ri,k
+−
+K
+∑︂
+j=1
+∂Lrec
+∂ri,j
+pi,j
+⎞
+⎠
+⏞
+⏟⏟
+⏞
+si,k∈R
+(zi −Ck),
+(11)
+5
+and
+∂Lrec
+∂zi
+= −τ
+K
+∑︂
+k=1
+pi,ksi,k(zi −Ck).
+(12)
+In Proposition 1, si,k measures the difference between the sensitivity of the reconstruction loss to code Ck and the
+probability-weighted average sensitivity across all codes. Since τ > 0 and pi,k > 0, the sign of si,k affects the direction
+of each code’s update. Codes with si,k < 0 are pulled toward zi, as they are more favorable for reconstruction than
+the probability-weighted average, whereas those with si,k > 0 are pushed away. Conversely, the encoder feature zi
+is attracted toward codes with si,k < 0 and repelled from those with si,k > 0. These dynamics motivate the name
+“Pull-Push Vector Quantization” (PPVQ).
+We compare the codebook updates of conventional VQ and PPVQ. Let Vk denote the set of encoder features assigned
+to code Ck. The update directions ∆Ck are
+VQ:
+∆Ck ∝
+∑︂
+i∈Vk
+(zi −Ck),
+PPVQ:
+∆Ck ∝−
+∑︂
+i∈Vk
+∂Lrec
+∂zq,i
++
+N
+∑︂
+i=1
+τpi,ksi,k(Ck −zi).
+With the assignments fixed, the codebook loss in conventional VQ forces every code to move toward the mean of its
+assigned encoder features, whether or not this movement reduces reconstruction loss. In contrast, PPVQ pulls each
+code toward or pushes it away from individual encoder features according to the sign of the corresponding si,k. Thus,
+PPVQ updates the codebook based on reconstruction loss minimization rather than merely minimizing the distances
+between encoder features and their assigned codes.
+More importantly, these reconstruction-driven pull-push dynamics provide a mechanism for improving codebook uti-
+lization without auxiliary losses. In conventional VQ, an unused code (Vk = ∅) receives no gradient from the codebook
+loss, preventing this loss from directly updating the code to encourage its use. In PPVQ, however, Eq. (11) is aggre-
+gated over all encoder features, so even unused codes receive reconstruction gradients and can be pulled toward encoder
+features when doing so is favorable for reconstruction. We hypothesize that these dynamics help mitigate codebook
+collapse and encourage more balanced codebook utilization, which we investigate empirically in Sec. 5.1.
+4
+Experiments
+We apply PPVQ to FVQ [4] and IBQ [24] and evaluate it on ImageNet [8] at 256 × 256. We compare reconstruction
+quality and codebook usage (Sec. 4.1), the generation quality of class-conditional AR models trained on each tokenizer
+(Sec. 4.2), and joint training of the tokenizer and the AR generator with GEAR [17] (Sec. 4.3).
+Setup.
+All tokenizers use 16× downsampling (256 tokens per image) and code dimension 256. In the training recipes
+of FVQ and IBQ, we replace only the assignment rule and the quantizer losses with PPVQ (Eq. (10)), and call the re-
+sulting tokenizers PPVQ-FVQ and PPVQ-IBQ, respectively. As in standard VQ tokenizers [10], we use the perceptual
+(LPIPS [35]) loss and the adversarial (GAN) loss of each recipe together with reconstruction loss. We train 40 epochs
+with batch size 128 on the FVQ backbone and 330 epochs with batch size 256 on the IBQ backbone. The default
+codebook size is 16K, and on the FVQ backbone we also train 262K codes. PPVQ L2-normalizes z and every code
+and uses τ = 1. We report reconstruction FID (rFID) and codebook usage on the 50K ImageNet validation images.
+For image generation, we train the AR models FVQ-L (300 epochs, batch size 1024) and IBQ-L (350 epochs, batch
+size 768) on the 16K baseline and PPVQ tokenizers of each backbone. We evaluate 50K samples with the ADM
+evaluator [9] and report generation FID (gFID), spatial FID (sFID), Inception Score, precision, and recall. Joint training
+follows GEAR [17] and changes only the quantizer, from IBQ to PPVQ-IBQ. Training details are in the appendix.
+6
+Table 1 Reconstruction on ImageNet 256 × 256. rFID and codebook usage on the 50K validation images. The better rFID of each
+baseline and its PPVQ variant is in bold. Learnable codebook: the codes themselves are learned. No auxiliary loss: the quantizer is
+trained without codebook, commitment, or entropy losses. †Codebook size set to approximately match the default codebook size.
+Method
+Codebook
+size
+Code
+dimension
+Codebook
+usage ↑
+Learnable
+codebook
+No auxiliary
+loss
+rFID ↓
+VQGAN [10]
+16,384
+256
+–
+✓
+✗
+4.98
+LlamaGen [25]
+16,384
+8
+97%
+✓
+✗
+2.19
+Open-MAGVIT2 [18]
+16,384
+14
+100%
+✗
+✗
+1.58
+FSQ† [20]
+15,360
+5
+100%
+✗
+✓
+2.625
+FSQ† [20]
+262,144
+6
+99.3%
+✗
+✓
+1.904
+IBQ [24]
+16,384
+256
+96%
+✓
+✗
+1.374
+PPVQ-IBQ
+16,384
+256
+100%
+✓
+✓
+1.341
+FVQ [4]
+16,384
+256
+100%
+✓
+✗
+1.306
+PPVQ-FVQ
+16,384
+256
+100%
+✓
+✓
+1.269
+FVQ [4]
+262,144
+256
+100%
+✓
+✗
+1.013
+PPVQ-FVQ
+262,144
+256
+100%
+✓
+✓
+0.983
+4.1
+Image Reconstruction
+Table 2 Zero-shot reconstruction on CelebA-HQ
+256 × 256. Tokenizers trained on ImageNet are ap-
+plied without fine-tuning. Codebook usage is mea-
+sured on CelebA-HQ.
+Method
+Codebook
+size
+Codebook
+usage ↑
+rFID ↓
+IBQ [24]
+16,384
+95.5%
+4.225
+PPVQ-IBQ
+16,384
+100%
+4.058
+FVQ [4]
+16,384
+100%
+4.561
+PPVQ-FVQ
+16,384
+100%
+4.506
+FVQ [4]
+262,144
+78.9%
+3.978
+PPVQ-FVQ
+262,144
+90.1%
+3.878
+PPVQ lowers rFID on both backbones and uses every code in all
+three settings (Tab. 1). On the FVQ backbone, rFID drops from
+1.306 to 1.269 with 16K codes and from 1.013 to 0.983 with 262K
+codes, and on the IBQ backbone it drops from 1.374 to 1.341.
+Among the quantizers in Tab. 1, only PPVQ learns its codebook
+without auxiliary losses. FSQ [20] also needs none, but its code-
+book is a fixed grid. Figure 4a compares reconstructions on the
+FVQ backbone. We often found that FVQ breaks fine textures,
+while PPVQ-FVQ preserves them better. PPVQ also lowers rFID
+in all settings on CelebA-HQ [14] at 256 × 256, where the Ima-
+geNet tokenizers are evaluated without fine-tuning (Tab. 2).
+4.2
+Class-conditional Image Generation
+AR models trained on PPVQ tokens outperform models trained on the baseline tokens in gFID and sFID on both
+backbones (Tab. 3). With FVQ-L, gFID drops from 2.958 to 2.825 and sFID from 6.462 to 6.278, and with IBQ-L,
+gFID drops from 2.563 to 2.488. Figure 4b shows samples from the models trained on FVQ and PPVQ-FVQ tokens.
+Table 3 Class-conditional generation on ImageNet 256 × 256. Evaluated on 50K samples with the ADM evaluator. On each
+backbone, the better of the baseline and PPVQ tokenizers in gFID, sFID, and IS is in bold. The bottom rows are AR models trained
+on each tokenizer with the same recipe on two backbones, and the other rows are reported values. – marks values that the original
+paper does not report.
+Generator
+Tokenizer
+Parameters
+gFID ↓
+sFID ↓
+IS ↑
+Precision ↑
+Recall ↑
+MaskGIT [3]
+VQGAN
+227M
+6.18
+–
+182.1
+0.80
+0.51
+LDM-4 [23]
+VAE
+400M
+3.60
+–
+247.7
+–
+–
+LlamaGen-L [25]
+LlamaGen VQ
+343M
+3.80
+–
+248.3
+0.83
+0.51
+LlamaGen-XL [25]
+LlamaGen VQ
+775M
+3.39
+–
+227.1
+0.81
+0.54
+Open-MAGVIT2-B [18]
+LFQ
+343M
+3.08
+–
+258.3
+0.85
+0.51
+Open-MAGVIT2-L [18]
+LFQ
+804M
+2.51
+–
+271.7
+0.84
+0.54
+VAR-d16 [27]
+multi-scale VQ
+310M
+3.30
+–
+274.4
+0.84
+0.51
+FVQ-L
+FVQ
+343M
+2.958
+6.462
+279.9
+0.846
+0.533
+FVQ-L
+PPVQ
+343M
+2.825
+6.278
+276.7
+0.843
+0.538
+IBQ-L
+IBQ
+649M
+2.563
+4.764
+258.5
+0.838
+0.549
+IBQ-L
+PPVQ
+649M
+2.488
+4.755
+260.9
+0.834
+0.553
+7
+Original Image 
+FVQ 
+PPVQ-FVQ 
+(a) Image Reconstruction
+(b) Image Generation
+FVQ 
+PPVQ-FVQ 
+Figure 4 Qualitative results on ImageNet 256 × 256. (a) Reconstructions by FVQ and PPVQ-FVQ. (b) Class-conditional samples
+from AR models trained on FVQ tokens and on PPVQ-FVQ tokens.
+4.3
+Joint Tokenizer-Generator Training
+Table 4 Joint tokenizer-generator training with GEAR. All
+runs use the same IBQ-based GEAR architecture and differ only
+in the assignment rule. Top: GEAR-L. The first row trains the gen-
+erator on a fixed PPVQ tokenizer with the same generator budget.
+Bottom: stage 1 for the other two generator sizes.
+Model
+Params
+Setting
+(Training steps) Tokenizer
+gFID ↓
+(w/o CFG)
+gFID ↓
+(w/ CFG) IS ↑
+GEAR-L
+343M
+Fixed tokenizer
+(400K)
+PPVQ
+17.22
+4.59
+170
+Stage-1
+(400K)
+IBQ
+18.6
+4.91
+167
+PPVQ
+13.1
+4.03
+191
++ Stage-2
+(200K)
+IBQ
+13.70
+3.66
+202
+PPVQ
+9.51
+3.45
+231
+GEAR-B
+111M
+Stage-1
+(400K)
+IBQ
+26.5
+9.90
+109
+PPVQ
+21.8
+8.76
+115
+GEAR-XL
+775M
+IBQ
+15.9
+4.02
+192
+PPVQ
+11.5
+3.43
+208
+AR generators are usually trained on a frozen tok-
+enizer, so the codebook is fixed before the generator
+is trained. GEAR [17] instead trains the VQ tokenizer
+and the AR generator together, with generator features
+aligned to a pretrained vision encoder. In this setting,
+the generator loss moves the encoder at every step, so
+the codebook has to keep up with it. We therefore ex-
+pect the gain from sending the gradient to every code
+to be largest here. We follow the official IBQ run of
+GEAR [17] and replace only the assignment rule, with
+PPVQ-IBQ. In stage 1, the tokenizer and the AR gen-
+erator are trained together for 400K steps with batch
+size 256, and in stage 2 the generator alone is trained
+on the fixed tokenizer for another 200K steps.
+At all three model sizes, PPVQ lowers stage-1 gFID
+without guidance by 18–30% (Tab. 4), and for GEAR-
+L the gap remains after stage 2 (9.51 against 13.70).
+Joint training also beats a fixed PPVQ tokenizer trained with the same generator budget (13.1 against 17.22). We
+attribute this improvement to the gradient that every code receives, which lets the codebook keep up with the encoder
+as it moves.
+5
+Analysis and Ablation
+5.1
+Codebook Geometry
+We measure the codebook geometry of each trained codebook with two metrics. (i) Effective usage is the perplexity
+exp(−∑︁
+k fk log fk) divided by the codebook size K, where fk is the frequency with which code k is selected on
+the 50K ImageNet validation images. It equals 1 only when all codes are selected equally often, so it measures how
+evenly the encoder features spread over the codes, whereas codebook usage in Tab. 1 only counts the codes in use. (ii)
+Spacing irregularity is the coefficient of variation std(dk)/mean(dk) of the distance dk from each code to its nearest
+neighbor. It is 0 when all spacings are equal, as in the fixed grid of FSQ.
+8
+0.0
+0.1
+0.2
+0.3
+0.4
+Spacing irregularity ↓
+0.84
+0.88
+0.92
+0.96
+Effective usage ↑
+FSQ
+FVQ
+PPVQ-FVQ
+IBQ
+PPVQ-IBQ
+Figure 5
+Learned codebook geometry with 16K codebook.
+Spacing irregularity (coefficient of variation of nearest-neighbor
+distances, lower is more even) against effective codebook usage
+(perplexity divided by K, higher is better).
+Section 3.2 hypothesizes more balanced codebook uti-
+lization for PPVQ, and we also examine how evenly
+the codes are spaced. PPVQ lowers spacing irregular-
+ity on both backbones, from 0.145 to 0.081 on FVQ
+and from 0.381 to 0.058 on IBQ (Fig. 5). Effective
+usage rises more where the baseline leaves codes un-
+used. FVQ already uses all of its codes, and its effec-
+tive usage moves only from 0.917 to 0.925. IBQ uses
+95.5% of its codes, and its effective usage rises from
+0.904 to 0.952. FSQ is evenly spaced but has the low-
+est effective usage (0.834), because a fixed grid cannot
+follow the density of encoder features, which adapts
+to the data distribution. On both backbones, PPVQ
+thus learns a codebook that uses its codes most evenly
+and has more regular spacing than the baseline, with-
+out auxiliary losses.
+5.2
+Training without Auxiliary Losses
+1
+10
+100
+Training step (×103)
+0
+50
+100
+Usage (%)
+(a)
+1
+10
+100
+Training step (×103)
+0.0
+0.3
+0.6
+Effective usage
+(b)
+IBQ
+PPVQ-IBQ
+Figure 6 Codebook usage without auxiliary losses. IBQ and
+PPVQ-IBQ with 16K codes are trained with the codebook,
+commitment, and entropy losses set to zero. (a) Codebook us-
+age and (b) effective codebook usage, measured every 500 steps
+on training images.
+We train IBQ with 16K codes after setting its codebook,
+commitment, and entropy losses to zero and compare
+it with PPVQ-IBQ under the same loss setting (Fig. 6).
+Both runs train for 200K steps at batch size 64 with the
+perceptual and adversarial losses of IBQ.
+After the first 2K steps, only about 20% of the codes re-
+main in use in either run (Fig. 6a). IBQ does not recover
+and still uses 19.8% of its codes at 100K steps, so it needs
+auxiliary losses to keep its codebook in use. PPVQ-IBQ
+brings the unused codes back without auxiliary losses,
+uses almost all of them by 20K steps, and uses every code
+at 100K steps.
+5.3
+Ablation Study
+We change the kernel temperature τ of PPVQ-FVQ with 16K codes, with the other settings as in Sec. 4 (Tab. 5). The
+temperature sets the width of the posterior in the backward pass and does not change the assignment in the forward
+pass. Increasing τ from 1 to 4 and 16 raises rFID from 1.269 to 1.328 and 1.917. A large τ concentrates the posterior
+on the few nearest codes, so each encoder feature is pulled and pushed only by these codes instead of following the
+reconstruction gradient. Encoder features then gather on the codes already in use, and 87% of codes are unused at
+τ = 16. Lowering τ to 0.5 gives a similar rFID (1.263). In joint training, cutting the gradient to the unselected codes
+raises gFID from 14.1 to 16.3 (Tab. 7).
+Table 5 Effect of the kernel temperature τ. rFID of PPVQ-FVQ with 16K codes (default τ = 1).
+Setting
+τ = 0.5
+τ = 1
+τ = 4
+τ = 16
+rFID ↓
+1.263
+1.269
+1.328
+1.917
+9
+6
+Related Work
+Vector quantization for image reconstruction.
+VQ-VAE [29] trains the codebook with a codebook loss and the en-
+coder with a commitment loss, using the straight-through estimator [2] to pass the decoder gradient to the encoder.
+Many follow-up works address the low codebook utilization that appears as the codebook grows [11; 12; 31; 32; 34;
+36; 37]. IBQ [24] sends gradients to all codes through a softmax over dot products, as in Gumbel-softmax relax-
+ations [13; 21], and adds an entropy penalty. SimVQ [38] and FVQ [4] pass all codes through a shared projector, so
+the loss on the selected codes also moves the others. However, most of these methods still rely on the auxiliary losses
+to train the codebook. We instead remove them, since they are poorly aligned with the reconstruction gradient (Sec. 2).
+Other quantizers train the codes without auxiliary losses [26; 28; 30]. FSQ [20] replaces the learned codebook with a
+fixed grid, so it needs no auxiliary losses. However, a fixed grid cannot follow the density of the encoder features, so
+its codes are used unevenly. We instead keep a learned codebook and adopt the soft-to-hard estimator [1; 19], which
+uses hard assignment in the forward pass and a softmax over distances to the codes in the backward pass (Sec. 3.1).
+We show through the pull-push gradient why a learned codebook then needs no per-code auxiliary loss.
+Autoregressive (AR) image generation.
+AR generators [10; 15; 18; 22; 25; 27] and unified multimodal models [5; 7]
+generate images as discrete tokens from a VQ tokenizer. These generators are usually trained on a frozen tokenizer, al-
+though several recent works propose end-to-end joint training of the tokenizer and the generator [6; 16; 17]. GEAR [17]
+aligns generator features with a pretrained vision encoder [33] to train a VQ tokenizer and an AR generator jointly.
+These works study the training recipe, whereas we study how the quantizer passes the gradient of the final loss to the
+codebook inside this recipe.
+7
+Conclusion
+We propose PPVQ, which sends the reconstruction gradient to every code and trains the whole tokenizer with the
+reconstruction loss alone. The gradient pulls a code toward an encoder feature when selecting that code would lower the
+loss and pushes it away otherwise. We show that the codebook loss gradient is poorly aligned with the reconstruction
+gradient and that the commitment loss gradient opposes it for most encoder features, so these auxiliary losses can
+work against reconstruction. On ImageNet 256 × 256, PPVQ improves the reconstruction quality of the FVQ and IBQ
+tokenizers and the generation quality of the AR models trained on its tokens, with every code in use. We observe a
+larger improvement when the tokenizer and the generator are trained jointly.
+Limitations.
+Our experiments focus on tokenizers trained on ImageNet and on class-conditional AR generation. We
+have not yet studied higher resolutions (e.g., 1024 × 1024), larger and more diverse training data, or text-conditional
+generation. Since PPVQ changes only the backward pass of the quantizer and adds no loss term, we expect it to apply
+to these settings without modification and consider them promising directions for future work.

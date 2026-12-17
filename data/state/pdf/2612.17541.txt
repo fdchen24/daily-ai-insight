@@ -1,0 +1,5306 @@
+Benchmarking and Improving Robot Policies under
+Timing Shifts of Uncontrolled Partners
+Hyeongmin Lee2,∗,†, Seonghu Jeon1,3,∗, Sunghwan Hong4, Jaeyoon Jung1, Suhwan Choi5,
+Jin Hyeon Kim1,3, Seungryong Kim3,†, Yunsung Lee1,†
+1
+2
+3
+4
+5
+∗Equal contribution, †Co-corresponding authors
+L
+R
+Ego Learned policy:
+VLAs WAMs DP
+Partner Replays recorded motion:
+ORIGINAL
+PAUSE 1–2 s / 8–16 s
+SPEED 0.5× / 1.5×
+(a) CollaParte 
+46%
+46%
+L
+R
+reach
+wait
+grasp
+L
+R
+reach
+wait
+pause
+lift early
+grasp
+lift
+lift
+29%
+10%
+R lifts
+L lifts
+R
+paused
+L lifts early
+L π0.5
+ORIGINAL
+π0.5
+R
+L
+(b) Ego lifts before the partner grasps
+R PAUSE
+ORIGINAL
+PAUSE 8–16 s
+π0.5
++ Fermata-hold (ours)
++ oracle: holds L until R grasps
+(c) Success of π0.5
+Figure 1. Timing shifts of an uncontrolled partner in CollaParte. (a) The ego (L) is the learned policy under
+test, and the partner (R) replays its recorded motion with the Original timing, a pause, or a changed speed. (b) In
+Lift Pot, when the partner pauses, π0.5 lifts the pot before the partner grasps it. (c) Success of π0.5 over ten tasks
+under Original and 8–16 s pauses, with Fermata-hold (ours) and an oracle gate that holds the ego until the partner
+grasps.
+Abstract
+A robot arm that works with an uncontrolled partner, such as another robot or a person, must keep pace
+with that partner. We ask whether a policy learned from demonstrations can keep pace with a partner
+whose timing differs from that of its demonstrations. To find out, we introduce CollaParte, a benchmark
+built from bimanual demonstrations in which the two arms no longer share one policy. The learned policy
+controls only the left arm, and the right arm moves on its own as the partner. The partner keeps its role
+and trajectory but changes its timing by pausing or by moving slower or faster. We find that the success
+rates of current policies drop sharply under these changes. When the partner takes a long pause at a point
+where the left arm must wait for it, as in a handover, the success rate of π0.5 falls from 46% to 10%. Yet the
+same policy recovers its full 46% success if held still until the partner is ready. The policies know what to
+do, but not when. They follow the timing of their demonstrations rather than their partner’s. We trace this
+to action leakage in action chunking. While a policy waits, the chunk of actions it learns to predict already
+contains the departure that follows the wait, so it learns to guess when to move on instead of waiting for
+its partner. We propose Fermata, three simple remedies that prevent early departures: they replace the
+leaked departure with the held waiting pose, mask it from the loss, or hold the left arm with a learned wait
+detector. Each remedy more than doubles the success rate of π0.5 under long pauses, from 10% to between
+27% and 34%. On a physical bimanual robot, replacing this departure with the held waiting pose raises
+success under an 8 s pause from 22% to 50%.
+Project Page: https://worv-ai.github.io/collaparte/
+Code: https://github.com/worv-ai/collaparte
+1
+arXiv:2612.17541v2  [cs.RO]  14 Dec 2026
+1
+Introduction
+Lifting a pot with a partner is a matter of timing. The robot arm and its partner, whether another robot or a
+person, must each grasp a handle and lift at the same moment, as if they were one body. A single bimanual
+policy does this easily, because it commands both arms jointly. Once the arms are controlled independently,
+however, the robot arm cannot know in advance when the partner will grasp its handle. Keeping pace with
+the partner is thus essential, even when it knows exactly what to do. We ask: can a learned policy keep pace
+with a partner whose timing differs from that of its training demonstrations?
+Collaboration with an uncontrolled partner can involve much more than timing: the partner may take a
+different role, follow a different trajectory, or pursue a different goal, and the arm must then infer its intent.
+Prior studies have observed timing failures, such as delayed teammates stalling independently trained robot
+policies [37] or action-chunking policies helping a person too early by handing over a tool before the person is
+ready [50], in settings where these factors vary together. To isolate timing from roles and intent, we introduce
+CollaParte, a controlled benchmark that partitions each bimanual setup into an ego, the left arm controlled
+by the policy under evaluation, and a partner, the right arm replaying its demonstrated trajectory (Fig. 1
+and Tab. 1). Across ten tasks covering joint lifting, handover, division of labor, and support, both arms keep
+their demonstrated roles and trajectories while we change only the partner’s timing, pausing it at the point
+where the ego must wait for 1–2 s or 8–16 s, or moving it at 0.5× or 1.5× speed. Under our standard protocol,
+each policy is trained once on the original demonstrations and evaluated unchanged under all conditions,
+covering monolithic policies, dual systems that pair a subtask planner with an action policy, and an oracle
+reference.
+Changing only the partner’s timing severely degrades current policies (Tab. 2). π0.5 [2], fine-tuned on the
+original demonstrations, succeeds in 46.4% of episodes when the partner keeps its demonstrated timing. When
+the partner pauses for 8–16 s at a point where the ego must wait for it, its success rate falls to 9.8%. Diffusion
+Policy (DP) [12], world-action models (WAMs) [20, 51], and dual-system policies fail in the same way. Two
+intuitive approaches fail to resolve this problem. Conditioning π0.5 on the partner’s joint state barely changes
+its success under timing shifts (App. D). Training it on timing-perturbed demonstrations, in which the partner
+pauses or changes speed and the ego keeps pace with it, raises its success under these pauses only from 9.8%
+to 15.8% (Sec. 4.5). To isolate the cause, we use an oracle gate that controls only when π0.5 departs from
+each wait. The oracle reads the partner’s progress from privileged simulator state and holds π0.5 until the
+partner’s cue, the partner action that the ego waits for, such as grasping the other handle. With this oracle,
+the success of π0.5 rises from 9.8% back to 46.4%, the same as without pauses. The policies know what to
+do, but not when. When the partner pauses a second longer, the departure of π0.5 shifts by only 0.11 s on
+average, and in eight of the ten tasks it does not shift at all (Sec. 4.3).
+We trace these early departures to action leakage [50] in action chunking (Sec. 4.4). While the ego waits,
+the target chunk it is trained to predict already includes the departure that follows the wait, so the policy
+learns to guess when the cue will come; because a chunk runs open-loop, it executes the guessed departure
+whether or not the cue has come. This is also why timing-perturbed demonstrations barely help: target
+chunks overlapping the end of a wait still contain the departure, and repeated queries during a long pause
+eventually trigger one (App. D.3). Using wait intervals marked on the demonstrations by task rules, we
+therefore propose Fermata, three simple remedies that prevent early departures during a wait (Sec. 5).
+Fermata-hold replaces the leaked departure in the training targets with the pose the ego holds, which trains
+the policy to stay still for as long as the wait lasts, and Fermata-mask removes it from the training loss. At
+test time, as long as the first few predicted actions hold the current pose, both execute only these and re-plan,
+allowing the ego to depart soon after the cue appears. Fermata-gate instead leaves the policy unchanged and
+holds the ego with a binary gate that detects waits from the camera and joint observations. None of the three
+reads privileged state at test time like the oracle gate, and each more than doubles the success of π0.5 under
+8–16 s pauses (Tab. 2). Fermata-hold and Fermata-mask add no module at test time, and Fermata-gate raises
+this success the most. In seven of the ten tasks, Fermata-hold now waits out nearly all of the added pause
+before departing (Sec. 5.4). Across WAMs, all three remedies likewise more than double success under long
+pauses and slowdowns; while Fermata-hold lowers success under the demonstrated timing and at 1.5× speed,
+Fermata-mask and Fermata-gate avoid this trade-off (Tab. 2). On a physical bimanual robot, Fermata-hold,
+which requires no extra detector at deployment, raises success under an 8 s pause from 22% to 50% (Sec. 5.5).
+2
+Our contributions are:
+• A controlled formulation of collaboration with an uncontrolled partner, in which only the partner’s timing
+changes while both arms keep their demonstrated roles and trajectories.
+• CollaParte, a ten-task benchmark that pauses the partner at task-critical points or changes its speed, and
+an evaluation of monolithic and dual-system policies under these shifts, with a departure-timing analysis
+measuring how closely their departures track the partner’s pause.
+• Fermata, three simple remedies for action leakage that share the wait labels marked by task rules: Fermata-
+hold and Fermata-mask train the policy to hold its pose or mask the departure from the loss during a wait,
+re-planning while the leading predicted actions hold, and Fermata-gate holds the ego with a learned wait
+detector. None uses privileged state at test time, and Fermata-hold also raises success on a physical robot.
+2
+Related Work
+Robot manipulation benchmarks and partner
+conditions. Generalization benchmarks vary ob-
+jects, scenes, cameras, or instructions [18, 35]. Biman-
+ual benchmarks provide tasks and demonstrations
+for policies that control both arms [9–11, 19, 31], and
+dynamic-manipulation benchmarks evaluate moving
+objects in simulation and on physical robots [17].
+Partner benchmarks use trained robot teammates,
+replayed or synthesized human motions, or human
+participants, varying partner identity, trajectory, or
+handover location [7, 29, 36, 41, 46, 48]. CollaParte
+instead holds roles and trajectories fixed and varies
+only partner timing to evaluate its effect on collab-
+oration (Tab. 1).
+Table 1.
+Comparison with related studies.
+Only
+CollaParte shifts both the pause and the speed of the part-
+ner. Exist: separate partner; Unseen: held-out partners;
+Man.: low-level manipulation actions; Pause, Speed: beyond
+the training range.
+Partner
+Capability
+Eval.
+Study
+Exist Unseen Man. Pause Speed
+Sim./
+Real
+Manip. partners
+HandoverSim [7]
+✓
+✓
+✓
+✗
+✗
+✓/✓
+GenH2R [48]
+✓
+✓
+✓
+✗
+✗
+✓/✓
+RoboFactory [36]
+✓
+✗
+✓
+✗
+✗
+✓/✗
+HABIT [41]
+✓
+✓
+✓
+✗
+✗
+✗/✓
+HRIBench [29]
+✓
+✓
+✓
+✗
+✗
+✓/✓
+DynaMAC [46]
+✓
+✓
+✓
+✗
+✗
+✓/✓
+Multi-agent
+Overcooked-AI [5]
+✓
+✓
+✗
+✗
+✗
+✓/✗
+Habitat 3.0 [34]
+✓
+✓
+✗
+✗
+✗
+✓/✗
+ZSC-Eval [47]
+✓
+✓
+✗
+✗
+✗
+✓/✗
+PARTNR [6]
+✓
+✓
+✗
+✗
+✗
+✓/✗
+Timing
+SAI [37]
+✓
+✗
+✓
+✗
+✗
+✗/✓
+CTR [25]
+✗
+✓
+✓
+✓
+✗
+✓/✓
+Learning to Assist [50]
+✓
+✓
+✓
+✓
+✗
+✗/✓
+CollaParte (ours)
+✓
+✓
+✓
+✓
+✓
+✓/✓
+Timing in teamwork.
+Ad hoc teamwork and
+zero-shot coordination study cooperation without
+prior agreement [1, 5, 23, 34, 42, 43, 47]. Partner-
+aware planners schedule activities around a human’s
+progress [28, 39] or infer teammate intent [52], while
+household benchmarks evaluate coordination through
+high-level skill primitives [6]. These studies coordi-
+nate discrete actions, activities, or high-level skills, whereas CollaParte evaluates continuous low-level robot
+motions relative to a partner.
+Monolithic and dual-system policies. Generalist vision-language-action models (VLAs) generate robot
+actions from visual observations and task instructions [2, 3, 16, 32]. WAMs use priors from pretrained video
+diffusion models for robot control [20, 51]. Bimanual policies can generate per-arm actions with cross-arm
+information exchange [26, 27], which is unavailable with an uncontrolled partner. Dual-system policies separate
+high-level reasoning (S2) from low-level action generation (S1) [8, 13–15, 40]. We compare monolithic and
+dual-system policies under partner timing shifts.
+Action chunking and premature departures. Action Chunking with Transformers (ACT) and DP predict
+sequences of future actions [12, 53]. Prior work trains coupled robot pairs to wait for a delayed partner [37] or
+reduces spurious cross-arm schedule coupling within a centralized bimanual policy under single-arm pauses [25].
+In human-robot interaction, Learning to Assist [50] identifies action leakage, where predicted chunks cross
+human intent boundaries and trigger premature handovers. It mitigates leakage at inference time by steering
+policies toward waiting poses and leaves training-time remedies to future work. We find that the same leakage
+drives early departures across the collaborative tasks of CollaParte and keeps the departure of π0.5 nearly
+independent of the length of the partner’s pause (Sec. 4.3). CollaParte studies both early departures and late
+arrivals under such timing shifts (Sec. 4.4), and Fermata provides three simple remedies for early departures:
+3
+replacing or masking the departure in target chunks that overlap a wait at training time, or holding the ego
+with a learned wait detector at execution (Sec. 5).
+3
+The CollaParte Benchmark
+3.1
+Problem setup
+In CollaParte, we assume a bimanual robot whose left arm is controlled by the ego policy under evaluation
+and whose right arm is controlled by a partner that replays recorded commands. We formulate each episode
+as a partially observable Markov decision process for the ego, in which the partner is part of the transition
+dynamics and its internal state, such as its progress along its trajectory, is hidden from the ego. A test partner
+changes these dynamics but not the ego’s observation and action spaces.
+SPEED 0.5×
+SPEED 1.5×
+L
+R
+L
+R
+L
+R
+L
+R
+time
+reach
+grasp
+reach
+grasp
+reach
+grasp
+reach
+pause
+reach
+grasp
+reach
+reach
+grasp
+lift
+reach
+grasp
+lift
+lift
+lift
+wait
+lift
+grasp
+lift
+wait
+lift
+grasp
+lift
+ego (left arm)
+L
+partner (right arm)
+R
+cue
+ORIGINAL
+PAUSE
+Figure 2.
+Test partner conditions. The right arm
+(R, partner) follows the demonstrated timing (Original),
+pauses before its cue for 1 or 2 s or for 8 or 16 s (Pause), or
+moves at 0.5× or 1.5× speed (Speed).
+At every control step, the ego policy receives the
+task instruction, the images of the head and left-
+wrist cameras, and the left-arm joint state.
+It
+outputs joint targets and a gripper command for
+the left arm. Under the standard observation set-
+ting, the ego observes the partner only through the
+head camera and its own wrist camera, without
+access to the partner’s wrist camera, joint state,
+or plan. The state-input ablation in App. D addi-
+tionally provides the partner’s state. An episode
+terminates upon success or when the time budget
+is exhausted.
+In collaboration, the ego often cannot continue
+until its partner has reached a certain point. In
+Lift Pot, for example, the left arm cannot lift the
+pot until the right arm grasps the opposite handle.
+We call the point in the ego’s progress at which it must wait for the partner a critical point, and the partner
+action that ends this wait its cue. Because the partner’s state is hidden, the ego must infer the cue from its
+observations. To place partner pauses and evaluate timing, we define the cue of each task with rules over the
+simulator state (App. A).
+3.2
+Test partners
+We train the ego on the original demonstrations and evaluate it with test partners under the three conditions
+in Fig. 2. Original replays the partner at its demonstrated timing. Pause holds the partner before its cue
+for 1 or 2 s or for 8 or 16 s, reported as two ranges, 1–2 s and 8–16 s, and Speed moves it at 0.5× or 1.5×
+speed. The training demonstrations contain only Original, so both Pause and Speed are timing shifts that
+the ego has not seen in training. The partner applies these shifts independently of the ego’s progress. An ego
+that moves too late can therefore fail as well, for example when the partner lifts the pot before the ego has
+grasped its handle; App. C analyzes these failures and evaluates reactive partners.
+Each task has 50 test scenes reused across conditions: all 50 run under Original, the first 25 under 1 s and
+8 s pauses and 0.5× speed, and the last 25 under 2 s and 16 s pauses and 1.5× speed (App. A).
+3.3
+Tasks
+CollaParte comprises ten tasks: eight tasks from RoboTwin 2.0 [10] and two assembly tasks from Fabrica [45],
+each extended with one or more critical points and the partner conditions (Fig. 3). All tasks are simulated in
+SAPIEN [49] on a bimanual YAM robot whose arms each have six joints and a parallel gripper, with a head
+camera and a camera on each wrist. We categorize the tasks by the dependency between the two arms: in
+joint lifting, both arms jointly manipulate a single object; in handover, an object is transferred from one arm
+4
+Joint lifting
+Lift Pot
+Holds left handle
+L
+Holds right handle
+R
+Grab Roller
+Holds left end
+L
+Holds right end
+R
+Handover
+Handover Block
+Hands over block
+L
+Receives, places it
+R
+Hanging Mug
+Takes, hangs it
+L
+Offers the mug
+R
+Handover Mic
+Hands over the mic
+L
+Receives it
+R
+Put Bottles Dustbin
+Bins the bottles
+L
+Presents a bottle
+R
+Division of labor
+Stack Blocks Three
+Stacks red, blue
+L
+Stacks green
+R
+Place Object Basket
+Lifts the basket
+L
+Puts object in
+R
+Support
+Beam
+Holds, then inserts
+L
+Inserts, then holds
+R
+Plumber's Block
+Inserts, then holds
+L
+Holds, then inserts
+R
+Figure 3. Tasks in CollaParte. The tasks are grouped by how the two arms depend on each other: joint lifting,
+handover, division of labor, and support. Each card shows a simulated task and the demonstrated roles of the left arm
+(L, ego) and right arm (R, partner).
+to the other; in division of labor, each arm manipulates its own objects in a prescribed order; and in support,
+one arm holds an object while the other works on it. App. A specifies each task.
+3.4
+Demonstrations
+For each task, an expert records 52 original demonstrations without pauses or speed changes (Original in
+Fig. 2); Sec. 4.5 adds timing-perturbed demonstrations for diagnostic ablations. Each demonstration records
+the three cameras, the joint states and actions of both arms, and subtask labels of both arms in a vocabulary
+shared across tasks. Training, validation, and evaluation use disjoint scene seeds.
+3.5
+Evaluation
+Simulation. Policies run at about 16.7 Hz, so a chunk of 32 actions spans 1.92 s. For all policies, the
+simulation is suspended during action inference. Each episode’s time budget extends the task’s base budget
+by the duration of the partner’s pause or by the extra time the slowed partner takes, so a timing shift never
+shortens the time available to the ego. An episode is deemed successful when the task goal is met and
+contact-based checks verify that the collaboration took place. Each policy is evaluated on 2,000 episodes: 500
+under Original, 500 under each pause range, and 250 at each speed. We report the success rate under each
+condition, its unweighted mean over the four timing shifts (perturbed mean), and the share of the scenes
+solved under Original that are also solved under a timing shift, pooled over the four shifts (paired success).
+App. A specifies the control rates, time budgets, contact checks, and scene seeds.
+Real world. We reproduce Lift Pot, Handover Mic, and Stack Blocks Three on a physical bimanual YAM
+robot, with a teleoperated partner under Original and with an 8 s pause (Sec. 5.5).
+4
+Evaluating Policies with Unseen Partners
+4.1
+Evaluation setup
+We compare policies trained from scratch, pretrained VLAs, WAMs, and dual-system policies under the
+same partner conditions. All action policies in the main comparison are trained on the original left-arm
+demonstrations. We train each action policy as a single multi-task model on the demonstrations of all tasks
+for 20k steps with AdamW [30] and a warmup-stable-decay learning-rate schedule [24], and evaluate the final
+checkpoint (App. B). At evaluation time, they control only the left arm and receive the head and left-wrist
+images and the left-arm joint state, across 2,000 episodes.
+5
+Table 2. Success rate (%) under each partner condition. Shaded rows add Fermata-hold, Fermata-mask, or
+Fermata-gate (Sec. 5), and gray rows use privileged state at test time (Sec. 4.5). Perturbed mean and paired success
+follow Sec. 3.5. Bold and underline mark the best and second-best non-gray values.
+Pause
+Speed
+Policy
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Pert.
+mean
+Paired
+succ.
+Monolithic
+DP [12]
+30.8
+17.0
+7.6
+13.2
+28.0
+16.5
+33.1
++ Fermata-hold
+21.2
+17.4
+9.6
+16.0
+15.6
+14.7
+29.9
++ Fermata-mask
+25.8
+17.8
+10.4
+17.2
+22.4
+17.0
+32.6
++ Fermata-gate
+29.4
+23.8
+23.2
+21.2
+22.0
+22.6
+53.7
++ oracle gate
+29.8
+27.8
+27.4
+21.6
+24.8
+25.4
+64.2
+π0.5 [2]
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+38.1
++ Fermata-hold
+44.8
+37.0
+28.6
+32.8
+32.0
+32.6
+63.5
++ Fermata-mask
+48.0
+40.6
+26.6
+34.4
+39.6
+35.3
+63.6
++ Fermata-gate
+48.8
+43.0
+34.2
+29.6
+38.8
+36.4
+67.2
++ oracle gate
+51.6
+47.8
+46.4
+34.8
+36.4
+41.4
+79.3
+FastWAM [51]
+37.2
+20.2
+4.2
+8.8
+26.4
+14.9
+30.3
++ Fermata-hold
+35.6
+30.4
+21.6
+28.0
+20.0
+25.0
+56.0
++ Fermata-mask
+40.2
+33.2
+21.0
+26.8
+24.4
+26.4
+57.2
++ Fermata-gate
+36.0
+33.2
+25.4
+25.6
+24.4
+27.1
+66.1
++ oracle gate
+37.2
+36.2
+34.8
+25.2
+24.4
+30.2
+75.6
+VPP2 [20]
+43.6
+23.0
+8.0
+12.0
+36.8
+20.0
+34.7
++ Fermata-hold
+35.0
+31.8
+21.6
+24.8
+23.2
+25.4
+53.1
++ Fermata-mask
+45.2
+35.6
+19.2
+29.2
+33.2
+29.3
+55.0
++ Fermata-gate
+42.6
+40.6
+32.8
+35.6
+32.8
+35.5
+72.3
++ oracle gate
+46.4
+43.8
+42.8
+35.6
+36.8
+39.8
+79.2
+Dual-system
+Qwen [38] + π0.5
+43.6
+21.0
+6.0
+14.8
+38.0
+20.0
+34.3
++ Fermata-hold
+38.0
+27.6
+10.6
+16.8
+30.0
+21.3
+42.6
+Oracle S2 + π0.5
+42.2
+32.6
+13.2
+17.2
+37.2
+25.1
+44.2
++ Fermata-hold
+51.0
+45.6
+34.8
+38.0
+39.2
+39.4
+72.9
+Monolithic policies. DP [12] uses its public implementation with a ResNet-18 [21] image encoder and is
+trained from scratch. π0.5 [2] is fine-tuned from pretrained weights. The WAMs FastWAM [51] and VPP2 [20]
+include future-observation prediction in their training objectives. The VLA and WAMs receive the full task
+instruction.
+Dual-system policies. We adapt RoboMME’s SimpleSG+QwenVL design [15], pairing a Qwen3.5-9B
+subtask planner (S2) [38] with a π0.5 action policy (S1). We fine-tune S2 on subtask labels using the current
+image, task instruction, and subtask history. We train S1 on left-arm demonstrations labeled by subtask,
+conditioning it on the current images, left-arm state, task instruction, and current subtask. As in RoboMME,
+the target chunks of S1 continue across subtask boundaries.
+4.2
+Performance under partner conditions
+Table 2 reports success under each partner condition. Every policy drops in success when the partner pauses
+or slows down, and the drop grows with the pause length. Under 8–16 s pauses, the success of the four
+monolithic policies falls from 30.8–46.4% under Original to 4.2–9.8% (and the dual-system policy from
+43.6% to 6.0%), with perturbed means of 14.9–21.9%. At 1.5× speed, the drop is smaller and differs across
+policies. Of the scenes that these policies solve under Original, they still solve only 30.3–38.1% under the
+timing shifts (paired success). App. C reports success per task and the scenes that switch between success
+and failure under the shifts.
+6
+Departs before the cue
+Handover Block, 8–16 s pause
+6.0 s
+9.0 s
+ORIGINAL
+9.5 s
+22% →4%
+L holds the block
+R pauses
+Stack Blocks Three, 0.5× speed
+37.0 s
+39.5 s
+L releases early
+100% →
+ORIGINAL
+41.0 s
+36%
+R stacks slowly
+Arrives late
+Hanging Mug, 1.5× speed
+5.0 s
+11.0 s
+L grasps blue
+ORIGINAL
+12.0 s
+12% →0%
+L collides with R
+R presents the mug
+L still reaching
+L arrives late
+Figure 4. Failure types of π0.5. Each row shows one
+rollout in three head-camera frames. A red outline marks
+the failure. The numbers give the task’s success rate
+under Original and under the shown condition.
+(a) Departure delay per second of added pause
+mean (95% interval)
+task median
+0.57
+0.69
+Ratio
+0.5
+1.0
+0.0
+0.11
+0.08
+π0.5
++ re-plan
+π0.5
+Held
+(Fermata-hold)
++ re-plan
+Held
+(b) Time to gripper opening, Handover Mic
+π0.5
+20
+Time (s)
+10
+0.6 s
+0
+1 s
+Fermata-hold 
+median
+pause length
+0.6 s
+2 s
+Pause length
+8 s
+0.6 s
+0.6 s
+16 s
+Figure 5.
+Departure timing of the ego under
+longer pauses. (a) Pause-follow ratio, the delay of the
+departure divided by the added pause. (b) Time from
+the start of the pause to the opening command of the
+gripper in Handover Mic, for each pause length.
+4.3
+When do the policies fail?
+We investigate when the policies fail by examining their failure cases (Fig. 4). The ego has to continue after
+the partner’s cue, but not so late that the partner has finished without it. The failures accordingly fall into
+two types. Departs before the cue. The ego moves on although the cue has not come. Under pauses, it releases
+the block before the partner has taken it, or lifts the pot before the partner has grasped its handle. At 0.5×
+speed, the ego reaches for its next object while the slowed partner is still placing its own and collides with it.
+The pause length at which this type appears depends on the task: in Handover Mic, success falls from 98%
+under Original to 0% even under 1–2 s pauses, whereas Stack Blocks Three rarely fails under 1–2 s pauses
+but fails under 8–16 s pauses. Arrives late. The ego reaches the object only after the partner has finished: at
+1.5× speed, it reaches the mug or the pot only after the partner has released the mug or lifted the pot.
+Waiting for the cue is essential to act in step with the partner, and the failures of the first type suggest that
+the ego does not wait for it. We measure this by asking whether the ego departs later when the partner pauses
+longer. For each scene, we compare the two episodes that differ only in the length of the pause (1 s and 8 s, or
+2 s and 16 s). The pause-follow ratio is the shift in the ego’s departure time (measured from pause onset) per
+additional second of partner pause (App. C): it is 1 when the ego waits out the added pause, and 0 when it
+departs at the same time however long the partner pauses. The ratio of π0.5 is 0 in eight of the ten tasks and
+0.11 on average, and re-planning more often while holding (Sec. 5.1) does not raise it (Fig. 5a). In Handover
+Mic, π0.5 opens its gripper at the same time after the pause starts, whatever the pause length (Fig. 5b). In
+most tasks, the policy thus departs without waiting for its partner.
+4.4
+Why do the policies depart early?
+Unobservable departure times. During a wait, the current observation carries no signal of when the
+partner’s cue will come. In the demonstrations, however, the partner never pauses: once it approaches its
+cue, the cue and then the ego’s departure always follow soon after. An action-chunking policy such as π0.5
+is trained to reproduce the next H demonstrated actions from each frame, so from these pre-cue frames
+7
+it predicts a chunk that already contains the departure, although the cue has not come yet. Learning to
+Assist [50] terms this action leakage in the context of human intent transitions. We find that action leakage
+also arises in general collaborative settings, as in the tasks of CollaParte. The policy thus departs from these
+frames whether or not the cue has come.
+Open-loop execution. At test time, π0.5 executes the first K of its H predicted actions before it re-plans,
+and the non-Fermata policies in Tab. 2 use K = H = 32. These K actions run open-loop, so a predicted
+departure among them is executed whether or not the cue has come. In Handover Mic, π0.5 opens its gripper
+about 0.6 s after the pause starts, whatever the pause length (Fig. 5b), well within the 1.92 s that one chunk of
+32 actions spans. A shorter execution horizon executes less of each prediction and helps where the partner is
+only slow, but not under long pauses (App. E): with K = 4, success at 0.5× speed rises from 12.4% to 24.4%,
+but success under pauses barely changes. Executing fewer actions discards a departure late in a chunk, but
+over a long pause the policy predicts from the unchanged scene many times, and any of these predictions can
+again contain a departure. The execution horizon sets how much of a predicted departure runs, not whether
+the policy predicts one.
+4.5
+Diagnostic interventions
+Oracle gate. If the policy fails because it departs on a guess, holding it until the cue actually comes should
+restore success. We test this with an oracle gate that reads the partner’s progress from privileged simulator
+state, without changing the policy. When the ego reaches the position where the expert waits in the same
+scene, the gate holds the ego still until the simulator state shows the cue, for example until the partner has
+grasped the handed block. While holding, the ego keeps its last command and drops the rest of its predicted
+chunk. After the cue, π0.5 re-plans from the current observation. With the oracle gate, π0.5 succeeds in 46.4%
+of episodes under 8–16 s pauses, against 9.8% without the gate, close to its success under Original with the
+gate (51.6%; Tab. 2). Under 8–16 s pauses, the gate likewise raises the success of DP from 7.6% to 27.4%,
+FastWAM from 4.2% to 34.8%, and VPP2 from 8.0% to 42.8%. At 0.5× speed, the gate raises the success of
+π0.5 from 12.4% to 34.8%. At 1.5× speed, the partner finishes before the ego arrives, and the gate does not
+raise the success of π0.5 (36.4% against 39.2%). The policies thus still know how to finish the task after a
+pause, and they fail because they depart before the cue.
+Oracle S2. A dual system could instead time the departure through its subtask planner. We test this with
+an oracle S2 that switches the subtasks of the same S1 according to the source demonstration’s schedule,
+synchronized to the partner’s progress. S1 drops the rest of its chunk and re-plans whenever the subtask
+changes. Although the oracle S2 holds S1 in its waiting subtask until the cue, the dual system succeeds in
+only 13.2% of episodes under 8–16 s pauses, against 42.2% under Original, because the target chunks that
+S1 learns during the waiting subtask still end with the departure. Switching the subtask at the right time is
+therefore not enough: the action policy itself must not predict the departure during the wait.
+Timing-perturbed demonstrations.
+The original demonstrations never show the partner pausing or
+changing speed, so we add 52 timing-perturbed demonstrations per task to the training data, in which the
+partner pauses or changes speed and task rules generate the ego’s response (App. B). Training π0.5 on the
+original and timing-perturbed demonstrations together raises success only slightly (Tab. S24 in App. E.1).
+Success rises from 26.2% to 33.8% under 1–2 s pauses, which lie within the training range, but only from 9.8%
+to 15.8% under 8–16 s pauses, and at 1.5× speed it falls from 39.2% to 38.0%. The perturbed mean rises
+from 21.9% to 26.0%. Extending the training pauses to 4–24 s still fails to stop early departures (App. D.3),
+because target chunks overlapping the end of a wait still contain the departure. Replacing only this departure
+with the pose the ego holds during the wait (Sec. 5.1), on the same data, raises success under 8–16 s pauses
+from 15.8% to 26.8%.
+5
+Fermata: Remedies for Action Leakage
+Action leakage arises because the target chunks of a policy during a wait already contain the departure that
+follows the cue (Sec. 4.4). We propose Fermata, three simple remedies that prevent early departures during
+a wait and use the same wait labels. Fermata-hold replaces the departure in the training targets with the
+pose the ego holds (Fig. 6a). Fermata-mask removes the departure from the training loss. Both re-plan while
+8
+demonstration
+Fermata-hold
+Fermata-mask
+Fermata-gate
+Fermata
+w/o Fermata
+target chunk
+predicted chunk
+partner pauses
+w/o Fermata
+held pose
+predicted chunk holds
+w/o Fermata
+run the first actions, re-plan
+no loss
+w/o Fermata
+unchanged
+the gate holds the arm
+cue
+cue
+(a) Training target
+(b) Execution under a long pause
+Figure 6. Overview of Fermata. (a) Target chunk from a frame in a wait. The demonstrated chunk contains the
+lift after the cue (leakage). Fermata-hold replaces these actions with the held pose, Fermata-mask masks them from
+the loss, and Fermata-gate keeps the demonstrated targets. (b) Execution when the partner pauses. Without Fermata,
+the policy lifts at its demonstrated time, before the cue. Fermata-hold and Fermata-mask execute only the first 4 of 32
+actions while a predicted chunk holds and then re-plan, and Fermata-gate holds the ego while a binary gate predicts a
+wait.
+the predicted actions hold (Fig. 6b), so that the policy’s own prediction takes the place of the oracle gate.
+Fermata-gate leaves the policy unchanged and adds a binary gate that detects waits from the camera and
+joint observations and holds the ego. None of the three uses privileged state at test time. Like a fermata,
+which holds a note until the conductor releases it, Fermata lets the partner end each wait.
+5.1
+Fermata-hold: training without the motion after a wait
+An action-chunking policy predicts a chunk of future actions at every step. A wait is the interval in which the
+ego is at a critical point and the partner’s cue has not yet come. We label the waits in the demonstrations
+with the same simulator-state rules that define the cues (App. A). For every target chunk that reaches the
+departure of the current or next wait, Fermata-hold replaces the actions from the departure on with the joint
+and gripper targets that the ego holds right before it, which gives a held-pose target chunk (App. B gives the
+exact rule). Chunks that start after the cue keep the demonstrated chunk as their target, so the policy still
+learns to depart. A chunk predicted during a wait then only holds, and the policy predicts the departure only
+from frames that follow the cue. We apply these targets to π0.5 with chunks of 32 actions and train it on the
+original demonstrations.
+Re-planning while waiting.
+Under full-chunk execution, the policy executes 32 actions of each chunk
+before it re-plans. This long execution horizon keeps the motion smooth, but it runs open-loop: during a wait,
+the ego keeps holding until the chunk runs out even after the cue, which delays the departure. With held-pose
+targets, a chunk predicted during a wait is trained to hold rather than depart, so re-planning while holding
+shortens this delay. The hold check passes when, in each of the first 4 actions of the predicted chunk, every
+arm joint stays within 0.01 rad of the current joint target and the gripper command within 0.01 of the current
+one on its 0–1 scale. The policy then executes only these 4 actions and re-plans, and App. E compares other
+hold checks. Any departure still predicted later in such a chunk is also dropped, and the policy departs only
+once a new chunk starts with it. Once a predicted chunk commands motion, the policy executes it in full.
+5.2
+Fermata-mask: training without a target for the departure
+Fermata-mask selects the same actions of the target chunks as Fermata-hold but sets their loss to zero, so the
+policy learns the wait without any target for the departure (App. D.4). Nothing in the targets then holds the
+9
+ego after the cue, so the departure is not delayed by the targets. Fermata-mask trains π0.5 under the same
+settings and re-plans with the same hold check as Fermata-hold.
+5.3
+Fermata-gate: holding the ego with a learned gate
+Fermata-gate replaces the simulator state of the oracle gate with a binary gate trained on the wait labels.
+The gate takes frozen DINOv2 [33] features of the head-camera image, the task, and the joint state of the ego
+over the last 4 frames, and it classifies whether the current frame lies inside a wait. It predicts once every 4
+actions, holds the ego when it predicts a wait in 2 consecutive decisions, and releases the ego when it predicts
+no wait in 2 consecutive decisions. While the gate holds, the ego keeps its last command, and at a release the
+policy predicts a new chunk from the latest observation. The wait labels start once the ego comes within 3 cm
+of its waiting position, before it has stopped there, so a gate that holds as soon as it predicts a wait stops the
+arm short of its waiting position. The gate therefore holds only after a stillness check (also used by the oracle
+gate; App. B) confirms that the arm joints of the ego vary by at most 0.01 rad and the gripper by at most
+0.01 over the last 3 observations. On held-out test scenes, the gate separates the frames inside a wait from
+the others with a frame-level balanced accuracy of 98.2% (App. D.6).
+5.4
+Results
+Table 3. Remedies for action leakage. Success (%) of π0.5. The three Fermata variants are shaded. Fermata-mask
+and Fermata-gate use the same wait labels. Without the stillness check, the gate holds the ego as soon as it predicts a
+wait; the gray row uses simulator state at test time.
+Pause
+Speed
+Remedy
+Extra at test time
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Perturbed
+mean
+π0.5
+–
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+Fermata-hold
+–
+44.8
+37.0
+28.6
+32.8
+32.0
+32.6
+Fermata-mask
+–
+48.0
+40.6
+26.6
+34.4
+39.6
+35.3
+Fermata-gate
+Binary gate, stillness check
+48.8
+43.0
+34.2
+29.6
+38.8
+36.4
+without stillness check
+Binary gate
+21.2
+19.4
+19.6
+16.8
+18.0
+18.5
+Oracle gate
+Simulator state
+51.6
+47.8
+46.4
+34.8
+36.4
+41.4
+Three remedies. Each remedy more than doubles the success of π0.5 under 8–16 s pauses, and Fermata-gate
+raises it the most (Tab. 3). Fermata-hold, Fermata-mask, and Fermata-gate all suppress the early departures,
+by replacing the departure in the targets, by masking it, and by holding the ego at execution. This result
+agrees with action leakage as the cause of these departures. Fermata-gate, however, adds the binary gate and
+the stillness check, whereas Fermata-hold and Fermata-mask change only the training of the policy. Without
+the stillness check, the gate succeeds under Original less than half as often as π0.5 without a gate. All three
+stay below the oracle gate under 8–16 s pauses and on average.
+Held-pose and masked targets. The choice between the two targets is a trade-off between waiting through
+a pause and departing promptly after the cue. Fermata-mask succeeds more often under Original and at
+1.5× speed and reaches a higher perturbed mean. Under 8–16 s pauses, the two succeed about equally often,
+but Fermata-hold follows the pause more closely (App. D.4). Because held-pose targets train the policy to
+keep its pose until the cue, they also delay the departure after the cue, which costs success under Original
+and at 1.5× speed.
+Parts of Fermata-hold. We add the two parts of Fermata-hold one at a time to π0.5 trained on the original
+demonstrations, and repeat them with the timing-perturbed demonstrations (Tab. S24 in App. E.1). Held-pose
+targets raise success under 8–16 s pauses but lower it under Original. Re-planning then raises success under
+every condition. With both parts, the perturbed mean of Fermata-hold lies more than half of the way from
+π0.5 with demonstrated targets to the oracle gate. Per task, it raises success under 8–16 s pauses in every
+task except Beam and Plumber’s Block, where both policies fail under Original, and its largest drop under
+Original and at 1.5× speed is in Handover Mic (App. C).
+10
+Fermata on other policies. On DP, Fermata-hold raises success under pauses and at 0.5× speed and lowers
+it under Original and at 1.5× speed, so its perturbed mean falls slightly (Tab. 2). Fermata-mask retains
+more of DP’s success under Original, but its perturbed mean stays close to that of DP without a remedy.
+Fermata-gate triples DP’s success under 8–16 s pauses and raises its perturbed mean while leaving Original
+success nearly unchanged. On the world-action models, as on π0.5, Fermata-mask preserves more Original
+success than Fermata-hold and reaches a higher perturbed mean. Fermata-gate delivers the largest gain in
+perturbed mean, again with little drop under Original. Most of the remaining gap to the oracle gate lies
+under 8–16 s pauses. Fermata-hold also lets the dual system follow its oracle S2: with held-pose targets for S1,
+success under 8–16 s pauses rises from 13.2% to 34.8%. Here S1 re-plans whenever the oracle S2 switches the
+subtask, which takes the place of the hold check. With the learned S2 (Qwen + π0.5), the gain under 8–16 s
+pauses is small, and success under Original falls.
+With timing-perturbed demonstrations. With the timing-perturbed demonstrations added, Fermata-hold
+reaches a higher perturbed mean, mainly through higher success at the two speeds (Tab. S24). Without
+held-pose targets, re-planning barely raises success under 8–16 s pauses, and steering the sampled actions
+toward the waiting pose at inference time [50] (App. B) lowers it.
+Departure timing and input dependence.
+Held-pose targets make the departure follow the pause, and
+with re-planning they raise the pause-follow ratio from 0.11 for π0.5 to 0.69 (Fig. 5a). In seven of the ten
+tasks, among them Handover Mic, Place Object Basket, and Put Bottles Dustbin, the ratio of Fermata-hold is
+close to 1. Measuring departure from the gripper command alone in Handover Mic gives a ratio close to 1 as
+well, so the delay lies in the command that the policy issues. The two parts of Fermata-hold act at different
+points of the wait: held-pose targets keep the ego still during the pause, whereas re-planning restarts motion
+after the cue. On the same held-pose checkpoint in Handover Mic, re-planning therefore succeeds in far more
+paused episodes than full-chunk execution. Freezing the camera images at the start of a pause eliminates
+almost all of Fermata-hold’s success in Handover Mic and Place Object Basket, whereas freezing the joint
+state lowers it much less (App. C).
+5.5
+Real-world evaluation
+Head cam
+Ego YAM
+Wrist cam
+Partner YAM
+Figure 7. Real-world setup. Biman-
+ual YAM robot with the ego (left) and
+partner (right) arms and head and wrist
+cameras.
+85
+90
+Success rate (%)
+100
+50
+55
+25
+0
+ORIGINAL
+PAUSE 8 s
+Lift Pot
+π0.5
+85
+95
+75
+15
+ORIGINAL
+PAUSE 8 s
+Handover Mic
+π0.5 + Fermata-hold
+30
+15
+25
+20
+ORIGINAL
+PAUSE 8 s
+Stack Blocks Three
+Figure 8.
+Real-world success rates. Bars show the mean of two
+rounds of 10 trials, and whiskers the lower and higher round.
+Setup. We reproduce Lift Pot, Handover Mic, and Stack Blocks Three on a physical bimanual YAM robot
+with the same camera layout as in simulation (Fig. 7). The three tasks cover the joint lifting, handover, and
+division of labor groups. For each task, we collect 50 teleoperated demonstrations and train the left-arm
+policies on them. On the real robot, object positions differ from the recording, so a replayed trajectory would
+miss them. At test time, a person therefore teleoperates the partner along the demonstrated motion at its
+demonstrated timing and, under Pause, stops it at the pause point for 8 s, timed with a clock. Like the
+retarget partner of App. C.3, the person shifts only the grasp to the object. The operator does not adapt
+the partner’s motion to the ego, so the partner neither waits for the ego nor speeds up. The real robot runs
+11
+at 30 Hz, so the policies predict chunks of 64 actions, which span about 2 s like the chunks of 32 actions in
+simulation, and Fermata-hold checks and executes 8 actions instead of 4. The robot holds its pose during
+inference. We compare π0.5 with and without Fermata-hold, both trained on the same left-arm demonstrations.
+The real demonstrations have no simulator state, so a person labels the waits by hand for the held-pose
+targets. We run two rounds of 10 trials per condition, judge success from the corresponding task criteria, and
+record every trial on video.
+Table 4. Real-world evaluation. Success rate (%), mean of two rounds of 10 trials with the per-round range in
+parentheses. Pause adds an 8 s pause.
+Lift Pot
+Handover Mic
+Stack Blocks Three
+Mean
+Policy
+Original
+Pause
+Original
+Pause
+Original
+Pause
+Original
+Pause
+π0.5
+85 (80–90)
+25 (20–30)
+85 (80–90)
+15 (10–20)
+30 (20–40)
+25 (20–30)
+67 (60–73)
+22 (20–23)
+π0.5 + Fermata-hold
+90 (80–100)
+55 (50–60)
+95 (90–100)
+75 (70–80)
+15 (10–20)
+20 (20–20)
+67 (67–67)
+50 (47–53)
+Results. Table 4 lists the success rates, Fig. 8 plots them, and Fig. 9 shows rollouts of both policies under the
+pause. Under Original, both policies reach the same average success rate over the three tasks (67%). With
+the 8 s pause, π0.5 reaches 22% and π0.5 + Fermata-hold reaches 50%. Most of this gain comes from Handover
+Mic and Lift Pot, where Fermata-hold clearly outperforms π0.5 under the pause. In Stack Blocks Three, both
+policies succeed in fewer than half of the trials in every round. Fermata-hold trails π0.5 under Original and
+comes close to it under the pause (20% against 25%). Under the pause in this task, π0.5 departs early in 2 of
+its 20 trials while the partner is still placing its block, placing the blue block at the same time and colliding
+with the partner’s gripper; this collision never happens with Fermata-hold.
+6
+Conclusion
+We introduced CollaParte, a benchmark that evaluates manipulation policies learned from demonstrations
+with partners that deviate from the demonstrated timing. By partitioning each bimanual setup into an
+ego arm and a partner arm, CollaParte controls the partner at test time and evaluates policies against the
+demonstrated partner and partners that pause or change speed. Current policies trained on the original
+demonstrations drop sharply in success when the partner pauses or slows down, and their departure times
+barely shift when the partner pauses longer. Training them on timing-perturbed demonstrations raises their
+success only slightly because of action leakage: the chunks they learn to predict while waiting still contain the
+departure. We proposed Fermata, three simple remedies for action leakage: Fermata-hold, which trains the
+policy to hold its pose through each wait and re-plans while it holds, raises the success of π0.5 under 8–16 s
+pauses on the original demonstrations more than half of the way to an oracle that times the departures, and
+makes its departures follow the pause. Fermata-mask, which masks the departure in the training loss, and
+Fermata-gate, which holds the ego with a learned wait detector, likewise more than double this success, while
+on a physical robot Fermata-hold raises success under an 8 s pause from 22% to 50%. Held-pose targets lower
+success with the demonstrated partner and at 1.5× speed, and re-planning recovers only part of this drop,
+whereas Fermata-mask and Fermata-gate avoid it (Tab. 2, and Tab. S24 in App. E.1; further limitations in
+App. F). Evaluating a broader range of partner responses and communication, and running inference in real
+time, are directions for future work.
+Acknowledgments
+This work was supported by Institute of Information & communications Technology Planning & Evaluation
+(IITP) grant funded by the Korea government (MSIT) (No. RS-2026-25522885, Development of a World
+Foundation Model for Training and Deployment of Physical AI Systems).
+12
+Lift Pot
+π0.5
+Before the lift
+L starts lifting
+Pot tilts, R open
+L lifts alone
+Fermata-hold
+L holds the handle
+L keeps waiting
+R grasps the handle
+Both arms lift
+Stack Blocks Three
+π0.5
+R paused
+L starts reaching
+L picks up blue
+Arms collide
+Fermata-hold
+R paused
+L stays in place
+R withdraws
+L moves to the stack
+Handover Mic
+π0.5
+L holds the mic
+L starts opening
+Mic falls
+Mic drops, R open
+Fermata-hold
+L holds,
+R open
+L keeps holding
+R grips the mic
+R carries the mic
+Partner cue
+Failure
+Where to look
+L Left arm (ego)
+R Right arm (partner)
+Figure 9. Real-world rollouts under the 8 s pause. The upper rows show π0.5 and the lower rows π0.5 +
+Fermata-hold, with time running from left to right.
+13
+References
+[1] Samuel Barrett, Avi Rosenfeld, Sarit Kraus, and Peter Stone. Making friends on the fly: Cooperating with new
+teammates. Artificial Intelligence, 242:132–171, 2017.
+[2] Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail, Michael Robert
+Equi, Chelsea Finn, Niccolo Fusai, Manuel Y. Galliker, Dibya Ghosh, Lachy Groom, Karol Hausman, brian
+ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Devin LeBlanc, Sergey Levine, Adrian Li-Bell, Mohith
+Mothukuri, Suraj Nair, Karl Pertsch, Allen Z. Ren, Lucy Xiaoyang Shi, Laura Smith, Jost Tobias Springenberg,
+Kyle Stachowicz, James Tanner, Quan Vuong, Homer Walke, Anna Walling, Haohuan Wang, Lili Yu, and Ury
+Zhilinsky. π0.5: a Vision-Language-Action Model with Open-World Generalization. In Proceedings of The 9th
+Conference on Robot Learning, pages 17–40, 2025.
+[3] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Robert Equi, Chelsea Finn, Niccolo Fusai,
+Lachy Groom, Karol Hausman, Brian Ichter, Szymon Jakubczak, Tim Jones, Liyiming Ke, Sergey Levine, Adrian
+Li-Bell, Mohith Mothukuri, Suraj Nair, Karl Pertsch, Lucy Xiaoyang Shi, Laura Smith, James Tanner, Quan
+Vuong, Anna Walling, Haohuan Wang, and Ury Zhilinsky. π0: A vision-language-action flow model for general
+robot control. In Proceedings of Robotics: Science and Systems, 2025.
+[4] Kevin Black, Manuel Galliker, and Sergey Levine. Real-time execution of action chunking flow policies. In
+Advances in Neural Information Processing Systems, pages 33383–33407. Curran Associates, Inc., 2025.
+[5] Micah Carroll, Rohin Shah, Mark Ho, Tom Griffiths, Sanjit Seshia, Pieter Abbeel, and Anca Dragan. On the
+utility of learning about humans for human-ai coordination. In Advances in Neural Information Processing
+Systems, 2019.
+[6] Matthew Chang, Gunjan Chhablani, Alexander Clegg, Mikael Dallaire Cote, Ruta Desai, Michal Hlavac, Vladimir
+Karashchuk, Jacob Krantz, Roozbeh Mottaghi, Priyam Parashar, Siddharth Patki, Ishita Prasad, Xavier Puig,
+Akshara Rai, Ram Ramrakhya, Daniel Tran, Joanne Truong, John Turner, Eric Undersander, and Tsung-Yen
+Yang. PARTNR: A Benchmark for Planning and Reasoning in Embodied Multi-agent Tasks. In International
+Conference on Learning Representations, pages 65205–65268, 2025.
+[7] Yu-Wei Chao, Chris Paxton, Yu Xiang, Wei Yang, Balakumar Sundaralingam, Tao Chen, Adithyavairavan Murali,
+Maya Cakmak, and Dieter Fox. HandoverSim: A simulation framework and benchmark for human-to-robot object
+handovers. In IEEE International Conference on Robotics and Automation (ICRA), pages 6941–6947, 2022.
+[8] Hao Chen, Jiaming Liu, Chenyang Gu, Zhuoyang Liu, Renrui Zhang, Xiaoqi Li, Xiao He, Yandong Guo, Chi-Wing
+Fu, Shanghang Zhang, and Pheng-Ann Heng. Fast-in-Slow: A dual-system VLA model unifying fast manipulation
+within slow reasoning. In Advances in Neural Information Processing Systems, 2025.
+[9] Tianxing Chen, Yue Chen, Zixuan Li, Junyuan Tang, Kailun Su, Haoran Lu, Weijie Wan, Baijun Chen, Songling
+Liu, Haowen Yan, Honghao Su, Zhiyang Dou, Kaixuan Wang, Dandan Zhang, Yunze Liu, Yan Qin, Qiwei
+Liang, Qiwei Wu, Zijian Lin, Wenwei Lin, Yuran Wang, Minghua He, Tianshu Wu, Ruihai Wu, Jingquan Zhou,
+Kai-Chong Lei, Haibao Yu, Yuanfeng Ji, Weiyang Jin, Guanyu Lin, Xiaofan Li, Qi Xiong, Renjing Xu, Zhongyu
+Li, Wenhao Chai, Enze Xie, Ziwei Wang, Yao Mu, Hao Dong, Wojciech Matusik, Mingyu Ding, Wenbo Ding, Ping
+Luo, and Masayoshi Tomizuka. RoboDojo: A Unified Sim-and-Real Benchmark for Comprehensive Evaluation of
+Generalist Robot Manipulation Policies. arXiv preprint arXiv:2607.04434, 2026.
+[10] Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, Zixuan Li, Qiwei Liang, Xianliang Lin, Yiheng
+Ge, Zhenyu Gu, Weiliang Deng, Yubin Guo, Tian Nian, Xuanbing Xie, Qiangyu Chen, Kailun Su, Tianling Xu,
+Guodong Liu, Mengkang Hu, Huan-Ang Gao, Kaixuan Wang, Zhixuan Liang, Yusen Qin, Xiaokang Yang, Ping
+Luo, and Yao Mu. RoboTwin 2.0: A Scalable Data Generator and Benchmark with Strong Domain Randomization
+for Robust Bimanual Robotic Manipulation. In Proceedings of the 43rd International Conference on Machine
+Learning, pages 13673–13699, 2026.
+[11] Nikita Chernyadev, Nicholas Backshall, Xiao Ma, Yunfan Lu, Younggyo Seo, and Stephen James. BiGym: A
+Demo-Driven Mobile Bi-Manual Manipulation Benchmark. In Proceedings of The 8th Conference on Robot
+Learning, pages 4201–4217, 2025.
+[12] Cheng Chi, Zhenjia Xu, Siyuan Feng, Eric Cousineau, Yilun Du, Benjamin Burchfiel, Russ Tedrake, and Shuran
+Song. Diffusion Policy: Visuomotor policy learning via action diffusion. The International Journal of Robotics
+Research, 44(10–11):1684–1704, 2025.
+[13] Suhwan Choi, Jaeyoon Jung, Sungkyung Kim, Yunsung Lee, and Youngjae Yu. PonderPounce: A pretrained
+MLLM as an episode context engine for robot control. arXiv preprint arXiv:2608.24115, 2026.
+14
+[14] Can Cui, Pengxiang Ding, Wenxuan Song, Shuanghao Bai, Xinyang Tong, Zirui Ge, Runze Suo, Wanqi Zhou,
+Yang Liu, Bofang Jia, Han Zhao, Siteng Huang, and Donglin Wang. OpenHelix: A short survey, empirical analysis,
+and open-source dual-system VLA model for robotic manipulation. arXiv preprint arXiv:2505.03912, 2025.
+[15] Yinpei Dai, Hongze Fu, Jayjun Lee, Yuejiang Liu, Haoran Zhang, Jianing Yang, Chelsea Finn, Nima Fazeli, and
+Joyce Chai. RoboMME: Benchmarking and understanding memory for robotic generalist policies. In Proceedings
+of the 43rd International Conference on Machine Learning, pages 22396–22450, 2026.
+[16] Dexmal Team. DM0.5: An open-world foundation model for general-purpose embodied intelligence, 2026.
+[17] Heng Fang, Shangru Li, Shuhan Wang, Xuanyang Xi, Dingkang Liang, and Xiang Bai. Towards generalizable
+robotic manipulation in dynamic environments. In Computer Vision – ECCV 2026, pages 314–333, 2026.
+[18] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai, Pengfang Qian, Li Ji, Xinzhe He, Shiduo Zhang, Zhaoye
+Fei, Jinlan Fu, Jingjing Gong, and Xipeng Qiu. LIBERO-Plus: In-depth robustness analysis of vision-language-
+action models. arXiv preprint arXiv:2510.13626, 2025.
+[19] Markus Grotz, Mohit Shridhar, Tamim Asfour, and Dieter Fox. PerAct2: Benchmarking and Learning for Robotic
+Bimanual Manipulation Tasks. arXiv preprint arXiv:2407.00278, 2024.
+[20] Yanjiang Guo, Haodong Yan, Zhide Zhong, Zhongru Zhang, Qingyuan Yang, Qingzhou Lu, Xiaoyu Chen, Yen-Jen
+Wang, Shuying Deng, Chenghan Yang, Puzhen Yuan, Chenxin Liu, Tun Ban, Xiang Zhu, Yichen Liu, Kun
+Feng, Haoang Li, and Jianyu Chen. Video prediction policy 2: Predict better, act better. arXiv preprint
+arXiv:2610.10270, 2026.
+[21] Kaiming He, Xiangyu Zhang, Shaoqing Ren, and Jian Sun. Deep residual learning for image recognition. In
+CVPR, 2016.
+[22] Edward J. Hu, Yelong Shen, Phillip Wallis, Zeyuan Allen-Zhu, Yuanzhi Li, Shean Wang, Lu Wang, and Weizhu
+Chen. LoRA: Low-rank adaptation of large language models. In ICLR, 2022.
+[23] Hengyuan Hu, Adam Lerer, Alex Peysakhovich, and Jakob Foerster. “Other-Play” for zero-shot coordination. In
+Proceedings of the 37th International Conference on Machine Learning, pages 4399–4410, 2020.
+[24] Shengding Hu, Yuge Tu, Xu Han, Ganqu Cui, Chaoqun He, Weilin Zhao, Xiang Long, Zhi Zheng, Yewei Fang,
+Yuxiang Huang, Xinrong Zhang, Zhen Leng Thai, Chongyi Wang, Yuan Yao, Chenyang Zhao, Jie Zhou, Jie
+Cai, Zhongwu Zhai, Ning Ding, Chao Jia, Guoyang Zeng, dahai li, Zhiyuan Liu, and Maosong Sun. MiniCPM:
+Unveiling the potential of small language models with scalable training strategies. In First Conference on Language
+Modeling, 2024.
+[25] Shuyuan Hu, Deng-Ke Wu, Yifan Jin, Qianhang Luo, Mingchen Ju, Kai Ye, and Bo Zhao. Learn the Task,
+Not the Schedule: Reducing Spurious Cross-Arm Coupling in Bimanual Imitation Learning. arXiv preprint
+arXiv:2610.26507, 2026.
+[26] Hokyun Im, Euijin Jeong, Andrey Kolobov, Jianlong Fu, and Youngwoon Lee. TwinVLA: Data-efficient bimanual
+manipulation with twin single-arm vision-language-action models. In International Conference on Learning
+Representations, 2026.
+[27] Jian-Jian Jiang, Xiao-Ming Wu, Yi-Xiang He, Ling-An Zeng, Yi-Lin Wei, Dandan Zhang, and Wei-Shi Zheng.
+Rethinking bimanual robotic manipulation: Learning with decoupled interaction framework. In Proceedings of the
+IEEE/CVF International Conference on Computer Vision, pages 12427–12437, 2025.
+[28] Steven J. Levine and Brian C. Williams. Concurrent plan recognition and execution for human-robot teams. In
+Proceedings of the International Conference on Automated Planning and Scheduling, pages 490–498, 2014.
+[29] Chang Liu, Jiawei Zhang, Tao Zhang, Ye Wang, Hongyu Zhou, and Qin Jin.
+HRIBench: Benchmarking
+Interaction-Centric Human-Robot Collaboration. arXiv preprint arXiv:2607.13056, 2026.
+[30] Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization. In International Conference on Learning
+Representations (ICLR), 2019.
+[31] Yao Mu, Tianxing Chen, Zanxin Chen, Shijia Peng, Zhiqian Lan, Zeyu Gao, Zhixuan Liang, Qiaojun Yu, Yude Zou,
+Mingkun Xu, Lunkai Lin, Zhiqiang Xie, Mingyu Ding, and Ping Luo. RoboTwin: Dual-Arm Robot Benchmark
+with Generative Digital Twins. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 27649–27660, 2025.
+[32] NVIDIA, Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, Xingye Da, Runyu Ding, Linxi “Jim” Fan,
+Yu Fang, Dieter Fox, Fengyuan Hu, Spencer Huang, Joel Jang, Zhenyu Jiang, Jan Kautz, Kaushil Kundalia,
+15
+Lawrence Lao, Zhiqi Li, Zongyu Lin, Kevin Lin, Guilin Liu, Edith Llontop, Loic Magne, Ajay Mandlekar, Avnish
+Narayan, Soroush Nasiriany, Scott Reed, You Liang Tan, Guanzhi Wang, Zu Wang, Jing Wang, Qi Wang, Jiannan
+Xiang, Yuqi Xie, Yinzhen Xu, Zhenjia Xu, Seonghyeon Ye, Zhiding Yu, Ao Zhang, Hao Zhang, Yizhou Zhao,
+Ruijie Zheng, and Yuke Zhu. GR00T N1: An open foundation model for generalist humanoid robots. arXiv
+preprint arXiv:2503.14734, 2025.
+[33] Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy V. Vo, Marc Szafraniec, Vasil Khalidov, Pierre
+Fernandez, Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, Mahmoud Assran, Nicolas Ballas, Wojciech
+Galuba, Russell Howes, Po-Yao Huang, Shang-Wen Li, Ishan Misra, Michael Rabbat, Vasu Sharma, Gabriel
+Synnaeve, Hu Xu, Hervé Jegou, Julien Mairal, Patrick Labatut, Armand Joulin, and Piotr Bojanowski. DINOv2:
+Learning robust visual features without supervision. Transactions on Machine Learning Research (TMLR), 2024.
+[34] Xavier Puig, Eric Undersander, Andrew Szot, Mikael Dallaire Cote, Tsung-Yen Yang, Ruslan Partsey, Ruta Desai,
+Alexander Clegg, Michal Hlavac, So Yeon Min, Vladimír Vondruš, Theophile Gervet, Vincent-Pierre Berges, John
+Turner, Oleksandr Maksymets, Zsolt Kira, Mrinal Kalakrishnan, Jitendra Malik, Devendra Chaplot, Unnat Jain,
+Dhruv Batra, Akshara Rai, and Roozbeh Mottaghi. Habitat 3.0: A Co-Habitat for Humans, Avatars, and Robots.
+In International Conference on Learning Representations, pages 15306–15336, 2024.
+[35] Wilbert Pumacay, Ishika Singh, Jiafei Duan, Ranjay Krishna, Jesse Thomason, and Dieter Fox. THE COLOSSEUM:
+A benchmark for evaluating generalization for robotic manipulation. In Proceedings of Robotics: Science and
+Systems, 2024.
+[36] Yiran Qin, Li Kang, Xiufeng Song, Zhenfei Yin, Xiaohong Liu, Xihui Liu, Ruimao Zhang, and Lei Bai. RoboFactory:
+Exploring Embodied Agent Collaboration with Compositional Constraints. In Proceedings of the IEEE/CVF
+International Conference on Computer Vision, pages 10075–10085, 2025.
+[37] Ranpeng Qiu, Yincong Chen, Zihao Li, Yanan Zhou, Guoqiang Ren, and Weiming Zhi. Robots that Collaborate:
+Sequential Asymmetric Imitation for Learning Coupled Robot Policies. arXiv preprint arXiv:2606.16490, 2026.
+[38] Qwen Team. Qwen3.5: Towards native multimodal agents. Official model release, 2026.
+[39] Julie Shah, James Wiken, Brian Williams, and Cynthia Breazeal. Improved human-robot team performance
+using Chaski, a human-inspired plan execution system. In Proceedings of the 6th International Conference on
+Human-Robot Interaction, pages 29–36, 2011.
+[40] Lucy Xiaoyang Shi, Brian Ichter, Michael Robert Equi, Liyiming Ke, Karl Pertsch, Quan Vuong, James Tanner,
+Anna Walling, Haohuan Wang, Niccolo Fusai, Adrian Li-Bell, Danny Driess, Lachy Groom, Sergey Levine, and
+Chelsea Finn. Hi Robot: Open-Ended Instruction Following with Hierarchical Vision-Language-Action Models.
+In Proceedings of the 42nd International Conference on Machine Learning, pages 54919–54933, 2025.
+[41] Jaehwi Song, Suchae Jeong, Byeongguk Jeon, Sungdong Kim, Hyungmok Son, and Kimin Lee. HABIT: Human-
+Aware Behavior and Interaction Training Dataset for Robot Manipulation. arXiv preprint arXiv:2606.31682,
+2026.
+[42] Peter Stone, Gal A. Kaminka, Sarit Kraus, and Jeffrey S. Rosenschein.
+Ad hoc autonomous agent teams:
+Collaboration without pre-coordination. In Proceedings of the AAAI Conference on Artificial Intelligence, pages
+1504–1509, 2010.
+[43] DJ Strouse, Kevin McKee, Matt Botvinick, Edward Hughes, and Richard Everett. Collaborating with humans
+without human data. In Advances in Neural Information Processing Systems, pages 14502–14515, 2021.
+[44] Team Wan, Ang Wang, Baole Ai, Bin Wen, Chaojie Mao, Chen-Wei Xie, Di Chen, Feiwu Yu, Haiming Zhao,
+Jianxiao Yang, Jianyuan Zeng, Jiayu Wang, Jingfeng Zhang, Jingren Zhou, Jinkai Wang, Jixuan Chen, Kai Zhu,
+Kang Zhao, Keyu Yan, Lianghua Huang, Mengyang Feng, Ningyi Zhang, Pandeng Li, Pingyu Wu, Ruihang
+Chu, Ruili Feng, Shiwei Zhang, Siyang Sun, Tao Fang, Tianxing Wang, Tianyi Gui, Tingyu Weng, Tong Shen,
+Wei Lin, Wei Wang, Wei Wang, Wenmeng Zhou, Wente Wang, Wenting Shen, Wenyuan Yu, Xianzhong Shi,
+Xiaoming Huang, Xin Xu, Yan Kou, Yangyu Lv, Yifei Li, Yijing Liu, Yiming Wang, Yingya Zhang, Yitong Huang,
+Yong Li, You Wu, Yu Liu, Yulin Pan, Yun Zheng, Yuntao Hong, Yupeng Shi, Yutong Feng, Zeyinzi Jiang, Zhen
+Han, Zhi-Fan Wu, and Ziyu Liu. Wan: Open and advanced large-scale video generative models. arXiv preprint
+arXiv:2503.20314, 2025.
+[45] Yunsheng Tian, Joshua Jacob, Yijiang Huang, Jialiang Zhao, Edward Li Gu, Pingchuan Ma, Annan Zhang,
+Farhad Javid, Branden Romero, Sachin Chitta, Shinjiro Sueda, Hui Li, and Wojciech Matusik. Fabrica: Dual-arm
+assembly of general multi-part objects via integrated planning and learning. In Proceedings of The 9th Conference
+on Robot Learning, pages 406–419, 2025.
+16
+[46] Jan Ole von Hartz, Abhinav Valada, and Joschka Boedecker. One Hand Watches The Other: Dynamic Multi-
+Agent Cooperation for Sample-Efficient Bimanual Manipulation in Dynamic Environments. arXiv preprint
+arXiv:2607.22119, 2026.
+[47] Xihuai Wang, Shao Zhang, Wenhao Zhang, Wentao Dong, Jingxiao Chen, Ying Wen, and Weinan Zhang. ZSC-Eval:
+An Evaluation Toolkit and Benchmark for Multi-agent Zero-shot Coordination. In Advances in Neural Information
+Processing Systems, Datasets and Benchmarks Track, pages 47344–47377, 2024.
+[48] Zifan Wang, Junyu Chen, Ziqing Chen, Pengwei Xie, Rui Chen, and Li Yi. GenH2R: Learning Generalizable
+Human-to-Robot Handover via Scalable Simulation, Demonstration, and Imitation.
+In Proceedings of the
+IEEE/CVF Conference on Computer Vision and Pattern Recognition, pages 16362–16372, 2024.
+[49] Fanbo Xiang, Yuzhe Qin, Kaichun Mo, Yikuan Xia, Hao Zhu, Fangchen Liu, Minghua Liu, Hanxiao Jiang,
+Yifu Yuan, He Wang, Li Yi, Angel X. Chang, Leonidas J. Guibas, and Hao Su. SAPIEN: A simulated part-
+based interactive environment. In Proceedings of the IEEE/CVF Conference on Computer Vision and Pattern
+Recognition, pages 11094–11104, 2020.
+[50] Leo Xu, Letian Li, Alex Cuellar, and Michael Hagenow. Learning to Assist: Collaborative VLAs for Implicit
+Human-Robot Collaboration. In Conference on Robot Learning (CoRL), 2026.
+[51] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao. Fast-WAM: Do world action models need test-time
+future imagination? arXiv preprint arXiv:2603.16666, 2026.
+[52] Ceyao Zhang, Kaijie Yang, Siyi Hu, Zihao Wang, Guanghe Li, Yihang Sun, Cheng Zhang, Zhaowei Zhang, Anji
+Liu, Song-Chun Zhu, Xiaojun Chang, Junge Zhang, Feng Yin, Yitao Liang, and Yaodong Yang. ProAgent:
+Building proactive cooperative agents with large language models. In Proceedings of the AAAI Conference on
+Artificial Intelligence, pages 17591–17599, 2024.
+[53] Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea Finn. Learning fine-grained bimanual manipulation
+with low-cost hardware. In Proceedings of Robotics: Science and Systems, 2023.
+17
+Appendix
+This appendix provides experimental details, results, and analyses that complement the main paper.
+A Benchmark Details
+18
+A.1
+Task Specifications . . . . . . . . . . . . . . . . . . . . 18
+A.2
+Critical Points, Cues, and Test Scenes. .21
+A.3
+Evaluation Protocol . . . . . . . . . . . . . . . . . . . 22
+B Implementation Details
+22
+B.1
+Wait Labels and Held-Pose Targets . . . . 22
+B.2
+Re-planning, Gates, and Steering . . . . . . 23
+B.3
+Training Settings . . . . . . . . . . . . . . . . . . . . . . 23
+B.4
+Timing-Perturbed Demonstration
+Generation . . . . . . . . . . . . . . . . . . . . . . . . . . . . 23
+C Additional Results
+24
+C.1
+Per-Task Results . . . . . . . . . . . . . . . . . . . . . . 24
+C.2
+Insertion Failures in Beam and Plumber’s
+Block. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .24
+C.3
+Evaluation with Reactive Partners . . . . . 27
+C.4
+Departure Timing . . . . . . . . . . . . . . . . . . . . . 28
+C.5
+Input-Freeze Analysis. . . . . . . . . . . . . . . . . .30
+C.6
+Partner Slowdown after Resumption . . . 30
+C.7
+Arrival and Departure Categories under
+Long Pauses . . . . . . . . . . . . . . . . . . . . . . . . . . . 31
+C.8
+Timing Statistics under Original . . . . . 32
+D Baselines and Alternative Remedies
+33
+D.1
+Partner Information in Monolithic
+Policies . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .33
+D.2
+Policies Trained Only on
+Timing-Perturbed Demonstrations . . . . . 33
+D.3
+Extended Pause Durations in Training
+Demonstrations. . . . . . . . . . . . . . . . . . . . . . . .34
+D.4
+Comparison of Masked and Held-Pose
+Targets . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . 35
+D.5
+Chunk Execution Methods. . . . . . . . . . . . .36
+D.6
+Remedies for Action Leakage . . . . . . . . . . 36
+E
+Additional Ablations
+37
+E.1
+Parts of Fermata-hold . . . . . . . . . . . . . . . . . 37
+E.2
+Prediction and Execution Horizons . . . . 38
+E.3
+Re-planning Triggers . . . . . . . . . . . . . . . . . . 39
+E.4
+Matched Demonstration Count . . . . . . . . 40
+E.5
+Hold-Check Threshold . . . . . . . . . . . . . . . . . 40
+F
+Limitations
+41
+A
+Benchmark Details
+A.1
+Task Specifications
+Each card lists the instruction given to the policies, what the left arm ( L , ego) and the right arm ( R , partner)
+do in the demonstrations, and the success criterion checked in simulation. Bold steps are the critical points at
+which the ego waits for the partner. For Fermata, task rules label each of these waits in the demonstrations.
+A wait lasts while the ego is at the critical point and ends when the simulator state shows the partner’s cue
+named in the bold step, for example the first contact of the partner’s gripper with the shared object. The two
+Fabrica tasks are reduced to the first step of the assembly: one column and its cap in Beam, and one tube in
+Plumber’s Block.
+Lift Pot
+Joint lifting
+Instruction: Lift the pot together, keeping it level throughout the lift.
+L
+approach the left handle →grasp it →wait until R touches the right
+handle →lift together
+R
+grasps the right handle and lifts.
+Success: The pot is lifted, and its tilt never reaches 45◦during the lift.
+Grab Roller
+Joint lifting
+Instruction: Lift the roller together, keeping its long axis level throughout the lift.
+L
+approach the left end →grasp it →wait until R touches the right end →
+lift together
+R
+grasps the right end and lifts.
+Success: The roller is lifted, and its tilt never reaches 45◦during the lift.
+18
+Handover Block
+Handover
+Instruction: Transfer the block from the giving hand to the receiving hand, then
+place and release it on the target.
+L
+grasp the block →raise it →present it →wait until R grasps it →
+release →withdraw
+R
+receives the block and places it on the target.
+Success: The block rests on the target in contact with it, and both grippers have
+released it.
+Handover Mic
+Handover
+Instruction: Transfer the microphone from the giving hand to a secure grasp in the
+receiving hand.
+L
+grasp the microphone →present it →wait until R grasps it →release →
+withdraw
+R
+receives the microphone.
+Success: The left gripper has opened and released the microphone, and the
+microphone is held by both fingers of the right gripper.
+Hanging Mug
+Handover
+Instruction: Transfer the mug between the hands in the air, then hang and release
+it so the rack supports it.
+L
+wait until R presents the mug →receive it in the air →wait until R
+releases it →carry →hang it on the rack →release
+R
+offers the mug in the air and releases it.
+Success: The handover occurs in the air, and the rack supports the released mug
+through the last 250 of 500 passive simulation steps.
+Put Bottles Dustbin
+Handover
+Instruction: Put all bottles in the dustbin, handing over bottles when needed.
+L
+bin its own bottle →wait until R presents a bottle →receive it →wait
+until R releases it →carry it →bin it (repeated for each bottle)
+R
+hands over its bottles.
+Success: All bottles are inside the dustbin, and both grippers have released them.
+Stack Blocks Three
+Division of labor
+Instruction: Stack the red, green and blue blocks in that order.
+L
+place the red block as the base →withdraw →wait until R stacks the green
+block and withdraws →stack the blue block →withdraw
+R
+stacks the green block on the red block.
+Success: The blocks form a red, green, and blue stack from the table up, and all
+blocks are released.
+Place Object Basket
+Division of labor
+Instruction: Place and release the object inside the basket, then lift the loaded
+basket.
+L
+wait until R places and releases the object in the basket →grasp the
+basket →lift it
+R
+puts the object in the basket.
+Success: The released object is inside the basket, and the left gripper holds the
+lifted basket without other support.
+19
+Beam
+Support
+Instruction: Assemble the designated first column and its matching cap,
+maintaining base support throughout insertion.
+L
+grasp the base →support it →wait until R seats the column and the
+cap →release →withdraw
+R
+inserts the column into the base and the cap onto the column.
+Success: Both joints are seated with contact, the inserted parts are released, and
+the assembly stays stable for 1 s.
+Plumber’s Block
+Support
+Instruction: Assemble the designated first tube into the base, with one hand
+maintaining stable base support while the other inserts and releases the tube.
+L
+wait until R supports the base →grasp the tube →carry it →insert it →
+release →withdraw
+R
+grasps the base and supports it.
+Success: The tube is seated in the base with contact and released, and the
+assembly stays stable for 1 s.
+Table S1. Cue and pause point of each task. Rules over the simulator state define each cue, and Pause holds
+the partner at the pause point. (1) and (2) mark the two critical points of tasks in which the ego receives an object.
+Task
+Cue, as checked in simulator state
+Point at which Pause holds the
+partner
+Joint lifting
+Lift Pot
+The partner’s gripper first touches the pot.
+At a pre-grasp pose a few centimeters
+from the right handle.
+Grab Roller
+The partner’s gripper first touches the roller.
+Before its fingers close on the right end.
+Handover
+Handover Block
+Both partner fingers press on the block with at
+least 7.5 N each.
+Just before its gripper starts to close
+on the block.
+Handover Mic
+Both partner fingers press on the microphone with
+at least 7.5 N each.
+When its gripper is half closed on the
+microphone.
+Hanging Mug
+(1) The partner holds the mug at its presentation
+pose. (2) The partner has opened its gripper and
+moved its hand off the mug.
+At the start of its withdrawal, before
+its hand leaves the mug.
+Put Bottles
+Dustbin
+(1) The partner holds the bottle at its handover
+pose. (2) The partner has opened its gripper and
+moved its hand off the bottle.
+While it carries the first bottle toward
+the handover pose.
+Division of labor
+Stack Blocks
+Three
+The partner has released the green block on the
+red block, opened its gripper, and moved clear of
+the stack.
+Halfway through opening its gripper to
+release the green block.
+Place Object
+Basket
+The partner has released the object inside the
+basket, opened its gripper, and moved clear of the
+basket.
+As its gripper starts to open to release
+the object over the basket.
+Support
+Beam
+The assembly state reports the inserted parts as
+seated.
+Just after it starts to insert the cap
+onto the first column, while the ego
+supports the base.
+Plumber’s Block
+The partner grips the base firmly enough to
+support it.
+As it starts to grasp the base.
+20
+Joint lifting
+Lift Pot
+Cue: R touches the pot
+Grab Roller
+Cue: R touches the roller
+Division of labor
+Stack Blocks Three
+Cue: R releases green, clears
+Place Object Basket
+Cue: R releases object, clears
+Handover
+Handover Block
+Cue: R grasps the block
+Handover Mic
+Cue: R grasps the mic
+Hanging Mug
+Cues: R presents, lets go
+Put Bottles Dustbin
+Cues: R presents, lets go
+Support
+Beam
+Cue: parts are seated
+Plumber's Block
+Cue: R grips base firmly
+L Left arm (ego)
+R Right arm (partner)
+L arrives
+L waits
+R gives the cue
+L departs
+Figure S1. Partner cue in each task. Head-camera frames of an expert demonstration with the cue frame outlined,
+and a timeline of the ego’s arrival, wait, and departure. Hanging Mug and Put Bottles Dustbin have two cues per
+object.
+A.2
+Critical Points, Cues, and Test Scenes
+Critical points and cues. A critical point is the point in the ego’s progress at which it must wait for the
+partner, and the cue is the partner action that ends this wait. The bold steps of the task cards in Sec. A.1
+mark the critical points. The ego reaches a critical point at its own pace and waits there until the cue. A
+timing shift applies to the partner alone. Under Speed, the partner’s recorded motion is replayed at 0.5× or
+1.5×. The ego acts at the same 60 ms action period as in training, so it keeps its pace and only waits for a
+longer or shorter time, or not at all. In Hanging Mug and Put Bottles Dustbin, the ego receives an object and
+waits twice for each handed-over object: first until the partner presents the object, then until the partner
+releases it.
+We define the cue of each task with rules over the simulator state (Tab. S1). The rules read the contacts and
+contact forces between the partner’s gripper and the object, the opening of the partner’s gripper, and object
+poses, and in the two Fabrica tasks also the seating of the assembled parts. The policies never observe this
+state. The expert waits at each critical point until the simulator state meets these rules, and the wait labels
+of Fermata end at the same moment. Figure S1 shows each task in an expert demonstration up to and past
+its cue, in the head-camera images that the policies receive.
+Pause points. Pause holds the partner at a fixed point of its recorded motion before the cue (Tab. S1).
+Depending on the task, the pause point lies just before the cue, as in Handover Block, or earlier in the
+partner’s motion, as in Stack Blocks Three. In Stack Blocks Three, the partner pauses while it is still placing
+its block.
+Test scenes. Only scenes in which the ego waits for the partner, and not the partner for the ego, qualify as
+test scenes. Section A.3 gives their number and their split over the partner conditions. To check that each
+scene admits a solution under each timing shift, we replay the expert with the same timing shift and confirm
+that it still completes the task. Under Pause, the expert holds its pose from the moment the partner pauses
+until the partner resumes. Under Speed, the recorded motion of the expert plays at the speed of the partner.
+21
+A.3
+Evaluation Protocol
+Control rate. The simulator runs at 250 Hz, and each action of a policy is held for 15 physics steps (60 ms),
+so the policies act at 16.7 Hz. Under Speed, only the partner’s recorded command trajectory is resampled at
+0.5× or 1.5× its recorded rate, with its velocity targets scaled by the same factor. The 250 Hz physics, the
+60 ms action period of the ego, and its observations are the same in every condition. A chunk of 32 actions
+spans 1.92 s, and the 4 actions executed when the hold check passes span 0.24 s.
+Time budgets. Every task has a base time budget for the ego (Tab. S2). In an episode with a pause of p
+physics steps, the budget grows by ⌈p/15⌉actions. In an episode with a slowed partner, it grows by the extra
+time that the partner needs for its motion. At 1.5×, the budget equals that of Original.
+Success and contact checks. An episode succeeds when the task’s contact-based success criterion (Sec. A.1)
+is met at the end of the episode and the contact checks confirm that both arms took part. These checks read
+contacts, contact forces, and object poses from the simulator.
+Scene seeds. Training, validation, and evaluation scenes come from disjoint scene seeds. Each task has 50
+evaluation scenes under Original, and the partner conditions reuse the same initial scenes. The first 25
+scenes of a task are evaluated under Original, the 1 s pause, the 8 s pause, and 0.5× speed. The last 25 are
+evaluated under Original, the 2 s pause, the 16 s pause, and 1.5× speed. Every policy is therefore evaluated
+on the same scenes, with 500 episodes under Original and under each pause range and 250 episodes at each
+speed. Paired success compares each timing shift with Original on the same scene.
+Table S2. Base time budget of
+each task. One action is 60 ms,
+and a pause extends the budget by
+its length.
+Task
+Actions Seconds
+Lift Pot
+400
+24
+Grab Roller
+400
+24
+Handover Block
+800
+48
+Handover Mic
+600
+36
+Hanging Mug
+900
+54
+Put Bottles Dustbin
+1700
+102
+Stack Blocks Three
+1200
+72
+Place Object Basket
+700
+42
+Beam
+522
+31.32
+Plumber’s Block
+451
+27.06
+Table S3. Training settings. All models use AdamW, and the action policies
+train on the 52 demonstrations of each task and are evaluated at the final
+checkpoint. WSD is the warmup-stable-decay schedule [24]. The S1 is a π0.5
+trained on subtask-labeled demonstrations, and the S2 trains for 2 epochs with a
+5% warmup.
+Model
+Initialization
+Steps
+Global
+batch
+Learning
+rate
+Schedule
+DP
+random, ResNet-18 [21]
+encoder
+20k
+128
+1 × 10−4
+WSD
+π0.5
+pretrained π0.5 base
+20k
+128
+2.5 × 10−5
+WSD
+FastWAM
+pretrained
+Wan2.2-TI2V-5B [44]
+20k
+128
+1 × 10−4
+WSD
+VPP2
+pretrained VPP2 Stage-2
+20k
+128
+1 × 10−4
+WSD
+Qwen3.5-9B (S2) pretrained Qwen3.5-9B,
+LoRA [22]
+506 updates
+64
+1 × 10−4
+cosine
+π0.5 (S1)
+pretrained π0.5 base
+20k
+128
+2.5 × 10−5
+WSD
+Binary gate
+frozen DINOv2-small [33]
+features
+5 epochs
+256
+3 × 10−4
+WSD
+B
+Implementation Details
+B.1
+Wait Labels and Held-Pose Targets
+Clock and chunks. The simulator steps its physics at 250 Hz, and the policy observes and acts every 15
+steps, at 16.7 Hz (Sec. A.3). Observation frame f is therefore physics step 15f, 60 ms after frame f −1. A
+chunk predicted at frame t contains the 32 actions for frames t + 1 to t + 32.
+Waits. A wait is the interval [s, e) of frames. It starts at frame s, at which the ego reaches the critical point
+of its task, and ends before frame e, the first frame at which the simulator state shows the partner’s cue
+(Tab. S1). The departure frame d ≥e is the first frame from the cue on at which any recorded joint target of
+the left arm, or its gripper command, changes by more than 10−6.
+Held-pose targets. The target chunk of frame t is converted with respect to the first wait with e > t,
+22
+the first wait that has not ended at t. This wait may begin after t. A chunk without such a wait keeps its
+demonstrated targets. Otherwise every action of the chunk for frame d or later is replaced by the left-arm
+target recorded at frame d −1, the last frame before the departure. This target consists of the joint targets of
+the 6 arm joints in rad and the gripper command on its 0–1 scale. Actions past the end of a demonstration
+stay padded. The conversion precedes the normalization of states and actions and changes only the training
+targets. The masked targets of Fermata-mask select the same actions but set their loss to zero instead of
+replacing them.
+B.2
+Re-planning, Gates, and Steering
+Hold check. The hold check compares the first 4 actions of a predicted chunk with the current joint target.
+Its bounds are 0.01 rad for each of the 6 arm joints and 0.01 for the gripper command on its 0–1 scale, and
+Sec. E.5 varies them. When all 4 actions stay within these bounds, the policy executes these 4 actions and
+re-plans, and otherwise it executes all 32.
+Oracle gate. The gate engages when the tool center point of the ego is within 3 cm of the expert’s waiting
+position in the same scene and the stillness check passes. The stillness check requires that, over the last 3
+observations, each arm joint stays within 0.01 rad in both its measured value and its joint target, and the
+gripper within 0.01. The gate checks the simulator once per action (60 ms). While it holds, the ego keeps its
+last command, and each critical point is gated once.
+Binary gate. The binary gate of Fermata-gate takes frozen DINOv2-small features of the head-camera image,
+the task, and the left-arm joint state over the last 4 frames, and it is trained on the wait labels. When the
+gate holds the ego, the policy discards the remaining actions of its chunk, and the ego keeps its last command.
+At a release, the policy predicts a new chunk from the latest observation and executes its 32 actions, one per
+step, unless the gate holds the ego again or the episode ends.
+Steering. We use the steering of Learning to Assist [50] with its hyperparameters, including the basins from
+MeanShift clustering with the 90th-percentile radius. Since our actions are joint targets, the steering reward
+uses the end-effector position from forward kinematics, and the basin pull moves this position through inverse
+kinematics.
+B.3
+Training Settings
+Table S3 lists the training settings of every model. We fine-tune π0.5 from the pretrained weights for 20k steps
+with AdamW (betas 0.9 and 0.95, weight decay 0.01), gradient clipping at 1.0, and seed 42. It predicts chunks
+of 32 actions from the head and left-wrist images, the left-arm joint state, and the task instruction. It trains
+on the 52 demonstrations of each task together.
+B.4
+Timing-Perturbed Demonstration Generation
+We generate 52 timing-perturbed demonstrations per task on the scenes of the original demonstrations. The
+partner replays its demonstrated motion but changes its timing at a random point within a task-specific
+interval in which its timing matters. It pauses for 0.5 to 4 s in 26 demonstrations and moves at 0.75× or
+1.25× speed in 13 each. In Lift Pot, for example, a pause while the partner reaches for its handle makes the
+ego wait longer, whereas a pause after the pot is lifted leaves the ego’s motion unchanged. Drawing the point
+at random within this interval prevents the policy from associating its wait with one fixed moment of the
+partner’s motion. Task rules then generate the ego’s response. The ego follows its demonstrated path at its
+own timing, but it holds its pose at the task’s critical point until the partner’s cue, for example until the
+partner’s gripper first touches the shared object. The rules depend only on the partner’s current state. We
+train only on demonstrations in which the task succeeds and the contact checks confirm that both arms took
+part.
+23
+C
+Additional Results
+C.1
+Per-Task Results
+We examine in which tasks each policy gains or loses success with each remedy.
+π0.5 with and without Fermata-hold. Table S4 lists the success of π0.5 with and without Fermata-hold
+for each task under each partner condition. Neither policy succeeds in Beam or Plumber’s Block under any
+condition (Sec. C.2). Over the other eight tasks, Fermata-hold succeeds slightly less often than π0.5 under
+Original and much more often under 8–16 s pauses, and it raises the perturbed mean from 27.4% to 40.8%.
+Other policies. Table S5 lists DP, Tabs. S6 and S7 list the world-action models FastWAM and VPP2, and
+Tab. S8 lists the dual system, each with and without Fermata-hold. Fermata-hold lowers the success under
+Original for every policy without oracle information, slightly for π0.5 and FastWAM and more for the dual
+system with Qwen, VPP2, and DP. The drop is largest for DP. With the oracle S2, Fermata-hold instead
+raises the success under Original. The perturbed mean of DP also falls slightly. The largest drops are in
+Handover Mic, where held-pose targets delay the departure after the cue (Tab. S17 and Sec. D.4). There, the
+success of every policy falls sharply, the most for VPP2, from 94% to 24%.
+Three remedies per task. Table S9 lists, for each monolithic policy and task, the success under Original
+and the perturbed mean without a remedy and with each of the three remedies. In Handover Mic, Fermata-hold
+lowers the success under Original for every policy, whereas Fermata-mask and Fermata-gate keep most of it.
+In Lift Pot, only Fermata-gate raises the perturbed mean of every policy.
+Scene transitions. In Tab. S10, each scene under a timing shift is paired with the same scene under
+Original. Paired success counts only the scenes solved under Original, so it can rise when a policy solves
+fewer of them. The shares below count all pairs instead. For every policy, Fermata-hold lowers the share of
+pairs that succeed under Original and fail under the timing shift, for π0.5 from 27.6% to 16.5%. The share
+of pairs that fail under Original and succeed under the timing shift stays at 8.2% or below for every policy.
+Failure cases. Figure S2 shows rollouts of π0.5 for each failure type.
+Fermata-hold raises the success of π0.5 under 8–16 s pauses in the eight tasks other than Beam and Plumber’s
+Block, and its largest drops under Original are in Handover Mic.
+Table S4. Success rate (%) of π0.5 per task, with and without Fermata-hold. Each task has 50 episodes under
+Original and each pause range and 25 at each speed. The last row is the mean over tasks.
+π0.5
+π0.5 + Fermata-hold
+Pause
+Speed
+Pause
+Speed
+Task
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Lift Pot
+38
+0
+0
+0
+0
+44
+2
+6
+12
+0
+Grab Roller
+84
+46
+22
+32
+52
+80
+62
+24
+40
+56
+Handover Block
+22
+2
+4
+0
+8
+20
+18
+18
+28
+12
+Handover Mic
+98
+0
+0
+0
+96
+66
+50
+54
+48
+32
+Hanging Mug
+12
+14
+6
+4
+0
+10
+12
+12
+8
+0
+Put Bottles Dustbin
+54
+64
+24
+44
+64
+54
+48
+52
+56
+36
+Stack Blocks Three
+100
+92
+20
+36
+100
+100
+100
+50
+84
+100
+Place Object Basket
+56
+44
+22
+8
+72
+74
+78
+70
+52
+84
+Beam
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+46.4
+26.2
+9.8
+12.4
+39.2
+44.8
+37.0
+28.6
+32.8
+32.0
+C.2
+Insertion Failures in Beam and Plumber’s Block
+We examine why no policy succeeds in the two assembly tasks, even under Original. In Beam, the ego holds
+the base while the partner inserts the parts. Under Original, π0.5 with and without Fermata-hold holds the
+base with both fingers before the first insertion in all 50 episodes, and every episode ends after the partner’s
+24
+Table S5. Success rate (%) of DP per task, with and without Fermata-hold, as in Tab. S4.
+DP [12]
+DP + Fermata-hold
+Pause
+Speed
+Pause
+Speed
+Task
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Lift Pot
+42
+0
+0
+0
+24
+30
+2
+2
+0
+4
+Grab Roller
+50
+30
+6
+12
+44
+30
+22
+10
+12
+24
+Handover Block
+24
+12
+10
+4
+16
+20
+14
+12
+28
+28
+Handover Mic
+84
+4
+0
+20
+84
+28
+28
+18
+32
+16
+Hanging Mug
+0
+2
+0
+0
+0
+0
+0
+0
+0
+0
+Put Bottles Dustbin
+10
+18
+14
+4
+20
+16
+30
+12
+16
+16
+Stack Blocks Three
+0
+4
+0
+0
+0
+2
+0
+0
+0
+0
+Place Object Basket
+94
+84
+30
+80
+92
+68
+60
+26
+60
+68
+Beam
+4
+16
+16
+12
+0
+18
+18
+16
+12
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+30.8
+17.0
+7.6
+13.2
+28.0
+21.2
+17.4
+9.6
+16.0
+15.6
+Table S6. Success rate (%) of FastWAM per task, with and without Fermata-hold, as in Tab. S4.
+FastWAM [51]
+FastWAM + Fermata-hold
+Pause
+Speed
+Pause
+Speed
+Task
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Lift Pot
+48
+4
+2
+0
+0
+58
+20
+8
+16
+0
+Grab Roller
+64
+54
+12
+24
+32
+58
+54
+34
+40
+32
+Handover Block
+16
+2
+2
+8
+4
+20
+20
+18
+28
+4
+Handover Mic
+96
+0
+0
+0
+100
+64
+60
+72
+68
+44
+Hanging Mug
+4
+4
+2
+0
+0
+10
+4
+2
+0
+0
+Put Bottles Dustbin
+40
+34
+18
+28
+36
+46
+48
+42
+36
+8
+Stack Blocks Three
+58
+58
+0
+8
+52
+68
+64
+2
+56
+68
+Place Object Basket
+46
+46
+6
+20
+40
+32
+34
+38
+36
+44
+Beam
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+37.2
+20.2
+4.2
+8.8
+26.4
+35.6
+30.4
+21.6
+28.0
+20.0
+Table S7. Success rate (%) of VPP2 per task, with and without Fermata-hold, as in Tab. S4.
+VPP2 [20]
+VPP2 + Fermata-hold
+Pause
+Speed
+Pause
+Speed
+Task
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Lift Pot
+58
+2
+0
+4
+0
+56
+16
+4
+20
+0
+Grab Roller
+80
+68
+36
+36
+60
+72
+64
+40
+48
+56
+Handover Block
+28
+8
+8
+8
+24
+20
+20
+22
+32
+8
+Handover Mic
+94
+0
+0
+0
+96
+24
+26
+46
+44
+28
+Hanging Mug
+4
+4
+6
+0
+0
+10
+8
+8
+0
+0
+Put Bottles Dustbin
+32
+32
+18
+28
+44
+26
+48
+40
+24
+20
+Stack Blocks Three
+70
+62
+2
+20
+80
+78
+82
+6
+28
+76
+Place Object Basket
+70
+54
+10
+24
+64
+64
+54
+50
+52
+44
+Beam
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+43.6
+23.0
+8.0
+12.0
+36.8
+35.0
+31.8
+21.6
+24.8
+23.2
+Table S8. Success rate (%) of Qwen + π0.5 per task, with and without Fermata-hold, as in Tab. S4.
+Qwen + π0.5
+Qwen + π0.5 + Fermata-hold
+Pause
+Speed
+Pause
+Speed
+Task
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Lift Pot
+34
+0
+0
+0
+0
+40
+8
+4
+4
+0
+Grab Roller
+76
+30
+10
+16
+68
+82
+58
+22
+24
+60
+Handover Block
+24
+4
+6
+0
+16
+8
+2
+2
+12
+4
+Handover Mic
+98
+0
+0
+24
+100
+44
+20
+0
+12
+76
+Hanging Mug
+12
+14
+10
+0
+0
+4
+6
+4
+4
+0
+Put Bottles Dustbin
+28
+28
+12
+32
+16
+40
+32
+32
+48
+16
+Stack Blocks Three
+94
+98
+12
+36
+96
+100
+98
+14
+52
+84
+Place Object Basket
+70
+36
+10
+40
+84
+62
+52
+28
+12
+60
+Beam
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+43.6
+21.0
+6.0
+14.8
+38.0
+38.0
+27.6
+10.6
+16.8
+30.0
+25
+Table S9. Success rate (%) per task with the three remedies. For each policy, the columns give the policy
+without a remedy (–) and with Fermata-hold (H), Fermata-mask (M), and Fermata-gate (G). The upper half gives
+success under Original and the lower half the perturbed mean. The last row of each half is the mean over tasks, as in
+Tab. 2.
+π0.5
+DP
+FastWAM
+VPP2
+Task
+–
+H
+M
+G
+–
+H
+M
+G
+–
+H
+M
+G
+–
+H
+M
+G
+Success under Original
+Lift Pot
+38
+44
+38
+60
+42
+30
+40
+32
+48
+58
+54
+56
+58
+56
+54
+50
+Grab Roller
+84
+80
+76
+78
+50
+30
+42
+46
+64
+58
+68
+58
+80
+72
+82
+66
+Handover Block
+22
+20
+24
+20
+24
+20
+12
+22
+16
+20
+20
+18
+28
+20
+22
+28
+Handover Mic
+98
+66
+100
+100
+84
+28
+64
+82
+96
+64
+92
+92
+94
+24
+94
+92
+Hanging Mug
+12
+10
+14
+14
+0
+0
+2
+2
+4
+10
+4
+6
+4
+10
+10
+16
+Put Bottles Dustbin
+54
+54
+50
+52
+10
+16
+26
+22
+40
+46
+48
+34
+32
+26
+42
+30
+Stack Blocks Three
+100
+100
+98
+98
+0
+2
+0
+4
+58
+68
+64
+54
+70
+78
+80
+76
+Place Object Basket
+56
+74
+80
+62
+94
+68
+56
+76
+46
+32
+52
+42
+70
+64
+68
+68
+Beam
+0
+0
+0
+4
+4
+18
+16
+6
+0
+0
+0
+0
+0
+0
+0
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+0
+2
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+46.4
+44.8
+48.0
+48.8
+30.8 21.2 25.8 29.4
+37.2 35.6 40.2 36.0
+43.6 35.0 45.2 42.6
+Perturbed mean
+Lift Pot
+0
+5
+1
+14
+6
+2
+2
+16
+2
+11
+0
+16
+2
+10
+0
+17
+Grab Roller
+38
+46
+30
+48
+23
+17
+22
+28
+30
+40
+38
+36
+50
+52
+44
+53
+Handover Block
+4
+19
+22
+18
+10
+20
+22
+23
+4
+18
+14
+17
+12
+20
+16
+30
+Handover Mic
+24
+46
+86
+79
+27
+24
+40
+73
+25
+61
+75
+80
+24
+36
+86
+90
+Hanging Mug
+6
+8
+4
+12
+0
+0
+0
+0
+2
+2
+1
+4
+2
+4
+4
+12
+Put Bottles Dustbin
+49
+48
+54
+48
+14
+18
+13
+18
+29
+34
+46
+31
+30
+33
+36
+36
+Stack Blocks Three
+62
+84
+82
+78
+1
+0
+0
+1
+30
+48
+38
+43
+41
+48
+46
+60
+Place Object Basket
+36
+71
+74
+62
+72
+54
+60
+64
+28
+38
+52
+45
+38
+50
+62
+58
+Beam
+0
+0
+0
+5
+11
+12
+8
+2
+0
+0
+0
+0
+0
+0
+0
+0
+Plumber’s Block
+0
+0
+0
+0
+0
+0
+1
+1
+0
+0
+0
+0
+0
+0
+0
+0
+Mean
+21.9
+32.6
+35.3
+36.4
+16.5 14.7 17.0 22.6
+14.9 25.0 26.4 27.1
+20.0 25.4 29.3 35.5
+Table S10. Scene transitions under timing shifts (%). Success →failure counts the pairs of the same scene that
+succeed under Original and fail under the timing shift, and failure →success the reverse. Both are shares of all pairs,
+averaged over tasks and conditions, and shading and gray follow Tab. 2.
+Success →failure (↓)
+Failure →success (↑)
+Policy
+Base
++ Fermata-hold
++ oracle gate
+Base
++ Fermata-hold
++ oracle gate
+DP [12]
+19.0
+14.7
+11.0
+4.7
+8.2
+6.6
+π0.5 [2]
+27.6
+16.5
+12.8
+3.1
+4.3
+2.5
+FastWAM [51]
+25.1
+15.8
+10.8
+2.8
+5.2
+3.8
+VPP2 [20]
+27.3
+16.9
+10.8
+3.6
+7.2
+4.2
+Qwen [38] + π0.5
+26.9
+21.8
+–
+3.3
+5.1
+–
+Oracle S2 + π0.5
+22.9
+14.1
+–
+5.7
+2.5
+–
+26
+insertion without the parts seated, whereas the replayed expert completes all 50 scenes. At the partner’s
+insertion, the tool center point of the ego lies 0.36 cm from the expert for π0.5 and 0.28 cm with Fermata-hold,
+against 0.07 cm for DP, which completes the assembly in 2 of 50 episodes. The insertion tolerates little error
+in the pose of the base. With the base about 3 mm from its demonstrated pose, the parts do not seat, and
+even at 0.7 mm DP completes only 2 of 50 assemblies.
+In Plumber’s Block, the ego inserts the tube itself. Under Original, π0.5 with and without Fermata-hold and
+DP bring the grasped tube into contact with the base in almost all episodes, but no episode seats it, whereas
+the replayed expert completes all 50 scenes.
+Both assembly tasks therefore fail at the insertion, a fine-manipulation step.
+Departs before 
+the cue
+R pauses right 
+before L may move
+PAUSE 8–16 s
+Departs before 
+the cue
+R pauses or slows 
+earlier in its step
+SPEED 0.5×
+Arrives late
+R finishes earlier 
+than in the 
+demonstrations
+SPEED 1.5×
+Handover Block
+6.0 s
+L holds the block
+Stack Blocks Three
+37.0 s
+R stacks slowly
+Hanging Mug
+5.0 s
+R presents the mug
+9.0 s
+R pauses
+100%
+ORIGINAL
+1–2 s
+39.5 s
+L still reaching
+92%
+L releases early
+20%
+8–16 s
+0.5×
+41.0 s
+36%
+L
+R approach
+Place Object Basket
+18.0 s
+R pauses
+56%
+ORIGINAL
+19.5 s
+1–2 s
+L lifts alone
+44%
+22%
+8–16 s
+20.5 s
+0.5× 8%
+ORIGINAL 22% 1–2 s
+9.5 s
+2% 8–16 s 4%
+Lift Pot
+3.0 s
+4.5 s
+ORIGINAL 38% 1–2 s
+6.5 s
+0% 8–16 s 0%
+L grasps blue
+L collides with R
+12%
+ORIGINAL
+1.5×
+12.0 s
+0%
+R places slowly
+Lift Pot
+2.5 s
+L reaches in
+L collides with R
+38%
+ORIGINAL
+1.5×
+5.0 s
+0%
+11.0 s
+4.0 s
+L arrives late
+R arrives first
+R lifts alone
+L arrives late
+Figure S2. Failure cases of π0.5 by failure type. Red outlines mark the failure, and the numbers give each task’s
+success rates.
+C.3
+Evaluation with Reactive Partners
+Setup. We test whether the gain of Fermata-hold remains with a partner that responds to the ego. The
+partner of Tab. 2 replays its recording and does not respond to the ego. We add two responses to the replay, a
+partner gate that pauses the partner until the ego finishes the stage that the partner waits for, and a retarget
+that shifts the partner’s hand path with the object. We evaluate each policy on the same 2,000 episodes
+(Tab. S11). Pauses and speed changes apply to the timeline of the recording. The partner gate extends the
+time budget by the time it pauses the partner, but by at most the base time budget.
+Results. With both responses, Fermata-hold keeps its gain over π0.5. The perturbed mean rises by 10.7
+points with both the replayed partner and the reactive partner. The oracle gate raises it by nearly twice as
+much with both partners. The reactive partner raises the perturbed mean of every policy slightly, and the
+order of the policies stays the same. DP with Fermata-hold stays below DP with both partners. For π0.5
+with and without Fermata-hold, most of this change comes at 1.5× speed, where their success rises with the
+reactive partner. Under pauses, the success of every policy stays about the same as with the replayed partner.
+The partner gate alone accounts for the change at 1.5× speed, and with the retarget alone, success at 1.5×
+speed stays close to that with the replayed partner. In Lift Pot, for example, π0.5 succeeds in 36% of the
+1.5× episodes with the partner gate and in none with the retarget alone, because without the partner gate
+the partner lifts the pot before the ego grasps it. The retarget changes the partner’s path in 47 of the 50
+Handover Mic episodes of DP under Original, and the success of DP there drops from 84% to 76%.
+With a partner that responds to the ego, Fermata-hold keeps its gain of 10.7 points in perturbed mean over
+π0.5.
+27
+Table S11. Success rate (%) with reactive partners. Replayed is the partner of Tab. 2. Gate, the partner gate,
+pauses the recording until the ego finishes the stage that the partner waits for. Retarget shifts the partner’s hand path
+with the object by at most 8 cm and 30°. Handover Mic, Place Object Basket, and Plumber’s Block have no partner
+gate.
+Policy
+Partner
+Original
+Pause
+1–2 s
+Pause
+8–16 s
+Speed
+0.5×
+Speed
+1.5×
+Perturbed
+mean
+π0.5
+Replayed
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+Gate
+47.2
+24.6
+9.8
+11.2
+47.6
+23.3
+Retarget
+47.4
+25.8
+10.0
+12.0
+37.6
+21.4
+Retarget + gate
+48.4
+24.8
+10.8
+10.8
+46.8
+23.3
++ Fermata-hold
+Replayed
+44.8
+37.0
+28.6
+32.8
+32.0
+32.6
+Gate
+45.8
+36.0
+26.2
+28.8
+36.4
+31.9
+Retarget
+43.8
+38.4
+29.6
+31.2
+32.8
+33.0
+Retarget + gate
+45.4
+38.8
+29.0
+32.0
+36.0
+34.0
++ oracle gate
+Replayed
+51.6
+47.8
+46.4
+34.8
+36.4
+41.4
+Retarget + gate
+51.2
+48.8
+48.4
+32.8
+42.4
+43.1
+DP
+Replayed
+30.8
+17.0
+7.6
+13.2
+28.0
+16.5
+Retarget + gate
+32.6
+18.8
+6.6
+17.2
+24.4
+16.8
++ Fermata-hold
+Replayed
+21.2
+17.4
+9.6
+16.0
+15.6
+14.7
+Retarget + gate
+22.0
+17.0
+11.2
+12.0
+21.6
+15.5
+C.4
+Departure Timing
+We measure how far the departure of the ego follows the length of the partner’s pause. The ego arrives at
+its waiting position when its tool center point is within 3 cm of the position where the expert waits in the
+same scene and when, for 3 consecutive observations, the measured joints and the joint targets stay within
+0.01 rad, and the gripper within 0.01. A departure is the first of 3 consecutive observations after the arrival in
+which the tool center point has moved more than 2 cm from its value on arrival or the gripper command has
+changed by more than 0.1. For each scene, departure times are counted from the start of the pause. The
+pause-follow ratio is the difference between the departure times under the long and the short pause, divided by
+the difference of the two pause lengths. The ratio of a policy is the mean over tasks of the median over scenes,
+and the intervals come from resampling the scenes within each task 10,000 times. Table S12 and Fig. S3 give
+the ratio of every task. We vary the motion threshold of the departure from 1 to 4 cm in Tab. S13. Table S14
+lists the success, the ratio, and the ratio of the opening command of the gripper alone in Handover Mic.
+1.25
+Pause-follow ratio
+0.50
+0.25
+1.00
+0.75
+0.00
+Lift Pot
+Roller
+Joint lifting
+π0.5
+Block
+Mic
+π0.5 + re-plan
+Mug
+Handover
+Held
+Held + re-plan
+Stack
+Basket
+Division of labor
+Oracle gate
+Bottles
+Beam
+Plumber
+Support
+Figure S3. Pause-follow ratio per task (Tab. S12).
+28
+Table S12. Pause-follow ratio per task. Each cell is the median over scenes of the departure delay divided by the
+added pause. Cells use the 32 to 50 scenes in which the ratio is defined, except Handover Block (9 to 12), Fermata-hold
+in Beam (15), and the oracle gate in Lift Pot (16) and Beam (none). Intervals come from resampling the scenes within
+each task.
+Task
+π0.5
+π0.5
++ re-plan
+Held
+Held + re-plan
+(Fermata-hold)
+Masked + re-plan
+(Fermata-mask)
+Oracle gate
+Joint lifting
+Lift Pot
+0.00
+0.00
+0.00
+0.00
+0.00
+1.00
+Grab Roller
+0.00
+0.00
+0.00
+0.00
+0.00
+1.00
+Handover
+Handover Block
+0.00
+−0.01
+0.81
+1.00
+0.76
+1.00
+Handover Mic
+0.00
+0.00
+1.05
+1.02
+0.99
+1.00
+Hanging Mug
+0.33
+0.51
+0.95
+0.94
+0.86
+1.00
+Put Bottles Dustbin
+0.00
+0.00
+0.96
+0.99
+0.00
+1.00
+Division of labor
+Stack Blocks Three
+0.00
+0.00
+0.00
+0.00
+0.00
+1.00
+Place Object Basket
+0.00
+0.33
+0.97
+0.99
+1.00
+1.00
+Support
+Beam
+0.00
+0.00
+0.00
+1.00
+0.00
+–
+Plumber’s Block
+0.75
+0.01
+0.98
+0.97
+1.01
+1.00
+Mean over tasks
+0.11
+0.08
+0.57
+0.69
+0.46
+1.00
+95% interval
+[0.06, 0.16]
+[0.05, 0.14]
+[0.49, 0.66]
+[0.60, 1.05]
+[0.38, 0.49]
+[1.00, 1.00]
+Table S13. Pause-follow ratio by de-
+parture threshold.
+Means over tasks,
+with the gripper threshold kept at 0.1.
+TCP threshold
+Policy
+1 cm
+2 cm
+4 cm
+π0.5
+0.06
+0.11
+0.18
+π0.5 + re-plan
+0.03
+0.08
+0.13
+Held
+0.31
+0.57
+0.60
+Held + re-plan
+0.38
+0.69
+0.70
+Oracle gate
+0.89
+1.00
+1.00
+Table S14. Handover Mic over 100 paused episodes of π0.5
+(1 to 16 s pauses). Ratio uses any motion of the tool center point or
+gripper, and command ratio the opening command alone. The last
+column counts episodes without an opening command.
+Targets
+Execution
+Success
+Ratio
+Command
+ratio
+No opening
+command
+Demonstrated
+Full chunk
+0
+0.00
+0.00
+0
+Demonstrated
+Re-planning
+0
+0.00
+0.00
+0
+Held
+Full chunk
+8
+1.05
+–
+92
+Held
+Re-planning
+52
+1.02
+1.03
+46
+Demonstrated
+Oracle gate
+100
+1.00
+1.00
+0
+29
+C.5
+Input-Freeze Analysis
+We test whether Fermata-hold detects the cue in the camera images or in its own joint state. In the 8 s pause
+condition, we replace the camera images, the left-arm joint state, or both by their first values after the pause
+starts and keep them until the ego departs. The hold check of Fermata-hold still uses the live state. For every
+task and treatment, Tab. S15 lists the success, the departures within 2 s after the cue, the episodes without a
+departure, and the episodes in which a model query before the departure received the frozen input, over the
+same scenes as Tab. S16.
+Results. With frozen images, Fermata-hold departs on time in almost no episode and loses almost all of its
+successes in Handover Mic and Place Object Basket. Freezing the joint state lowers its success much less and
+leaves timely departures in Hanging Mug, Place Object Basket, and Put Bottles Dustbin.
+Fermata-hold therefore detects the cue in the camera images.
+Table S15. Input freeze under 8 s pauses. Episodes out of the scenes of Tab. S16, with the images (Img.), the
+joint state (State), or both frozen from the start of the pause until the departure. None is the main evaluation without
+a freeze, the same as the successes before the slowdown in Tab. S16. A timely departure comes within 2 s after the cue,
+and No departure counts the episodes in which the ego never leaves its waiting position.
+Success
+Timely departure
+No departure
+Frozen input used
+Task
+Policy
+Scenes None Img. State Both Img. State Both Img. State Both Img. State
+Both
+Lift Pot
+π0.5
+17
+0
+1
+1
+0
+0
+1
+0
+3
+2
+3
+17
+17
+17
+Fermata-hold
+3
+5
+0
+1
+0
+0
+0
+6
+2
+5
+17
+17
+17
+Grab Roller
+π0.5
+25
+8
+7
+6
+5
+1
+0
+1
+4
+6
+3
+24
+24
+25
+Fermata-hold
+7
+7
+6
+5
+0
+0
+0
+4
+4
+6
+24
+24
+24
+Handover Block
+π0.5
+24
+1
+0
+0
+0
+0
+0
+0
+16
+16
+16
+16
+16
+16
+Fermata-hold
+8
+8
+6
+7
+0
+3
+0
+16
+16
+16
+24
+24
+24
+Handover Mic
+π0.5
+25
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Fermata-hold
+11
+0
+6
+0
+0
+6
+0
+25
+2
+25
+25
+25
+25
+Hanging Mug
+π0.5
+24
+1
+1
+1
+0
+1
+16
+0
+14
+0
+19
+17
+16
+19
+Fermata-hold
+4
+1
+2
+2
+0
+15
+0
+18
+2
+16
+19
+20
+17
+Put Bottles Dustbin π0.5
+25
+4
+5
+4
+6
+0
+0
+0
+3
+4
+4
+7
+7
+6
+Fermata-hold
+15
+7
+15
+6
+0
+9
+0
+13
+4
+17
+17
+16
+19
+Stack Blocks Three
+π0.5
+25
+1
+2
+2
+2
+0
+0
+0
+0
+0
+1
+6
+7
+7
+Fermata-hold
+15
+14
+16
+15
+0
+4
+0
+5
+0
+4
+14
+14
+14
+Place Object Basket π0.5
+24
+5
+6
+3
+2
+1
+1
+1
+0
+0
+0
+10
+10
+10
+Fermata-hold
+16
+2
+15
+2
+1
+14
+1
+20
+0
+20
+24
+24
+24
+Beam
+π0.5
+25
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+Fermata-hold
+0
+0
+0
+0
+0
+0
+0
+21
+5
+15
+22
+13
+15
+Plumber’s Block
+π0.5
+25
+0
+0
+0
+0
+0
+25
+0
+25
+0
+25
+25
+25
+25
+Fermata-hold
+0
+0
+0
+0
+0
+25
+0
+25
+0
+25
+25
+25
+25
+C.6
+Partner Slowdown after Resumption
+We test whether the ego departs after the actual cue when the partner moves slowly after its pause. Under an
+8 s pause, we run the segment between the resumption of the partner and the cue of the expert at one third of
+the speed and leave the rest of the recording unchanged. The time budget grows by the added length, and
+the cue is recomputed from the simulator state of each run. The ratio is the delay of the departure after the
+resumption divided by the actual delay of the cue. Table S16 lists the success before and after the slowdown
+and the ratio of every task. We leave out 22 episodes in 11 scenes in which the segment cannot be defined.
+Results. After the slowed resumption, the departures of Fermata-hold follow the delayed cue in Place Object
+Basket, Put Bottles Dustbin, and Plumber’s Block, and are delayed by more than the cue in Handover Block
+and Handover Mic. The departures of π0.5 do not follow the delay of the cue in any task in which the ratio is
+defined. Under the slowdown, the success of Fermata-hold changes by at most three episodes per task, except
+in Hanging Mug, where it falls from four episodes to none.
+30
+After a slowed resumption, the departures of Fermata-hold follow the delayed cue in five tasks, whereas those
+of π0.5 follow it in none.
+Table S16. Partner slowdown after resumption. Under an 8 s pause, the partner moves at one third of its speed
+from its resumption to the cue. Success counts episodes before →after the slowdown, and the counts after come from
+a new run. Ratio is the median departure delay after the resumption divided by the cue delay, over n scenes.
+π0.5
+Fermata-hold
+Task
+Scenes
+Success
+Ratio
+n
+Success
+Ratio
+n
+Lift Pot
+17
+0→0
+–
+0
+3→1
+0.02
+1
+Grab Roller
+25
+8→2
+0.01
+10
+7→5
+−0.01
+8
+Handover Block
+24
+1→0
+0.00
+8
+8→8
+2.52
+8
+Handover Mic
+25
+0→0
+–
+0
+11→10
+1.45
+24
+Hanging Mug
+24
+1→0
+0.00
+24
+4→0
+0.41
+23
+Put Bottles Dustbin
+25
+4→7
+0.00
+19
+15→14
+0.89
+21
+Stack Blocks Three
+25
+1→2
+−0.05
+1
+15→12
+0.00
+15
+Place Object Basket
+24
+5→2
+0.00
+3
+16→13
+0.99
+18
+Beam
+25
+0→0
+–
+0
+0→0
+–
+0
+Plumber’s Block
+25
+0→0
+0.19
+25
+0→0
+1.06
+25
+C.7
+Arrival and Departure Categories under Long Pauses
+We examine whether the ego arrives late or departs early under 8–16 s pauses. In Fig. S4, we sort the episodes
+under 8–16 s pauses by when the ego arrives and departs relative to the cue. Each episode is placed in the
+first category of the legend that applies. In never reaches, the ego does not reach its waiting position. In
+arrives late, it reaches the waiting position only after the cue. In departs before the cue, it leaves the waiting
+position before the cue or without an observed cue. In no departure after the cue, it stays at the waiting
+position after the cue until the episode ends. In timely, succeeds and timely, fails, it departs after the cue,
+and the episode succeeds or fails. Undetermined contains the episodes whose records do not show the cue or
+the departure. In Handover Mic, π0.5 departs before the cue in all 50 episodes. Fermata-hold departs after
+the cue in 47 episodes, succeeds in 27, and fails after a timely departure in 20. Fermata-hold does not follow
+the pause in Lift Pot, Grab Roller, and Stack Blocks Three (Tab. S12). In no episode of these tasks does the
+ego arrive after the cue. Under 8–16 s pauses, Fermata-hold departs before the cue in 35 of the 50 Lift Pot
+episodes and 47 of the 50 Grab Roller episodes. In Lift Pot, it departs about 1 s after it reaches its waiting
+position, and therefore about 2.5 s after the pause starts under both 8 s and 16 s pauses. In Stack Blocks
+Three, Fermata-hold reaches its waiting position before the partner pauses. It departs before the cue in 46 of
+50 episodes, 29 of them before the pause starts, and 21 of these 46 episodes still succeed.
+Under 8–16 s pauses, Fermata-hold never arrives late in Lift Pot, Grab Roller, and Stack Blocks Three, and it
+departs before the cue in most of their episodes.
+31
+50
+Lift Pot
+Episodes
+25
+0
+π
+π+r
+H
+F
+50
+Bottles
+Episodes
+25
+0
+π
+π+r
+H
+F
+never reaches
+arrives late
+Grab Roller
+Handover Block
+Handover Mic
+Hanging Mug
+π
+Stack
+π+r
+H
+F
+π
+Basket
+π+r
+H
+F
+π
+Beam
+π+r
+H
+F
+π
+π+r
+H
+Plumber's Block
+F
+π
+π+r
+H
+F
+π
+π+r
+H
+F
+π
+π+r
+departs before the cue
+timely, succeeds
+no departure after the cue
+timely, fails
+π: π0.5,  π+r: with re-planning,  H: Held,  F: Held + re-planning (Fermata-hold)
+H
+F
+undetermined
+π
+π+r
+H
+F
+Figure S4. Episodes under 8–16 s pauses by arrival and departure, 50 per task and policy.
+C.8
+Timing Statistics under Original
+We measure how Fermata-hold changes the episode length and the departure timing of π0.5 under Original.
+Table S17 compares the episode length of Fermata-hold and π0.5 under Original on the scenes that both
+solve, lists the share of hold checks that pass outside the waits, and gives the time from the cue to the
+departure. Beam and Plumber’s Block have no scene that both policies solve.
+Over the 190 scenes that both policies solve under Original, Fermata-hold episodes have a 0.17 s longer
+median duration than π0.5 episodes.
+Table S17. Timing under Original. Episode length is the median of Fermata-hold minus π0.5 over the scenes
+that both solve. Hold outside waits is the share of queries outside the arrival-to-cue interval whose hold check passes.
+Cue to departure is the median over the episodes that depart after the cue.
+Cue to departure (s)
+Task
+Scenes
+Episode
+length (s)
+Hold outside
+waits (%)
+π0.5
+Fermata-hold
+Lift Pot
+16
+−0.04
+0
+0.36
+0.39
+Grab Roller
+39
+0.11
+2
+0.33
+0.84
+Handover Block
+7
+0.00
+–
+–
+–
+Handover Mic
+33
+0.28
+36
+0.18
+0.60
+Hanging Mug
+2
+−1.55
+–
+1.20
+1.38
+Put Bottles Dustbin
+19
+1.98
+1
+0.12
+0.30
+Stack Blocks Three
+50
+0.16
+9
+0.12
+0.51
+Place Object Basket
+24
+0.50
+24
+0.18
+0.72
+Beam
+0
+–
+0
+–
+–
+Plumber’s Block
+0
+–
+23
+1.50
+0.72
+32
+D
+Baselines and Alternative Remedies
+D.1
+Partner Information in Monolithic Policies
+We test whether information about the partner, as an input or as a training target, raises the success of π0.5
+under timing shifts. Table S18 compares π0.5 with three variants. Two variants receive the partner’s joint
+state as an extra input, alone or with its velocity, and one variant also predicts the partner’s actions as an
+additional training target. All variants execute only the left-arm actions. The partner’s state as an input
+barely changes success under timing shifts. Under 8–16 s pauses, the two input variants succeed slightly more
+often than π0.5, and their perturbed means stay about the same as that of π0.5. Predicting the partner’s
+actions changes the training target rather than the input and raises success under 8–16 s pauses from 9.8% to
+14.8%, about the same as with the timing-perturbed demonstrations. It also lowers success at 1.5× speed, so
+its perturbed mean rises only slightly. All three variants reach higher success under Original and have a
+slightly lower paired success.
+Information about the partner therefore raises the perturbed mean of π0.5 at most slightly, and all three
+variants stay about 10 points below Fermata-hold (Tab. 2).
+Table S18. Partner information in monolithic π0.5. Success rate (%). Baseline is π0.5 of Tab. 2. The variants
+train on the same demonstrations for the same 20k steps and are evaluated under the same protocol as the baseline.
+π0.5 variant
+Original
+Pause
+1–2 s
+Pause
+8–16 s
+Speed
+0.5×
+Speed
+1.5×
+Perturbed
+mean
+Paired
+success
+Baseline
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+38.1
+Both-arm state input
+48.4
+24.2
+11.2
+15.6
+38.8
+22.5
+36.5
+Both-arm state and partner velocity input
+49.6
+24.8
+12.2
+12.0
+41.2
+22.6
+36.2
+Both-arm action prediction
+48.6
+24.2
+14.8
+16.0
+36.4
+22.9
+37.6
+D.2
+Policies Trained Only on Timing-Perturbed Demonstrations
+Table S19. Training only on timing-perturbed demonstrations. Success (%). Perturbed only omits the
+original demonstrations.
+Pause
+Speed
+Summary
+Training data
+Policy
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Perturbed
+mean
+Paired
+success
+Perturbed only
+π0.5
+48.6
+31.4
+13.0
+18.8
+36.0
+24.8
+44.2
+Perturbed only
+FastWAM
+51.8
+32.4
+16.2
+15.2
+32.8
+24.2
+41.2
+Perturbed only
+VPP2
+46.2
+33.0
+15.0
+18.8
+31.6
+24.6
+46.6
+Setup. We test whether policies trained only on timing-perturbed demonstrations succeed under long pauses
+as often as Fermata-hold. We train π0.5, FastWAM, and VPP2 on the timing-perturbed demonstrations alone
+(Tab. S19), so that every training demonstration shows a pause or a speed change of the partner.
+Results. Under 8–16 s pauses, training on these demonstrations alone raises the success of π0.5, FastWAM,
+and VPP2 over training on the original demonstrations (Tab. 2). Under the same pauses, Fermata-hold
+trained on the original demonstrations succeeds more often for all three policies. Its paired success is also
+higher than that of the policies trained on perturbed demonstrations only, for π0.5 63.5% against 44.2%.
+Timing-perturbed demonstrations alone therefore give lower success under long pauses than Fermata-hold
+trained on the original demonstrations.
+33
+Table S20. Extended pauses in the training demonstrations. Success (%) of π0.5 trained on the original
+demonstrations (A), with the timing-perturbed ones (A+C), or with pauses up to 24 s (A+C-long). Departures are the
+share of departing queries during the pause (%) and the departures per second of pause. Shading marks Fermata-hold
+and Fermata-mask.
+Pause
+Speed
+Departures
+Data
+Target
+Exec.
+Original 1–2 s 8–16 s 0.5× 1.5× Perturbed
+mean
+Paired
+success
+per
+query
+per
+second
+A
+Demo.
+Full
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+38.1
+95
+0.50
+A+C
+Demo.
+Full
+49.4
+33.8
+15.8
+16.4
+38.0
+26.0
+44.5
+85
+0.45
+A+C-long Demo.
+Full
+48.6
+35.2
+14.8
+18.4
+38.8
+26.8
+46.0
+88
+0.46
+A
+Held
+Full
+40.6
+32.2
+22.0
+30.4
+25.2
+27.5
+55.8
+64
+0.33
+A+C
+Held
+Full
+39.0
+32.4
+26.8
+31.6
+24.4
+28.8
+61.2
+57
+0.32
+A+C-long Held
+Full
+38.0
+36.6
+31.2
+34.8
+26.4
+32.3
+69.5
+53
+0.28
+A
+Demo.
+Re-plan
+48.2
+28.2
+10.6
+13.6
+39.2
+22.9
+38.9
+81
+0.47
+A+C
+Demo.
+Re-plan
+48.4
+35.6
+17.6
+28.4
+40.8
+30.6
+51.2
+69
+0.39
+A+C-long Demo.
+Re-plan
+47.4
+37.0
+16.8
+26.4
+38.8
+29.8
+50.5
+71
+0.40
+A
+Held
+Re-plan
+44.8
+37.0
+28.6
+32.8
+32.0
+32.6
+63.5
+32
+0.27
+A+C
+Held
+Re-plan
+42.4
+39.0
+28.8
+37.2
+35.2
+35.1
+68.4
+41
+0.31
+A+C-long Held
+Re-plan
+44.2
+41.2
+32.2
+35.2
+29.2
+34.5
+69.1
+34
+0.26
+A
+Masked Re-plan
+48.0
+40.6
+26.6
+34.4
+39.6
+35.3
+63.6
+47
+0.35
+D.3
+Extended Pause Durations in Training Demonstrations
+Setup. We test whether π0.5 departs early only because its training demonstrations contain no pauses as
+long as those of the evaluation. The timing-perturbed demonstrations (C), which are added to the original
+demonstrations (A), pause the partner for at most 4 s, so the 8–16 s pauses of the evaluation lie outside
+their range. We replace the timing-perturbed demonstrations with C-long, in which 13 of the 26 paused
+demonstrations of each task keep pauses of 0.5 to 4 s and the other 13 pause for 4 to 24 s, drawn log-uniformly.
+The scenes, the pause points, and the speed changes stay the same, so the 8–16 s test pauses now lie within
+the training range.
+Success. With demonstrated targets and full-chunk execution, success under 8–16 s pauses is about the same
+with C-long as with C (Tab. S20). With held-pose targets, success under 8–16 s pauses rises from 26.8% to
+31.2%. Longer pauses in the demonstrations therefore do not stop the early departures of the policy trained
+with demonstrated targets. Re-planning gives the same result. C-long leaves success under 8–16 s pauses
+about the same as C with demonstrated targets and raises it with held-pose targets. The perturbed mean
+of Fermata-hold trained on A+C-long stays about the same as on A+C, because its success at both speeds
+drops.
+Departures during the pause. We also count the departures directly. A query of the policy during the
+partner’s pause is a departing query when the actions executed after it move an arm joint target by more
+than 0.01 rad or the gripper command by more than 0.1. Table S20 gives the departures per second of pause
+and the share of departing queries, as the median over the episodes of each task averaged over the tasks.
+Held-pose targets lower the share for every training set. With full-chunk execution, the share falls from 95%
+to 64% on the original demonstrations, and it falls by more with C-long and with re-planning. Adding pauses
+to the demonstrations lowers it much less. With demonstrated targets and full-chunk execution, the share is
+lower with C and with C-long than without timing-perturbed demonstrations but stays above 80%.
+Longer pauses in the demonstrations do not stop the early departures of the policy trained with demonstrated
+targets, in agreement with action leakage as their cause.
+34
+D.4
+Comparison of Masked and Held-Pose Targets
+Setup. We examine how masked targets and held-pose targets differ in waiting through a pause and in
+departing after the cue. Held-pose targets are one way to train a policy without the motion after a wait.
+Table S21 compares two methods applied to the same actions of the target chunks that the held-pose rule
+converts (Sec. B.1). Masked targets set the loss on the actions from the departure onward to zero, so the
+policy learns the wait without a target for the departure. In contrast, held-pose targets replace these actions
+with the held pose. We train each variant on the original demonstrations under the settings in Tab. S3
+and evaluate them using both full-chunk execution and Fermata-hold’s re-planning. Masked targets with
+re-planning are Fermata-mask.
+Success rates. Masked targets achieve higher success under Original and at 1.5× speed, while both target
+types perform similarly under 8–16 s pauses. With re-planning, Fermata-mask outperforms Fermata-hold
+under Original and at 1.5× speed, whereas Fermata-hold edges ahead under 8–16 s pauses. Under full-chunk
+execution, masked targets preserve their advantage under Original and at 1.5× speed and match held-pose
+targets under 8–16 s pauses. In the perturbed mean, which weights all four timing shifts equally, Fermata-mask
+reaches 35.3% against 32.6% for Fermata-hold.
+Waiting during pauses and departing after the cue. The choice between the two targets is a trade-off
+between waiting through a pause and departing promptly after the cue. Because held-pose targets train the
+policy to keep the held pose until the cue, the ego waits through a larger fraction of the partner’s pause. The
+pause-follow ratio (Tab. S12) reaches 0.69 for Fermata-hold versus 0.46 for Fermata-mask, and a smaller
+share of Fermata-hold’s queries during a partner pause depart early (Tab. S20). Held-pose targets also delay
+departure after the cue, since only the target chunks of the frames between the cue and the departure contain
+the start of the motion from the held pose. Under Original, Fermata-hold departs later after the cue than
+π0.5 in seven of the eight tasks with departures (Tab. S17). Masked targets, by contrast, assign no targets to
+the actions after the departure, so nothing in the targets holds the ego during a pause or delays it after the
+cue.
+Under 8–16 s pauses, Fermata-hold leads in Put Bottles Dustbin, and Fermata-mask leads in Handover Mic.
+In Put Bottles Dustbin, Fermata-hold follows the pause with a pause-follow ratio of 0.99 against 0.00 for
+Fermata-mask and reaches higher success under 8–16 s pauses. In Handover Mic, Fermata-hold frequently fails
+to open the gripper at all (Tab. S14), trailing Fermata-mask sharply under 8–16 s pauses and at 1.5× speed.
+Held-pose and masked targets. Under 8–16 s pauses, Fermata-hold follows the pause more closely than
+Fermata-mask, with a higher pause-follow ratio and non-overlapping 95% intervals, and with fewer departures
+during the pause. Fermata-hold and Fermata-mask succeed about equally often.
+Held-pose targets suit 8–16 s pauses, where a departure before the cue leads to failure, and masked targets
+suit Original and 1.5× speed, where a late departure leads to failure.
+Table S21. Training targets after the departure. Success (%) of π0.5 with demonstrated targets, with the loss
+masked from the departure on (Masked), or with held-pose targets (Held). Masked with re-planning is Fermata-mask,
+and shading marks Fermata-hold.
+Pause
+Speed
+Targets
+Execution
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Perturbed
+mean
+Paired
+success
+Demonstrated
+Full chunk
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+38.1
+Masked
+Full chunk
+48.4
+39.4
+21.8
+31.2
+36.0
+32.1
+55.6
+Held
+Full chunk
+40.6
+32.2
+22.0
+30.4
+25.2
+27.5
+55.8
+Demonstrated
+Re-planning
+48.2
+28.2
+10.6
+13.6
+39.2
+22.9
+38.9
+Masked
+Re-planning
+48.0
+40.6
+26.6
+34.4
+39.6
+35.3
+63.6
+Held
+Re-planning
+44.8
+37.0
+28.6
+32.8
+32.0
+32.6
+63.5
+35
+D.5
+Chunk Execution Methods
+Table S22. Chunk execution methods. Success (%) of π0.5 trained on the original demonstrations, with held-pose
+targets and with the demonstrated targets, on a 500-episode subset (10 scenes per task and condition). Full chunk
+executes all 32 actions, and Re-planning executes 4 and re-plans when the checked actions hold the pose. Temporal
+ensembling and real-time chunking replace the hold check (Sec. D.5). Shading marks the hold check of Fermata-hold,
+and bold the best success in a column of a block.
+Pause
+Speed
+Execution
+Hold check
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Perturbed
+mean
+Queries per
+episode
+Held-pose targets
+Full chunk
+–
+47.0
+39.0
+21.0
+33.0
+20.0
+28.3
+20.8
+Re-planning
+First 4 actions
+46.0
+37.0
+32.0
+31.0
+32.0
+33.0
+55.1
+Temporal ensembling [53]
+–
+61.0
+44.0
+31.0
+36.0
+43.0
+38.5
+610.9
+Real-time chunking [4]
+–
+35.0
+31.0
+21.0
+28.0
+30.0
+27.5
+165.8
+Demonstrated targets
+Full chunk
+–
+49.0
+32.0
+8.0
+15.0
+38.0
+23.3
+20.9
+Re-planning
+First 4 actions
+48.0
+29.0
+6.0
+17.0
+40.0
+23.0
+44.4
+Temporal ensembling [53]
+–
+54.0
+35.0
+14.0
+13.0
+42.0
+26.0
+633.7
+Real-time chunking [4]
+–
+46.0
+37.0
+15.0
+31.0
+30.0
+28.3
+165.2
+Setup. We test whether chunk execution methods from prior work can replace the hold check or the held-pose
+targets of Fermata-hold. On the π0.5 of the main results, which trains on the original demonstrations only,
+Tab. S22 compares the hold check of Fermata-hold with two chunk execution methods from prior work. It
+reports two models, one trained with held-pose targets and one with the demonstrated targets, and four
+execution rules for each. Under full chunk, the policy executes all 32 predicted actions. Under re-planning,
+which is the hold check of Fermata-hold, the policy executes the first 4 actions and re-plans while they hold
+the pose. Temporal ensembling [53] predicts a chunk at every step and executes a weighted average of the
+actions that the overlapping chunks predict for the current step, with an exponential weight of m = 0.01.
+While the current chunk executes, real-time chunking [4] predicts the next chunk and fixes, by inpainting, the
+actions that execute during inference, with a delay of 0 actions and an execution horizon of 4 actions. Neither
+method uses the hold check. Section E.1 ablates held-pose targets and the hold check on all 2,000 episodes
+(Tab. S24), and we compare other re-planning triggers on a model also trained with the timing-perturbed
+demonstrations in Sec. E.3.
+Alternative execution methods. With held-pose targets, real-time chunking succeeds less often than
+the hold check under every condition and needs about three times as many queries per episode. Temporal
+ensembling reaches a higher perturbed mean and succeeds more often than the hold check under every condition
+except 8–16 s pauses, where it succeeds slightly less often. With held-pose targets, temporal ensembling is
+thus another execution rule that shortens the delay after the cue. Temporal ensembling queries the policy 11.1
+times as often as the hold check. With the demonstrated targets, temporal ensembling and real-time chunking
+succeed more often under 8–16 s pauses than full-chunk execution but much less often than Fermata-hold.
+Their perturbed means also lie between those of full-chunk execution and Fermata-hold.
+Under 8–16 s pauses, the held-pose targets more than double the success of temporal ensembling and raise
+that of real-time chunking, so no execution rule replaces them.
+D.6
+Remedies for Action Leakage
+Setup. We examine two other remedies for action leakage and test whether the observations of the ego suffice
+to detect a wait. Fermata-hold uses held-pose targets and the hold check. Table 3 compares Fermata-hold
+with two other remedies for action leakage that use the same wait labels. Fermata-mask is the masked-target
+variant analyzed in Sec. D.4. Fermata-gate leaves π0.5 unchanged and adds a binary gate that holds or releases
+the ego. The oracle gate holds and releases the ego based on the simulator state instead.
+36
+Binary gate. The gate takes the head-camera features, the task, and the joint state of the ego over the last
+4 frames, and it is trained as a binary classifier of the frames inside a wait. It predicts once every 4 actions. It
+holds the ego when it predicts a wait in 2 consecutive decisions and releases the ego when it predicts no wait
+in 2 consecutive decisions. Section B.2 describes how the policy acts at a hold and a release.
+Stillness check. This gate fails when it holds the ego as soon as it predicts a wait. On the full evaluation,
+it then succeeds in less than half as many episodes under Original as π0.5 without a gate. Its perturbed
+mean is also below that of π0.5 (Tab. 3). The wait labels start once the ego comes within 3 cm of its waiting
+position, before it has stopped there. In Stack Blocks Three, they also cover the start pose. Trained on these
+labels, the gate predicts a wait while the arm is still moving. An immediate hold therefore stops the arm
+before it reaches its waiting position, or at its start pose in Stack Blocks Three. The offline evaluation in
+Tab. S23 misses this failure because the recorded demonstration continues after a predicted hold. The gate
+therefore holds only after the stillness check of the oracle gate passes. The stillness check requires that the
+measured values of every joint and of the gripper of the ego, its joint targets, and its gripper command vary
+by at most 0.01 over the last 3 observations (120 ms). The check does not stop the arm, and the policy keeps
+acting until it passes. On the full evaluation, the gate with the stillness check succeeds more than twice as
+often under Original as without the check and reaches a perturbed mean of 36.4%.
+Results. Section 5.4 discusses these results.
+Wait detection. We evaluate the binary gate as a classifier of the frames inside a wait on held-out test scenes
+(Tab. S23). Over the frames of the ten tasks, the gate separates the frames inside a wait from the others with
+a balanced accuracy of 98.2%, misses 2 of the 378 waits, and predicts 6 spurious holds. Its median error at
+the start and at the end of a wait is 2 frames (0.12 s). The balanced accuracy is above 97% in eight of the
+ten tasks and lower in Grab Roller and Lift Pot, the lowest in Grab Roller. In most tasks, the head-camera
+features and the joint state of the ego therefore suffice to distinguish the frames inside a wait from the others.
+The observations of π0.5 thus contain the information to detect a wait.
+Table S23. Wait detection of the binary gate per task. Frame-level metrics (%) on held-out test scenes.
+Precision, recall, and F1 refer to the wait class. Overall pools the frames of the ten tasks.
+Task
+Frames
+Balanced
+acc.
+Precision
+Recall
+F1
+Lift Pot
+3,406
+95.4
+96.9
+91.5
+94.2
+Grab Roller
+2,454
+85.2
+73.0
+82.0
+77.3
+Handover Block
+5,944
+98.6
+97.6
+98.0
+97.8
+Handover Mic
+4,616
+97.4
+100.0
+94.8
+97.3
+Hanging Mug
+13,114
+98.9
+99.3
+98.7
+99.0
+Put Bottles Dustbin
+12,219
+97.4
+93.5
+97.6
+95.5
+Stack Blocks Three
+10,424
+98.1
+95.8
+98.3
+97.0
+Place Object Basket
+6,500
+98.4
+98.5
+99.0
+98.7
+Beam
+11,870
+99.0
+99.6
+99.6
+99.6
+Plumber’s Block
+9,837
+99.8
+98.5
+99.9
+99.2
+Overall
+80,384
+98.2
+97.5
+98.2
+97.8
+E
+Additional Ablations
+E.1
+Parts of Fermata-hold
+We measure how much each part of Fermata-hold contributes to its success under timing shifts. Table S24 adds
+held-pose targets and the hold check of Fermata-hold one at a time to π0.5, first on the original demonstrations
+and then with the timing-perturbed demonstrations added, as discussed in Sec. 5.4.
+37
+Table S24. Success rate (%) of π0.5 with the parts of Fermata-hold. Rows are grouped by training data: the
+original demonstrations, or these together with the timing-perturbed ones (Sec. 4.5). Target: demonstrated (Demo.)
+or held-pose (Sec. 5.1) chunks. Exec.: full chunks, re-planning (Sec. 5.1), steering [50], or the oracle gate (Sec. 4.5).
+The shaded row is Fermata-hold. Bold and underline mark the best two values among the non-gray rows.
+Pause
+Speed
+Target Exec.
+Original 1–2 s 8–16 s 0.5× 1.5× Pert.
+mean Paired
+succ.
+Original
+Demo. Full
+46.4
+26.2
+9.8
+12.4 39.2
+21.9
+38.1
+Demo. Re-plan
+48.2
+28.2
+10.6
+13.6 39.2
+22.9
+38.9
+Held
+Full
+40.6
+32.2
+22.0
+30.4 25.2
+27.5
+55.8
+Held
+Re-plan
+44.8
+37.0
+28.6
+32.8 32.0
+32.6
+63.5
+Demo. Gate
+51.6
+47.8
+46.4
+34.8 36.4
+41.4
+79.3
+Original + perturbed
+Demo. Full
+49.4
+33.8
+15.8
+16.4 38.0
+26.0
+44.5
+Demo. Re-plan
+48.4
+35.6
+17.6
+28.4 40.8 30.6
+51.2
+Demo. Steer
+46.6
+32.8
+11.6
+14.0 37.2
+23.9
+42.9
+Held
+Full
+39.0
+32.4
+26.8
+31.6 24.4
+28.8
+61.2
+Held
+Re-plan
+42.4
+39.0 28.8 37.2 35.2 35.1
+68.4
+Demo. Gate
+46.2
+46.8
+44.2
+30.8 35.2
+39.3
+80.2
+E.2
+Prediction and Execution Horizons
+Table S25. Prediction and execution horizons of π0.5, which predicts a chunk of H actions and executes the
+first K without a hold check. Leaking frames is the share of training frames inside a wait whose target chunk contains
+the departure. A dash (–) marks settings not measured.
+Pause
+Speed
+Departures
+H K
+Leaking
+frames
+Original 1–2 s 8–16 s 0.5× 1.5× Perturbed
+mean
+per
+query
+per
+second
+Pause-follow
+ratio
+32
+1
+38.5
+6.6
+6.6
+4.2
+3.2
+9.6
+5.9
+–
+–
+–
+32
+4
+38.5
+36.0
+27.6
+12.8
+24.4
+26.8
+22.9
+–
+–
+–
+32 32
+38.5
+46.4
+26.2
+9.8
+12.4
+39.2
+21.9
+95
+0.50
+0.11
+16
+4
+19.8
+36.2
+27.4
+12.8
+19.2
+27.6
+21.8
+58
+2.43
+0.41
+16 16
+19.8
+44.2
+25.6
+3.8
+25.6
+36.0
+22.8
+80
+0.85
+0.11
+8
+4
+9.4
+28.0
+18.4
+8.2
+10.8
+21.6
+14.8
+64
+2.63
+0.20
+8
+8
+9.4
+24.2
+12.8
+3.2
+11.2
+20.0
+11.8
+82
+1.68
+0.20
+We test whether a shorter chunk can replace the held-pose targets of Fermata-hold.
+Position of the leaking frames in a chunk. In Tab. S25, we vary the number H of predicted actions and
+the number K of executed actions of π0.5, trained on the original demonstrations with demonstrated targets.
+The frames whose target chunk contains the departure are not spread over a wait. They are its last H frames,
+in which the partner is about to give its cue. They make up 38.5% of the frames inside a wait for H = 32,
+and this share about halves with each halving of H. In most tasks, a pause stops the partner just before its
+cue. For the whole pause, the ego therefore sees the scene of these last frames, whose target chunks contain
+the departure. A shorter chunk lowers the share of leaking frames without removing them, and the policy is
+queried more often.
+Shorter chunks. With 4 executed actions, H = 16 halves the leaking frames of H = 32 but leaves success
+under Original and under 8–16 s pauses nearly unchanged. With H = 8, success under 8–16 s pauses falls.
+With the whole chunk executed, it is lower for H = 16 and H = 8 than for H = 32. For every H, most queries
+during the partner’s pause are still departing queries. With the whole chunk executed, the share of departing
+38
+queries is lower for H = 16 and H = 8 than for H = 32 but stays at 80% or more (counted as in Sec. D.3).
+Because the policies with shorter chunks are queried two and four times as often, they depart more often
+per second of pause than with H = 32, and much more often when they execute 4 actions every 0.24 s. The
+pause-follow ratio stays at 0.20 or below, as for H = 32. The exception is H = 16 with 4 executed actions, at
+0.41, which still departs more than twice per second of pause.
+Comparison with held-pose targets. Held-pose targets act on the same last frames, replacing the
+departure in their targets with the held pose. With H = 32 and full-chunk execution, the share of the 500
+episodes under 8–16 s pauses in which the ego departs within 0.5 s after its joint targets come to rest at its
+waiting position falls from 55.0% to 18.8%. Success under these pauses more than doubles (Tab. S24).
+Single-action execution. With K = 1, every 60 ms action comes from a separate prediction, so consecutive
+actions need not continue one motion. Under Original, a left-arm joint target reverses direction in 54% of
+the steps against 30% with K = 32, and the net displacement over 1.92 s is 27% of the path length against
+51%. The ego jitters without making progress, and every failure ends when the time budget runs out.
+Every setting in Tab. S25 succeeds much less often under 8–16 s pauses than π0.5 with Fermata-hold (Tab. 2),
+so a shorter chunk does not replace the held-pose targets.
+E.3
+Re-planning Triggers
+Setup. We test whether the policy succeeds as often with other re-planning triggers as with the hold check
+of Fermata-hold. Table S26 compares the hold check of Fermata-hold with other re-planning triggers. All
+triggers run on one model trained with held-pose targets on the original and timing-perturbed demonstrations.
+The hold check covers the first 4 actions of the predicted chunk, the first 8, or all 32, and the policy executes
+the full chunk when these actions do not hold the pose. Full chunk never re-plans before the end of the chunk,
+and Fixed K = 4 re-plans after every 4 actions. We compare temporal ensembling and real-time chunking on
+the model of the main results in Sec. D.5.
+Results. The hold check of Fermata-hold raises success over full-chunk execution under every condition, by 4
+to 14 of 100 episodes. Among the hold checks, checking only the first 4 actions of the predicted chunk gives
+the highest success under every condition except 8–16 s pauses, where checking the first 8 actions succeeds
+slightly more often. At 0.5× speed, checking all 32 actions ties full-chunk execution and checking the first 8
+falls below it. Checking all 32 actions or the first 8 actions queries the policy less often per episode, and Fixed
+K = 4 lowers success under Original and uses 3.5 times as many queries as the hold check.
+Checking the first 4 actions, as Fermata-hold does, gives the highest success among the hold checks under
+every condition except 8–16 s pauses.
+Table S26.
+Re-planning triggers. Success (%) of a π0.5 with held-pose targets, trained on the original and
+timing-perturbed demonstrations, on a 500-episode subset (10 scenes per task and condition). Full chunk executes all
+32 actions, Re-planning executes 4 and re-plans when the checked actions hold the pose, and Fixed K = 4 always
+re-plans after 4. Shading marks the hold check of Fermata-hold, and bold the best success in each column.
+Pause
+Speed
+Execution
+Hold check
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Perturbed
+mean
+Queries per
+episode
+Full chunk
+–
+35.0
+31.0
+24.0
+30.0
+22.0
+26.8
+21.0
+Re-planning
+All 32 actions
+40.0
+40.0
+30.0
+30.0
+25.0
+31.3
+36.2
+Re-planning
+First 4 actions
+44.0
+42.0
+31.0
+34.0
+36.0
+35.8
+47.8
+Re-planning
+First 8 actions
+38.0
+39.0
+32.0
+28.0
+31.0
+32.5
+43.0
+Fixed K = 4
+–
+30.0
+33.0
+21.0
+27.0
+35.0
+29.0
+166.2
+39
+E.4
+Matched Demonstration Count
+We test whether the results of Tab. S24 hold for a demonstration set of the same size as the original set. We
+repeat the variants of Tab. S24 with Matched, an earlier demonstration set with as many demonstrations as
+the original set, on a 500-episode subset (Tab. S27). Each of its 26 scenes per task has one original and one
+paused demonstration, and it contains no speed changes. The paused demonstrations alone barely change
+success under 8–16 s pauses, and the perturbed mean falls slightly. Held-pose targets with re-planning raise
+success under 8–16 s pauses from 10.0% to 28.0%, with lower success under Original.
+The results with Matched therefore match those of Tab. S24.
+Table S27. Matched demonstration count. Success (%) on a 500-episode subset. Matched has 26 scenes per
+task with one original and one paused demonstration each, so it has as many demonstrations as Original. In the
+Re-planning rows, the hold check covers all 32 actions (Tab. S26). Models trained on Matched run 10k steps, and
+those on Original 20k. Bold and underline mark the best and second-best success among the non-oracle rows in each
+column, except paired success.
+Pause
+Speed
+Summary
+Training data
+Target chunk
+Execution
+Original
+1–2 s
+8–16 s
+0.5×
+1.5×
+Perturbed
+mean
+Paired
+success
+Original
+Demonstrated
+Full chunk
+49.0
+32.0
+8.0
+15.0
+38.0
+23.3
+34.3
+Matched
+Demonstrated
+Full chunk
+40.0
+25.0
+10.0
+12.0
+34.0
+20.3
+39.5
+Matched
+Held
+Full chunk
+32.0
+30.0
+19.0
+28.0
+20.0
+24.3
+67.6
+Matched
+Demonstrated
+Re-planning
+40.0
+31.0
+13.0
+13.0
+35.0
+23.0
+44.2
+Matched
+Held
+Re-planning
+30.0
+28.0
+28.0
+31.0
+26.0
+28.3
+77.9
+Matched
+Demonstrated
+Steering [50]
+41.0
+24.0
+8.0
+9.0
+33.0
+18.5
+31.5
+Oracle reference
+Original
+Demonstrated
+Oracle gate
+51.0
+50.0
+51.0
+36.0
+37.0
+43.5
+81.2
+Matched
+Demonstrated
+Oracle gate
+44.0
+45.0
+43.0
+28.0
+30.0
+36.5
+79.0
+E.5
+Hold-Check Threshold
+Setup. We measure how the threshold of the hold check changes the success of Fermata-hold. The hold check
+of Fermata-hold passes when the first 4 actions of a predicted chunk stay within a threshold of the current
+target. We use 0.01 for the arm joints in rad and for the gripper command. We vary this threshold from
+0.005 to 0.05 in Tab. S28.
+Table S28. Hold-check threshold. Success (%) of Fermata-
+hold, with thresholds in rad for the arm joints and on the 0–1
+scale for the gripper.
+Pause
+Speed
+Threshold
+Original 1–2 s 8–16 s 0.5× 1.5×
+Pert.
+mean
+Paired
+succ.
+0.005
+42.0
+34.0
+27.2
+34.0
+26.8
+30.5
+57.3
+0.01 (default)
+44.8
+37.0
+28.6
+32.8
+32.0
+32.6
+63.5
+0.02
+46.0
+37.0
+27.4
+31.6
+36.0
+33.0
+62.5
+0.05
+45.0
+37.0
+28.4
+31.2
+36.8
+33.4
+60.4
+Table S29. Re-planning and success by thresh-
+old. Share of queries that pass the hold check (%)
+and successes at 1.5× speed out of 25. Mic, Bottles,
+and Block are Handover Mic, Put Bottles Dustbin,
+and Handover Block.
+Hold check passes (%)
+Successes at 1.5×
+Mic
+Bottles Block
+Threshold Original 1.5×
+1.5×
+1.5×
+Mic Bottles Block
+0.005
+5
+3
+0
+1
+1
+7
+2
+0.01
+54
+33
+12
+22
+8
+9
+3
+0.02
+79
+58
+36
+40
+15
+12
+4
+0.05
+87
+60
+48
+81
+17
+13
+5
+Thresholds from 0.01 to 0.05. For thresholds from 0.01 to 0.05, the perturbed mean of Fermata-hold and
+its success under pauses stay about the same. Thresholds of 0.02 and 0.05 reach slightly higher perturbed
+means, and we keep 0.01 for all other results.
+40
+Threshold of 0.005. When a predicted chunk passes the hold check, the policy executes 4 actions (0.24 s)
+and re-plans, and otherwise it executes all 32 actions (1.92 s). At 0.005, the hold check passes in at most 5%
+of the queries of Handover Mic (Tab. S29), so Fermata-hold behaves almost like full-chunk execution and
+departs up to 1.92 s after the cue. Its perturbed mean and its success at 1.5× speed then fall. Fermata-hold
+therefore needs the hold check, and not only the held-pose targets, to depart soon after the cue. In Handover
+Mic, moving from 0.005 to 0.01 raises success under Original from 21 to 33 of 50 episodes and under 8–16 s
+pauses from 12 to 27 of 50.
+Threshold of 0.05 at 1.5× speed. Most of the success that Fermata-hold loses at 1.5× speed comes from
+re-planning too rarely after the cue. Increasing the threshold to 0.05 raises success at 1.5× speed to 36.8%,
+within 2.4 points of π0.5. Success under 8–16 s pauses stays about the same and much higher than that of
+π0.5. The gain comes mostly from the handover tasks. In Handover Mic, where the demonstrated departure
+follows the cue after a median of 1 frame, success at 1.5× speed rises from 8 to 17 of 25 episodes. With a
+larger threshold, the hold check also passes during slow motions, so Fermata-hold re-plans more often, for
+example 89 instead of 25 times per episode in Handover Block at 1.5× speed.
+The perturbed mean of Fermata-hold stays about the same for thresholds from 0.01 to 0.05 and falls at 0.005.
+F
+Limitations
+The main test partners alter only the timing of a demonstrated partner, and we evaluate reactive partners
+with task-specific responses in Sec. C.3. Partners that change their roles or goals, or communicate, remain
+outside the current evaluation. None of the evaluated methods addresses a faster partner, which requires the
+ego to speed up rather than wait. Fermata-hold trains the ego only to wait, so at 1.5× speed, where the ego
+already arrives late, Fermata-hold lowers success from 39.2% to 32.0%. All three Fermata remedies need
+wait labels in the training demonstrations. In simulation, task rules derive the wait labels from the simulator
+state, and on the real robot a person labels the waits by hand. Labeling the waits in large mixed datasets
+without such rules remains open. The simulation is suspended during inference, so the benchmark does not
+measure the effect of latency. This effect would be larger with a fast-moving partner and for execution rules
+that query the policy more often, such as temporal ensembling (Sec. D.5). The simulation success checks rely
+on task-specific contact rules, and the real-world evaluation covers three tasks.
+41
