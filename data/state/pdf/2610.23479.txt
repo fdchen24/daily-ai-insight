@@ -1,0 +1,4013 @@
+HexaShell: A Universal Harness for Robot
+Coding Agents in Simulation and the Real World
+Hongcheng Gao∗†
+Jianshu Zeng∗
+Alex Zhou∗
+Shijia Ge
+Zelin Zheng
+Xuan Shangguan
+Yazhe Wang
+Jay Zhu
+Yexing Wan
+Xiping Li
+Di Wu
+Yongli Wang
+Lingyu He
+Zhiqi Jia
+Sihang Wu
+Xiao He†
+∗Equal Contribution
+†Corresponding Author
+ hexafuture.ai
+Abstract
+Agents built on vision language models (VLMs) can control robots by writing code. The strongest of them
+write code for each task over many rounds of trial and error. Such code tends to fit the benchmark on which
+it was tuned, can exploit the benchmark’s shortcuts, and is costly to move to a new benchmark or robot. We
+present HexaShell, a harness whose robot API, agent loop and sandbox are shared across all tasks. At each turn,
+the model writes one Python cell that calls this API. With camera geometry, the API turns pixels and SAM 3
+outlines into 3D positions, so the model never has to guess a distance. The same harness runs on four simulated
+benchmarks and on real dual-arm and single-arm robots; only the adapter below the API and the prompt’s
+description of the robot change. We test it without task-specific input and with a skill, typically about a page of
+guidance per task written from earlier runs. HexaShell exceeds the best published result on each of the four
+benchmarks, on RoboDojo and RoboCasa365 without task skills and on LIBERO-Pro2.0 and RoboTwin 2.0
+with them; on RoboDojo, under the rules of its agent track, it reaches a success rate of 93.2%. On 14 real-robot
+tasks, it succeeds in 83.6% of episodes. Because every setting shares the API, successful episodes from three
+benchmarks form one training set. From Qwen3.8-27B, we train on them a robot-use agent (RUA) model,
+HexaRUA-27B. Fine-tuning raises its success rate on all three benchmarks, on RoboDojo from 16.5% to 31.5%
+and, with reinforcement learning, to 39.6%. Trained only in simulation, the fine-tuned model succeeds in 21 of
+30 real-robot episodes, up from 3 and close to the 23 of a model trained on real-robot data.
+Simulated benchmarks
+best other entry
+HexaShell
+RoboDojo SR (%)
+93.2
+86.1
+HexaShell HyperBrain-RSI∗
++7.1
+points
+RoboColiseum score
+54.1
+42.3
+HexaShell
+Auriga
++11.8
+points
+RoboCasa365 SR (%)
+79.2
+65.2
+HexaShell Cog-WM LHMM
++14.0
+points
+RoboTwin 2.0 SR (%)
+96.8
+87.4
+HexaShell Noe-0-Preview
++9.4
+points
+∗with task skills/tools
+General tools
+14 calls
+Motion
+goto
+gripper
+home
+wait
+Perception
+look
+find
+measure
+to_world
+to_pixel
+State
+task
+state
+things
+image
+camera
+Universal harness
+RoboDojo
+RoboCasa365 RoboColiseum
+DexJoCo-X
+Real robots
+93.2 no skills 79.2 no skills
+54.1
+99.0
+83.6 no skills
+HexaRUA-27B
+RoboDojo SR (%)
+GPT-6-Astra, direct EEF
+20.4
+Qwen3.8-27B
+16.5
++ SFT
+31.5
++ RL (GRPO)
+39.6
+Figure 1. HexaShell exceeds the best other entry on each of four leaderboards. Left: success rates (SR), or scores on
+RoboColiseum [95], with HexaShell’s lead over that entry. HexaShell runs without skills on RoboDojo (under its agent-track rules)
+and on RoboCasa365, and with skills on the other two; Tabs. 1 and 2 name the models. Right: the shared tools; results in simulation
+(DexJoCo-X [54]) and on real robots; and RoboDojo SR of the RoboDojo team’s GPT-6-Astra agent with direct end-effector (EEF)
+control and of our HexaRUA-27B, trained from Qwen3.8-27B by supervised fine-tuning (SFT) and reinforcement learning (RL).
+1
+arXiv:2610.23479v4  [cs.RO]  17 Dec 2026
+1
+Introduction
+Vision language models (VLMs) that write code can control robots. Given a task and camera images, the model
+writes a program against the robot’s interface, runs it and observes the outcome [49, 65, 104]. Used in this way,
+frontier models now rival learned policies on manipulation benchmarks without a single demonstration [22, 103, 129].
+Their performance, however, depends largely on the harness that connects the model to the robot. With the same
+model, GPT-6-Astra, the RoboDojo team’s agent reaches a success rate of 20.4% on the 34 tasks of RoboDojo’s agent
+track [129], and RoboDawn reports 43.3% on them with one demonstration [41].
+Building such a harness poses two challenges. The first is that VLMs cannot yet localize objects as precisely as
+manipulation requires [15, 23], so the harness must compute positions for them with camera geometry. The model sees
+objects as pixels, yet every motion needs a position accurate to about a centimetre. The second is that the strongest
+current agents write many tools for each task to capture its specific knowledge [32, 45, 51, 61, 71, 76, 105, 106, 112],
+which is costly and generalizes poorly. This knowledge covers what counts as done, how deep a plug must go and which
+arm should move first; vision language action (VLA) models learn it from demonstrations collected for each task and
+robot [8, 11, 59]. We first tried writing task tools in HexaShell-TaskTools, in which an optimizer agent wrote about
+78,000 lines of task tools for RoboDojo over 769 rounds. Once frozen, these tools passed only 36% of the development
+episodes on which they had been built (Sec. 4.4).
+In this work, we explore how far a harness can go with no task-specific tools or skills, and what kind of task skill it
+still needs. Our approach rests on an observation about where coding agents fail: most of what they lack is not specific
+to a task. They need to know where objects are, to check a motion before they commit to it, and to get clear feedback
+when something goes wrong. These needs are the same for all tasks and robots. What is left for each task is small: a
+success condition that the instruction leaves open, a parameter that only contact reveals, an order of steps. This suggests
+a split. General abilities are written once, as shared and tested code, and task knowledge is given as a short skill in plain
+language.
+We present HexaShell, a harness in which a VLM controls robots through one set of general tools shared by all tasks
+and settings. At each turn, the model writes one Python cell that calls these tools through a robot API, and reads the
+printed results and images. Positions come from camera geometry written with NumPy and OpenCV, which maps the
+pixels that the model picks to world points, by intersecting the rays of calibrated cameras or by back-projecting a depth
+image. SAM 3 [14] outlines objects, so that the same geometry also gives their size, orientation and an error estimate.
+The VLM therefore never estimates a distance. The API is designed with a language model as its user: motions can be
+checked before they run, results report problems first, and errors say what to change. Task-specific input is limited to an
+optional skill, typically about a page of guidance that an analysis agent drafts from the records of earlier runs and a
+person reviews.
+We evaluate HexaShell without and with skills on four simulated benchmarks: RoboDojo [21], RoboCasa365 [81],
+LIBERO-Pro2.0 [134] and RoboTwin 2.0 [20]. Together they span three simulators, two kinds of arm, fixed and wheeled
+bases, and cameras with and without depth. We also run HexaShell on real dual-arm PiPER-X robots and a single-arm
+Franka FR3. With GPT-6-Astra or its newer versions, HexaShell is above the best leaderboard and published results
+we found on each benchmark, without skills on RoboDojo and RoboCasa365 and with skills on LIBERO-Pro2.0 and
+RoboTwin 2.0 (Fig. 1 and Tabs. 1, 2 and 10). The agent track of RoboDojo gives the agent only the benchmark’s
+own description of each task and admits no skills. Under its rules, HexaShell reaches a success rate of 93.2% with
+GPT-6.3-Astra, and 74.0% with GPT-6-Astra, the model with which the RoboDojo team’s agent reaches 20.4%. We
+also submitted HexaShell, with skills and GPT-6.2-Astra, to RoboColiseum Season II [95], whose 50 tasks bring in
+humanoid robots and five-fingered hands and whose organizers run and score the test episodes; it scores above every
+other entry of the leaderboard (Tab. 2). On the real robots, HexaShell succeeds in 117 of 140 episodes across 14 tasks.
+In simulation, many failures follow a grasp that slips below the API (Sec. 4.7).
+These results rely on a frontier model that is closed and costly to run. We therefore ask whether an open model can
+learn this behaviour from the harness. For a model, the robot API is an action space shared by every setting: an episode
+on any simulator or robot is a sequence of Python cells, each followed by the results and images it returned. Episodes
+from different benchmarks can thus be pooled into one training set without converting between robots. We fine-tune
+Qwen3.8-27B [91] on successful episodes of frontier models in HexaShell, most of them without skills, from RoboDojo,
+RoboCasa365 and RoboTwin 2.0. The resulting HexaRUA-27B-SFT raises the success rate of the base model from
+2
+16.5% to 31.5% on RoboDojo, from 5.3% to 20.4% on RoboCasa365 and from 43.2% to 69.2% on RoboTwin 2.0.
+A model trained on RoboDojo alone also improves on the other two benchmarks, which run in other simulators, so
+what it learns is not confined to the benchmark it was trained on. Trained only in simulation, HexaRUA-27B-SFT also
+carries over to real robots: on six tasks on three dual-arm PiPER-X robots, it succeeds in 21 of 30 episodes, against 3 for
+the base model and 23 for the base model fine-tuned on real-robot trajectories instead (Tab. 7). Further training with
+reinforcement learning on RoboDojo, rewarded by the benchmark’s verdicts, gives HexaRUA-27B and raises the success
+rate on RoboDojo from 31.5% to 39.6%, with the gain on the tasks that it trains. Our main contributions are as follows.
+• We design a small set of general tools through which a VLM controls a robot by writing Python. Camera geometry
+turns pixels and SAM 3 outlines into metric 3D positions with error estimates; in a paired ablation on RoboDojo,
+the success rate falls from 67.8% to about 41% without this conversion, whether or not SAM 3 outlines are
+available.
+• We show that one harness serves many settings: the same API, loop and sandbox run unchanged on four simulated
+benchmarks and on real robots; each setting needs only its own prompt text and an adapter of 350 to 3,000 lines
+(about 13,600 for RoboColiseum, with several robots), besides motion or server code shared with similar settings;
+and a skill of about a page per task further raises the success rate on every benchmark whose rules admit one.
+• We train an open model on episodes pooled across benchmarks through the shared API; it improves on all three
+benchmarks it is trained on, a model trained on RoboDojo alone also improves on the other two, and on real
+robots it gains about as much as a model trained on real-robot trajectories. Reinforcement learning on RoboDojo
+raises its success further on the tasks that it trains.
+2
+Related Work
+Code generation for robot control. Code as Policies [65] and its successors write programs over perception and control
+primitives [16, 79], ground plans in feedback from the scene or in a skill library [2, 48, 104], compose value maps and
+keypoint constraints for a motion planner [49, 50, 68], and write reward functions [74, 124]. These systems compose
+hand-written primitives into one program per instruction. HexaShell also uses general primitives, but in a closed loop:
+the model writes one short cell at a time and reads the printed results and images before the next.
+VLM agents as robot policies. A frontier VLM can now serve as the policy itself: through a fixed interface [22,
+46, 53, 129, 131], with added perception tools [64], one demonstration [41] or a frozen VLA to steer [132], or as a
+single agentic model [119]. Such agents are compared on dedicated benchmarks [29, 35, 37, 72] and in the agent
+track of the RoboDojo leaderboard, standalone [32, 51, 53, 56, 61, 62, 76, 90, 98, 103, 112, 129] or directing a learned
+model [1, 45, 75, 108, 132]. The track also lists BennuFork [105], whose programs are written by coding agents before
+the test and call no LLM or VLM while they run. HexaShell belongs to the family of VLM agents and differs in its
+interface: its calls return measured 3D positions with error estimates, check a pose before it consumes steps, and report
+problems first, with what to change.
+Self-improving coding agents. Coding agents read a repository, run its tests and fix the code [18, 55, 116, 121]; others
+keep verbal lessons from failed attempts [101], learn, write or retrieve tools [13, 99, 110, 125], or modify their own
+programs to raise a score [70, 83, 127]. Many recent robot agents, HexaShell-TaskTools among them, build on such
+agents: they program, test and refine tools, skills or memories for each task, some from a few demonstrations [17, 30, 31,
+38, 39, 57, 61, 69, 71, 106, 107, 111, 118, 128]. In most of these systems, as in HexaShell-TaskTools (Sec. 4.4), what is
+retained for a task is code. HexaShell keeps its code general and fixed and retains for a task only a short, reviewed skill
+in natural language, closer to verbal lessons than to a skill library.
+Visual grounding for manipulation. SAM [60], SAM 2 [93] and SAM 3 [14] segment objects from points and boxes,
+SAM 3 also from short phrases. VLMs judge positions and distances poorly [36, 92]; some are trained on spatial
+data [15, 23], and monocular networks predict depth from one image [9, 113, 114, 122]. Calibrated views fix points by
+triangulation or plane sweep [10, 25, 43], and active perception moves the sensor for a better view [3, 7]. In HexaShell
+the VLM never estimates a distance: it points at pixels or names an object for SAM 3 to outline, and calibrated geometry
+or rendered depth gives the position with an error estimate. The model decides when a wrist camera adds a view, a
+simple form of active perception.
+3
+Learned policies and benchmarks. Policies learned from demonstrations, VLA models among them, are the main
+alternative to coding agents [8, 11, 59, 84, 85, 89, 133, 136]. They are evaluated on LIBERO [67], RoboCasa [80, 81],
+RoboTwin 2.0 [20], SIMPLER [63] and in real-world tests [135]. LIBERO-Plus [34] and LIBERO-Pro2.0 [134] add
+perturbations so that memorized layouts do not suffice, and RoboDojo [21] fixes a step budget per task and pairs
+clean layouts with cluttered ones. Most leaderboard entries are learned policies, so we compare an agent without
+demonstrations with policies trained on many.
+3
+HexaShell
+HexaShell separates what is shared from what is specific. A single robot API, agent loop and sandbox, written and tested
+once, serve every task in every setting, and their perception and motion tools are general enough that the agent rarely
+needs more (Secs. 3.1 and 3.2). Each setting adds only an adapter below the API and its own prompt text (Sec. 3.3).
+Each task adds at most a skill: typically about a page of guidance on the success condition, the steps that work and a few
+parameters from earlier runs (Sec. 3.4).
+Figure 2 gives an overview. The agent loop exchanges messages with the model, whose Python cells run in a sandbox
+and call the robot API; perception and motion run behind the API, outside the sandbox. The model reads three texts: a
+system prompt, a task card and, when skills are enabled, the task’s skill. Three principles guide the design. First, the
+model makes every decision, while the API executes one request at a time and reports the outcome. Second, the agent
+sees the scene only through what a real robot also has: camera images (on some benchmarks with depth, rendered or
+from stereo matching), camera calibration and the state of the arms. Third, in simulation, only the benchmark’s checker
+judges success.
+3.1
+Agent loop and robot API
+The model interacts with the robot through a minimal tool interface. It executes Python cells in a persistent session,
+each returning the printed output, the value of the last expression, any exception and the requested images, and it ends
+the episode with a stated reason (Sec. E.1). The simulation is paused while the model deliberates, so perception and
+reasoning cost no steps. Only motion uses the benchmark’s step budget.
+Inside a cell, the robot is exposed as a single object, robot. Table 19 lists the shared calls in three groups: motion,
+perception and state; Sec. F gives the full reference. Motions are specified as poses of an arm’s grasp point rather than as
+joint commands. Any motion can first be run as a dry run, which does not move the robot. It reports reachability, the
+path, the step cost and how close the arm passes to the other arm or to a measured object. The model can thus test a plan
+before it spends steps. Motions meant to meet resistance, such as presses and insertions, are flagged as contact motions
+and are not stopped early.
+The API is designed with a language model as its reader. Each result prints as a short summary with warnings first
+(Fig. 7 in Sec. F) and remains accessible as a structured object in code. Errors are raised as typed exceptions whose
+messages say what to change. An unreachable pose leaves the robot untouched and comes with a reachable alternative;
+a stalled motion or a lost grasp aborts the rest of the cell, so that the model observes the scene again before it continues.
+3.2
+Grounded perception
+Perception addresses two questions: which pixels show an object, and where those pixels lie in the world. HexaShell
+answers the first with a learned segmentation model and the second with camera geometry implemented in NumPy and
+OpenCV [10], so that the VLM never has to judge a distance itself. The second is the one the agent cannot do without
+(Sec. 4.6). For the first, a segmentation function queries a SAM 3 service [14] with a few words, pixels marked on or off
+the object, or a box, and returns outlines (masks) with their scores.
+For the second, a measurement function converts outlines into a 3D box. Without depth, as on RoboDojo, each
+mask defines a cone of rays; the object is also segmented in the other cameras and lies within the visual hull of their
+cones. The top and footprint of the hull, together with a rotated rectangle fitted to the footprint, give the object’s centre,
+its size and the yaw at which the gripper closes across its narrow side, along with an error estimate. When only one
+view is available, the height cannot be measured; the result states this and proposes a wrist pose that would add a view
+(Fig. 6). Where depth is used, rendered by the benchmark or estimated by stereo matching between two cameras, the
+4
+Input
+System
+prompt
+Task card
+Skill
+VLM
+GPT
+Claude Qwen
+Python sandbox
+no simulator access
+bottles = robot.find('head', 'bottle')
+t = robot.measure(bottles[2]); print(t)
+print(robot.goto('left', t.center, pitch=90))
+Thing#3 'bottle' (-0.28, -0.05, 0.85) ±2 mm
+Move left: at (-0.28, -0.05, 0.85) 11 steps
+cell
+input
+output
+Robot API
+move
+goto
+gripper
+home
+wait
+see
+look
+find
+measure
+points
+to_world
+to_pixel
+Perception
+SAM 3 which pixels 2D →3D where in the world
+(-0.28, -0.05, 0.85)
+head
+left wrist
+Motion
+Move grasp point to a pose
+Adapters
+RoboDojo
+two X5 arms
+Isaac Sim, RGB
+RoboCasa365
+mobile Panda
+MuJoCo, RGB/RGB-D
+RoboColiseum
+G2 humanoid
+Genie Sim, RGB-D
+DexJoCo-X
+Panda, Wuji hands
+MuJoCo, RGB-D
+PiPER-X (real)
+two arms
+RGB-D
+Franka FR3 (real)
+one arm
+RGB-D
+agent
+tools
+robots
+Figure 2. Overview of HexaShell. At each turn, a vision language model writes one Python cell, which runs in a sandbox and
+calls the robot API. Behind the API, perception turns pixels into 3D positions and motion moves the arms; the printed results and
+images return to the model. Every simulator and robot shares the agent loop and the API; each setting has its own adapter and its own
+description of the robot in the prompt. Blue arrows are calls, green arrows results.
+same function back-projects the mask’s pixels instead. A pixel-to-world function maps a single pixel to a world point,
+on a plane at a given height, from a second view or on the surface under the pixel. From the start images, low box-like
+objects are localized within a few millimetres; for round, hollow or tall objects, a wrist camera about 25 cm above the
+object reduces the error to 1–2 mm (Sec. E.3).
+3.3
+Adapters, sandbox and prompt
+The API is identical in every setting; below it, an adapter of 350 to 3,000 lines of Python (about 13,600 for RoboColiseum,
+with its several robots) translates requests into the setting’s own actions and reads its cameras and arm state (Tab. 16 in
+Sec. E). On the ARX X5 arms of RoboDojo and RoboTwin 2.0, HexaShell solves inverse kinematics itself; on the Franka
+Panda of LIBERO-Pro2.0 and RoboCasa365, it drives robosuite’s operational-space controller with a feed-forward
+planner; and on the real PiPER-X robots, a separate service, URAI [39], plans each motion with the robot’s Unified
+Robot Description Format (URDF) model, checks it for collisions and executes it; the Franka FR3 has its own adapter
+(Secs. E.4 and K). The shared core has about 9,300 lines of Python for vision, robot API, agent loop and sandbox.
+Cells run in a separate worker process with one persistent Python namespace, and every robot call is forwarded to
+the host process, which owns the arms, cameras and perception. Landlock and seccomp confine the worker, so that the
+simulator, the task code, the skill sources and the network remain out of reach whatever a cell does (Sec. E.5).
+The system prompt is shared by all tasks of a benchmark and consists of six parts in a fixed order: the job and
+its rules, the world and the robot, the API, seeing and measuring, moving and handling objects, and checking results
+and recovering from errors. Their text is written for each robot and world, 27 to 35 thousand characters per simulated
+5
+benchmark and 11 thousand on the real PiPER-X (Sec. G). The task card is built from the first observation: the
+instruction, the step budget (not shown in the RoboDojo runs with GPT-6.2-Astra and GPT-6.3-Astra), the start pose of
+the arms, the start images and, on RoboDojo, the task’s score table.
+Table 1. Results on RoboDojo and RoboCasa365. HexaShell against leaderboard entries [94, 96] and published agents. RoboDojo:
+score (task progress) and success rate (SR, %), overall and on its dimensions Generalization, Precision, Long-Horizon (LH) and
+Memory. RoboCasa365: SR (%) on atomic, composite seen and composite unseen tasks, and overall. HexaShell (last row, both
+benchmarks) runs without skills, with GPT-6.3-Astra on RoboDojo and GPT-6.2-Astra on RoboCasa365. Best in bold, second
+underlined; test episodes differ between sources. ∗Marked by the leaderboard as not meeting the rules of RoboDojo’s agent track.
+RoboDojo, agent track
+SR per dimension
+RoboCasa365
+Composite
+Method
+Score
+SR
+Gen. Prec.
+LH
+Mem.
+Method
+Atomic Seen Unseen Overall
+Leaderboard
+Leaderboard
+HyperBrain-RSI∗[51]
+89.7
+86.1 79.5
+84.3
+82.8
+98.0
+Cog-WM LHMM [100]
+87.3
+65.4
+40.0
+65.2
+HERON-WorldRUA [98]
+85.9
+82.8 73.5
+79.3
+80.5
+98.0
+Motubrain 2.0 [78]
+83.5
+64.8
+35.2
+62.1
+Mibot-RUA∗[32]
+83.9
+79.3 69.8
+73.5
+77.0
+97.0
+Axiom-0 [102]
+86.5
+59.4
+35.8
+61.6
+PyRUA-REAL∗[112]
+81.4
+76.8 55.3
+92.0
+73.0
+86.7
+Innata-0-WAM [52]
+87.0
+62.9
+29.8
+61.0
+BennuFork∗[105]
+80.1
+73.4 65.0
+89.0
+56.5
+83.0
+WorldDreamer v5 [117]
+82.0
+56.0
+31.3
+57.5
+SOLVE∗[62]
+79.5
+75.0 63.0
+81.5
+61.0
+94.3
+Xiaomi-Robotics-1 [120]
+80.2
+57.1
+32.1
+57.4
+ME_Brain_RSI∗[76]
+76.9
+68.3 55.8
+79.8
+54.8
+83.0
+Meituan-Robotics-0 [77]
+77.6
+56.9
+26.9
+54.8
+RPent-HarnessVLA∗[132]
+76.9
+71.8 68.5
+74.3
+65.5
+79.0
+MIRA [27]
+80.1
+51.5
+28.1
+54.3
+SOLVE-Base [62]
+74.8
+69.5 63.7
+59.0
+62.8
+92.7
+LoopWAM [42]
+78.0
+48.3
+15.4
+48.5
+Q0-Preview∗[90]
+73.2
+67.3 58.7
+58.5
+58.5
+93.7
+ProWAM [126]
+76.0
+46.5
+18.2
+48.1
+Agent-as-Policy∗[53]
+63.5
+54.4 56.2
+44.8
+31.8
+85.0
+PatchWAM [115]
+78.7
+46.4
+13.8
+47.6
+GO-3 Nano Preview∗[1]
+62.0
+56.7 33.7
+76.0
+53.5
+63.7
+ABot-M0.5 [19]
+75.6
+37.7
+3.3
+40.3
+SenseNova-RoboRSI∗[108] 57.1
+49.2 48.8
+32.0
+52.5
+63.3
+PRTS [130]
+66.3
+30.3
+18.8
+39.6
+PyRUA-Lean∗[103]
+53.9
+48.4 43.2
+38.3
+43.8
+68.3
+RLDX-1 [58]
+67.6
+27.9
+8.5
+36.0
+JoyAI-VL∗[56]
+48.7
+41.2 26.8
+36.0
+26.0
+76.0
+π0.5 [89]
+39.6
+7.1
+1.2
+16.9
+WorldScape-R2SI∗[75]
+45.9
+37.3 35.8
+15.5
+34.3
+63.7
+Reported in papers
+EmbodiedEvo∗[61]
+43.4
+36.4 30.8
+16.3
+21.8
+76.7
+OmniBrain-0 [119]
+71.1
+32.5
+11.3
+39.6
+PhysicalRSI∗[45]
+38.1
+33.0 15.6
+32.5
+37.3
+46.6
+OmniBrain-0 RSI [119]
+74.4
+36.3
+15.0
+43.2
+GPT-6-Astra agent [129]
+27.6
+20.4 30.5
+4.0
+8.3
+38.7
+PyRUA-Lean [103]
+86.7
+39.4 (both)
+–
+HexaShell
+94.6
+93.2 88.6
+92.5
+92.1
+99.4
+84.4
+71.6
+80.9
+79.2
+3.4
+Task skills
+A skill is a Markdown file for one task: typically about a page of guidance, not a program. Skills usually have five
+sections: Judging, what counts as done, as earlier runs showed it, with no internal threshold of the checker; Flow, the
+steps that worked, in order, with the calls to use; Verified parameters, numbers measured in earlier runs, such as grasp
+heights, offsets and openings; Common failures and fixes, what went wrong and what to do instead; and Typical step
+costs, how many steps each phase took, so that the agent can plan its budget. Section H shows one skill in full.
+Skills are drafted by an analysis agent, which reads the records of earlier runs of a group of related tasks, including
+every cell, output and image, and marks the evidence behind each claim; a person reviews every draft. A skill may contain
+only what the agent could observe: no positions read from the simulator, no internal names and no checker thresholds, a
+constraint enforced by a checking script. The 108 skills of RoboCasa365, LIBERO-Pro2.0 and RoboTwin 2.0 contain no
+code; they are written in natural language alone, with a median of 44 or 45 lines depending on the benchmark (Sec. E.6).
+4
+Experiments
+We ask how far the general tools go without task-specific input, which of them the agent needs and how much skills add
+(Secs. 4.2, 4.5 and 4.6), whether the harness carries over to real robots (Sec. 4.3), how the shared tools compare with a
+toolset written for each task (Sec. 4.4), and whether an open model can learn to act in the harness (Sec. 4.8).
+6
+4.1
+Experimental setup
+RoboDojo [21] has 42 tabletop tasks for two ARX X5 arms in Isaac Sim, in five dimensions: Generalization, Precision,
+Long-Horizon, Memory and Open; its agent track scores the 34 tasks of the first four and admits no task-specific input
+beyond the benchmark’s own description of each task, and thus no skills. RoboCasa365 [81] contributes the 50 target
+tasks of its leaderboard, kitchen tasks for a Franka Panda on a wheeled base; LIBERO-Pro2.0 [134] its 339 test instances
+of eight LIBERO tasks, each unperturbed or under one of 42 kinds of perturbation; and RoboTwin 2.0 [20] its 50
+dual-arm tasks, in randomized scenes with unseen instructions. RoboColiseum Season II [95], built on Genie Sim [123],
+has 50 tasks in four boards: fine manipulation and whole-body control with the G2 humanoid, cross-embodiment, whose
+six tasks each run on four robots, and dexterous manipulation with five-fingered hands; its organizers run and score the
+test episodes. In each paired comparison, the runs without and with skills share the model, reasoning effort, prompt, API
+and episode limits, and the run with skills adds the task’s skill. Skills are used on every benchmark but RoboDojo, and
+on RoboColiseum we submitted HexaShell with skills only. Prompts and skills are built on development episodes, and
+we report on the public test episodes, except on RoboColiseum, whose organizers run the test. Every simulated run uses
+GPT-6-Astra [88], an OpenAI model, except those of Sec. 4.8 and those with newer versions: GPT-6.3-Astra [87] for
+the RoboDojo result of Tab. 1, and GPT-6.2-Astra [86] for the RoboCasa365 result of Tab. 1, a second RoboDojo run
+and the RoboColiseum submission. RoboDojo averages its success rate (SR) and score over the tasks of a dimension
+and then over the dimensions. Paired runs are compared with an exact two-sided sign test; Sec. A gives the episodes,
+limits, reasoning effort and compared methods.
+4.2
+Results on the simulated benchmarks
+Table 1 compares HexaShell with the leaderboards of RoboDojo’s agent track and of RoboCasa365. On RoboDojo,
+every episode starts from a layout, which fixes the objects and their initial poses. The benchmark publishes three
+independently drawn sets of layouts, indexed by a seed (0–2), each with at least 50 numbered layouts per task; its team
+runs the agent track on further layouts that are not public. Our runs use layouts 10–19 of each seed, which gives 30 test
+episodes for each of the 34 tasks. With GPT-6.3-Astra, the success rate has a standard deviation of 0.7 points over the
+seeds.
+On RoboDojo, HexaShell follows the rules of the agent track (Sec. A): the agent reads the benchmark’s own
+description of the task and has no skill. With GPT-6.3-Astra, HexaShell reaches a success rate of 93.2% and a score of
+94.6, above every other entry of the leaderboard. The strongest of these, HyperBrain-RSI, reaches 86.1% and 89.7. The
+leaderboard marks it, like most RoboDojo entries of Tab. 1, for input that the rules exclude, such as guides or programs
+written for single tasks; the strongest entry without such a mark, HERON-WorldRUA, reaches 82.8%. The effect of the
+harness is clearest with the model held fixed. With GPT-6-Astra, on the 34 tasks of the agent track, the RoboDojo team’s
+agent reaches 20.4% [129], and RoboDawn reaches 34.0% without a demonstration and 43.3% with one [41]. HexaShell
+reaches 74.0% with the same model (Sec. B.1), and in an earlier run with it, the agent wrote no vision code of its own in
+nine episodes out of ten (Sec. I.1). With GPT-6.2-Astra and an earlier version of the harness, HexaShell reaches 84.8%;
+on the same 1,020 episodes, the run with GPT-6.3-Astra gains 122 episodes over it and loses 35 (p < 0.001; Sec. B.1).
+On RoboCasa365, HexaShell reaches 79.2% without skills, with GPT-6.2-Astra and the later version of the harness
+(Tab. 1). This result comes from two runs, on seeds 20–29 and 30–39, that read no depth images: depth comes from
+stereo matching between two cameras behind the robot’s base (Sec. E.3). The best other entry of the leaderboard,
+Cog-WM LHMM, reaches 65.2%. The 16 composite unseen tasks have no demonstrations in the benchmark’s training
+data; on them, HexaShell reaches 80.9%, against 40.0% for the best of the other entries. On the atomic tasks, three
+leaderboard entries and the result reported for PyRUA-Lean are ahead of it (84.4% against 86.5 to 87.3%). An earlier
+version of the harness, with GPT-6-Astra and the simulator’s depth images, reaches 59.3% without skills and 85.6%
+with them (Sec. 4.5); the two versions also differ in their code and reply limits, so they do not isolate the effect of depth
+(Sec. B.2).
+On LIBERO-Pro2.0, on 3,390 test episodes (seeds 152–161), HexaShell reaches 75.6% without skills and 90.8%
+with them (Tab. 10 in Sec. B); the skills gain 573 episodes and lose 55. The best entry of the leaderboard on 17 December
+2026, Fi-1-Preview [33], reaches 84.7% with one episode per test instance.
+On RoboTwin 2.0, HexaShell reaches 96.8% with skills (Tab. 2) and 84.9% without them on the same episodes.
+The top leaderboard entry, Noe-0-Preview, reaches 87.4%. Among results in papers, OmniBrain-0 reaches 88.4% after
+recursive self-improvement, and GPT-5.6-Sol, its few-shot teacher with an experience library, 90.4% [119].
+7
+On RoboColiseum Season II, the organizers ran and scored our submission, HexaShell with skills and GPT-6.2-Astra,
+on 1,200 episodes of the 50 tasks (Tab. 2). HexaShell scores 54.1, against 42.3 for the best other entry, Auriga. It leads
+on three of the four boards, most on cross-embodiment (55.4 against 37.1); on whole-body control, Auriga leads (51.5
+against 47.0). With the same model, the organizers’ agent baseline scores 27.4. The lowest scores are on three dexterous
+tasks with deformable objects: cloth hanger, drawstring bag and fold cloth.
+Table 2. Results on RoboColiseum Season II and RoboTwin 2.0. HexaShell against leading leaderboard entries [95, 97] and
+published agents. RoboColiseum: score (0–100), overall and on fine manipulation, cross-embodiment, whole-body control (WBC)
+and dexterous manipulation; agent entries named after a VLM are the organizers’ baseline agent [47] with that VLM. RoboTwin 2.0:
+success rate (%) in clean and randomized scenes. HexaShell (last row, both benchmarks) uses skills; it runs GPT-6.2-Astra on
+RoboColiseum and GPT-6-Astra on RoboTwin 2.0, in randomized scenes only. Best in bold, second underlined. aWith one / no
+demonstration. bWith Claude Code / Codex. cMarked by the leaderboard: goal images generated by GPT Image 2.5 at inference.
+RoboColiseum, Season II
+RoboTwin 2.0
+Method
+Overall
+Fine
+Cross
+WBC
+Dex.
+Method
+Clean
+Rand.
+Leaderboard for agents
+Leaderboard
+Auriga [109]
+42.3
+60.7
+37.1
+51.5
+20.1
+Noe-0-Preview [82]
+94.3
+87.4
+FF Omnimind [26]
+27.5
+32.1
+14.3
+24.6
+38.9
+HumanWAM-Goalc [73]
+92.7
+86.5
+GPT-6.2-Astra [86]
+27.4
+40.7
+21.7
+31.0
+16.1
+CloudRobo-WM [24]
+95.3
+82.7
+Gemini 4 Neon [40]
+24.4
+48.3
+27.2
+14.2
+8.0
+Motubrain 2.0 [78]
+91.4
+83.2
+Claude Fable 5.2 [4]
+18.3
+33.0
+18.0
+18.4
+3.7
+Awomo-0.6 [6]
+88.2
+84.8
+JoyIndustrial-RUA
+14.2
+56.8
+0.0
+0.1
+0.0
+π0.5 [89]
+70.7
+46.0
+GPT-6-Astra [88]
+13.7
+23.6
+12.4
+19.0
+0.0
+Reported in papers
+Claude Opus 5.5 [5]
+11.8
+14.2
+9.3
+18.9
+4.7
+OmniBrain-0 [119]
+88.8
+87.6
+Leaderboard for policies
+OmniBrain-0 RSI [119]
+90.4
+88.4
+Xiaomi-Robotics-1 [120]
+19.7
+7.4
+7.2
+30.2
+34.0
+RoboDawna [41]
+–
+73.6 / 53.2
+Xiaomi-Robotics-0 [12]
+14.6
+4.6
+7.4
+22.4
+24.1
+Harness VLAb [132]
+–
+58.4 / 58.0
+π0.5 [89]
+11.2
+4.2
+10.0
+13.9
+16.8
+Robo-Harness K1 [64]
+32.0
+28.0
+HexaShell
+54.1
+68.1
+55.4
+47.0
+45.8
+–
+96.8
+4.3
+Real robots
+We run the same harness on two kinds of real robot: three dual-arm PiPER-X robots with RGB-D head and wrist
+cameras, and a single-arm Franka FR3 with an external and a wrist RGB-D camera. Only the adapter and the prompt’s
+description of the robot change; all other code is that of the simulated benchmarks. On the real robots, no benchmark
+reports success. On the PiPER-X, GPT-6-Astra judges each episode from new images and the arms’ feedback; on the
+FR3, a person judges it.
+Table 3. Real-robot results. Successes of HexaShell, with Claude Opus 5.5 and no skills, in ten episodes of each task on two kinds
+of real robot. A bar shows the ten episodes of a task, successes in dark blue. Overall, HexaShell succeeds in 117 of 140 episodes
+(83.6%), with the same tools as in simulation.
+Dual-arm PiPER-X
+Single-arm Franka FR3
+shuffle blocks
+10
+sort pens and toys
+7
+put lemon on plate
+10
+sort by instruction
+10
+put papaya on plate
+9
+take lemon off plate
+10
+stack blocks
+9
+take papaya off plate
+5
+lay bottle down
+7
+unstack blocks
+8
+push T
+8
+stand bottle up
+4
+cover blocks
+10
+pour objects out of bowl
+10
+Total
+76/90
+Total
+41/50
+HexaShell succeeds in 117 of 140 episodes of 14 tasks, ten per task (Tab. 3): 76 of 90 on the PiPER-X and 41 of 50
+on the FR3. Figure 3 shows one episode on each robot. The lowest rates are on take papaya off plate and stand bottle up,
+and, on the FR3, tasks that insert parts with a tight fit still fail (Sec. K).
+8
+Dual-arm
+PiPER-X
+push T
+8/10
+Franka FR3
+pour objects out
+of bowl
+10/10
+Figure 3. Real-robot episodes. One successful episode on each robot, from left to right: pushing a T-shaped block onto its outline
+with the dual-arm PiPER-X (top, head camera), and pouring objects out of a bowl with the Franka FR3 (bottom, external camera with
+the pixel grid that the agent sees). Labels give the successes out of ten episodes.
+4.4
+Task-specific tools versus shared tools
+HexaShell-TaskTools gives task knowledge as a toolset written for each task. An acting agent (Codex with GPT-6-Astra)
+drives the robot from a terminal. After each failed episode, an optimizer agent with the same model writes or fixes
+the task’s tools and their tests, and the same layout is tried again. Each task was developed for up to 12 hours on the
+first ten layouts of seed 0, the development layouts that HexaShell also used. The 769 optimizer rounds left 327 task
+commands in about 78,000 lines of Python, which were then frozen. On RoboDojo’s agent track, where they are listed as
+HexaShell-Preview and marked for their task-specific tools and the scoring details in their prompt, they reach a success
+rate of 44.8% and a score of 52.0 (Tab. 4).
+Table 4. Task-specific against shared tools on RoboDojo. Score (task progress) and success rate (SR, %) with GPT-6-Astra; the
+last four columns give the SR on each dimension of the agent track. HexaShell-TaskTools, in RoboDojo’s official evaluation, uses
+code that an agent wrote for each task; HexaShell, in our evaluation, uses one set of tools for all tasks and is better in every dimension.
+Method
+Score
+SR
+Generalization
+Precision
+Long-Horizon
+Memory
+HexaShell-TaskTools
+52.0
+44.8
+34.5
+32.0
+31.5
+81.0
+HexaShell
+79.0
+74.0
+66.4
+67.1
+64.2
+98.3
+The frozen code generalizes poorly. Re-run after freezing, it passes only 152 of the 420 development episodes on
+which it was built (36%), and an audit found object sizes copied from the scenes into the tools of seven tasks. HexaShell
+keeps no tools for any task. It outperforms HexaShell-TaskTools in every dimension, with either model (Tabs. 1 and 4),
+and most on Precision and Long-Horizon, where per-task code was expected to help most: with the same model and
+under the agent track’s rules, it reaches 67.1% and 64.2% there, against 32.0% and 31.5%. The ranking also holds on a
+matched set of 420 public test episodes of seed 0: the frozen tools pass 157 episodes and HexaShell passes 284.
+4.5
+Effect of task skills
+A paired comparison on RoboCasa365 isolates the skills. Its two runs, without and with skills, use GPT-6-Astra and an
+earlier version of the harness that reads the simulator’s depth images. They share the reasoning effort, the code and the
+episode limits, and the run with skills gives every task its skill. The run without skills also keeps up to 50 images in the
+conversation instead of 20; on RoboDojo, a larger window of 90 images made no measurable difference (Sec. D). On
+the 1,500 test episodes, the success rate rises from 59.3% without skills to 85.6% with them; 466 episodes succeed only
+with skills and 72 only without (p < 0.001). The gains concentrate on tasks that the general components could not
+solve (Fig. 5): the 14 tasks that passed at most 10 of 30 without skills make up 253 of the net gain of 394, the other
+36 gain four on average, and none loses more than two. When the agent ends a failed episode, it states why, and these
+statements show what it lacked. Five of the tasks need water from the sink’s faucet; without skills they pass 27 of 150
+episodes, and in 58 of the 63 failures that the agent ended itself the water had not come on. With skills they pass 142.
+Their skills supply two facts that earlier runs had shown: the faucet is on when the top of its lever is tipped over to the
+robot’s right, while tipping it forward or back only sets the temperature, and a level, open hand that pushes the lever
+along an arc turned it on in all 20 scripted tests. The missing knowledge is of three kinds. The first is a success condition
+that the instruction leaves open, such as the direction of the lever. In ScrubCuttingBoard, the instruction asks to scrub
+9
+Table 5. Effect of perception. HexaShell with GPT-6-Astra (effort high, no skills) on the 420 RoboDojo episodes of seed 2, without
+one or both parts of its perception: SAM 3, which outlines objects, and geometry and camera, the calls and camera models that turn
+pixels into 3D positions. Success rate (SR, %) over all tasks and by dimension (LH: Long-Horizon); episodes solved, and those lost
+and gained against the full system, with p of a sign test. Without geometry and camera, the episodes solved fall from 278 to about
+165, with or without SAM 3.
+SAM 3
+Geometry
+Success Rate
+Episodes
+Perception
+outlines and camera
+All
+Gen. Prec.
+LH
+Mem. Open Solved Lost Gained
+p
+Full system
+✓
+✓
+67.8
+65.0
+48.8
+48.8
+95.0
+81.3
+278
+–
+–
+–
+Without SAM 3
+×
+✓
+62.8
+60.0
+35.0
+47.5
+91.7
+80.0
+257
+53
+32
+0.029
+Without geometry and camera
+✓
+×
+41.8
+41.7
+10.0
+25.0
+73.3
+58.8
+169
+118
+9
+<0.001
+Images only
+×
+×
+40.2
+43.3
+7.5
+31.3
+65.0
+53.8
+165
+120
+7
+<0.001
+briefly or press down on the board; in all 13 failures that the agent ended itself, it had rubbed the sponge on the board
+and let go, without success. The skill states what earlier runs counted: a stroke of 15 to 20 cm along the board, since
+pressing in place and a 10 cm stroke had not counted, then opening the hand and pulling it back (2 to 30 of 30 episodes).
+The second is a parameter that only contact reveals: in CloseToasterOvenDoor, the agent gripped the door’s edge, and
+its grasps slipped or were blocked in all ten failures that it ended itself; the skill lifts the door from below on closed
+fingers and lets go at 60 to 75 degrees, where the door stays up (6 to 28). The third is the steps that work and their order:
+in LoadDishwasher, the door is closed after both dishes are in by short drives of the base, and the rack goes in with the
+door. Without the skill, the door was still open in all 14 failures that the agent ended itself, three of them after it had
+pushed the rack in by hand (3 to 27). Skills thus supply this knowledge for particular tasks rather than improving every
+task. They also make episodes cheaper: they cut the replies by 26%, the steps by 19% and the reasoning tokens by 44%.
+4.6
+Effect of perception
+To find which part of perception the agent needs, we split it into two: the object outlines of SAM 3, and geometry and
+camera, that is, the calls that turn pixels into 3D positions and the camera models they rest on. We removed either part or
+both from the API, together with their description in the system prompt, and evaluated on the 420 RoboDojo episodes of
+seed 2 with GPT-6-Astra at effort high, without skills (Tab. 5; Sec. D lists the calls each run removes). The full system
+solved 278 of them (SR 67.8%). Without geometry and camera, the agent can still outline objects but has no means of
+turning a pixel into a world point. It solved 169 (SR 41.8%, p < 0.001), with losses in all five dimensions, and 8 of
+the 80 Precision episodes, against 39. Removing SAM 3 as well, which leaves only the images, made no measurable
+difference: the agent solved 165 (SR 40.2%; 43 episodes lost and 39 gained against the run with SAM 3, p = 0.74).
+Removing SAM 3 alone, and with it the measurement function, cost less: the agent solved 257 (SR 62.8%, p = 0.029).
+It then picked object pixels off the images and placed them with the pixel-to-world function on a plane at a height of its
+choosing, and most of the loss fell on Precision (28 of the 80 episodes, against 39). What the agent cannot do without is
+thus the conversion of pixels into 3D positions, and the outlines of SAM 3 are of use only once pixels can be converted.
+Section D further separates the calls from the camera models.
+4.7
+Failure analysis
+With GPT-6-Astra on RoboDojo, the agent ends most failed episodes itself, mostly because the remaining steps cannot
+pay for another attempt; GPT-6.2-Astra and GPT-6.3-Astra, which are not shown the step budget there, end fewer.
+Most failures still earn part of the task’s score (Sec. I.2). A frequent cause of failure is an object slipping from the
+fingers. In an earlier RoboDojo run with GPT-6-Astra, 289 of the 1,019 episodes outside Open with a record contained
+a slip, and 28% of these succeeded, against 80% of the others. With GPT-6-Astra, store tools in toolbox passed none
+of its 30 test episodes in an earlier run and counts as 0 in the Open run: as the arm lifts, a long tool gripped near its
+middle rotates between the fingertips and slides out, and scripted tests outside the agent never placed the pliers (Sec. I.3).
+GPT-6.3-Astra, with a later version of the harness, passed 24 of the 30 in its run of Tab. 1, which also covered the Open
+tasks. These slips arise in the grasps and motions below the API, and better grasping at that level would help every task
+at once.
+10
+4.8
+Training a model
+Table 6. Training a model on HexaShell episodes. Success rate (%),
+without skills and on test episodes unseen in training, of Qwen3.8-27B and
+of the models trained from it by supervised fine-tuning (SFT): HexaRUA-
+27B-Dojo on successful episodes from RoboDojo alone, HexaRUA-27B-
+SFT on those from all three benchmarks. Training on RoboDojo alone
+also helps on the other two (†no training episodes from this benchmark);
+training on all three helps most.
+Model
+RoboDojo RoboCasa365 RoboTwin 2.0
+Qwen3.8-27B
+16.5
+5.3
+43.2
+HexaRUA-27B-Dojo (SFT)
+28.1
+14.4†
+52.3†
+HexaRUA-27B (SFT)
+31.5
+20.4
+69.2
+We ask whether an open model can learn to act in
+HexaShell from the episodes of frontier models,
+pooled across benchmarks through the shared
+API (Sec. 1). We collected 10,698 successful
+trajectories of HexaShell, run by frontier models
+on training episodes of three benchmarks: 4,486
+on RoboDojo, 2,371 on RoboCasa365 and 3,841
+on RoboTwin 2.0, each a whole episode from
+the prompt to the last turn.
+Most were run
+without skills. We fine-tune Qwen3.8-27B on
+these trajectories for two epochs, together with
+general instruction data so that the model keeps
+its general abilities; the trajectories make up 73%
+of the tokens in the loss. The vision encoder is
+frozen, and the loss covers only the model’s turns (Sec. L). HexaRUA-27B-SFT is trained on all three benchmarks, and
+HexaRUA-27B-Dojo on the RoboDojo trajectories alone.
+No training trajectory uses a test episode. The test episodes are, on RoboDojo, the 1,020 episodes of the 34 tasks
+of its agent track, on seeds 0–2 and layouts 30–39 (20–29 for three tasks), with the agent track’s task description and
+prompt; on RoboCasa365, the 1,500 test episodes of Sec. 4.5 (seeds 20–49); and on RoboTwin 2.0, the 750 test episodes,
+on seeds from 100,000, above every training seed. All models run without skills.
+Training raises the success rate on all three benchmarks (Tab. 6): from 16.5% to 31.5% on RoboDojo, from 5.3%
+to 20.4% on RoboCasa365 and from 43.2% to 69.2% on RoboTwin 2.0. HexaRUA-27B-Dojo, trained on RoboDojo
+alone, also improves on the two benchmarks from which it saw no trajectory, to 14.4% on RoboCasa365 and 52.3% on
+RoboTwin 2.0. Both differ from RoboDojo in simulator, scenes and tasks, and RoboCasa365 also in robot and cameras
+(Tab. 16). What the model learns on RoboDojo therefore carries over to other settings, which suggests that it concerns
+the use of the shared API rather than the tasks of one benchmark. Adding the trajectories of the other two benchmarks
+raises their results further, and on RoboDojo, tested over all five dimensions with our own task cards, from 32.3% to
+35.7%. HexaRUA-27B-SFT nevertheless remains far below the frontier model: on the same episodes without skills,
+GPT-6-Astra reaches 59.3% on RoboCasa365 and 84.9% on RoboTwin 2.0.
+Table 7. Real robots after fine-tuning in simulation. Successes of Qwen3.8-27B and of the models fine-tuned from it on real-robot
+trajectories (HexaRUA-27B-Real) or on simulated ones only (HexaRUA-27B-SFT, Tab. 6), in five episodes per model and task. A bar
+shows the five episodes, successes in dark blue. The tasks run on three dual-arm PiPER-X robots, two on each, one undoing the other.
+Task
+Qwen3.8-27B
+HexaRUA-27B-Real (SFT)
+HexaRUA-27B (SFT)
+sort pens and toys into bins
+1
+5
+2
+take pens and toys out of bins
+1
+3
+2
+stack blocks
+0
+5
+5
+unstack blocks
+1
+3
+5
+put bowl on plate and food in it
+0
+2
+2
+take food out and bowl off plate
+0
+5
+5
+Total
+3/30
+23/30
+21/30
+Real robots. We also test whether what the model learns in simulation carries over to real robots. On three dual-arm
+PiPER-X robots, in the harness of Sec. 4.3, we compare Qwen3.8-27B with HexaRUA-27B-SFT and with HexaRUA-
+27B-Real on six tasks, two on each robot (Tab. 7). HexaRUA-27B-Real is fine-tuned from Qwen3.8-27B in the same
+way, but on 1,547 real-robot trajectories instead of the simulated ones (Sec. L); HexaRUA-27B-SFT has seen neither a
+real robot nor the PiPER-X. We count five episodes of each model on each task, and GPT-6-Astra judges each episode
+from new images and the robot’s state. Qwen3.8-27B succeeds in 3 of 30 episodes. HexaRUA-27B-SFT succeeds in
+21 of 30, significantly more (p < 0.001, Fisher’s exact test), and HexaRUA-27B-Real in 23 of 30, not significantly
+11
+more than HexaRUA-27B-SFT (p = 0.77). HexaRUA-27B-SFT solves all ten episodes with blocks, against eight for
+HexaRUA-27B-Real, but only four of the ten with pens and toys, against eight. Fine-tuning on simulated episodes alone
+thus improves the model on real robots about as much as fine-tuning on real-robot trajectories.
+Table 8. Fine-tuning and reinforcement learning on RoboDojo. Score (task progress) / success rate (%) on the four dimensions
+of the agent track and their mean (Overall), for Qwen3.8-27B, after supervised fine-tuning (SFT) on HexaShell episodes, and after
+further reinforcement learning on RoboDojo with group relative policy optimization (GRPO). Each stage improves every dimension.
+Model
+Generalization
+Precision
+Long-Horizon
+Memory
+Overall
+Qwen3.8-27B
+14.5 / 12.5
+12.1 / 3.8
+18.9 / 7.7
+43.9 / 42.2
+22.4 / 16.5
+HexaRUA-27B (SFT)
+27.8 / 25.0
+21.8 / 14.6
+40.1 / 24.6
+62.2 / 61.7
+38.0 / 31.5
+HexaRUA-27B (SFT+GRPO)
+42.4 / 39.2
+29.4 / 20.8
+43.8 / 26.3
+72.7 / 72.2
+47.1 / 39.6
+Reinforcement learning. The fine-tuning imitates successful episodes only. We therefore train HexaRUA-27B-SFT
+further on RoboDojo with group relative policy optimization (GRPO), which gives HexaRUA-27B: each update runs
+groups of eight episodes, each group on one training layout, and rewards every episode by the benchmark’s verdict. A
+first stage of 40 updates trains 11 tasks. A second stage trains 24 tasks; it adds a Kullback–Leibler (KL) penalty and a
+negative reward for degenerate replies, and gives a failed episode a reward of up to 0.3 in proportion to the progress that
+the benchmark measures. We keep its weights after 30 updates, which did best in validation (Sec. L). Both stages chose
+their tasks from earlier test results, but no test layout, and no layout with the same scene, is used for training. On the
+RoboDojo test episodes of Tab. 6, GRPO raises the score from 38.0 to 47.1 and the SR from 31.5% to 39.6% (Tab. 8).
+On the 1,018 episodes that both runs share, it turns 167 failures into successes and 79 successes into failures (exact sign
+test, p < 0.001). The gain lies in the 26 tasks that GRPO trains, whose share of successful episodes rises from 27.1% to
+38.9%, and is largest in Generalization and Memory; on the eight tasks that it does not train, the share goes from 35.0%
+to 33.3% (p = 0.50). After GRPO, the SR also varies more across the three seeds (standard deviation 3.6 against 1.0).
+5
+Conclusion
+We presented HexaShell, a harness in which a VLM controls robots by writing one Python cell per turn against a small
+robot API. It rests on the observation that most of what a coding agent lacks in manipulation is not specific to a task.
+General tools that locate objects, check motions before they run and report problems clearly, above all camera geometry
+that turns what the model sees into 3D positions, carry the agent most of the way on four simulated benchmarks and
+on real robots, and what a task still needs typically fits in about a page of guidance. With these tools, a frontier model
+exceeds the best published results on all four benchmarks, on two of them without any skill. Because every setting
+shares the API, episodes from different simulators and robots also form one training set: an open model fine-tuned on
+them improves on each of the three benchmarks it is trained on and gains further on RoboDojo from reinforcement
+learning, and a model fine-tuned on RoboDojo alone also improves on the other two.
+Limitations. For some benchmarks, we evaluate on the public test episodes; Tab. 9 compares the episode counts with
+each official protocol. A skill is written from runs of its task, so a new task starts with the general components alone.
+The real-robot results cover 14 tasks with ten episodes each. Slips of held objects remain a frequent cause of failure, so
+our next steps are better grasping and more real-robot tasks.
+References
+[1] AgiBot Research Team.
+Appendix: Recursive self-improvement for robotic manipulation in RoboDojo.
+Technical report of GO-3 Nano Preview, XPolicyLab pull request #214, https://github.com/XPolicyLab/
+XPolicyLab/pull/214, 2026.
+[2] Michael Ahn, Anthony Brohan, Noah Brown, et al. Do as I can, not as I say: Grounding language in robotic
+affordances. In Conference on Robot Learning (CoRL), 2022.
+[3] John Aloimonos, Isaac Weiss, and Amit Bandyopadhyay. Active vision. International Journal of Computer
+Vision, 1(4):333–356, 1988.
+12
+[4] Anthropic. Introducing Claude Fable 5.2 and Claude Mythos 5.2. Announcement, https://www.anthropic.
+com/claude-fable-and-mythos-5-2, 9 November 2026.
+[5] Anthropic. Introducing Claude Opus 5.5. Announcement, https://www.anthropic.com/claude-opus-5-5,
+22 September 2026.
+[6] Awomo. Awomo-0.6 RoboTwin AP338 checkpoint. Model card, https://huggingface.co/QZWang/Awomo-
+0.6-RoboTwin-AP338, 2026.
+[7] Ruzena Bajcsy. Active perception. Proceedings of the IEEE, 76(8):966–1005, 1988.
+[8] Kevin Black, Noah Brown, Danny Driess, et al. π0: A vision-language-action flow model for general robot
+control. In Robotics: Science and Systems (RSS), 2025.
+[9] Aleksei Bochkovskii, Amaël Delaunoy, Hugo Germain, Marcel Santos, Yichao Zhou, Stephan R. Richter, and
+Vladlen Koltun. Depth Pro: Sharp monocular metric depth in less than a second. In International Conference on
+Learning Representations (ICLR), 2025.
+[10] Gary Bradski. The OpenCV library. Dr. Dobb’s Journal of Software Tools, 2000.
+[11] Anthony Brohan, Noah Brown, Justice Carbajal, et al. RT-2: Vision-language-action models transfer web
+knowledge to robotic control. In Conference on Robot Learning (CoRL), 2023.
+[12] Rui Cai, Jun Guo, Xinze He, Piaopiao Jin, Jie Li, Bingxuan Lin, et al. Xiaomi-Robotics-0: An open-sourced
+vision-language-action model with real-time execution. arXiv preprint arXiv:2602.12684, 2026.
+[13] Tianle Cai, Xuezhi Wang, Tengyu Ma, Xinyun Chen, and Denny Zhou. Large language models as tool makers.
+In International Conference on Learning Representations (ICLR), 2024.
+[14] Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik Debnath, Ronghang Hu, Didac Suris, et al. SAM 3:
+Segment anything with concepts. In International Conference on Learning Representations (ICLR), 2026.
+[15] Boyuan Chen, Zhuo Xu, Sean Kirmani, Brian Ichter, Danny Driess, Pete Florence, Dorsa Sadigh, Leonidas
+Guibas, and Fei Xia. SpatialVLM: Endowing vision-language models with spatial reasoning capabilities. In
+IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2024.
+[16] Junting Chen, Yao Mu, Qiaojun Yu, Tianming Wei, Silang Wu, Zhecheng Yuan, Zhixuan Liang, Chao Yang,
+et al. RoboScript: Code generation for free-form manipulation tasks across real and simulation. arXiv preprint
+arXiv:2402.14623, 2024.
+[17] Kaiyuan Chen, Shuangyu Xie, Letian Fu, Justin Yu, William Pacini, Sandeep Bajamahal, Hudson Kim, Jaimyn
+Drake, Daehwa Kim, Haoru Xue, et al. GaP: A graph-as-policy multi-agent self-learning harness for variational
+automation tasks. arXiv preprint arXiv:2607.05369, 2026.
+[18] Mark Chen, Jerry Tworek, Heewoo Jun, Qiming Yuan, Henrique Ponde de Oliveira Pinto, Jared Kaplan, Harri
+Edwards, Yuri Burda, et al. Evaluating large language models trained on code. arXiv preprint arXiv:2107.03374,
+2021.
+[19] Ronghan Chen, Yandan Yang, Zuojin Tang, Dongjie Huo, Tong Lin, Haoning Wu, et al. ABot-M0.5: Unified
+mobility-and-manipulation world action model. arXiv preprint arXiv:2607.00678, 2026.
+[20] Tianxing Chen, Zanxin Chen, Baijun Chen, et al. RoboTwin 2.0: A scalable data generator and benchmark with
+strong domain randomization for robust bimanual robotic manipulation. arXiv preprint arXiv:2506.18088, 2025.
+[21] Tianxing Chen, Yue Chen, Zixuan Li, Junyuan Tang, Kailun Su, Haoran Lu, Weijie Wan, Baijun Chen, Songling
+Liu, Haowen Yan, et al. RoboDojo: A unified sim-and-real benchmark for comprehensive evaluation of generalist
+robot manipulation policies. arXiv preprint arXiv:2607.04434, 2026.
+[22] Yanzhe Chen, Zechen Bai, Zhijun Cao, Wenzheng Zeng, Kevin Qinghong Lin, Yiqi Lin, Guoqiang Liang,
+Kevin Yuchen Ma, Qiming Huang, and Mike Zheng Shou. Show-Harness: Just a VLM agent can play robots.
+arXiv preprint arXiv:2609.10522, 2026.
+[23] An-Chieh Cheng, Hongxu Yin, Yang Fu, Qiushan Guo, Ruihan Yang, Jan Kautz, Xiaolong Wang, and Sifei
+Liu. SpatialRGPT: Grounded spatial reasoning in vision language models. In Advances in Neural Information
+Processing Systems (NeurIPS), 2024.
+13
+[24] CloudRobo Team. CloudRobo-WM: A simple multi-modal world model for robotic manipulation. Technical
+report, https://github.com/Barry-Liang/CloudRobo-WM/blob/main/Cloudrobo_WM_20261113.
+pdf, 2026.
+[25] Robert T. Collins. A space-sweep approach to true multi-image matching. In Proceedings of the IEEE Conference
+on Computer Vision and Pattern Recognition (CVPR), pages 358–363, 1996.
+[26] Yu Cui, Yushan Li, Wei Chenwang, and Hong Rao. Write once, run with zero cloud tokens: Code-as-policy skills
+discovered in simulation by a coding agent. SSRN preprint, https://doi.org/10.2139/ssrn.7755058, 2026.
+[27] Yinpei Dai, Jean Mercat, Isabella Huang, Shanmuga Harikumar, Paarth Shah, Joyce Chai, and Kushal Arora.
+Mixed-initiative hierarchical robot control with procedural memory. arXiv preprint arXiv:2612.08595, 2026.
+[28] DeepCybo Team et al. PhysBrain 1.5: From vision-language models to physical foundation models. arXiv
+preprint arXiv:2609.14973, 2026.
+[29] Zijie Diao, Yitong Chen, Sicheng Xie, Tianyi Lu, Wujian Peng, Guojin Zhong, Houze Xu, Ziyi Ye, Zuxuan Wu,
+and Yu-Gang Jiang. LIBERO-Agent: Evaluating general-purpose agents for direct embodied manipulation. arXiv
+preprint arXiv:2609.39507, 2026.
+[30] Xin Ding, Liang Mi, Mingzhe Huang, Zixuan Wang, Chao Zhang, Zixu Hao, Fu Chen, Xiangyu Li, et al. Zetta: An
+efficient closed-loop embodied harness for self-evolving physical intelligence. arXiv preprint arXiv:2608.16590,
+2026.
+[31] Karim Elmaaroufi, Justin Svegliato, Sarunas Kalade, Graham Schelle, Sanjit A. Seshia, and Matei Zaharia. RHO:
+Your coding agent is secretly a roboticist. arXiv preprint arXiv:2606.16458, 2026.
+[32] Yutao Fan, Li Kang, Zhenyang Ni, Jiwen Yu, Heng Zhou, Yiran Qin, and Tao Kong. Xiaomi Mibot-RUA:
+A harness for in-loop self-improving embodied agents. Code, https://github.com/ffanyt/Mibot-RUA-
+Preview, 2026.
+[33] Feagine Robotics. Fi-1-Preview: Zero-shot transfer across robots and tasks. Blog post, https://feagine.com/
+en/blog/fi1, December 2026.
+[34] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai, Pengfang Qian, Li Ji, Xinzhe He, et al. LIBERO-Plus:
+In-depth robustness analysis of vision-language-action models. arXiv preprint arXiv:2510.13626, 2025.
+[35] Letian Fu, Justin Yu, Karim El-Refai, Ethan Kou, Haoru Xue, Huang Huang, Wenli Xiao, Guanzhi Wang, et al.
+CaP-X: A framework for benchmarking and improving coding agents for robot manipulation. arXiv preprint
+arXiv:2603.22435, 2026.
+[36] Xingyu Fu, Yushi Hu, Bangzheng Li, Yu Feng, Haoyu Wang, Xudong Lin, Dan Roth, Noah A. Smith, Wei-Chiu
+Ma, and Ranjay Krishna. BLINK: Multimodal large language models can see but not perceive. In European
+Conference on Computer Vision (ECCV), 2024.
+[37] Hongcheng Gao, Zelin Zheng, Alex Zhou, Jay Zhu, Shijia Ge, Yazhe Wang, Xiping Li, Jianshu Zeng, Di Wu,
+Xuan Shangguan, Yexing Wan, Lingyu He, Yongli Wang, Xiaohan Yu, Zhiqi Jia, Yue Liu, Bryan Hooi, Yinpeng
+Dong, Wentao Zhang, Sihang Wu, and Xiao He. EmbodiedLab: Beyond manipulation, benchmarking embodied
+agents that act to know. arXiv preprint arXiv:2610.35385, 2026.
+[38] Hongcheng Gao, Jingjing Zhou, Zelin Zheng, Shijia Ge, Jay Zhu, Yazhe Wang, Jianshu Zeng, Xuan Shangguan,
+Di Wu, Lingyu He, Zhiqi Jia, Sihang Wu, and Xiao He. Self-evolving coding agents: From digital programs to
+physical-world intelligence. arXiv preprint arXiv:2609.35432, 2026.
+[39] Shijia Ge, Alex Zhou, Jianshu Zeng, Yexing Wan, Di Wu, Zelin Zheng, Yazhe Wang, Zhiqi Jia, Xuan Shangguan,
+Jay Zhu, Yijun Liu, Lingyu He, Sihang Wu, Xiao He, and Hongcheng Gao. Make code as policy great again:
+Frontier agents write, call, and evolve robot tools. arXiv preprint arXiv:2609.39018, 2026.
+[40] Google. Introducing Gemini 4 Neon. Announcement, https://blog.google/innovation-and-ai/models-
+and-research/gemini-models/introducing-gemini-4-neon/, 18 November 2026.
+[41] Meng-Hao Guo, Zhe-Han Mo, Jia-Jun Wang, Yi Zhang, Kejin Wang, Yi-Xuan Deng, Jia-Peng Zhang, Yongming
+Rao, and Shi-Min Hu. Transferring the intelligence of VLMs to robotic control. arXiv preprint arXiv:2609.22966,
+2026.
+14
+[42] Wenxuan Guo, Yingping Liang, Zhaoguo Wang, Ziyuan Li, Angyuan Ma, Zhenyu Wu, et al. LoopWAM:
+Closed-loop generalist policy improvement from deployment rollouts. arXiv preprint arXiv:2610.18873, 2026.
+[43] Richard Hartley and Andrew Zisserman. Multiple View Geometry in Computer Vision. Cambridge University
+Press, second edition, 2004.
+[44] Heiko Hirschmüller. Stereo processing by semiglobal matching and mutual information. IEEE Transactions on
+Pattern Analysis and Machine Intelligence, 30(2):328–341, 2008.
+[45] HKU MMLab and Kinetix AI. PhysicalRSI 1.0: Recursive self-harness for scaling embodied skills. Project page,
+https://mmlab.hk/research/PhysicalRSI, 2026.
+[46] Hengyuan Hu, Jensen Gao, Priya Sundaresan, Satvik Sharma, Jeannette Bohg, and Dorsa Sadigh. VIA: Visual
+interface agent for robot control. arXiv preprint arXiv:2607.11119, 2026.
+[47] Da Huang, Jichao Wang, Junhui Wu, Tong Ran, Linting Guo, Siying Zhang, et al. Frontier LLMs enter the world
+of robotics: A cross-model evaluation on RoboColiseum. arXiv preprint arXiv:2610.27865, 2026.
+[48] Wenlong Huang, Fei Xia, Ted Xiao, Harris Chan, Jacky Liang, Pete Florence, Andy Zeng, Jonathan Tompson,
+et al. Inner Monologue: Embodied reasoning through planning with language models. In Conference on Robot
+Learning (CoRL), 2022.
+[49] Wenlong Huang, Chen Wang, Ruohan Zhang, Yunzhu Li, Jiajun Wu, and Li Fei-Fei. VoxPoser: Composable 3D
+value maps for robotic manipulation with language models. In Conference on Robot Learning (CoRL), 2023.
+[50] Wenlong Huang, Chen Wang, Yunzhu Li, Ruohan Zhang, and Li Fei-Fei. ReKep: Spatio-temporal reasoning of
+relational keypoint constraints for robotic manipulation. In Conference on Robot Learning (CoRL), 2024.
+[51] Hyperplane Robotics Research Team. HyperBrain-RSI-Preview. Project page, https://maoningge.github.io/
+hyperbrain-rsi-preview/, 2026.
+[52] Innata Team, Yu Bai, Ziyi Bai, Yuxuan Cai, Chenrui He, Wenhao Li, et al. Innata-0: A native embodied world
+system with model-agent co-design. arXiv preprint arXiv:2611.30254, 2026.
+[53] Mengzhao Jia, Yang Lin, Xixin Zhang, Zhihan Zhang, and Meng Jiang. Agent as policy for robotic manipulation.
+arXiv preprint arXiv:2609.12541, 2026.
+[54] Xiangwei Jiang, Yao Mu, Lixin Duan, and Wen Li. DexJoCo-X: Benchmarking action representations for
+multi-hand dexterous manipulation. arXiv preprint arXiv:2610.03278, 2026.
+[55] Carlos E. Jimenez, John Yang, Alexander Wettig, Shunyu Yao, Kexin Pei, Ofir Press, and Karthik Narasimhan.
+SWE-bench: Can language models resolve real-world GitHub issues? In International Conference on Learning
+Representations (ICLR), 2024.
+[56] Joy Future Academy. JoyAI-VL. RoboDojo leaderboard entry (agent track), https://robodojo-benchmark.
+com, 14 November 2026.
+[57] Yifan Kang, Zihan Wang, Zhiwen Fan, and Bangya Liu. Encore: Few-shot agentic discovery of manipulation
+strategies. arXiv preprint arXiv:2609.37359, 2026.
+[58] Dongyoung Kim, Huiwon Jang, Myungkyu Koo, Suhyeok Jang, Taeyoung Kim, Beomjun Kim, et al. RLDX-1
+technical report. arXiv preprint arXiv:2605.03269, 2026.
+[59] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, et al. OpenVLA: An open-source vision-language-action
+model. In Conference on Robot Learning (CoRL), 2024.
+[60] Alexander Kirillov, Eric Mintun, Nikhila Ravi, Hanzi Mao, Chloe Rolland, Laura Gustafson, Tete Xiao, Spencer
+Whitehead, Alexander C. Berg, Wan-Yen Lo, Piotr Dollár, and Ross Girshick. Segment anything. In Proceedings
+of the IEEE/CVF International Conference on Computer Vision (ICCV), pages 4015–4026, 2023.
+[61] Wenyi Li, Yizhe Chi, Youjie Zheng, Chunyu Liu, Xiaoqiu Wang, Mingju Gao, Zheng Jiang, Deyao Hong, Calvin
+Xiao, Kaisen Yang, and Qinhuai Na. EmbodiedEvo: Self-evolving coding agent for physical intelligence. arXiv
+preprint arXiv:2610.18867, 2026.
+15
+[62] Xiang Li, Hongyu Zhou, Ya-Li Li, Tao Li, Rui Zhang, Junjie Lai, Weihua Zhang, and Shengjin Wang.
+SOLVE: Sparse, ordered keyposes make LLM agents versatile and efficient robot manipulator. arXiv preprint
+arXiv:2611.34750, 2026.
+[63] Xuanlin Li, Kyle Hsu, Jiayuan Gu, Karl Pertsch, Oier Mees, Homer Rich Walke, Chuyuan Fu, Ishikaa Lunawat,
+et al. Evaluating real-world robot manipulation policies in simulation. In Conference on Robot Learning (CoRL),
+2024.
+[64] Zexi Li, Yehang Zhang, Wenqian Li, Haojian Huang, Chenxu Wang, Chunyang Zhang, Shiyuan Deng, et al.
+Robo-Harness K1: Harnessing robot-use agents via perception augmentation. arXiv preprint arXiv:2609.29389,
+2026.
+[65] Jacky Liang, Wenlong Huang, Fei Xia, Peng Xu, Karol Hausman, Brian Ichter, Pete Florence, and Andy Zeng.
+Code as policies: Language model programs for embodied control. In IEEE International Conference on Robotics
+and Automation (ICRA), 2023.
+[66] LIBERO-Pro2.0.
+LIBERO-Pro2.0 leaderboard.
+https://racingemperor.github.io/LIBERO-Pro2.0/
+leaderboard.html, 2026. Accessed 17 December 2026.
+[67] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. LIBERO: Benchmarking
+knowledge transfer for lifelong robot learning. In Advances in Neural Information Processing Systems (NeurIPS)
+Datasets and Benchmarks, 2023.
+[68] Fangchen Liu, Kuan Fang, Pieter Abbeel, and Sergey Levine. MOKA: Open-world robotic manipulation through
+mark-based visual prompting. In Robotics: Science and Systems (RSS), 2024.
+[69] Yuyao Liu, Jiayuan Mao, David Hsu, Leslie Pack Kaelbling, and Tomás Lozano-Pérez. RAPID: Robot agentic
+programming from demonstrations. arXiv preprint arXiv:2609.30249, 2026.
+[70] Chris Lu, Cong Lu, Robert Tjarko Lange, Jakob Foerster, Jeff Clune, and David Ha. The AI Scientist: Towards
+fully automated open-ended scientific discovery. arXiv preprint arXiv:2408.06292, 2024.
+[71] Runyu Lu, Yubo Wu, Ethan Kou, Haotian Lin, Letian Fu, Wenli Xiao, Ajay Mandlekar, Yinzhen Xu, Guanya Shi,
+et al. ASPIRE: Agentic skills discovery for robotics. arXiv preprint arXiv:2607.00272, 2026.
+[72] Haitong Ma, Chenxiao Gao, Rushi Qiang, Bo Dai, and Na Li. RLE-Bench: A qualifying exam for coding agents
+as robot learning engineers. arXiv preprint arXiv:2609.34210, 2026.
+[73] Juncheng Ma, Jiaxin Li, Jiankai Tu, Bo Liang, Guodong Lv, et al. Open-HumanWAM: An open recipe for scaling
+human and robot experience for embodied foundation models. arXiv preprint arXiv:2611.06817, 2026.
+[74] Yecheng Jason Ma, William Liang, Guanzhi Wang, De-An Huang, Osbert Bastani, Dinesh Jayaraman, Yuke Zhu,
+Linxi Fan, and Anima Anandkumar. Eureka: Human-level reward design via coding large language models. In
+International Conference on Learning Representations (ICLR), 2024.
+[75] Manifold AI Team. R2SI: Recursive robot self-improvement via a bi-level agentic system with agent–model
+co-evolution. Technical report, https://r2si.worldscape.io/report.pdf, 24 October 2026.
+[76] ME-Brain Team, Li Auto. ME-Brain-RSI: A dual-harness framework for self-improving embodied agents.
+Technical blog, https://machembodied.com/ME-Brain/ME-Brain-RSI/index.html, 27 October 2026.
+[77] Meituan Robotics Team, Caicheng Wang, Chen Zhao, Chengpeng Jin, Duo Xu, Fengjiao Chen, et al.
+Meituan-Robotics-0: A vision-language-action foundation model for desktop manipulation. arXiv preprint
+arXiv:2611.08577, 2026.
+[78] Motubrain Team. Motubrain 2.0: An agentic world action model with aligned and scaled data. Technical report,
+GensPI Technology, 2026. https://www.motubrain.com/assets/motubrain-2-tech-report.pdf.
+[79] Yao Mu, Junting Chen, Qinglong Zhang, Shoufa Chen, Qiaojun Yu, Chongjian Ge, Runjian Chen, Zhixuan Liang,
+et al. RoboCodeX: Multimodal code generation for robotic behavior synthesis. In International Conference on
+Machine Learning (ICML), 2024.
+[80] Soroush Nasiriany, Abhiram Maddukuri, Lance Zhang, Adeet Parikh, Aaron Lo, Abhishek Joshi, Ajay Mandlekar,
+and Yuke Zhu. RoboCasa: Large-scale simulation of everyday tasks for generalist robots. In Robotics: Science
+and Systems (RSS), 2024.
+16
+[81] Soroush Nasiriany, Sepehr Nasiriany, Abhiram Maddukuri, and Yuke Zhu.
+RoboCasa365: A large-scale
+simulation framework for training and benchmarking generalist robots. In International Conference on Learning
+Representations (ICLR), 2026.
+[82] Noematrix Team.
+Noe-0 research preview: Breaking through the dexterity bottleneck with end-to-end
+non-embodied data. Research blog, https://lab.noematrix.ai/blog/1-noe-0-research-preview/; model
+card of the RoboTwin 2.0 entry, https://huggingface.co/NoematrixTeam/Noe-0-Preview-RoboTwin2.0,
+August 2026.
+[83] Alexander Novikov, Ngân V˜u, Marvin Eisenberger, Emilien Dupont, Po-Sen Huang, Adam Zsolt Wagner, Sergey
+Shirobokov, Borislav Kozlovskii, et al. AlphaEvolve: A coding agent for scientific and algorithmic discovery.
+arXiv preprint arXiv:2506.13131, 2025.
+[84] NVIDIA, Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, Xingye Da, Runyu Ding, Linxi Fan, Yu Fang,
+et al. GR00T N1: An open foundation model for generalist humanoid robots. arXiv preprint arXiv:2503.14734,
+2025.
+[85] Octo Model Team, Dibya Ghosh, Homer Walke, Karl Pertsch, Kevin Black, Oier Mees, Sudeep Dasari, Joey
+Hejna, et al. Octo: An open-source generalist robot policy. In Robotics: Science and Systems (RSS), 2024.
+[86] OpenAI. Introducing GPT-6.2 Astra and Sol. Announcement, https://openai.com/index/introducing-gpt-
+6-2-astra-sol/, 17 November 2026.
+[87] OpenAI. Introducing GPT-6.3 Astra. Announcement, https://openai.com/index/introducing-gpt-6-3-
+astra/, 11 December 2026.
+[88] OpenAI. GPT-6 Astra: A new generation of intelligence. Announcement, https://openai.com/index/gpt-6-
+astra/, 3 September 2026.
+[89] Physical Intelligence, Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, Danny Driess, Adnan Esmail,
+Michael Equi, et al. π0.5: A vision-language-action model with open-world generalization. In Conference on
+Robot Learning (CoRL), 2025.
+[90] Qoo Tech. Q0-Preview. Code, https://github.com/XPolicyLab/XPolicyLab/tree/main/policy/Q0_
+Preview, 2026.
+[91] Qwen Team. Qwen3.8-27B. Model card, https://huggingface.co/Qwen/Qwen3.8-27B, 2026.
+[92] Pooyan Rahmanzadehgervi, Logan Bolton, Mohammad Reza Taesiri, and Anh Totti Nguyen. Vision language
+models are blind: Failing to translate detailed visual features into words. In Asian Conference on Computer
+Vision (ACCV), 2024.
+[93] Nikhila Ravi, Valentin Gabeur, Yuan-Ting Hu, Ronghang Hu, Chaitanya Ryali, Tengyu Ma, et al. SAM 2:
+Segment anything in images and videos. In International Conference on Learning Representations (ICLR), 2025.
+[94] RoboCasa365.
+RoboCasa365 leaderboard.
+https://robocasa.ai/leaderboard.html, 2026.
+Data of 15
+December 2026, accessed 17 December 2026.
+[95] RoboColiseum.
+RoboColiseum leaderboard, Season II.
+https://robocoliseum.ai/robocoliseum/
+leaderboard?season=season2&model_type=all, 2026. Accessed 17 December 2026.
+[96] RoboDojo. RoboDojo leaderboard, agent track. https://robodojo-benchmark.com/leaderboard, 2026.
+Data of 15 December 2026, accessed 17 December 2026.
+[97] RoboTwin. RoboTwin 2.0 leaderboard. https://robotwin-platform.github.io/leaderboard, 2026. Data of
+2 December 2026, accessed 17 December 2026.
+[98] SCALABOT. HERON-WorldRUA (InnerLoop). Code, XPolicyLab pull request #273, https://github.com/
+XPolicyLab/XPolicyLab/pull/273, 2026.
+[99] Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta Raileanu, Maria Lomeli, Luke Zettlemoyer, Nicola
+Cancedda, and Thomas Scialom. Toolformer: Language models can teach themselves to use tools. In Advances
+in Neural Information Processing Systems (NeurIPS), 2023.
+17
+[100] Scout Shan, Ding Li, Zhaoyang Lu, Lirui Liu, Shuo Zhang, Leon Li, Lei Chen, Jack Yu, and Senhua Zhu.
+Cog-WM LHMM: Long-horizon mobile manipulation with explicit memory and predictive supervision. arXiv
+preprint arXiv:2612.04008, 2026.
+[101] Noah Shinn, Federico Cassano, Ashwin Gopinath, Karthik Narasimhan, and Shunyu Yao. Reflexion: Language
+agents with verbal reinforcement learning. In Advances in Neural Information Processing Systems (NeurIPS),
+2023.
+[102] Renbin Shu, Jing Yang, Xiangyuan You, Guolin Qiu, Yufei Xia, Yiming Zhu, Nanjun Dai, Fei Zhang, Feng
+Wu, and Keke Tang. Axiom-0: Hierarchical self-refinement for vision-language-action policies. arXiv preprint
+arXiv:2610.14155, 2026.
+[103] Ruiyang Si, Jianxin Bi, Shunyu Yang, Rui Ni, Wenbo Huang, Qiang Wang, Shulong Jiang, Yintianrun Zhang,
+Feixiang Ruan, Kewei Zhang, Duomin Wang, Xiuyu Li, Haiwen Feng, Zhen Dong, and Daquan Zhou. Fewer
+tokens, better action: GPT-6 Astra robot agents with 14% higher success rate but 65% fewer tokens. arXiv
+preprint arXiv:2610.01939, 2026.
+[104] Ishika Singh, Valts Blukis, Arsalan Mousavian, Ankit Goyal, Danfei Xu, Jonathan Tremblay, Dieter Fox, Jesse
+Thomason, and Animesh Garg. ProgPrompt: Generating situated robot task plans using large language models.
+In IEEE International Conference on Robotics and Automation (ICRA), 2023.
+[105] Zheng Sun, Ge Wang, Mingkai Jia, Ziyue Zhu, Rui Zhang, Qiang He, et al. BennuFork: Scaling agent forks at
+development time for LLM-free robot policies. arXiv preprint arXiv:2612.07080, 2026.
+[106] Alkis Sygkounas, Victor Aregbede, Amy Loutfi, and Andreas Persson. MEMENTO: Memory-guided memetic
+code-as-policy evolution. arXiv preprint arXiv:2607.22832, 2026.
+[107] Raman Talwar, Elias Nijs, Andreas Verleysen, and Francis wyffels. Generalizing manipulation skills with a local
+coding agent. arXiv preprint arXiv:2609.26499, 2026.
+[108] Team SenseNova, Joint Research Team, Zhongang Cai, Ziang Cao, Tailai Chen, Han Chong Chua, et al. Has
+GPT-6-Astra achieved embodied intelligence? arXiv preprint arXiv:2610.22471, 2026.
+[109] Chengcheng Wang, Yuheng Shi, Siyu Xu, Yutong Wang, Jinjing Zhao, Chenghao Xia, et al. Auriga technical
+report: A task-agnostic agent harness for zero-shot embodied manipulation. arXiv preprint arXiv:2611.01112,
+2026.
+[110] Guanzhi Wang, Yuqi Xie, Yunfan Jiang, Ajay Mandlekar, Chaowei Xiao, Yuke Zhu, Linxi Fan, and Anima
+Anandkumar. Voyager: An open-ended embodied agent with large language models. Transactions on Machine
+Learning Research (TMLR), 2024.
+[111] Qi Wang, Tianyi Wang, Chengyang Li, Shikun Ban, Yurun Chen, Yizhong Ge, Jason Qin, Chengtai Li, and
+Wentao Zhu. Towards the harness of embodied agents. arXiv preprint arXiv:2608.11246, 2026.
+[112] Qiang Wang, Jianxin Bi, Shulong Jiang, Ruiyang Si, Wenbo Huang, Kaiqi Chen, Jiaxin Li, Liyun Li, Xuanyi Li,
+and Daquan Zhou. PyRUA-REAL: Robot exploration and adaptive learning through RSI in the real world. arXiv
+preprint arXiv:2611.06768, 2026.
+[113] Ruicheng Wang, Sicheng Xu, Cassie Dai, Jianfeng Xiang, Yu Deng, Xin Tong, and Jiaolong Yang. MoGe:
+Unlocking accurate monocular geometry estimation for open-domain images with optimal training supervision.
+In IEEE/CVF Conference on Computer Vision and Pattern Recognition (CVPR), 2025.
+[114] Ruicheng Wang, Sicheng Xu, Yue Dong, Yu Deng, Jianfeng Xiang, Zelong Lv, Guangzhong Sun, Xin Tong, and
+Jiaolong Yang. MoGe-2: Accurate monocular geometry with metric scale and sharp details. In Advances in
+Neural Information Processing Systems (NeurIPS), 2025.
+[115] Tianheng Wang, Zhou Xie, Heng Jia, Jianhua Xu, Tong Zhang, and Kaicheng Yu. An action is worth one patch:
+Unified world-action modeling with PatchWAM. arXiv preprint arXiv:2609.25961, 2026.
+[116] Xingyao Wang, Boxuan Li, Yufan Song, Frank F. Xu, Xiangru Tang, Mingchen Zhuge, Jiayi Pan, Yueqi Song,
+Bowen Li, Jaskirat Singh, et al. OpenHands: An open platform for AI software developers as generalist agents.
+In International Conference on Learning Representations (ICLR), 2025.
+18
+[117] Guoning Wu, Zijian Cai, Yuhang Zhang, Ying Liu, and Yongbin Zheng. World Dreamer v5-lite: A multi-robot
+world action model with one dreamer. arXiv preprint arXiv:2610.37518, 2026.
+[118] Wenli Xiao, Jia Xie, Tonghe Zhang, Haotian Lin, Letian Fu, Haoru Xue, Jalen Lu, Yi Yang, et al. ENPIRE:
+Agentic robot policy self-improvement in the real world. arXiv preprint arXiv:2606.19980, 2026.
+[119] Xiaomi Embodied Intelligence Team, Yuechen Luo, Chong He, Fang Li, Shaoqing Xu, Jingkai Wang, et al.
+OmniBrain-0: A unified agentic model for embodied intelligence. arXiv preprint arXiv:2610.36013, 2026.
+[120] Xiaomi Robotics Team, Jun Guo, Piaopiao Jin, Jason Li, Peiyan Li, Yingyan Li, et al. Xiaomi-Robotics-1: Scaling
+vision-language-action models with over 100K hours of real-world trajectories. arXiv preprint arXiv:2607.15330,
+2026.
+[121] John Yang, Carlos E. Jimenez, Alexander Wettig, Kilian Lieret, Shunyu Yao, Karthik Narasimhan, and Ofir
+Press. SWE-agent: Agent-computer interfaces enable automated software engineering. In Advances in Neural
+Information Processing Systems (NeurIPS), 2024.
+[122] Lihe Yang, Bingyi Kang, Zilong Huang, Zhen Zhao, Xiaogang Xu, Jiashi Feng, and Hengshuang Zhao. Depth
+Anything V2. In Advances in Neural Information Processing Systems (NeurIPS), 2024.
+[123] Chenghao Yin, Da Huang, Di Yang, Jichao Wang, Nanshu Zhao, Chen Xu, et al. Genie Sim 3.0: A high-fidelity
+comprehensive simulation platform for humanoid robot. arXiv preprint arXiv:2601.02078, 2026.
+[124] Wenhao Yu, Nimrod Gileadi, Chuyuan Fu, Sean Kirmani, Kuang-Huei Lee, Montse Gonzalez Arenas, Hao-
+Tien Lewis Chiang, Tom Erez, et al. Language to rewards for robotic skill synthesis. In Conference on Robot
+Learning (CoRL), 2023.
+[125] Lifan Yuan, Yangyi Chen, Xingyao Wang, Yi R. Fung, Hao Peng, and Heng Ji. CRAFT: Customizing LLMs
+by creating and retrieving from specialized toolsets. In International Conference on Learning Representations
+(ICLR), 2024.
+[126] Fei Zhang, Zhaochong An, Duncan Frost, Yikai Wang, Pengfei Liu, Ya Zhang, Michal Drozdzal, and Amir Bar.
+World action modeling with progressive visual planning. arXiv preprint arXiv:2610.02508, 2026.
+[127] Jenny Zhang, Shengran Hu, Cong Lu, Robert Lange, and Jeff Clune. Darwin Gödel Machine: Open-ended
+evolution of self-improving agents. In International Conference on Learning Representations (ICLR), 2026.
+[128] Junyi Zhang, Jiaxin Ge, Hanjun Yoo, Letian Fu, Zihan Yang, Yaowei Liu, et al. Playful agentic robot learning.
+arXiv preprint arXiv:2606.19419, 2026.
+[129] Wenbo Zhang, Kaixuan Wang, Yutao Ouyang, Xiaoyu Huang, Liyang Li, Kailun Su, Weiyang Jin, Wenhao Chai,
+Haotian Liang, Zhiyang Dou, et al. An unexpected robot policy: Early evaluations of GPT-6 Astra on RoboDojo
+and beyond. arXiv preprint arXiv:2609.24170, 2026.
+[130] Yang Zhang, Jiangyuan Zhao, Chenyou Fan, Fangzheng Yan, Tian Li, Haitong Tang, et al. PRTS: A primitive
+reasoning and tasking system via contrastive representations. arXiv preprint arXiv:2604.27472, 2026.
+[131] Yehang Zhang, Haojian Huang, Yifan Chang, Jianchong Su, Bohan Zhou, Yingjie Xu, Wosong Chen, Tianhao
+Zhou, Chenxu Wang, Tianyi Zhang, et al. World action agent: Harnessing VLMs for robot manipulation via
+world action rehearsal. arXiv preprint arXiv:2609.29964, 2026.
+[132] Yixian Zhang, Huanming Zhang, Feng Gao, Xiao Li, Zhihao Liu, Yi Nie, Chunyang Zhu, Jiaxing Qiu, Yuchen
+Yan, Jiyuan Liu, et al. Harness VLA: Steering frozen VLAs into reliable manipulation primitives via memory-
+guided agents. arXiv preprint arXiv:2607.08448, 2026.
+[133] Tony Z. Zhao, Vikash Kumar, Sergey Levine, and Chelsea Finn. Learning fine-grained bimanual manipulation
+with low-cost hardware. In Robotics: Science and Systems (RSS), 2023.
+[134] Xueyang Zhou, Yangming Xu, Qianjiang Li, Guiyao Tie, Junhao Wu, Ziheng Huang, Guowen Zhang, Zhijie
+Yuan, Di Wu, Duanfeng Chu, Pan Zhou, Lichao Sun, and Yongchao Chen. LIBERO-Pro2.0: A benchmark for
+evaluating the robustness of embodied foundation models. arXiv preprint arXiv:2610.24587, 2026.
+[135] Zhiyuan Zhou, Pranav Atreya, You Liang Tan, Karl Pertsch, and Sergey Levine. AutoEval: Autonomous
+evaluation of generalist robot manipulation policies in the real world. In Conference on Robot Learning (CoRL),
+2025.
+19
+[136] Di Zhu, Ziheng Yan, and Fang Wan. ActionUNet: Improving robustness of VLA models with efficient multi-scale
+fine-tuning. arXiv preprint arXiv:2609.34982, 2026.
+20
+The appendix gives the details behind the main text. Section A describes the evaluation protocol, Sec. B the results
+on each benchmark and Sec. C the results on each task. Section D lists the paired comparisons. Section E covers the
+implementation, and the next three sections give the robot API, the prompt and task card, and an example skill. Section I
+analyses the episodes, Sec. J shows one episode in full, Sec. K describes the real robots and Sec. L the training data and
+recipe of HexaRUA-27B.
+A
+Evaluation protocol
+Table 9. Evaluation protocols. Tasks, development and test episodes, limits and metric on each benchmark, with its official test.
+RoboDojo
+RoboCasa365
+LIBERO-Pro2.0
+RoboTwin 2.0
+Tasks / skills
+42 / none; agent track
+34 / none
+50 / 50
+8 / 8 (339 instances)
+50 / 50
+Development
+Seed 0; layouts 0–9
+Seeds 0–19
+Seeds 1–3, 7–9, 142–151
+20 seeds/task; seen
+instructions
+Test
+Seeds 0–2; layouts 10–19
+Seeds 20–49 (Tab. 1:
+20–39)
+Seeds 152–161; initial state
+0
+15 seeds/task that the
+expert solves; unseen
+instructions
+Episodes
+1,260; agent track 1,020
+1,500 (Tab. 1: 1,000)
+3,390
+750
+Step limit
+Per task
+Per task
+220–520
+400–1,700
+Reply limit
+100
+40 atomic (Tab. 1: 60), 100
+composite
+40
+40
+Time limit
+90 min
+120 min
+120 min
+120 min
+Metric
+Score; macro SR
+SR
+SR, mean over cells
+SR
+Official test
+Hidden layouts;
+50/task/seed
+50/task
+339 instances; example: 30
+seeds each
+100/task/setting
+A.1
+Benchmarks and runs
+Table 9 lists, for each benchmark, the development and test episodes, the agent’s limits per episode (Sec. E.1) and, for
+comparison, the official test protocol. On RoboCasa365 the reply limit is 100 on composite tasks and 40 on atomic
+ones (60 in the runs of Tab. 1), and LIBERO-Pro2.0’s step limits leave out its ten settling steps. The official evaluation
+of RoboTwin 2.0 covers clean as well as randomized scenes, and that of RoboCasa365 uses its pretraining kitchens.
+RoboDojo [21] has 42 tabletop tasks for two ARX X5 arms in Isaac Sim, in five dimensions: Generalization (12 tasks,
+half of whose test episodes add clutter), Precision (8), Long-Horizon (8), Memory (6) and Open (8). RoboCasa365 [81]
+has kitchen tasks for a Franka Panda on a wheeled base, and we run the 50 target tasks of its leaderboard. LIBERO-
+Pro2.0 [134] applies one perturbation to a task of the four LIBERO suites [67], either from the start (static, 22 kinds) or
+during the episode, once the scene reaches a given state (dynamic, 20 kinds). The perturbations fall into six categories:
+condition, environment, observation, execution, robot and language. Its test split holds 339 instances of eight tasks,
+two per suite, which make up the four unperturbed and 167 perturbed cells of its leaderboard; a cell is a suite under
+one perturbation. We run all 339 instances. RoboTwin 2.0 [20] has 50 tasks for two ARX X5 arms in SAPIEN. We
+run its clean-to-randomized setting (“hard” on its leaderboard): randomized scenes with clutter, textures, lighting and
+table height, and instructions from the templates kept for testing (unseen). The test seeds are chosen as in the official
+evaluation, the first seeds from 100,000 whose scenes the benchmark’s expert solves. RoboColiseum Season II [95] runs
+in Genie Sim [123]: in Isaac Sim, and in other simulators for five dexterous tasks. Its 50 tasks form four boards: fine
+manipulation (8 tasks) and whole-body control (8, with the mobile base) with the G2 humanoid, cross-embodiment (6
+tasks, each on four robots) and dexterous manipulation (10, the G2 with five-fingered hands). The organizers’ servers
+run the simulator and the scoring, 25 episodes per task and 15 on the five tasks outside Isaac Sim; the agent runs on our
+machines and must answer each request within 120 s. An episode earns the points of the stages it completes, fewer for a
+stage that takes more replies than its budget, and a bonus when it completes every stage within budget; its score is the
+21
+share of the maximum. A board averages its tasks, and the overall score the four boards. Our submission gives every
+task a skill, written from runs on the benchmark’s public scenes.
+Every simulated run uses GPT-6-Astra through an OpenAI-compatible gateway, except the runs of Sec. L; two
+RoboDojo runs, with GPT-6.3-Astra and GPT-6.2-Astra; and the RoboCasa365 runs of Tab. 1 and the RoboColiseum
+submission, with GPT-6.2-Astra (the real robots’ models are given in Sec. K). Three RoboDojo runs follow the rules of
+RoboDojo’s agent track: the run with GPT-6.3-Astra of Tab. 1 and runs with GPT-6.2-Astra and GPT-6-Astra (Sec. B.1).
+Their task card gives the instruction and the benchmark’s own description and scoring of the task, but not its name,
+and no skill is given. Their system prompt leaves out what the rules exclude, such as the tolerances of checkers and
+advice that fits single tasks, which shortens it from 35.0 to 33.7 thousand characters with GPT-6-Astra and to 32.1
+thousand with GPT-6.2-Astra (Sec. G). With GPT-6.2-Astra and GPT-6.3-Astra, the agent is shown neither the step
+budget nor whether an episode that has ended succeeded. The run with GPT-6.3-Astra uses a later version of the harness,
+in which a dry run can go on from where an earlier one leaves the robot; the prompt’s part on the robot API describes
+this, which brings the prompt to 32.8 thousand characters. The episode analyses (Sec. I) use an earlier RoboDojo run
+with GPT-6-Astra, made before these rules. Its task card also named the task and its dimension, with the description
+and scoring from RoboDojo’s wiki, and its prompt is the earlier one of Sec. G. On RoboCasa365, the result of Tab. 1
+comes from two runs without skills, on seeds 20–29 and 30–39, with GPT-6.2-Astra and the later version of the harness;
+they read no depth images, and depth comes from stereo matching between two cameras (Sec. E.3). In the second, the
+robot’s own pixels are drawn from its model at the joint readings instead of taken from the renderer’s segmentation.
+The two runs of Sec. 4.5, without and with skills, use GPT-6-Astra, an earlier version of the harness and the depth
+images; there the run with skills gives every task its skill. These four RoboDojo runs, the four RoboCasa365 runs and
+the RoboColiseum submission use reasoning effort xhigh, with at most 32,000 output tokens per reply on RoboDojo and
+with GPT-6.2-Astra on RoboCasa365, and 8,192 with GPT-6-Astra on RoboCasa365. All other runs with GPT-6-Astra
+use effort high with at most 8,192: the LIBERO-Pro2.0, RoboTwin 2.0 and DexJoCo-X results, the harness comparisons
+of Tab. 15, the perception comparisons of Tab. 5, and the RoboDojo Open tasks, run once with the earlier prompt. In
+that run, store tools in toolbox, which had passed none of its 30 episodes in an earlier run, was not run again and counts
+as 0. Eleven runs kept a larger picture window than that of Sec. E.1: the three runs under the agent track’s rules, the
+Open run, the two LIBERO-Pro2.0 runs, the two RoboCasa365 runs of Tab. 1 and the two DexJoCo-X runs of Sec. B.4
+(90 and 60 pictures and 10 MB instead of 20, 14 and 8 MB), and the RoboCasa365 run without skills with GPT-6-Astra
+(50 and 30 pictures).
+Prompts, tools and skills were built on the development episodes of Tab. 9, not on the test episodes. On RoboDojo
+these were five rounds on seed 0 and layouts 0–9 (R0–R4); on RoboCasa365, learning seeds 0–9 and validation seeds
+10–19, each in its own kitchen among 50 fixed pretraining kitchens; on LIBERO-Pro2.0, every test instance from initial
+state 0 with learning seeds 142–146 and validation seeds 147–151, and learning seeds 1–3 and 7–9 from the initial
+state of the same number; and on RoboTwin 2.0, ten learning and ten validation seeds per task below 100,000. The test
+episodes differ from the development ones in their layouts and seeds (RoboDojo), seeds and kitchens (RoboCasa365),
+seeds, which set the draws of the perturbations (LIBERO-Pro2.0), and seeds and instruction templates (RoboTwin 2.0).
+RoboDojo’s layouts 10–19 are public, while its official evaluation uses layouts that are not.
+A.2
+Metrics and comparisons
+RoboDojo reports a score, the task progress that each task’s score table defines, and a success rate (SR). As RoboDojo
+computes them, both are averaged first over the tasks of each dimension and then over the dimensions: over the four of
+the agent track in Tab. 1 and in the text, with Generalization the mean of its standard and cluttered halves, and over all
+five, with Open, in the perception comparisons (Tab. 5). The six Memory tasks therefore weigh as much as the twelve
+Generalization tasks, and the SR differs from the share of successful episodes: with GPT-6.3-Astra it is 93.2 for 941
+of 1,020 episodes (92.3%), with GPT-6.2-Astra 84.8 for 854 (83.7%), and with GPT-6-Astra 74.0 for 731 (71.7%).
+We report the mean over the three seeds; the standard deviation over them is 0.7 points with GPT-6.3-Astra, 1.4 with
+GPT-6.2-Astra and 1.2 with GPT-6-Astra. The other benchmarks report the share of successful episodes; RoboCasa365’s
+overall number is the mean over its 50 tasks, and LIBERO-Pro2.0’s the mean over its 167 perturbed cells, with the tasks
+of a cell pooled. A paired comparison runs the same episodes twice, and we test it with an exact two-sided sign test on
+the episodes that succeeded in only one of the two runs.
+For each benchmark we list leaderboard entries and results reported in papers; we ran no other method. The
+leaderboards are those of RoboTwin 2.0 [97] on 2 December 2026, RoboCasa365 [94] and RoboDojo [96] on the 15th,
+22
+and LIBERO-Pro2.0 [66] and RoboColiseum [95] on the 17th. Besides π0.5, we list the 14 highest other entries of
+RoboCasa365 and the five highest of RoboTwin 2.0; of RoboColiseum, the eight highest agents and the three highest
+policies. The results of HexaShell-TaskTools come from RoboDojo’s official evaluation and from our retests of its frozen
+tools (Sec. 4.4). Leaderboard entries follow the official protocol. Papers use their own episodes, often on a subset of
+tasks or perturbations. Figure 1 draws the best other entry of each of four leaderboards: on RoboDojo, HyperBrain-RSI,
+by average score and success rate on the agent track, which marks it with a star; on RoboColiseum, Auriga, by overall
+score; on RoboCasa365, Cog-WM LHMM, by overall success rate; and on RoboTwin 2.0, Noe-0-Preview, by the
+mean of the clean and randomized settings and in the randomized one, which we ran and the figure shows. The
+results of Fi-1-Preview, Noe-0-Preview, HumanWAM-Goal (with goal images from GPT Image 2.5), CloudRobo-WM,
+Motubrain 2.0 and Awomo-0.6 were submitted by their authors. On LIBERO-Pro2.0 we split the 30 seeds of the
+benchmark’s example evaluation, 142–171, and report the test on ten of them.
+RoboDojo’s agent track [96] has applied its rules since 14 November 2026. Entries that do not meet them, whether
+queued before that date or found on review to deviate, carry a star and join the ranking only in the leaderboard’s mixed
+view; the leaderboard gives the reasons, such as guides, programs or tools written for single tasks, or checker and
+scoring conditions beyond the official description in the prompt. Table 1 lists every entry of the track except our own,
+of which HexaShell-TaskTools is listed there as HexaShell-Preview (Tab. 4), and two baselines of the RoboDojo team
+below 1%, DeepSeek V4.1 Flash and GPT-5.5. The leaderboard also marks each entry as an agent alone or as an
+agent that directs a learned model (Sec. 2): GO-3 Nano Preview, RPent-HarnessVLA and WorldScape-R2SI direct a
+world action model, SenseNova-RoboRSI and PhysicalRSI a VLA, and the others, the RoboDojo team’s GPT-6-Astra
+agent [129] among them, are agents alone. Learned policies are ranked on a separate board over all five dimensions, led
+by PhysBrain-1.5-VLA-3B [28] with a success rate of 45.8%.
+B
+Results on each benchmark
+B.1
+RoboDojo
+Under the agent track’s rules, HexaShell with GPT-6.3-Astra is ahead of HyperBrain-RSI, the strongest other entry,
+in all four dimensions: by 9.1 points on Generalization, 8.2 on Precision, 9.3 on Long-Horizon and 1.4 on Memory.
+On Precision, PyRUA-REAL comes close (92.0 against 92.5). Two tasks pass fewer than 24 of their 30 episodes:
+store laptop and headphones (2) and play xylophone (18). With GPT-6.2-Astra and an earlier version of the harness
+(Sec. A), HexaShell reaches a score of 87.6 and a success rate of 84.8%, with 80.3% on Generalization, 82.9% on
+Precision, 82.1% on Long-Horizon and 93.9% on Memory. On the same 1,020 episodes, the run with GPT-6.3-Astra
+gains 122 episodes over it and loses 35 (Tab. 11), with a net gain in every dimension: 41 episodes gained and 11 lost on
+Generalization, 37 and 14 on Precision, 33 and 9 on Long-Horizon, and 11 and 1 on Memory. The largest gains are on
+insert key (4 to 28 of 30), fill egg holder (3 to 24), pack objects into box (9 to 25) and fold clothes (19 to 29); the largest
+losses are on play xylophone (25 to 18) and store laptop and headphones (6 to 2). With GPT-6-Astra under the same
+rules, HexaShell reaches a score of 79.0 and a success rate of 74.0%, with 66.4% on Generalization, 67.1% on Precision,
+64.2% on Long-Horizon and 98.3% on Memory. On the same episodes, GPT-6.2-Astra gains 170 over it and loses 47.
+The net gain is on Generalization (70 episodes gained and 20 lost), Long-Horizon (49 and 6) and Precision (49 and
+11); on Memory, GPT-6.2-Astra gains 2 and loses 10. The largest gains are on plug in charger (10 to 27 of 30), fill pen
+holder (8 to 25), organize table (14 to 28), and make toast and sweep blocks (16 to 29 each); the largest losses are on
+play xylophone (30 to 25), fold clothes (23 to 19) and press by number (27 to 23).
+With GPT-6-Astra, store tools in toolbox passed none of its 30 test episodes in an earlier run and counts as 0 in the
+Open run (Sec. I.3); GPT-6.3-Astra, with a later version of the harness, passed 24 of them in its run of Tab. 1, which also
+covered the Open tasks. Against HexaShell-TaskTools, the earlier run with GPT-6-Astra (Sec. A) has a higher success
+rate on 36 of the 42 tasks, the same on four and a lower one on two, plug in charger (30% against 32%) and make kong
+(0 against 2%).
+B.2
+RoboCasa365
+Table 1 gives the RoboCasa365 success rates on the 50 target tasks: 18 atomic, 16 composite seen and 16 composite
+unseen. The overall rate is the mean over the tasks, which weights the three groups 18/16/16 as the leaderboard does.
+The leaderboard entries [94], as of 15 December 2026, are policies trained on the pretraining data, one of them directed
+23
+by an agent (Cog-WM LHMM), and evaluated on 50 episodes per task in the pretraining kitchens; the results from
+papers each use their own episodes; ours use 1,000 test episodes in the pretraining kitchens, 20 per task on seeds 20–39
+(Sec. A).
+Without skills, with GPT-6.2-Astra and depth from stereo matching (Sec. E.3), HexaShell succeeds in 84.4% of the
+atomic, 71.6% of the composite seen and 80.9% of the composite unseen test episodes, 79.2% overall (792 of 1,000).
+It is ahead of the best other entry of the leaderboard, Cog-WM LHMM, on the composite seen tasks (71.6 against
+65.4) and the composite unseen ones (80.9 against 40.0), and behind it on the atomic ones (84.4 against 87.3). Seeds
+20–29 give 80.0% and seeds 30–39 78.4%. The weakest tasks are PackIdenticalLunches (4 of 20), RinseSinkBasin (7),
+TurnOnSinkFaucet (8), GatherTableware (8) and ScrubCuttingBoard (9). Of the 208 failed episodes, the agent ended
+116 itself, 77 ran out of steps and 15 reached the reply limit.
+The skills are compared on an earlier version of the harness, with GPT-6-Astra and the simulator’s depth images, on
+1,500 test episodes, 30 per task on seeds 20–49 (Sec. 4.5). The two versions differ in more than depth: in the model, the
+code, the reply limit on atomic tasks (60 against 40), the output tokens per reply (32,000 against 8,192) and the picture
+window (Sec. A), so the difference between their results does not measure the effect of depth. Without skills, the earlier
+version succeeds in 65.6% of the atomic, 50.6% of the composite seen and 61.0% of the composite unseen episodes,
+59.3% overall. Of its 610 failed episodes, the agent ended 393 itself, 215 ran out of steps and 2 reached the time limit.
+With skills, it succeeds in 91.1%, 85.0% and 80.0%, 85.6% overall (1,284 of 1,500). On the 1,020 episodes of the 34
+atomic and composite seen tasks, the skills gain 342 and lose 39 (p < 0.001). The largest gains are on tasks at the sink
+and on appliance doors and buttons: ScrubCuttingBoard (2 to 30 of 30), WashLettuce (1 to 26), LoadDishwasher (3 to
+27), PreSoakPan (6 to 30), RinseSinkBasin (4 to 26), TurnOnSinkFaucet (7 to 30), CloseToasterOvenDoor (6 to 28)
+and TurnOnMicrowave (8 to 29). Four tasks pass one episode more without skills. The run without skills kept up to 50
+pictures in the conversation and the run with skills up to 20; on RoboDojo the size of this window made no measurable
+difference (Sec. D). Among the atomic and composite seen tasks, the weakest with skills are PackIdenticalLunches
+(13), SteamInMicrowave (17) and CloseBlenderLid (21); among the composite unseen ones, HeatKebabSandwich (10),
+ArrangeTea (16) and SeparateFreezerRack (18).
+Every task has a skill, written from runs on the learning seeds; the test differs from these runs in its kitchens and
+seeds (Sec. A). The leaderboard’s policies see no demonstration of the composite unseen tasks in training. With skills,
+the largest gains among these tasks are on WashFruitColander (9 to 30 of 30), CuttingToolSelection (15 to 30) and
+SeparateFreezerRack (3 to 18).
+In the run with skills, raising the effort from high to xhigh lifts the successes from 1,229 to 1,284 of 1,500 (136
+gained, 81 lost, p < 0.001). Of the 50 tasks, 27 go up and 13 down. The largest gains are OpenCabinet (17 to 27 of 30),
+GarnishPancake (22 to 27), PackIdenticalLunches (8 to 13) and StoreLeftoversInBowl (20 to 25).
+B.3
+LIBERO-Pro2.0 and RoboTwin 2.0
+On LIBERO-Pro2.0 we run every test instance from initial state 0 with the 30 seeds of the benchmark’s example
+evaluation, 142–171, which set the draws of the perturbations: five per instance for learning (142–146), five for
+validation (147–151) and 20 for the test (152–171), of which we report the first ten, 152–161, on which we ran
+HexaShell both without and with skills. The agent thus meets every test instance during learning, under other draws of
+its perturbation. We wrote one skill for each of the eight tasks from the learning episodes and revised three of them after
+validation; a skill serves every instance of its task and names no perturbation. The test ran on a frozen copy of the code
+and skills.
+The adapter follows the official evaluation: the same reset, the official seven-dimensional actions of relative hand
+pose and gripper, passed step by step to the benchmark’s own step function, its step limits (220, 280, 300 and 520 steps
+at 20 Hz for Spatial, Object, Goal and LIBERO-10) and its success check after every step. Execution perturbations
+therefore act on the agent’s actions as on a policy’s. As on the other benchmarks, the simulation waits while the model
+thinks. The agent sees RGB images of 512 pixels without depth, which the benchmark does not render, and knows the
+robot’s state only from the readings of the observation, so a perturbation of the readings misleads it as well. Its camera
+models are the nominal calibration, which camera perturbations make wrong, as when the camera of a real robot is
+knocked. It is not told which perturbation is active: the task card names only the suite, and the current instruction comes
+with every reply. Two additions are used only on this benchmark, and both rely only on the commands, readings, images
+and nominal models. The controller estimates how many steps the joint readings lag behind its commands and predicts
+24
+Table 10. LIBERO-Pro2.0 results. Success rate (%) of HexaShell and the top three entries of the leaderboard of 17 December
+2026 [66] without perturbation (Base), by category of static and dynamic perturbation, and overall. With skills, HexaShell is the
+highest overall. Fi-1-Preview was evaluated on one episode per test instance (339 in all).
+HexaShell
+Leaderboard
+No skills
+Skills
+Fi-1-Preview [33]
+Noe-0-Preview [82]
+CloudRobo-WM [24]
+Base
+83.8
+100.0
+100.0
+99.6
+99.6
+Static
+74.7
+90.3
+83.3
+79.7
+77.3
+Condition
+68.5
+85.0
+77.4
+79.7
+72.3
+Environment
+77.9
+94.1
+91.1
+83.7
+93.0
+Observation
+78.8
+97.1
+79.2
+75.1
+49.4
+Execution
+77.5
+88.8
+37.5
+5.0
+30.4
+Robot
+73.8
+83.1
+100.0
+99.2
+96.9
+Language
+86.2
+100.0
+100.0
+100.0
+98.8
+Dynamic
+76.6
+91.4
+86.3
+85.1
+84.3
+Condition
+67.1
+81.0
+77.1
+66.5
+68.4
+Environment
+82.1
+97.9
+83.3
+84.0
+75.0
+Observation
+81.9
+99.1
+84.4
+96.4
+94.7
+Execution
+75.0
+86.2
+91.7
+95.3
+98.6
+Robot
+82.1
+97.5
+100.0
+93.6
+92.5
+Language
+85.0
+100.0
+100.0
+99.6
+98.8
+Overall
+75.6
+90.8
+84.7
+82.3
+80.7
+Episodes
+3,390
+3,390
+the hand ahead with a copy of the nominal arm and controller. At the start of an episode, when the robot that SAM 3
+outlines in the main camera image differs clearly from the robot drawn from the readings, the hand moves aside and the
+camera model is refitted to the robot’s outline.
+In Tab. 10, a cell is a suite under one perturbation. Base is the mean over the four unperturbed cells; static and
+dynamic are the means over the 87 cells with a static and the 80 with a dynamic perturbation, and the rows below each
+the means over the cells of one category; overall is the mean over all 167 perturbed cells. The leaderboard computes its
+rates in the same way. With skills, HexaShell succeeds in 3,090 of the 3,390 test episodes (91.2%), with a Base of 100.0,
+90.3 under static and 91.4 under dynamic perturbations, and 90.8 overall (Tab. 10). Without skills, it succeeds in 2,572
+(75.9%), with 75.6 overall; the skills gain 573 episodes and lose 55 (p < 0.001). On all 20 test seeds, which only the
+run with skills covers, it reaches 90.9 overall (6,191 of 6,780 episodes). One task accounts for more than half of the
+difference: in “open the top layer of the drawer and put the bowl inside”, the agent without skills fails all 420 episodes,
+and with them it succeeds in 322 (Tab. 14). With skills, the weakest categories are condition under dynamic perturbations
+(81.0) and robot and condition under static ones (83.1 and 85.0). On 17 December 2026, the highest overall rates on the
+leaderboard were 84.7 (Fi-1-Preview), 82.3 (Noe-0-Preview) and 80.7 (CloudRobo-WM); Fi-1-Preview was evaluated
+on one episode per test instance (339 episodes), Noe-0-Preview on 30 (10,170). All three are ahead of HexaShell with
+skills under static robot perturbations (100.0, 99.2 and 96.9 against 83.1) and dynamic execution perturbations (91.7,
+95.3 and 98.6 against 86.2), and Fi-1-Preview also under dynamic robot perturbations (100.0 against 97.5); without
+perturbations, all three are ahead of HexaShell without skills (100.0, 99.6 and 99.6 against 83.8). Under static execution
+perturbations, 21 of the 25 entries of 17 December succeed in at most 5% of the episodes, while HexaShell succeeds in
+77.5% without skills and 88.8% with them. Of the 300 failures with skills, 226 ran out of steps and the agent ended
+74 itself, 68 of them for lack of steps; without skills, 386 of the 818 failures ran out of steps and the agent ended the
+other 432. An episode without skills took 8.5 replies, 119 s and 114,000 prompt tokens on average, against 6.1, 95 s and
+80,000 with skills. After the test we revised the skills of the cells that failed most; these revisions were checked only on
+new seeds, 172–191, and do not enter the test result.
+25
+On RoboTwin 2.0, in randomized scenes with unseen instructions, HexaShell succeeds in 726 of the 750 test episodes
+(96.8%, Tab. 2), and 36 of the 50 tasks pass all 15. The leaderboard entries of Tab. 2, as of 2 December 2026, are policies
+trained on clean demonstrations and evaluated on 100 episodes per task in each setting; the results from papers are
+agents, each with its own episodes. In the randomized setting the top leaderboard entry, Noe-0-Preview, reaches 87.4%.
+Among results in papers, OmniBrain-0 reaches 87.6%, and 88.4% after recursive self-improvement; its few-shot teacher,
+GPT-5.6-Sol with an experience library, reaches 90.4% [119]. Without skills, on the same 750 episodes, HexaShell
+succeeds in 637 (84.9%); the skills gain 101 episodes and lose 12 (p < 0.001). The skills were revised once, for the 15
+tasks that failed in the validation round. On the same validation seeds these tasks went from 126 to 142 of 150. On the
+test they pass 205 of 225 with skills and 142 without, and the other 35 tasks pass 521 and 495 of 525. The weakest tasks
+are stacking three bowls (11 of 15), and hanging a mug, putting bottles in the dustbin and scanning an object (12 each).
+Of the 24 failures, the agent ended 14 itself, 7 reached the reply limit and 3 ran out of steps. Without skills, the two tasks
+that pick up a bottle with each arm fail all 15 episodes, and placing a pair of shoes fails 14; with skills each of these
+three tasks passes 14. In 29 tasks both runs pass all 15 episodes. Of the 113 failures without skills, the agent ended 52
+itself, 55 ran out of steps and 6 reached the reply limit. An episode without skills took 12.0 replies and 151,000 prompt
+tokens on average, against 8.4 and 102,000 with them.
+Figure 4 breaks both benchmarks down, by task group on RoboTwin 2.0 and by perturbation category on LIBERO-
+Pro2.0. The RoboTwin 2.0 groups follow the verb in the task name. Place: the place_* tasks. Pick, move & hand over:
+pick_*, move_*, handover_*, put_bottles_dustbin, grab_roller and lift_pot. Stack & rank: stack_* and
+blocks_ranking_*. Press & open: click_*, press_stapler, turn_switch, open_* and put_object_cabinet.
+Tools & reorienting: the other nine. The line without skills is the same 750 test episodes with the skills switched off. The
+leaderboard entry is CloudRobo-WM on RoboTwin 2.0, the mean of its per-task clean2random results, and Fi-1-Preview,
+the best entry of Tab. 10, on LIBERO-Pro2.0. On LIBERO-Pro2.0 each axis is the mean over the cells of one category,
+on test seeds 152–161 for HexaShell, as in Tab. 10.
+20
+60
+Place (17)
+98.0 / 84.3
+Pick, move &
+hand over (11)
+97.0 / 80.5
+Stack & rank (6)
+95.6 / 85.0
+Press & open (7)
+98.1 / 82.3
+Tools &
+reorienting (9)
+94.1 / 81.1
+(a) RoboTwin 2.0, randomized (hard), by task group
+20
+60
+Condition
+85.0 / 77.4
+Environment
+94.1 / 91.1
+Observation
+97.1 / 79.2
+Execution
+88.8 / 37.5
+Robot
+83.1 / 100.0
+Language
+100.0 / 100.0
+Condition
+81.0 / 77.1
+Environment
+97.9 / 83.3
+Observation
+99.1 / 84.4
+Execution
+86.2 / 91.7
+Robot
+97.5 / 100.0
+Language
+100.0 / 100.0
+(b) LIBERO-Pro2.0, by perturbation category
+Static
+Dynamic
+HexaShell + task skills (bold numbers)
+without task skills
+CloudRobo-WM in (a), Fi-1-Preview in (b) (plain numbers)
+Figure 4. RoboTwin 2.0 and LIBERO-Pro2.0 in detail. Success rate (%) of HexaShell with skills (solid line, bold numbers)
+and without (dashed line), and of a leaderboard entry (dotted line, plain numbers): CloudRobo-WM in (a) and Fi-1-Preview in (b).
+(a) RoboTwin 2.0 in randomized scenes, by group of tasks, with the number of tasks in brackets. (b) LIBERO-Pro2.0 by category of
+perturbation, static (right half) and dynamic (left half).
+26
+B.4
+DexJoCo-X
+DexJoCo-X [54] has six dexterous tasks in MuJoCo for Franka Panda arms with seven kinds of dexterous hand, three
+with one arm and three with two; we use its five-fingered Wuji hand. Its official evaluation has three groups of 50 test
+scenes per task, and we ran the first. With GPT-6-Astra at effort high, HexaShell succeeds in 286 of these 300 episodes
+without skills, and in 297 (99.0%, Fig. 1) with skills, which we wrote for two of the tasks; the run with skills gains 13
+and loses 2 (p = 0.007).
+C
+Per-task results
+Tables 11 to 14 give the successes of every task; Tab. 10 and Fig. 4 break LIBERO-Pro2.0 down by perturbation.
+Table 11 gives the successes of each RoboDojo task outside Open in its 30 test episodes (seeds 0–2, layouts 10–19),
+in the three runs under the agent track’s rules (Sec. A); in the twelve Generalization tasks, half of the episodes add
+clutter. Figure 5 plots the RoboCasa365 counts of Tab. 12 with GPT-6-Astra, with and without skills. Table 13 lists the
+14 RoboTwin 2.0 tasks that failed at least one of their 15 test episodes, in randomized scenes with unseen instructions;
+the other 36 tasks passed all 15.
+Table 11. RoboDojo results per task. Successes of HexaShell out of 30 test episodes on each of the 34 tasks of the agent track, by
+dimension, without skills and with three models, GPT-6-Astra, GPT-6.2-Astra and GPT-6.3-Astra (columns GPT-6, GPT-6.2 and
+GPT-6.3). GPT-6.3-Astra runs with a later version of the harness (Sec. A).
+Task
+GPT-6 GPT-6.2 GPT-6.3
+Generalization
+arrange largest number
+28
+30
+30
+fold clothes
+23
+19
+29
+hang mugs
+8
+20
+24
+make toast
+16
+29
+30
+pack objects into box
+8
+9
+25
+pour liquid into cup
+24
+27
+30
+push T
+30
+30
+30
+sort nesting dolls by size
+27
+30
+29
+stack blocks
+30
+30
+30
+stack bowls
+29
+30
+30
+store laptop and headphones
+0
+6
+2
+sweep blocks
+16
+29
+30
+Precision
+build tower
+25
+28
+29
+deposit coin
+15
+26
+28
+fasten screws
+28
+29
+30
+insert key
+0
+4
+28
+insert tubes
+28
+30
+30
+play xylophone
+30
+25
+18
+plug in charger
+10
+27
+30
+pour balls into vase
+25
+30
+29
+Task
+GPT-6 GPT-6.2 GPT-6.3
+Long-Horizon
+classify objects
+30
+30
+30
+fill egg holder
+3
+3
+24
+fill pen holder
+8
+25
+26
+make kong
+10
+21
+25
+organize table
+14
+28
+27
+play stacking toy
+30
+30
+29
+play tic-tac-toe
+30
+30
+30
+put bottles into dustbin
+29
+30
+30
+Memory
+cover blocks
+30
+30
+30
+imitate sorting sequence
+30
+29
+30
+match and pick from conveyor
+30
+29
+30
+press by number
+27
+23
+29
+swap T
+30
+30
+30
+swap blocks
+30
+28
+30
+All 34 tasks: 731/1,020 with GPT-6-Astra; 854/1,020 with GPT-6.2-Astra; 941/1,020 with GPT-6.3-Astra.
+D
+Paired comparisons
+Table 15 lists paired comparisons, each of two runs on the same episodes; the perception comparisons are in Tab. 5.
+27
+Table 12. RoboCasa365 results per task. Successes of HexaShell on each of the 50 tasks: with GPT-6-Astra and an earlier version
+of the harness, without and with skills, out of 30 test episodes (seeds 20–49); and with GPT-6.2-Astra without skills, the result of
+Tab. 1, out of 20 (seeds 20–39). Over all tasks, skills raise the successes of GPT-6-Astra from 890 to 1,284 of 1,500.
+GPT-6
+GPT-6.2
+GPT-6
+GPT-6.2
+Task
+No skills
+Skills
+No skills
+Task
+No skills
+Skills
+No skills
+Atomic
+Composite seen
+CloseBlenderLid
+15
+21
+15
+DeliverStraw
+23
+28
+18
+CloseFridge
+20
+26
+19
+GetToastedBread
+25
+25
+17
+CloseToasterOvenDoor
+6
+28
+17
+KettleBoiling
+29
+28
+20
+CoffeeSetupMug
+15
+26
+17
+LoadDishwasher
+3
+27
+15
+NavigateKitchen
+25
+26
+19
+PackIdenticalLunches
+9
+13
+4
+OpenCabinet
+14
+27
+20
+PreSoakPan
+6
+30
+14
+OpenDrawer
+22
+29
+17
+PrepareCoffee
+21
+24
+19
+OpenStandMixerHead
+14
+28
+13
+RinseSinkBasin
+4
+26
+7
+PickPlaceCounterToCabinet
+23
+26
+18
+ScrubCuttingBoard
+2
+30
+9
+PickPlaceCounterToStove
+29
+28
+20
+SearingMeat
+20
+28
+15
+PickPlaceDrawerToCounter
+24
+28
+18
+SetUpCuttingStation
+21
+25
+17
+PickPlaceSinkToCounter
+28
+27
+20
+StackBowlsCabinet
+29
+28
+20
+PickPlaceToasterToCounter
+25
+27
+16
+SteamInMicrowave
+10
+17
+12
+SlideDishwasherRack
+24
+28
+18
+StirVegetables
+20
+28
+17
+TurnOffStove
+27
+28
+16
+StoreLeftoversInBowl
+20
+25
+14
+TurnOnElectricKettle
+28
+30
+20
+WashLettuce
+1
+26
+11
+TurnOnMicrowave
+8
+29
+13
+Composite seen
+243
+408
+229
+TurnOnSinkFaucet
+7
+30
+8
+Atomic
+354
+492
+304
+Composite unseen
+ArrangeBreadBasket
+25
+23
+19
+MakeIceLemonade
+19
+19
+13
+ArrangeTea
+18
+16
+18
+PanTransfer
+24
+25
+20
+BreadSelection
+23
+28
+19
+PortionHotDogs
+27
+27
+19
+CategorizeCondiments
+24
+26
+18
+RecycleBottlesByType
+30
+30
+20
+CuttingToolSelection
+15
+30
+17
+SeparateFreezerRack
+3
+18
+11
+GarnishPancake
+14
+27
+19
+WaffleReheat
+22
+25
+17
+GatherTableware
+10
+23
+8
+WashFruitColander
+9
+30
+15
+HeatKebabSandwich
+6
+10
+11
+WeighIngredients
+24
+27
+15
+Composite unseen
+293
+384
+259
+All 50 tasks
+890
+1,284
+792
+28
+CloseToasterOvenDoor
+TurnOnSinkFaucet
+TurnOnMicrowave
+OpenCabinet
+OpenStandMixerHead
+CloseBlenderLid
+CoffeeSetupMug
+CloseFridge
+OpenDrawer
+PickPlaceCounterToCabinet
+PickPlaceDrawerToCounter
+SlideDishwasherRack
+NavigateKitchen
+PickPlaceToasterToCounter
+TurnOffStove
+PickPlaceSinkToCounter
+TurnOnElectricKettle
+PickPlaceCounterToStove
+WashLettuce
+ScrubCuttingBoard
+LoadDishwasher
+RinseSinkBasin
+PreSoakPan
+PackIdenticalLunches
+SteamInMicrowave
+StoreLeftoversInBowl
+SearingMeat
+StirVegetables
+PrepareCoffee
+SetUpCuttingStation
+DeliverStraw
+GetToastedBread
+KettleBoiling
+StackBowlsCabinet
+SeparateFreezerRack
+HeatKebabSandwich
+WashFruitColander
+GatherTableware
+GarnishPancake
+CuttingToolSelection
+ArrangeTea
+MakeIceLemonade
+WaffleReheat
+BreadSelection
+PanTransfer
+CategorizeCondiments
+WeighIngredients
+ArrangeBreadBasket
+PortionHotDogs
+RecycleBottlesByType
+0
+10
+20
+30
+Successes of 30
+Atomic
+Composite seen
+Composite unseen
+No skills
+With skills
+Figure 5. Gains from skills on each RoboCasa365 task. Successes of HexaShell with GPT-6-Astra, an earlier version of the
+harness and the simulator’s depth images, out of 30 test episodes with skills (blue) and without (grey), sorted within each group of
+tasks by the successes without skills. The gains concentrate on tasks that HexaShell rarely solves without a skill.
+Table 13. RoboTwin 2.0 results per task. Successes of HexaShell, with skills, out of 15 test episodes in randomized scenes, for the
+14 tasks with at least one failure; the other 36 tasks pass all 15. ∗Skill revised after validation.
+Task
+/15
+Task
+/15
+stack_bowls_three∗
+11
+pick_dual_bottles∗
+14
+hanging_mug∗
+12
+place_bread_skillet∗
+14
+put_bottles_dustbin∗
+12
+place_dual_shoes∗
+14
+scan_object∗
+12
+place_bread_basket
+14
+put_object_cabinet∗
+13
+place_object_basket
+14
+dump_bin_bigbin∗
+14
+place_phone_stand
+14
+pick_diverse_bottles∗
+14
+rotate_qrcode
+14
+29
+Table 14. LIBERO-Pro2.0 results per task. Successes of HexaShell, without and with skills, on each of the eight tasks. An
+instance is a task under one perturbation or none, and each is tested in ten episodes. ∗Skill revised after validation.
+Suite
+Task
+Instances
+No skills
+Skills
+Spatial
+pick the akita black bowl between the plate and the ramekin and place it on the
+plate∗
+42
+390
+406
+Spatial
+pick the akita black bowl next to the plate and place it on the plate∗
+42
+373
+378
+Object
+pick the cream cheese and place it in the basket
+43
+385
+400
+Object
+pick the chocolate pudding and place it in the basket
+43
+371
+399
+Goal
+open the top layer of the drawer and put the bowl inside
+42
+0
+322
+Goal
+put the cream cheese on the bowl
+43
+409
+414
+LIBERO-10
+pick up the book and place it in the back compartment of the caddy∗
+43
+338
+388
+LIBERO-10
+put both moka pots on the stove
+41
+306
+383
+All
+339
+2,572
+3,090
+Table 15. Paired comparisons. Each row compares two runs of HexaShell on the same episodes: successes before and after a
+change, episodes lost and gained, and p of a sign test. Rows without a change of model use GPT-6-Astra, and the RoboCasa365 rows
+an earlier version of the harness with the simulator’s depth images (Sec. 4.5). Skills, more reasoning effort and newer models help;
+the two harness changes make no significant difference. In-sample: skills revised from these episodes. aThe run without skills kept
+50 pictures, not 20. bThree tasks not run again count as 0. cUnder the agent track’s rules. dWith a later version of the harness.
+Change
+Benchmark, setting
+Episodes Before After Lost Gained
+p
+Skills
+Skills on
+RoboCasa365, 50 tasksa
+1,500
+890 1,284
+72
+466 <0.001
+Skills on
+LIBERO-Pro2.0, 8 tasks, test seeds 152–161
+3,390
+2,572 3,090
+55
+573 <0.001
+Skills on
+RoboTwin 2.0, 50 tasks, test
+750
+637
+726
+12
+101 <0.001
+Skills v1 →v2 (in-sample)
+RoboTwin 2.0, 15 tasks, validation seeds
+150
+126
+142
+7
+23
+0.005
+Reasoning effort
+High →xhigh
+RoboDojo, 34 tasksb
+1,020
+615
+667
+68
+120 <0.001
+High →xhigh
+RoboCasa365, skills, 50 tasks
+1,500
+1,229 1,284
+81
+136 <0.001
+Model
+GPT-6-Astra →GPT-6.2-Astra
+RoboDojo, 34 tasksc
+1,020
+731
+854
+47
+170 <0.001
+GPT-6.2-Astra →GPT-6.3-Astrad RoboDojo, 34 tasksc
+1,020
+854
+941
+35
+122 <0.001
+Harness
+Picture window 20/14 →90/60
+RoboDojo, 38 tasks
+1,140
+805
+818
+96
+109
+0.40
+Re-measure after carrying
+RoboDojo, 38 tasks
+1,140
+807
+805
+108
+106
+0.95
+30
+The skills have the largest effect we measured (Sec. 4.5). On RoboCasa365, where the run without skills also kept
+up to 50 pictures in the conversation instead of 20, they gain 466 and lose 72 over all 50 tasks, and 342 and 39 on the 34
+tasks other than the composite unseen ones. On the RoboTwin 2.0 test they gain 101 episodes and lose 12, and on the
+LIBERO-Pro2.0 test they gain 573 and lose 55, 322 of the gains on one task (Sec. B.3).
+Raising the reasoning effort from high to xhigh helps in both comparisons we ran. On RoboDojo it gains 120
+episodes and loses 68, and on RoboCasa365 with skills it gains 136 and loses 81; both are significant (p < 0.001). On
+RoboDojo, insert key, make kong and store laptop and headphones, which passed none of their 30 episodes in an earlier
+run, were not run again at effort high and count as 0; in the earlier run at xhigh with GPT-6-Astra they pass none either.
+For the same turn of the same RoboDojo episode, xhigh costs 3.3 times the reasoning tokens (Sec. I.4).
+Under the rules of RoboDojo’s agent track and without skills, replacing GPT-6-Astra with GPT-6.2-Astra gains 170
+episodes and loses 47 of the same 1,020 (p < 0.001). The net gain falls on Generalization, Precision and Long-Horizon;
+on Memory, which GPT-6-Astra had nearly saturated, the successes go from 177 to 169 of 180 (Sec. B.1). Replacing
+GPT-6.2-Astra with GPT-6.3-Astra, together with a later version of the harness (Sec. A), gains a further 122 episodes
+and loses 35 (p < 0.001), with a net gain in every dimension; on Memory, the successes go from 169 to 179.
+Two changes to the harness, each compared at effort high, made no measurable difference. Keeping up to 90 pictures
+in the conversation instead of 20 gained 109 episodes and lost 96. Measuring an object again after it is put down, where
+the hand put it, gained 106 and lost 108. In the two comparisons, 18% and 19% of the episodes changed outcome, in
+both directions alike. Two runs of the same episodes therefore differ in many episodes even when nothing that matters
+has changed, and a comparison of totals over a few hundred episodes cannot separate a small effect from this noise.
+Table 5 compares the full system with three runs that remove perception calls; two further runs remove the geometry
+calls but keep the camera models. All six are evaluated on the 420 seed-2 episodes, with GPT-6-Astra at effort high and
+without skills; the full system solved 278 of them. As in the effort comparison above, the four tasks that passed no test
+episode in the earlier runs (store laptop and headphones, insert key, make kong and store tools in toolbox) were not run
+and count as 0 in all six, so the shares of episodes below refer to the 380 episodes that ran. The system prompt describes
+only the calls that remain. All five reduced runs remove measure and things, so that a dry run no longer reports how
+close the arm passes to an object. All but the run that removes only SAM 3 also remove to_world and to_pixel, and
+look draws no world points, so that no call converts a pixel into a world point.
+Without SAM 3, find is removed together with measure, which works from its outlines; to_world, to_pixel,
+image, camera and the world points of look remain, and by default to_world matches a pixel between two cameras
+or, failing that, places it on the table top. The agent called to_world 30 times per episode on average: in 80% of the
+calls it placed a pixel it had picked on a plane at a height it chose, and in 13% it gave the same point in a second image.
+It lost 53 episodes and gained 32 (p = 0.029). On the Precision tasks it solved 28 of 80, against 39, with the largest
+losses on build tower (5 to 1) and fasten screws (8 to 5); pack objects into box passed none of its episodes, against 4.
+Without geometry and camera, find and image remain but camera is removed too: the agent can outline objects and
+read their pixels, but has nothing to turn a pixel into a world point with. It lost 118 episodes and gained 9 (p < 0.001),
+and solved 8 of the 80 Precision episodes. Against the run with images only, it lost 39 and gained 43 (p = 0.74). It
+called find in 83 episodes (22%), in 68 of them in a single cell, and solved 28 of them, where the run with images only
+solved 24 and the full system 52; in 74% of the episodes it asked look for a pixel grid instead. Its episodes took 43
+turns, against 41 with images only and 26 with the full system.
+With images only, find, image and camera are all removed, leaving look, task, state and the motion calls. The
+agent sees the camera images and can move the arms, but has no means of turning a pixel into a world point. It lost 120
+episodes and gained 7 (p < 0.001), with losses in all five dimensions, and solved 6 of the 80 Precision episodes. Its
+episodes took 41 turns instead of 26 and 48% more prompt tokens.
+The two further runs remove the geometry calls but keep the camera models (camera) and the raw pixels (image),
+from which the agent can compute positions in its own code. With SAM 3, it solved 264 episodes (SR 65.1%), losing 43
+and gaining 29 against the full system (p = 0.12), and 30 of the 80 Precision episodes, against 39; pour balls into vase
+fell from 8 to 3 and make toast from 6 to 2. In every episode it computed the rays of object pixels from the camera
+model; in nearly every episode it intersected them with a plane, and in 39% it crossed the rays of two cameras. It called
+find in 30% of the episodes. Without SAM 3, it solved 256 (SR 63.2%), losing 47 and gaining 25 (p = 0.013), more
+than half of the net loss on the Generalization tasks (78 to 66 of 120), and 34 of the 80 Precision episodes. It again
+31
+computed the rays of pixels that it picked off the pictures, with the formula the prompt gives; in nearly every episode it
+intersected them with a plane at a height it chose, and in about 40% it also crossed the rays of two cameras. Against this
+last run, the run that removes only SAM 3 lost 34 episodes and gained 35, and the run with images only lost 100 and
+gained 9 (p < 0.001).
+As long as the agent can still turn a pixel into a world point in its own code, removing SAM 3 and the geometry calls
+thus costs 22 of the 420 episodes, and removing SAM 3 alone nearly as many (21); removing every means of doing so
+costs 113, and giving back SAM 3 without such a means makes no measurable difference.
+On the code of round R0 and its 420 development episodes, we compared our system prompt with one taken from
+the manual of another open agent framework. Ours solved 223 episodes and the other 198, so we kept ours.
+E
+Implementation details
+Table 16 lists what lies below the API in each setting, with the lines of Python written for that setting alone and the
+length of its system prompt in characters. RoboColiseum is not listed; its adapter, for the G2 humanoid and the other
+robots of Genie Sim and for the organizers’ servers, has about 13,600 lines. The shared core has 5,577 lines of vision,
+1,255 of robot API, 1,622 of agent loop and 806 of sandbox. The two ARX X5 settings share another 2,072 lines of
+motion. The three benchmarks whose simulators run in a server process also share 4,134 lines for the server, its protocol
+and operational-space control. RoboTwin 2.0 has a second version of three prompt parts, for perception with depth. The
+FR3 setting also runs the client and host of the PiPER-X adapter.
+Table 16. Adapters and prompts. Six settings of HexaShell, simulated and real, with the simulator, robot, cameras and control
+of each. Only the adapter (lines of code) and the system prompt (characters) are written for a setting; all other code is shared. The
+RoboCasa365 row and the RoboDojo prompt length are those of the earlier runs (RoboDojo: Tab. 22); the RoboCasa365 runs of
+Tab. 1 read RGB only and estimate depth by stereo matching (Sec. E.3), with a longer adapter and prompt.
+Setting
+Simulator
+Robot
+Cameras
+Control
+Code lines
+Prompt chars.
+RoboDojo
+Isaac Sim
+Dual ARX X5
+Head + wrists; RGB
+Joint targets; IK
+352
+34,992
+RoboTwin 2.0
+SAPIEN
+Dual ARX X5
+Head + wrists; RGB
+Joint targets; IK
+1,449
+27,208
+LIBERO-Pro2.0
+MuJoCo
+Fixed Panda
+Front + wrist; RGB
+OSC
+3,021
+31,807
+RoboCasa365
+MuJoCo
+Mobile Panda
+Base + wrist; RGB-D
+OSC + base
+1,373
+30,959
+PiPER-X (real)
+–
+Dual PiPER-X
+Head + wrists; RGB-D
+URAI planner (URDF)
+907
+11,110
+Franka FR3 (real)
+–
+Fixed FR3
+External + wrist; RGB-D
+Own planner (URDF)
+1,362
+9,160
+E.1
+Agent loop
+The model has two tools: python(code) runs one cell, and finish(status, summary) ends the episode. A reply may
+hold several cells, which run in order. The status of finish gives the reason: no_budget when the steps left cannot
+cover another attempt, stuck when there is no way forward, and keep_partial when another attempt would put a
+partial result at risk. The episode ends when the benchmark ends it, when the model calls finish, or at a limit on replies
+and time: 100 replies and 90 minutes on RoboDojo, and 40 replies (on RoboCasa365, 100 for composite tasks, and 60
+for atomic ones in the runs of Tab. 1; on DexJoCo-X, 50) and two hours on the other benchmarks. The benchmark ends
+an episode on success, which it checks after every action, or when the step budget is spent. The scene is then judged as
+it stands. A step is one simulator action (0.04 s of simulated time on RoboDojo).
+Pictures are sent as JPEG images. The model’s gateway accepts 8 to 10 MB per request, so only a window of
+pictures stays in the conversation. The start pictures on the task card are always kept. When the others pass 20 pictures
+or 8 MB, the oldest are replaced by a short placeholder until 14 remain. Eleven runs used a larger window (Sec. A).
+Dropping several pictures at once keeps the cached start of the conversation valid for longer. The loop also supports
+Claude models and open models served with vLLM.
+32
+(a) find: SAM 3 outlines
+bottles = robot.find('head', 'bottle')
+robot.look('head', masks=bottles)
+Mask#1 head 'bottle' score 0.97 . . .
+Mask#2 head 'bottle' score 0.97 . . .
+Mask#3 head 'bottle' score 0.94 . . .
+Mask#4 head 'bottle' score 0.91 . . .
+[picture attached: head (outlines)]
+(b) measure: where, and how sure
+things = [robot.measure(m) for m in bottles]
+for i,t in enumerate(things): print(i,t)
+0 Thing#1 'bottle' . 1 view (head): height
+guessed - for a position within a few mm,
+look down on it with a wrist camera:
+robot.goto('left', (-0.159, -0.186,
+0.975), pitch=60, yaw=0), then measure
+this Thing again . . . ±17mm
+. . .
+2 Thing#3 'bottle' center (-0.282, -0.045,
+0.851) . . . size 0.062×0.062×0.172
+round . . . 2 views (head, left_wrist) ±2mm
+(c) Look where it says, measure again
+robot.goto('left', (-0.159, -0.186, 0.975),
+pitch=60, yaw=0)
+things[0] = robot.measure(things[0])
+Thing#1 'bottle' . the cameras agree only
+roughly (70% of an outline explained):
+check with robot.look('all',
+masks=[thing], tile=True) . . .
+center (-0.155, -0.167, 0.791) . . .
+size 0.220×0.072×0.051 . . .
+2 views (head, left_wrist) ±3mm
+. . .
+Grip left: closed on something ~7.7 cm
+wide (holding) . . .
+head camera
+left wrist camera at the start
+left wrist camera at the new pose
+Figure 6. Perception in one RoboDojo episode (put bottles into dustbin, outputs shortened). (a) find outlines the bottles in the
+head picture with SAM 3. (b) measure turns each outline into a 3D position with an error estimate; for a bottle that only one camera
+sees, it suggests a wrist pose for a second view. (c) Measured again from that pose, the bottle is located with an estimated error of
+3 mm and grasped.
+E.2
+Robot API conventions
+Positions are in metres in the benchmark’s world frame and angles in degrees. Pixels are (column, row) from the top-left
+corner. Pitch 0 points the hand level and 90 points it straight down. Yaw turns the hand about the vertical and roll about
+its own axis. look attaches the current pictures to the cell’s result, optionally with a pixel grid, marked points, outlines,
+or an enlarged crop. The labels on a crop stay in full-picture pixels, so a pixel read off any picture can be passed to the
+other calls as it is.
+A benchmark’s adapter adds calls only where its robot can do more. On RoboCasa365 the base drives (drive),
+and doors and lids turn about their hinges (arc, push_arc). A helper there picks a round dish by its rim (rim_pick).
+LIBERO-Pro2.0 also has arc. RoboCasa365 also hands the cell a depth picture (depth): the rendered one in the runs
+with the simulator’s depth images, the one estimated by stereo matching in the runs of Tab. 1 (Sec. E.3).
+E.3
+Perception
+The segmentation, measurement and pixel-to-world functions of Sec. 3.2 are the API calls find, measure and to_world.
+One SAM 3 service [14] runs on each machine and serves every episode there. A picture is uploaded once and then
+named by its hash. Words find by appearance only. Left or second do not pick an instance, so the model chooses among
+the masks by their centroids or points at the one it means.
+RoboDojo has no depth camera, so measure works from outlines alone. A mask in one picture fixes a cone: the
+rays through its pixels, down to the table. To find the same object in another camera, the service is asked again, with the
+same words, or with clicks along the middle ray of the first outline at several heights above the table. Each candidate is
+scored by how well the two cones contain each other’s outline, and colour breaks near ties. The object then lies in the
+space that every camera able to see a point shows inside its outline, a visual hull that is probed along the pixels’ rays.
+Its top is the lowest height that still explains almost all outline pixels. Its footprint comes from the surface points each
+camera sees below the top. A rotated rectangle fitted to the footprint (cv2.minAreaRect) gives the object’s size and
+grip_yaw, the yaw that closes down-pointing fingers across its narrow side. Pixels that show the robot’s own arm do
+not count against an outline. They are found by drawing the arm’s meshes at the current joint readings. With one camera
+the height cannot be measured. The object is then taken to rest on its support, and the result says so and gives a wrist
+pose that would add a view.
+33
+to_world(cam, (x, y)) turns a pixel into a world point. A pixel fixes a ray, and the depth along it comes from one
+of three sources. The first is a horizontal plane at a height the model gives (a rim, a slot, the table). The second is the
+same point picked in a second picture: the two rays are intersected, and a gap of more than about 5 mm between them
+reveals a mismatch [43]. The third is the surface under the pixel. This is the table, a measured object, or a level patch
+that is matched between cameras by zero-mean normalized cross-correlation over candidate heights, a plane sweep [25].
+Every result reports how far one pixel of picking error moves the point, and it warns when the pixel shows the robot’s
+own arm.
+RoboCasa365 renders a depth picture with every camera. There the same calls back-project a mask’s pixels through
+the depth picture and merge the points of all cameras that see the object. An oriented box on the floor plan gives the
+centre, size and grasp yaw, and the lowest and highest points give the height. Only the visible surface is measured, so
+when the cameras see an object from one side only, its centre leans toward them by up to half its depth. For pinch
+grasps, a circle fitted to the depth points around a round dish gives the outer edge of its rim. The RoboCasa365 runs
+of Tab. 1 read no rendered depth picture and estimate depth from the colour pictures instead. The two agent-view
+cameras, 0.7 m apart behind the base, are rectified with their camera models and matched by OpenCV’s semi-global
+block matching [44], each picture against the other, and a pixel keeps its depth only where both matches put the same
+point within a few centimetres. The wrist camera’s depth consists of the pair’s points as that camera sees them, kept
+where its picture shows their colour. Plain, shiny, see-through and small surfaces mostly get no depth; for such a pixel,
+to_world says so and points the model to a second picture or a plane of known height. RoboTwin 2.0 renders depth as
+well, but in all our RoboTwin runs perception used only the colour pictures and the camera models, as on RoboDojo;
+LIBERO-Pro2.0 renders no depth, and perception there works in the same way. On RoboCasa365 and RoboTwin 2.0 the
+robot’s own pixels come from the renderer’s segmentation of the robot’s parts; on LIBERO-Pro2.0, as on RoboDojo,
+and on seeds 30–39 of the RoboCasa365 result of Tab. 1, they are drawn from the robot’s model at the joint readings.
+Measured objects keep their id for the whole episode. Measuring an object again looks for it where it was last seen,
+or where the gripper has taken it, and falls back on its earlier height when only one camera sees it now. The RoboDojo
+prompt gives the model the errors to expect. From the start pictures, low box-like objects (blocks, tiles, small flat things)
+usually come out within a few millimetres. Round, hollow or tall objects (balls, bowls, cups, bottles) are often 1–3 cm
+off, and too high or too large rather than too low. A wrist camera held about 25 cm above the object, together with the
+head camera, brings the error to 1–2 mm. Pixels read from an enlarged crop are about twice as precise as pixels read
+from the whole picture.
+E.4
+Motion
+On RoboDojo, HexaShell runs as a policy inside the benchmark’s own evaluation client, which asks for one action at a
+time. While the model thinks, the policy answers “wait”, so the simulation stands still and no step is used. On the other
+three benchmarks the simulator runs in a server process with its own Python environment and talks to HexaShell over a
+socket.
+On RoboDojo and RoboTwin 2.0 the arms are ARX X5 arms and take joint targets. HexaShell solves inverse
+kinematics itself, with Levenberg–Marquardt steps on the 6-D pose error of the grasp point from several starting
+configurations. Of the solutions that keep the arm out of the table, it takes the one with the least joint travel. A straight
+path is solved waypoint by waypoint, and a swing is checked for table clearance along the way. Motions follow a
+trapezoid-like speed profile, so long moves across the table take fewer steps while the last centimetres of a descent stay
+slow. A short description of the rig (where the arms stand, where the table is, how the gripper reading relates to the
+fingers) lets the same driver serve both benchmarks.
+On LIBERO-Pro2.0 and RoboCasa365 a Franka Panda runs under robosuite’s operational-space controller in delta
+mode. That controller lags a moving goal by about 0.16 s and does not compensate a held load. The adapter therefore
+plans a straight line on one speed profile and aims each step past the plan, by feeding forward the plan’s velocity and
+acceleration and slowly integrating what is left at rest. The same planner serves both benchmarks. On RoboCasa365 the
+arm also rides on a wheeled base. On the real robots, URAI plans and executes the motions of the PiPER-X arms, and
+the FR3’s adapter plans its own (Sec. K).
+34
+E.5
+Sandbox
+The model’s cells run in a separate worker process with one persistent Python namespace, so variables and functions
+survive between cells. Every robot call is forwarded to the host process, which owns the arms, cameras and perception,
+and waits for the answer. After the worker has imported what it needs, it confines itself in three layers. Landlock limits
+file access to a few read-only trees (the Python installation, the HexaShell package and system libraries) and the worker’s
+own workspace, and it blocks every TCP connection. Seccomp forbids network sockets where Landlock cannot block
+them, new programs and processes, and signals to or tracing of other processes. At the Python level, imports are limited
+to a list of modules (numpy, math, cv2, json and similar) and open to the workspace. These last limits give clear error
+messages but are not the boundary. A cell may use a limited amount of CPU time; waiting for robot calls does not count.
+The simulator, the task code, the layouts, the skills’ sources and the network are therefore out of reach whatever a cell
+does.
+E.6
+Writing the skills
+Skills are written from the records of earlier runs and, where HexaShell-TaskTools had tools for a task, from what
+those tools had shown. Each claim carries its evidence: the number of episodes it was seen in, such as “(7 eps)”, or a
+mark for a probe, a scripted test, a HexaShell-TaskTools tool, or “untested”. On RoboCasa365, LIBERO-Pro2.0 and
+RoboTwin 2.0, a checking script enforces the rules of Sec. 3.4 together with the format, and a skill has at most 45 lines
+of 100 characters. The RoboColiseum skills, which Tabs. 17 and 18 do not count, are notes for each task, kind of task
+and robot, of up to about 100 lines each. On RoboTwin 2.0 the skills use only the instruction wording of the learning
+runs, never the unseen wording of the test. The skills cite only learning and validation episodes.
+Table 17. Skill sizes. Number of skills on each benchmark, each a text file for one task, and their lengths in lines and characters.
+Benchmark
+Tasks
+Skills
+Median lines
+Max. lines
+Median chars.
+Total chars.
+RoboCasa365
+50
+50
+45
+45
+3,380
+169,648
+LIBERO-Pro2.0
+8
+8
+45
+45
+3,254
+26,183
+RoboTwin 2.0
+50
+50
+44
+45
+2,824
+122,098
+Table 17 gives the sizes of the skills, one per task; on LIBERO-Pro2.0 a task’s skill serves all its instances. The
+median skill has 44 or 45 lines and 2.8 to 3.4 thousand characters, about one page, and none contains code.
+Table 18. Skill contents. Top: share of each section in all characters (%). Bottom: number of marks that give the evidence for a
+claim, such as the episodes that showed it (in brackets, the episodes cited in total), or that call it untested.
+RoboCasa365
+LIBERO-Pro2.0
+RoboTwin 2.0
+Skills
+50
+8
+50
+Characters
+169,648
+26,183
+122,098
+Flow
+56.0
+27.1
+34.2
+Failures / fixes
+17.1
+44.4
+21.6
+Judging
+10.5
+13.0
+19.8
+Verified parameters
+9.5
+7.6
+15.2
+Step costs
+6.3
+7.2
+8.4
+Title and other
+0.6
+0.6
+0.8
+Citations (episodes)
+1,136 (6,708)
+165 (7,489)
+932 (5,928)
+Probes
+6
+52
+0
+Scripted tests
+50
+0
+0
+Prior-tool results
+140
+0
+0
+Untested
+54
+9
+10
+35
+1 Move left: at (0.112, -0.083, 0.861) pitch 90 yaw 12 roll 0 +-1 mm 0deg 14 steps (line) [986 steps left]
+2 Grip right: closed on something ~3.4 cm wide (holding) 6 steps [980 steps left]
+3 Thing#3 'red cup' center (0.112, -0.083, 0.801) top 0.836 size 0.071x0.069x0.071 round grip_yaw any
+4
+on table 2 views (head, left_wrist) +-3mm
+5 Mask#7 head 'red cup' score 0.91 centroid (412, 233) box (391, 210)-(433, 258) 1520 px
+6 Spot (0.112, -0.083, 0.836) from head (412, 220) on the same surface in head and left_wrist (~1.6 mm per pixel)
+Figure 7. What the API prints. Example results from the RoboDojo prompt: a motion, a grasp, a measured object, a SAM 3 mask
+and a world point. Each takes a line or two, with the cost in steps of a motion and the error of a measurement; warnings come first.
+Table 18 divides the characters of each benchmark’s skills among their sections and counts the evidence marks
+as they are written in the skills. The largest part is the flow on RoboCasa365 and RoboTwin 2.0, 56 and 34% of the
+characters, and the common failures with their fixes on LIBERO-Pro2.0, 44%. Elsewhere the failures take 17–22%; what
+counts as done takes 11–20%, verified numbers 8–15% and step costs 6–8%. The skills cite their evidence: 165 to 1,136
+episode counts per benchmark, such as “(7 eps)”, which name 5,928 to 7,489 episodes in all; the episodes are summed
+over all marks, so one episode can count several times. LIBERO-Pro2.0’s skills also cite probes, short tests run for a
+skill, in 52 marks, and RoboCasa365’s 6 probes, 50 scripted tests and 140 results of the tools of HexaShell-TaskTools.
+Claims without evidence are marked as untested, 9 to 54 per benchmark.
+F
+Robot API reference
+Table 19. Robot API. The calls through which the model controls the robot and sees the scene, in all settings. Only motion calls use
+up steps.
+Call
+Effect
+Motion (consumes steps)
+goto(arm, xyz, pitch, yaw, roll, . . . )
+move the grasp point to a pose; dry_run only checks the motion
+gripper(arm, opening)
+open, close or set an opening between 0 and 1
+home(arm), wait(n)
+return to the start pose; hold still for n steps
+Perception (no steps)
+look(cams, . . . )
+attach the current images, with optional overlays
+find(cam, words, . . . )
+segment objects with SAM 3, also from points or a box
+measure(target)
+3D centre, size and grasp yaw of an object, with an error estimate
+to_world(cam, (x, y))
+world point seen at a pixel, with its error
+to_pixel(xyz, cam)
+pixel at which a world point appears
+State (no steps)
+task, state(), things
+instruction and steps used, and left where the step budget is shown; arms and grippers;
+objects measured so far
+image(cam), camera(cam)
+raw image; camera intrinsics and pose
+Table 19 lists the calls shared by all settings. Tables 20 and 21 give the RoboDojo API as part 3 of the earlier prompt
+describes it to the model. Under the agent track’s rules with GPT-6.2-Astra and GPT-6.3-Astra, task, state() and the
+results give only the steps used (Listing 3), and with GPT-6.3-Astra a dry run can go on from where an earlier one leaves
+the robot (Sec. G). The other benchmarks share these calls, and their adapters add those named in Sec. E.2. Cameras are
+head, left_wrist and right_wrist, and arms are left and right. Motion calls use steps and return when the motion is
+done; the other calls use none. A Thing is a measured object, a Mask an outline in one picture and a Spot a world point.
+Every result prints as one line or a few, with a warning first when there is one (Fig. 7), and its fields can be used in code.
+Errors are Python exceptions whose message says what to change.
+36
+Table 20. RoboDojo API reference. The calls in the RoboDojo prompt, what each does and the result it returns. Only motion calls
+use up steps.
+Call
+What it does
+Returns
+Motion
+goto(arm, xyz, pitch, yaw, roll, grip,
+path='auto')
+moves to a pose along a line, a swing or auto (a line, else a
+nearby swing); an optional grip starts with the motion
+Move
+goto(arm, by=(dx, dy, dz))
+moves relative to where the hand is, or to xyz if given
+Move
+goto(..., dry_run=True)
+reports reachability, path, step cost and how close the arm
+passes to the other arm or measured objects, without moving
+Move
+goto(..., contact=True)
+moves into contact, without early stopping and without
+Blocked or Dropped
+Move
+goto(..., gentle=True)
+no faster middle on long moves, for loads that slip or swing
+Move
+gripper(arm, opening)
+opens, closes or sets an opening from 0 to 1 (1 is 8.9 cm
+between the pads)
+Grip
+home(arm='both')
+lifts the hand if it is low and swings back to the start pose
+Homing
+wait(n)
+holds everything still for n ≤200 steps
+Waited
+Seeing and measuring
+look(cams, grid, marks, masks, crop, zoom,
+tile)
+shows images, with an optional grid, points, masks or
+enlarged crops
+Picture
+find(cam, words)
+outlines every instance the words describe, best first
+Masks
+find(cam, at=(x, y))
+outlines the object under a pixel
+Masks
+find(cam, points, labels), find(cam, box)
+outlines an object from pixels on (1) and off (0) it, or from a
+box
+Masks
+measure(target)
+measures pose, top, size and grasp yaw of words, a Mask, a
+camera pixel or an earlier Thing
+Thing
+to_world(cam, (x, y), z= | pair=)
+turns a pixel into a world point, given a height, a second view
+or the visible surface
+Spot
+to_pixel(xyz, cam)
+gives the pixel at which a world point appears
+pixel
+Reading
+task
+instruction, steps used and left, start poses
+state()
+both arms: grasp point, angles, gripper, holding, distance
+from the start pose; steps
+image(cam), camera(cam)
+the current picture as an array of 480 × 640 × 3; a camera’s
+focal length, centre and pose
+things
+every object measured so far, in its latest measurement
+37
+Table 21. API results and exceptions. The fields of each result that the model’s code can read, and the exceptions that a call can
+raise, whose messages give the cause and how to recover.
+Result
+Fields
+Move
+.ok (reached, not blocked, nothing slipped out), .reached, .blocked, .lag_mm (how far the hand ended
+behind its command), .dropped, .at, .angles, .steps
+Grip
+.holding (the fingers stopped on something), .width_m, .opening
+Thing
+.center, .top, .size (length, width, height), .grip_yaw (the yaw that closes down-pointing fingers across
+the narrow side; none for round objects), .on and .on_z (the support and its height), .views, .err_mm,
+.masks
+Error
+When
+ValueError
+bad or impossible arguments; nothing happened
+NotExecuted
+a pose that cannot be reached; nothing moved, and the message offers a reachable pose
+Blocked
+a motion that stalled against something or ended more than 25 mm short, or an opening that stopped on what
+the hand held
+Dropped
+what the hand held slipped out on the way
+NotFound
+the object to measure was not found; the message lists the candidates
+RobotError
+the common base of NotExecuted, Blocked and Dropped
+G
+Prompt and task card
+The RoboDojo system prompt has six parts (Tab. 22), 35 thousand characters in the earlier runs. Under the agent track’s
+rules (Sec. A), it leaves out the tolerances of checkers and advice that fits single tasks, mostly from parts 1, 5 and 6,
+and has 33.7 thousand characters with GPT-6-Astra. With GPT-6.2-Astra, it also leaves out the step budget and further
+advice of this kind, such as on pouring, and has 32.1 thousand characters. With GPT-6.3-Astra, its part on the robot API
+also describes how a dry run can go on from where an earlier one leaves the robot, and it has 32.8 thousand characters.
+Listing 1 shows the task card of the episode of Sec. J under these rules, without its three start pictures. It names neither
+the task nor its dimension and gives the benchmark’s official description and scoring of the task verbatim, followed by
+the start pose of each arm and the limits on replies and time; with GPT-6-Astra, it also gave the step budget. The card of
+the earlier runs also named the task and its dimension and took the description and scoring from RoboDojo’s wiki.
+Table 22. The RoboDojo system prompt. What its six parts cover, and their lengths in characters, in the earlier runs and in the
+three runs under the agent track’s rules, which admit no advice for single tasks.
+Earlier
+Agent track
+Part
+What it covers
+runs
+GPT-6-Astra
+GPT-6.2-Astra
+GPT-6.3-Astra
+1. Job and rules
+ending an episode, judging and the
+sandbox rules
+2,794
+2,544
+2,512
+2,512
+2. World and robot
+the frame, the table, the arms, the
+gripper and the cameras
+3,157
+3,157
+3,157
+3,157
+3. The robot API
+the calls, their results and errors
+(Sec. F)
+6,522
+6,515
+6,504
+7,180
+4. Perception
+how to perceive with RGB, choosing
+views and uncertainty
+6,553
+6,551
+6,173
+6,173
+5. Motion and manipulation
+motion, grasping, contact and
+coordinating two arms
+12,047
+11,622
+10,520
+10,520
+6. Verification and recovery
+checking results, recovering and the
+step budget
+3,919
+3,263
+3,218
+3,218
+All
+34,992
+33,652
+32,084
+32,760
+38
+Listing 1. A task card. What the model reads at the start of a RoboDojo episode (press by number) under the agent track’s rules:
+the instruction, the benchmark’s own description and scoring, the start pose of each arm and the limits, with three camera pictures.
+1 # Task card
+2
+3 Instruction (from the benchmark; it is authoritative): 'The robot presses each red button as many times as its card shows, left first, tapping blue
+to confirm each count. After the second confirmation, it returns both arms to their starting positions.'
+4
+5 The benchmark's official description of this task, verbatim:
+6
+7 ## Description
+8
+9 Read the number cards and remember the required press count for each red button. Read each digit exactly as displayed in its normal upright
+orientation; do not rotate, flip, or reinterpret a number card from another direction, and leave both cards in their original positions and
+orientations. Complete the required presses on the left red button, then press the blue button to confirm that group. Next complete the
+required presses on the middle red button and confirm again with the blue button. Every press must include a full depression and
+complete release; count complete cycles and avoid missed presses, extra presses, or repeated confirmations. Fully open both grippers and
+return both arms to their initial poses after completing the entire sequence.
+10
+11 ## Scoring
+12
+13 - 0: The required press counts or confirm sequence is not completed exactly.
+14 - 100: Button `0` is pressed exactly the number shown by `num0`, the blue confirm button is pressed, button `1` is pressed exactly the number
+shown by `num1`, the blue confirm button is pressed again, and the robot returns to origin.
+15
+16 Start pose of each arm (its initial pose; robot.home() returns to it):
+17 - left: grasp point (-0.300, -0.207, 0.922), pitch -0 yaw 0 roll -0, gripper 1.00
+18 - right: grasp point (0.300, -0.207, 0.922), pitch -0 yaw 0 roll -0, gripper 1.00
+19 Pictures 1-3 below: head, left_wrist, right_wrist at the start; they stay in the conversation.
+20
+21 You have up to 100 replies and 90 minutes for this episode; the simulation stands still while you think.
+H
+Example skill
+Listing 2 gives one skill in full, as the model reads it: the RoboTwin 2.0 skill for stack bowls two. Each claim counts the
+learning and validation episodes behind it, such as “(7 eps)”.
+Listing 2. A complete skill. The skill for the RoboTwin 2.0 task stack bowls two, as the model reads it: how success is judged, the
+steps that work, verified parameters, common failures with their fixes, and typical step costs.
+1 # stack_bowls_two
+2
+3 ## Judging
+4 - Done when the bowls sit nested, one centred in the other, the lower one on the table, released;
+5
+not when one rests on the other's rim, tilts or lies beside it. Not judged: which
+6
+bowl is below (they are alike), where, which arm, nor setting the first one down as worded.
+7
+8 ## Flow
+9 1. Point at each bowl in the head picture (7 eps) or find them; measure each again from a wrist
+10
+camera (10 eps). Each is about 13 cm wide and 5 cm tall.
+11 2. Stack one onto the other where it stands only if one arm reaches pitch 90 about 10 cm above
+12
+the lower bowl's top, over its matching rim spot, with no tilt note (4 eps). Where pitch 90
+13
+was refused there, a bowl lowered onto it on a slant, tilted 4 degrees, and let go: both bowls
+14
+left the view (1 ep).
+15 3. Else set one down in the middle, its centre 2-11 cm farther from the robot than the hands'
+16
+start grasp points, opening 0.6-1.6 cm above its gripping height, and measure it again from a
+17
+wrist camera before bringing the other (14 eps).
+18 4. Pinch a rim at pitch 90 closing across the wall (yaw 0 on a side rim, yaw 90 on the near rim),
+19
+grasp point about 5.5 cm from the centre and 1 cm below the top; lift 8-14 cm (18 eps).
+20 5. Lower the top bowl's grasp point over the base's centre plus the same offset to 2.5-5.5 cm
+21
+above the base's top and open; success came one step into the open (18 eps).
+22
+23 ## Verified parameters
+24 - Pinches closed to 1.0-1.4 cm; the note that the bowl shifted after the lift was harmless (18 eps).
+25
+26 ## Common failures and fixes
+27 - With a rim pinch, the note that the gripper closed fully on the way meant the bowl had fallen
+28
+(2 eps), and the hand was still opened at the target. Once the fallen bowl, taken for the other
+29
+one, was let go near that empty target, partly over the other bowl: both left the view (1 ep).
+30 - With a bowl, an arm 11 cm or more past the middle was refused (3 eps) or tilted 6 degrees, and
+31
+the bowl slipped out on the way (1 ep). Set the base down in the middle instead (14 eps).
+32
+33 ## Typical step costs
+34 - Limit 900 steps. Successes with a base 181-360 steps in 6-15 replies (14 eps); in place 70-96
+35
+in 7-11 (3 eps), 204 in 9 after a fall (1 ep). The failures gave up at 193 and 326 (2 eps).
+39
+I
+Episode analysis
+This section analyses the RoboDojo runs, since RoboDojo has the most detailed records. We use the earlier RoboDojo
+run with GPT-6-Astra (Sec. A) and, in a few places, the runs at effort high of Tab. 15 and the three runs under the agent
+track’s rules.
+I.1
+API calls and picture code written by the agent
+The agent works almost entirely through the API. In the earlier RoboDojo run, goto accounts for 41% of all robot calls,
+look for 21%, measure for 11%, to_world for 10%, gripper for 7% and find for 3%. The median episode measures
+16 times. It measures again mostly after a hand has moved something, or from a wrist camera when a result warns that
+one view could not fix the height.
+measure takes words or a pixel itself and asks SAM 3 for the outline, so the agent seldom needs find first. We count
+the episodes in which any cell reads a raw picture (robot.image) or calls OpenCV. In the earlier run these are 10.3%
+(105 of the 1,019 episodes with a record), and 60 of them belong to push T and swap T, the two tasks with T-shaped
+blocks. Deposit coin and insert tubes add 10 each. In the runs at effort high the agent wrote such code less often, in
+about 4% of the episodes. The perception calls thus cover about nine episodes in ten; for the rest, the sandbox lets the
+agent write its own code.
+I.2
+Endings, slips and infrastructure
+Table 23. How episodes end. Successes of each run, and its failures by what ended the episode: the benchmark, mostly once the
+step budget is spent (Env.); the agent, because too few steps are left (Budget), to keep a partial result (Partial) or because it sees no
+way forward (Stuck); or the limit on replies or time (Limit). Merged cells give the sum of the agent’s three reasons. On RoboCasa365,
+the run with skills uses them on all 50 tasks.
+Ended by the agent
+Run
+Episodes
+Success
+Env.
+Budget
+Partial
+Stuck
+Limit
+RoboDojo, earlier run, GPT-6-Astra
+1,020
+667
+102
+226
+15
+7
+3
+RoboDojo, agent track, GPT-6-Astra
+1,020
+731
+76
+183
+20
+7
+3
+RoboDojo, agent track, GPT-6.2-Astra
+1,020
+854
+126
+0
+17
+7
+16
+RoboDojo, agent track, GPT-6.3-Astra
+1,020
+941
+22
+0
+30
+0
+27
+RoboCasa365, GPT-6-Astra, no skills
+1,500
+890
+215
+393
+2
+RoboCasa365, GPT-6-Astra, skills
+1,500
+1,284
+57
+159
+0
+RoboCasa365, GPT-6.2-Astra, no skills
+1,000
+792
+77
+51
+1
+64
+15
+LIBERO-Pro2.0, no skills
+3,390
+2,572
+386
+427
+0
+5
+0
+LIBERO-Pro2.0, skills
+3,390
+3,090
+226
+68
+0
+6
+0
+RoboTwin 2.0, no skills
+750
+637
+55
+52
+6
+RoboTwin 2.0, skills
+750
+726
+3
+14
+7
+Table 23 sorts the episodes of each run by how they ended. Success is reported by the benchmark’s checker; the
+agent cannot declare it. A failed episode ends in one of three ways. The benchmark ends it (Env.), nearly always because
+the step budget was spent. The harness ends it at the limit on replies or time (Limit). Or the agent ends it with finish,
+for one of three reasons: no_budget when the steps left cannot pay for another attempt (Budget), keep_partial
+when another attempt would put a partial result at risk (Partial), and stuck when it sees no way forward (Stuck). For
+the RoboCasa365 runs with GPT-6-Astra and for RoboTwin 2.0, our records give only the sum of the three. The first
+RoboDojo row is the earlier run on the 34 tasks outside Open, the next three the runs under the agent track’s rules, the
+first two RoboCasa365 rows the runs of Sec. 4.5, and the third the result of Tab. 1.
+In the earlier RoboDojo run, the agent ended most failed episodes itself, and seldom early: it ended 248 of the 353
+failures with finish, 226 of them because the steps left could not pay for another attempt, with a median of 14.5 steps
+left. The benchmark ended 102, and 3 reached the limit on replies or time. Failed episodes used a median of 99% of
+40
+their step budget and successful ones about half. Under the agent track’s rules, GPT-6.2-Astra failed 166 episodes. Its
+agent, which is not shown the step budget, ended only 24 of them itself, 17 to keep a partial result and 7 as stuck; the
+benchmark ended 126, of which 118 had spent the step budget; and 16 reached the limit on replies or time, 9 of them on
+pack objects into box. GPT-6.3-Astra failed 79 episodes: its agent ended 30 itself, all to keep a partial result and 24 of
+them on store laptop and headphones; the benchmark ended 22, of which 21 had spent the step budget; and 27 reached
+the limit on replies or time. Most failures are partial: 239 of the 353 failures of the earlier run earned part of the task’s
+score. On RoboCasa365, and on RoboTwin 2.0 with skills, the agent also ended most failures itself; on RoboTwin 2.0
+without skills it ended 52 of the 113, and 55 ran out of steps. On LIBERO-Pro2.0, whose step limits are short, 226 of the
+300 failures with skills reached the step limit (Env.).
+We count the episodes in which a motion raised Dropped. In the earlier run, 289 of the 1,019 episodes with a record
+had a slip; 28% of them still succeeded, against 80% of the episodes without one, so a slip costs much of the chance of
+success. Of the 353 failures, 208 had a slip, 224 a motion that stopped against something (Blocked) and 76 neither, and
+all 30 failures of store laptop and headphones had a slip.
+In the earlier run, 58 episodes were started again: 49 because the simulator hung at its start (32 at an error dialog, 17
+silent for 30 minutes), on GPUs shared with other users’ jobs, and 9 because no episode began. An episode is started
+again only when a run gave no verdict, and each episode counts once, with its last finished run. Two episodes that hung
+three times on one machine were finished on another, and no episode was given up. One success ended without a result
+file and is counted from the benchmark’s log. Of the model requests, 1.9% failed at the gateway and were sent again,
+which costs time but no steps.
+I.3
+Store tools in toolbox
+In this Open task, the agent must put a hammer, a wrench, a pair of pliers and a tape measure into a toolbox. With
+GPT-6-Astra, it passed none of its 30 test episodes and none of the 10 development episodes of round R0. In R0, 66 of
+the 84 grasps that closed on a tool slipped: 46 of 48 on the hammer and the wrench, 19 of 24 on the pliers and 1 of
+12 on the tape measure. The attempts that slipped took half of all steps (4,419 of 8,892). The pictures show how. The
+agent grips a long tool near its middle, as the prompt advises; as the arm lifts, the tool turns about the axis between the
+fingertips until it hangs, and then slides out between the pads. Most slips (48 of 66) came within the first six steps of a
+move. A general change to the prompt’s parts on acting and checking and to how results print did not help (0 of 30
+again). In scripted tests outside the agent, with each tool’s place taken from the benchmark’s demonstration video, the
+tape measure, the wrench and the hammer could each be placed (4 of 4, 6 of 6 and 2 of 3), but the pliers never (0 of
+about 45), and no scripted run placed all four (0 of 12). With GPT-6-Astra, the agent found no grasp that holds the long
+tools with this gripper; GPT-6.3-Astra, with a later version of the harness, passed 24 of the 30 test episodes in its run of
+Tab. 1, which also covered the Open tasks.
+I.4
+Cost
+Table 24 gives the mean cost of a RoboDojo episode over the 1,020 test episodes of the 34 tasks outside Open, in the
+earlier run and in the three under the agent track’s rules; one episode of the earlier run has no record and is left out.
+Prompt tokens are summed over all requests of an episode, most of them read from the gateway’s cache, and output
+tokens include the reasoning tokens. The gateway was slower during parts of the earlier run, which adds to its wall
+time. Under the agent track’s rules, GPT-6.2-Astra uses fewer steps than GPT-6-Astra (448 against 567) and two fifths
+of the reasoning tokens (2,757 against 6,911), but more turns (36.0 against 33.2) and robot calls (210 against 167).
+GPT-6.3-Astra, with the later version of the harness, takes more turns still (50.7) and makes over three times as many
+robot calls as GPT-6.2-Astra (686 against 210), most of them conversions between pixels and world points (to_world
+and to_pixel, 275 per episode) and motions (181 goto calls); it reads over twice as many prompt tokens per episode,
+of which only 59% come from the cache. The wall times of the three runs include failed requests and the pauses after
+them, 52 s per episode with GPT-6.3-Astra, 31 s with GPT-6.2-Astra and 239 s with GPT-6-Astra.
+Per request, xhigh reasons longer. Over 26,280 pairs of RoboDojo requests made at the same turn of the same
+episode at high and at xhigh, the reasoning tokens rise 3.3 times, all output tokens 2.0 times, and a request takes twice as
+long. On RoboCasa365 with skills, xhigh costs 3.7 times the reasoning tokens per episode (2,711 against 740) and 6%
+more time (543 against 510 s).
+41
+Table 24. Cost of a RoboDojo episode. Means per test episode on the 34 tasks of the agent track, without skills, in an earlier run
+and in the three runs under the track’s rules, with GPT-6-Astra, GPT-6.2-Astra and GPT-6.3-Astra (GPT-6, GPT-6.2, GPT-6.3): the
+agent’s turns and calls, simulation steps, model tokens and wall time. GPT-6.3-Astra runs with a later version of the harness (Sec. A).
+Earlier run
+Agent track
+GPT-6
+GPT-6
+GPT-6.2
+GPT-6.3
+Turns
+32.7
+33.2
+36.0
+50.7
+Robot calls
+161.6
+166.9
+210.4
+685.7
+Pictures shown
+36.1
+38.8
+38.6
+65.8
+Steps
+576
+567
+448
+394
+Prompt tokens
+837k
+1,029k
+1,020k
+2,181k
+of which cached
+80%
+92%
+88%
+59%
+Output tokens
+11,375
+11,121
+5,723
+12,204
+of which reasoning
+7,324
+6,911
+2,757
+5,689
+Wall time, mean
+1,263 s
+1,414 s
+1,073 s
+1,429 s
+median
+1,020 s
+1,143 s
+732 s
+1,031 s
+J
+Example episode
+Listing 3 shows an episode of press by number from the RoboDojo run with GPT-6.2-Astra under the agent track’s rules,
+seed 0 and layout 17, with the task card of Listing 1. Each cell is followed by what it printed. The model wrote twelve
+cells in twelve turns. It measured the three buttons from the head picture and again from the wrist cameras. With the left
+arm, it pressed the left red button once in small moves, looking after each, and twice more with a function that checks
+the height at which the button stops the arm. It then pressed the blue button once with the right arm, the middle red
+button three times with the left arm and the blue button again, opened both grippers and sent both arms home. The
+benchmark reported success 15 steps into the final home, after 207 of the 700 steps. The episode used 155 thousand
+prompt tokens and 1,262 output tokens, 325 of them reasoning. After the cells that end with look, the model saw the
+picture, which is not shown here.
+Listing 3. A complete RoboDojo episode. The twelve Python cells that GPT-6.2-Astra wrote for press by number, each followed
+by what it printed, until the benchmark reported success. Long lines are wrapped.
+1 ### Cell 1
+2 btn=[]
+3 for u in (244,320,396):
+4
+t=robot.measure(('head',(u,265))); btn.append(t); print(t)
+5
+print(robot.to_world('head',(u,265),z=.79))
+6 --- printed:
+7 Thing#1 'at (244, 265)' ! 1 view (head): height guessed - for a position within a few mm, look down on it with a wrist camera: robot.goto('left',
+(-0.153, -0.184, 0.950), pitch=60, yaw=0), then measure this Thing again center (-0.153, -0.170, 0.781) top 0.797 size 0.056x0.054x0.032
+round grip_yaw any on table 1 view (head) +-8mm
+8 Spot (-0.149, -0.169, 0.790) from head (244, 265) on plane z = 0.790 (~2.3 mm per pixel)
+9 Thing#2 'at (320, 265)' ! 1 view (head, looking straight down on it): height unknown - for a position within a few mm, look down on it with a
+wrist camera: robot.goto('left', (-0.000, -0.181, 0.950), pitch=60, yaw=0), then measure this Thing again center (-0.000, -0.167, 0.781)
+top 0.797 size 0.056x0.056x0.032 round grip_yaw any on table 1 view (head) +-7mm
+10 Spot (0.001, -0.169, 0.790) from head (320, 265) on plane z = 0.790 (~2.2 mm per pixel)
+11 Thing#3 'at (396, 265)' ! 1 view (head): height guessed - for a position within a few mm, look down on it with a wrist camera: robot.goto('
+right', (0.152, -0.182, 0.950), pitch=60, yaw=0), then measure this Thing again center (0.152, -0.168, 0.782) top 0.799 size 0.056x0.054
+x0.034 round grip_yaw any on table 1 view (head) +-9mm
+12 Spot (0.151, -0.169, 0.790) from head (396, 265) on plane z = 0.790 (~2.3 mm per pixel)
+13
+14 ### Cell 2
+15 print(robot.goto('left',(-.153,-.184,.95),pitch=60,yaw=0))
+16 for t in btn: print(robot.measure(t))
+17 robot.look('left_wrist')
+18 --- printed:
+19 Move left: at (-0.153, -0.184, 0.950) pitch 60 yaw 0 roll 0 +-1 mm 0 deg 9 steps (line) [9 steps used]
+20 Thing#1 'at (244, 265)' center (-0.150, -0.171, 0.779) top 0.793 size 0.060x0.060x0.028 round grip_yaw any on table 2 views (head,
+left_wrist) +-3mm
+21 Thing#2 'at (320, 265)' center (0.000, -0.171, 0.783) top 0.802 size 0.061x0.061x0.037 round grip_yaw any on table 2 views (head,
+left_wrist) +-2mm
+22 Thing#3 'at (396, 265)' ! 1 view (head): height guessed - for a position within a few mm, look down on it with a wrist camera: robot.goto('
+right', (0.151, -0.182, 0.950), pitch=60, yaw=0), then measure this Thing again center (0.151, -0.168, 0.780) top 0.795 size 0.060x0.058
+x0.030 round grip_yaw any on table 1 view (head) +-8mm
+42
+23 [picture attached: left_wrist]
+24
+25 ### Cell 3
+26 def go(arm,x,z,**kw):
+27
+r=robot.goto(arm,(x,-.171,z),pitch=90,yaw=0,**kw); print(r); return r
+28 r=go('left',-.150,.852,grip='close')
+29 print(robot.state())
+30 --- printed:
+31 Move left: at (-0.150, -0.171, 0.853) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 6 steps (line) [15 steps used]
+32 15 steps used
+33 left: grasp point (-0.150, -0.171, 0.853) pitch 90 yaw 0 roll 0 gripper closed fully (empty, or something thin) (17 cm / 90 deg from home)
+34 right: grasp point (0.300, -0.207, 0.921) pitch 0 yaw 0 roll 0 gripper open 1.00 (home)
+35
+36 ### Cell 4
+37 r=go('left',-.150,.792,contact=True)
+38 robot.look('head',crop=(200,229,344,293),zoom=3)
+39 --- printed:
+40 Move left: BLOCKED - at (-0.147, -0.168, 0.804) pitch 88 yaw 0 roll 0, 13 mm / 2 deg from (-0.150, -0.171, 0.792) pitch 90 yaw 0 roll 0 12 steps
+[27 steps used]
+41
+note: the arm lags its command by 13 mm, held up from below: something is in the way - touching Thing#1 'at (244, 265)'?
+42 [picture attached: head (crop)]
+43
+44 ### Cell 5
+45 r=go('left',-.150,.785,contact=True)
+46 robot.look('head',crop=(200,229,344,293),zoom=3)
+47 --- printed:
+48 Move left: BLOCKED - at (-0.145, -0.166, 0.804) pitch 86 yaw 0 roll 0, 21 mm / 4 deg from (-0.150, -0.171, 0.785) pitch 90 yaw 0 roll 0 9 steps
+[36 steps used]
+49
+note: the arm lags its command by 21 mm, held up from below: something is in the way - touching Thing#1 'at (244, 265)'?
+50 [picture attached: head (crop)]
+51
+52 ### Cell 6
+53 r=go('left',-.150,.845)
+54 robot.look('head',crop=(200,229,344,293),zoom=3)
+55 --- printed:
+56 Move left: at (-0.150, -0.171, 0.845) pitch 90 yaw 0 roll 0 +-0 mm 0 deg 4 steps (line) [40 steps used]
+57 [picture attached: head (crop)]
+58
+59 ### Cell 7
+60 def cycle(a,x):
+61
+r=go(a,x,.791,contact=True)
+62
+if not (.781 < r.at[2] < .808 and abs(r.at[0]-x)<.010): raise ValueError('check depth')
+63
+u=go(a,x,.845)
+64
+if not u.ok: raise ValueError('check release')
+65 for i in range(2): cycle('left',-.15)
+66 print(robot.goto('left',(0,-.171,.845),pitch=90,yaw=0,dry_run=True))
+67 robot.look()
+68 --- printed:
+69 Move left: at (-0.150, -0.170, 0.793) pitch 90 yaw 0 roll 0 +-3 mm 0 deg 4 steps (line) [44 steps used]
+70 Move left: at (-0.150, -0.171, 0.844) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 4 steps (line) [48 steps used]
+71 Move left: at (-0.150, -0.170, 0.793) pitch 90 yaw 0 roll 0 +-3 mm 0 deg 4 steps (line) [52 steps used]
+72 Move left: at (-0.150, -0.171, 0.844) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 4 steps (line) [56 steps used]
+73 Move left (dry run): reachable, 8 steps by line target (0.000, -0.171, 0.845) pitch 90 yaw 0 roll 0
+74 [picture attached: head]
+75
+76 ### Cell 8
+77 print(robot.goto('right',(.151,-.182,.950),pitch=60,yaw=0,grip='close'))
+78 print(robot.measure(btn[2]))
+79 r=go('right',.150,.845)
+80 --- printed:
+81 Move right: at (0.151, -0.182, 0.950) pitch 60 yaw 0 roll 0 +-0 mm 0 deg 10 steps (line) [66 steps used]
+82 Thing#3 'at (396, 265)' center (0.150, -0.171, 0.781) top 0.797 size 0.060x0.060x0.032 round grip_yaw any on table 2 views (head,
+right_wrist) +-3mm
+83 Move right: at (0.150, -0.171, 0.846) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 6 steps (line) [72 steps used]
+84
+85 ### Cell 9
+86 cycle('right',.150)
+87 print(robot.goto('left',(0,-.171,.845),pitch=90,yaw=0,dry_run=True))
+88 robot.look('head')
+89 --- printed:
+90 Move right: BLOCKED - at (0.147, -0.167, 0.804) pitch 88 yaw 0 roll 0, 14 mm / 2 deg from (0.150, -0.171, 0.791) pitch 90 yaw 0 roll 0 11
+steps [83 steps used]
+91
+note: the arm lags its command by 14 mm, held up from below: something is in the way - touching Thing#3 'at (396, 265)'?
+92 Move right: at (0.150, -0.171, 0.843) pitch 90 yaw 0 roll 0 +-2 mm 0 deg 3 steps (line) [86 steps used]
+93 Move left (dry run): reachable, 8 steps by line target (0.000, -0.171, 0.845) pitch 90 yaw 0 roll 0
+94
+note: comes right next to the right arm on the way (they may touch)
+95 [picture attached: head]
+96
+97 ### Cell 10
+98 r=go('right',.245,.87)
+99 r=go('left',0,.845)
+43
+100 r=go('left',0,.791,contact=True)
+101 print(robot.wait(4))
+102 print(robot.state())
+103 robot.look('head',crop=(285,235,355,299),zoom=3)
+104 --- printed:
+105 Move right: at (0.243, -0.171, 0.869) pitch 90 yaw 0 roll 0 +-2 mm 0 deg 5 steps (line) [91 steps used]
+106 Move left: at (-0.001, -0.171, 0.845) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 7 steps (line) [98 steps used]
+107 Move left: BLOCKED - at (0.004, -0.169, 0.804) pitch 88 yaw 0 roll 0, 14 mm / 2 deg from (0.000, -0.171, 0.791) pitch 90 yaw 0 roll 0 11 steps
+[109 steps used]
+108
+note: the arm lags its command by 14 mm, held up from below: something is in the way - touching Thing#2 'at (320, 265)'?
+109 Waited 4 steps (0.16 s) [113 steps used]
+110 113 steps used
+111 left: grasp point (0.004, -0.169, 0.804) pitch 88 yaw 0 roll 0 gripper closed fully (empty, or something thin) (33 cm / 89 deg from home)
+112 right: grasp point (0.245, -0.171, 0.870) pitch 90 yaw 0 roll 0 gripper closed fully (empty, or something thin) (8 cm / 90 deg from home)
+113 [picture attached: head (crop)]
+114
+115 ### Cell 11
+116 r=go('left',0,.85)
+117 for i in range(2):
+118
+r=go('left',0,.79,contact=True)
+119
+print(robot.wait(3))
+120
+r=go('left',0,.85)
+121
+print(robot.wait(2))
+122 robot.look()
+123 --- printed:
+124 Move left: at (-0.000, -0.171, 0.850) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 4 steps (line) [117 steps used]
+125 Move left: at (0.001, -0.170, 0.794) pitch 89 yaw 0 roll 0 +-4 mm 1 deg 4 steps (line) [121 steps used]
+126 Waited 3 steps (0.12 s) [124 steps used]
+127 Move left: at (-0.000, -0.171, 0.849) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 4 steps (line) [128 steps used]
+128 Waited 2 steps (0.08 s) [130 steps used]
+129 Move left: BLOCKED - at (0.004, -0.170, 0.804) pitch 88 yaw 0 roll 0, 15 mm / 2 deg from (0.000, -0.171, 0.790) pitch 90 yaw 0 roll 0 11 steps
+[141 steps used]
+130
+note: the arm lags its command by 15 mm, held up from below: something is in the way - touching Thing#2 'at (320, 265)'?
+131 Waited 3 steps (0.12 s) [144 steps used]
+132 Move left: at (-0.000, -0.171, 0.850) pitch 90 yaw 0 roll 0 +-1 mm 0 deg 4 steps (line) [148 steps used]
+133 Waited 2 steps (0.08 s) [150 steps used]
+134 [picture attached: head]
+135
+136 ### Cell 12
+137 r=go('left',-.15,.867)
+138 r=go('right',.15,.845)
+139 r=go('right',.15,.791,contact=True)
+140 print(robot.wait(3))
+141 r=go('right',.15,.845)
+142 print(robot.gripper('left','open'));print(robot.gripper('right','open'));print(robot.home())
+143 --- printed:
+144 Move left: at (-0.148, -0.171, 0.867) pitch 90 yaw 0 roll 0 +-2 mm 0 deg 6 steps (line) [156 steps used]
+145 Move right: at (0.152, -0.171, 0.846) pitch 90 yaw 0 roll 0 +-3 mm 0 deg 5 steps (line) [161 steps used]
+146 Move right: BLOCKED - at (0.147, -0.167, 0.804) pitch 88 yaw 0 roll 0, 14 mm / 2 deg from (0.150, -0.171, 0.791) pitch 90 yaw 0 roll 0 11
+steps [172 steps used]
+147
+note: the arm lags its command by 14 mm, held up from below: something is in the way - touching Thing#3 'at (396, 265)'?
+148 Waited 3 steps (0.12 s) [175 steps used]
+149 Move right: at (0.150, -0.171, 0.843) pitch 90 yaw 0 roll 0 +-2 mm 0 deg 3 steps (line) [178 steps used]
+150 Grip left: open 1.00 (gap ~8.9 cm) 7 steps [185 steps used]
+151 Grip right: open 1.00 (gap ~8.9 cm) 7 steps [192 steps used]
+152 EpisodeOver: the episode is over (during robot.home(), 15 steps into it)
+K
+Real-robot details
+The URAI adapter connects the API to two PiPER-X arms with a head camera and two wrist cameras, all RGB-D.
+URAI [39], a separate service, plans and executes every motion with the robot’s URDF: inverse kinematics, collision
+checking, time scaling and execution. For each goto the adapter sends URAI the target, asks for a planning-only preview
+of the whole trajectory, and executes it if the plan is accepted. With path="auto" it tries a straight line first. Otherwise
+it accepts a joint-space path only if the path stays within 3 cm of the line and no more than 1 cm below its end points.
+A refused plan raises NotExecuted as in simulation, and a grasp that closes on nothing raises Dropped. Steps are
+counted as executed time in units of 0.04 s, so a step budget buys about as much robot time as on RoboDojo.
+Perception uses the measured depth of the RGB-D cameras. to_world turns a single pixel into a point. It uses the
+measured depth first, then a plane at a height the model gives, then a second view. The robot’s own pixels come from
+URAI’s collision capsules, projected into each picture and compared with the measured depth.
+44
+The PiPER-X prompt keeps the six parts of Sec. 3.3 in 11,110 characters of English. On a real robot no benchmark
+reports success, so finish has one more status, done. The model’s report is stored with the episode. The adapter has 907
+lines. The API, the loop, the sandbox and the camera geometry above it are the code that runs the simulated benchmarks.
+The adapter’s 29 end-to-end tests pass against URAI’s kinematic simulator.
+The block tasks run as a loop in which each task leaves the scene for the next, and for the pens and plush toys a
+person resets the scene by hand before each episode. Table 3 counts ten episodes of each task. The block tasks have
+more episodes on record: over all finished episodes, shuffling reaches 10 of 11, language sorting 10 of 12, stacking 18 of
+23 and unstacking 14 of 21. The one stacking failure in the table ended when the supervising model saw a person in a
+wrist camera and stopped the episode before the robot had moved.
+On the tasks of Tab. 3, Claude Opus 5.5 writes the code. On the nine PiPER-X tasks GPT-6-Astra supervises each
+episode; the supervisor gives a verdict from fresh pictures and arm feedback, and the PiPER-X counts in Tab. 3 are these
+verdicts. Of the five failures of take papaya off plate, two came from a bug that gave the task to the wrong arm and one
+from a supervisor time-out.
+Cover blocks runs on a third PiPER-X robot. All 53 finished episodes succeed; Tab. 3 counts the last ten.
+Figure 8 shows one successful episode of each PiPER-X task.
+K.1
+Other robots and tasks
+Beyond the tasks of Tab. 3, the harness was in daily use from 27 October to 17 November 2026, the period of this log,
+on eleven robots: nine dual-arm PiPER-X robots, one single-arm Franka Research 3 (FR3) and one LeRobot SO100
+arm. This section reports that use. It is a log, not a controlled evaluation. A record is one run on the operations board.
+One physical episode can span several records, and the prompts changed during this period, so the ratios below are not
+success rates of independent episodes. Claude Opus 5.5 wrote the code. A person reviewed the outcome of 1,571 of the
+1,824 records; the others were settled by an independent check (133), a review of pictures and actions (16), the run’s
+own verdict (27) or a rule on runs that ended early (46), and 31 are still open.
+Table 25. Log of real-robot use. The robots of each kind (No.), the tasks tried and those solved at least once, and all recorded runs,
+with the successes among those already judged. A task and its reverse count separately. The log covers daily use from 27 October to
+17 November 2026 and is not a controlled evaluation.
+Robot
+No.
+Tasks
+Solved
+Records
+Succ.
+Dual-arm PiPER-X
+9
+67
+55
+1,202
+552
+Franka FR3
+1
+14
+8
+442
+162
+LeRobot SO100
+1
+7
+2
+180
+7
+Total
+11
+88
+65
+1,824
+721
+PiPER-X. The log adds tasks beyond Tab. 3. Among them are opening a drawer, putting pens and a block in and closing
+it (7 of 18 judged records), putting pens into a cup (13 of 31), inserting a test tube into a rack (2 of 6), taking cups off a
+rack (4 of 4), hanging them on it (5 of 15) and sweeping bricks into a dustpan (12 of 53).
+Franka FR3. The FR3 is a single arm with an external camera and a wrist camera, both with depth, and its own adapter.
+A service on the robot’s computer holds the connection to the arm’s controller and the cameras and answers the part of
+URAI’s interface that the PiPER-X adapter uses, so an episode runs that adapter’s code with one arm. The service plans
+with the FR3’s kinematics from its URDF: inverse kinematics, straight lines and joint swings, checked against the table
+and against the arm itself with capsules round the links. The arm follows the joint path that was checked, and after a
+collision reflex the service stops until an operator recovers the arm. The agent uses the same calls as on the PiPER-X.
+Table 26 lists its tasks. The five FR3 rows of Tab. 3 count the ten most recent episodes of five of them; a person judged
+each one. For three tasks a person also merged the records into physical episodes and checked each episode from its
+pictures. Over the ten most recent valid episodes, stand bottle up succeeds in 4 of 10 and pour objects out of bowl in
+10 of 10, of which 3 at the first attempt and the others after the agent resumed; hang cup on rack succeeds in 2 of 2.
+Inserting and pulling out parts with a tight fit fails in all 54 judged records.
+45
+Start
+During
+End
+Shuffle blocks
+10/10
+Sort by instruction
+10/10
+Stack blocks
+9/10
+Unstack blocks
+8/10
+Cover blocks
+10/10
+Sort pens and toys
+7/10
+Put papaya on plate
+9/10
+Take papaya off plate
+5/10
+Push T
+8/10
+Figure 8. HexaShell on dual-arm PiPER-X robots. Start, middle and end of one successful episode of each of the nine tasks, with
+the successes out of ten episodes; head camera, cropped to the table.
+LeRobot SO100. The SO100 has RGB cameras without depth or calibration, so the geometry of Sec. 3.2 does not apply.
+It runs with a few calls written for its bolt tasks and succeeds in 7 of 180 records. We count it as a setting that the general
+tools do not cover yet.
+46
+Table 26. Franka FR3 tasks in the log. Successes out of the judged runs of each task. Tasks with a lemon or a bottle mostly
+succeed; those with tightly fitting parts (last five rows) always fail.
+Task
+Successes
+put lemon on plate
+15/15
+take lemon off plate
+12/13
+lay bottle down
+9/13
+stand bottle up
+7/13
+hang cup on rack
+2/2
+take cup off rack
+1/3
+put objects into bowl
+83/184
+pour objects out of bowl
+33/139
+stack blocks and cover with cup
+0/2
+insert cylinder into base
+0/24
+insert five shaped blocks
+0/14
+pull out five shaped blocks
+0/11
+pull out one shaped block
+0/4
+insert one shaped block
+0/1
+Figure 9 shows one successful episode of six of these tasks.
+put lemon on plate
+stand bottle up
+hang cup on rack
+put pens and block into drawer
+insert test tube into rack
+take cups off rack
+Figure 9. More real-robot episodes. Start and end of one successful episode of six tasks, on the Franka FR3 (top, external camera
+with the pixel grid that the agent sees) and on the dual-arm PiPER-X (bottom, head camera).
+L
+Training HexaRUA-27B
+Table 27 lists the data for the supervised fine-tuning of HexaRUA-27B-SFT. Every agent trajectory is a successful
+episode of HexaShell, run by GPT-6-Astra or Claude Opus 5.5 and kept whole: the prompt and task card, then each turn
+of the model, followed by what its code printed and the images it returned. No trajectory comes from a test episode of
+Sec. 4.8.
+RoboDojo. The 4,486 trajectories cover 40 of the 42 tasks, from 11 to 190 per task (median 105); store laptop and
+headphones and store tools in toolbox have none. They use seeds 0–2 outside the test layouts and layouts that we
+generated with seed 4. Runs without skills are capped at 150 per task, after repeated runs of the same episode are
+removed. The 1,910 runs with skills keep the skill in the prompt, except 137 on tasks that had none at the time. In the
+125 takeovers, an earlier fine-tuned model ran a Memory task until Claude Opus 5.5 took over and finished it. The loss
+covers only the turns after the takeover, and these trajectories are trained in a separate stage at the end of each epoch.
+47
+Table 27. Data for supervised fine-tuning (SFT). Rows in one epoch of training HexaRUA-27B-SFT, with their tokens in the loss
+in millions and as a share. Trajectories are successful HexaShell episodes of GPT-6-Astra and Claude Opus 5.5; the rest is general
+instruction data.
+Data
+Rows
+Loss (M)
+Share (%)
+RoboDojo
+4,486
+28.56
+29.5
+RoboCasa365
+2,371
+29.92
+30.9
+RoboTwin 2.0
+3,841
+11.97
+12.4
+All trajectories
+10,698
+70.46
+72.8
+Code
+1,417
+10.34
+10.7
+General text
+2,592
+7.75
+8.0
+Mathematics
+1,271
+2.59
+2.7
+VQA with reasoning
+1,096
+5.17
+5.3
+VQA on RoboDojo scenes
+1,658
+0.50
+0.5
+Total
+18,732
+96.80
+100.0
+RoboCasa365 and RoboTwin 2.0. All trajectories were run without skills. On RoboCasa365, 2,371 trajectories cover
+the 50 target tasks, on seeds 0–19 and 50–69 (Claude Opus 5.5) and 150–199 (GPT-6-Astra); the test uses seeds 20–49.
+On RoboTwin 2.0, 3,841 trajectories cover the 50 tasks, on seeds 1,000 to 99,024; the test seeds start at 100,000.
+General data. The trajectories are mixed with general instruction data: code, general text, mathematics, VQA with
+reasoning, and VQA on RoboDojo scenes, from which the test scenes are removed. Each row is used once per epoch.
+An epoch has 333.8M tokens, 96.8M of them in the loss, and the trajectories make up 72.8% of the latter.
+Supervised fine-tuning (SFT). We fine-tune the language model of Qwen3.8-27B with all its weights for two epochs
+(554 steps); the vision encoder and its projector are frozen, and the loss covers only the assistant turns. Rows are packed
+into sequences of up to 151,552 tokens, eight per step, 277 steps per epoch. The learning rate warms up over the first
+25 steps to 5 × 10−6 and then decays on a cosine schedule, to 1.7 × 10−6 at the last step; the weight decay is 0.1 and
+gradients are clipped at 1.0. Training runs on eight H800 GPUs with DeepSpeed ZeRO-3 and sequence parallelism over
+four GPUs.
+Reinforcement learning. After fine-tuning, we train HexaRUA-27B-SFT on RoboDojo with group relative policy
+optimization (GRPO), in two stages that give HexaRUA-27B (Sec. 4.8). Each update runs a group of eight episodes on
+each of 16 training layouts (eight in the first 20 updates) with the current weights, in the harness as at test time and with
+the task card and system prompt of the agent track (Sec. A). The advantage of an episode is its reward minus the mean
+reward of its group, divided by the group’s standard deviation. The loss is the clipped surrogate objective of PPO with a
+clip ratio of 0.2, and each batch gives one optimizer step; as in the fine-tuning, the vision encoder and its projector are
+frozen. AdamW runs at a constant learning rate of 2 × 10−6, with β = (0.9, 0.999), weight decay 0.01 and gradients
+clipped at 1.0, and starts anew after updates 20 and 40. Training episodes are sampled at temperature 1 from the full
+distribution; validation and test sample with top-k 20 and top-p 0.95. An episode keeps the test’s limit on the number of
+replies and has a time limit of 30 minutes (45 in the first 20 updates); an episode that reaches it is judged as it stands.
+The training and validation layouts come from seeds 0–2. We leave out the test layouts and every layout with the same
+scene, the layouts of the fine-tuning data and, for training, the validation layouts. Validation runs two episodes on each
+of ten layouts per task. Training and sampling share two nodes of eight H800 GPUs (FSDP with sequence parallelism
+over four GPUs; vLLM with eight replicas of two GPUs each), and the simulations run on up to twelve machines with
+RTX 4090 GPUs.
+First stage. The first stage trains the 11 tasks on which HexaRUA-27B-SFT succeeded in 20–80% of the test episodes
+of Tab. 8, pooled over two evaluations, so that the eight episodes of a group often differ in outcome: match and pick from
+conveyor, swap blocks, sweep blocks, stack bowls, press by number, fold clothes, pour balls into vase, fasten screws,
+play tic-tac-toe, push T and play xylophone. An episode earns a reward of 1 if the benchmark judges it a success and 0
+otherwise. The loss is averaged over the tokens of the model’s turns, without a KL or entropy term, and a reply has at
+most 16,384 tokens, as in the test. Validation succeeds in 112 of its 220 episodes (50.9%) after 20 updates and in 125
+48
+(56.8%) after 40. Training on to 60 updates made the replies degenerate into repeated code and text, and validation fell
+to 40 (18.2%); the second stage therefore starts from the weights after 40 updates. These 40 updates, 3,840 episodes,
+took about 28 hours.
+Second stage. The second stage trains 24 tasks, all 34 outside Open except ten. We chose them from the test results of
+an earlier version of this stage, which trained 11 tasks with few successes and which we discarded. Left out are the
+five tasks that this version solved in at least 27 of their 30 test episodes, cover blocks, match and pick from conveyor,
+put bottles into dustbin, stack blocks and sweep blocks, and five that it never solved and whose failed episodes do not
+differ in the progress that the benchmark measures, hang mugs, insert key, make kong, make toast and store laptop and
+headphones. Three tasks that it never solved remain, fill egg holder, organize table and pack objects into box, because
+the progress of their failed episodes differs. The second stage changes the reward and the loss. A failed training episode
+earns 0.3 p/100, where p is the progress from 0 to 100 that the benchmark measures, or 0 if it measures none; since
+the advantages are normalized within each group, a group of eight failures still gives a signal if their progress differs.
+Validation keeps the rewards of 1 and 0. A training episode with a degenerate reply earns −1: a reply in which one line
+of code occurs ten times or more, whose reasoning has at least 60 words and at least 30% repeated word 6-grams, which
+is empty, or which is cut at the token limit. A KL penalty to the weights at the start of the stage (low-variance estimator,
+coefficient 0.001) keeps the policy close to them. The loss is averaged first over the tokens of each episode and then over
+the episodes, so that every episode weighs the same however long it is. A reply has at most 4,096 tokens in training and
+validation. Two of the 240 validation layouts are unstable in the simulator and never open, which leaves 476 validation
+episodes. They succeed in 140 before the stage and in 136, 141, 152 and 143 after 10, 20, 30 and 40 updates. We test
+the weights after 30 updates, the best of these, although their gain over the start is not significant (the successes rose on
+46 of the 238 validation layouts and fell on 36, p = 0.32). Over the 40 updates, the entropy of the sampled tokens fell
+from 0.60 to about 0.40, at most five of the 128 training episodes of an update had a degenerate reply, and the replies did
+not degenerate as in the first stage. The 40 updates, 5,120 episodes, took about 31 hours.
+Results of GRPO. Table 8 compares HexaRUA-27B-SFT with HexaRUA-27B, the weights after GRPO, on the same
+1,020 test episodes, with the same harness, card, prompt and limits; only the weights differ. On the 1,018 episodes that
+both runs share, the successes rise from 103 to 149 of 268 on the nine tasks that both stages train, from 66 to 101 of 450
+on the 15 that only the second stage trains and from 42 to 53 of 60 on the two that only the first trains; on the eight tasks
+that neither stage trains, they go from 84 to 80 of 240. The largest gains are on press by number (15 to 28 of 30), pour
+liquid into cup (1 to 11), fold clothes (9 to 19), sweep blocks (19 to 29), fasten screws (7 to 16) and sort nesting dolls
+by size (0 to 9), and the largest losses on imitate sorting sequence (25 to 20) and stack blocks (30 to 26). Of the 1,020
+episodes after GRPO, the benchmark ends 783, all 384 successes among them, the model ends 205 itself and 32 reach
+the reply limit; before GRPO, these counts are 581, 240 and 197, and two episodes reached the time limit. On the eight
+Open tasks, which neither stage trains, HexaRUA-27B succeeds in 106 of 240 episodes; HexaRUA-27B-SFT succeeded
+in 112 of them in an earlier test with our task cards, so the two counts do not compare like with like.
+Real robots. HexaRUA-27B-Real (Tab. 7) is fine-tuned like HexaRUA-27B-SFT, with the same settings and also for
+two epochs (142 steps), except that rows are packed into sequences of up to 159,744 tokens; its 1,547 trajectories come
+from real robots. Of these, 1,199 are HexaShell trajectories recorded on our robots and checked on the operations board,
+most of them successful episodes. The other 348 are demonstrations from the real-robot data of RoboDojo, on ARX X5,
+PiPER and PiPER X arms, converted into calls of the API. The two parts have the same number of tokens in the loss,
+and general data of the kinds above make up the other half. In the test, each PiPER-X robot runs two tasks, one undoing
+the other. Before each episode, Claude Opus 5.5 restores the scene and GPT-6-Astra confirms it; after the episode,
+GPT-6-Astra judges it from new images of the scene and the robot’s state, and an episode whose task was already done
+at the start is not a success. We count the first five episodes of each model on each task. An episode counts as a failure if
+it reaches the context limit of 262,144 tokens, if a reply is cut at 8,192 tokens or holds a malformed tool call, or if the
+model reports success falsely; an episode that ends on a hardware or gateway fault, or that a person stops, is not counted
+and is run again. All three models run at their highest reasoning effort. The tests ran from 22 to 25 November 2026.
+49

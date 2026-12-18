@@ -1,0 +1,1370 @@
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+Jiang Wu * 1 Yutong Song * 2 Hongbo Wang 3 Guanghe Cao 3 Jeff Lei Liang 4
+1Independent Researcher
+2University of California, Irvine
+3Google DeepMind
+4Oracle
+Abstract
+Sparse Mixture-of-Experts (MoE) architectures
+substantially improve language model scaling,
+but routed experts in shallow layers are observed
+to stop updating and shrink early in pretraining
+as expert sparsity grows under AdamW. We ad-
+dress this issue with a simple, hyperparameter-
+free multi-scale attention initialization based on
+the Poisson kernel. Given standard rotary atten-
+tion, our method initializes rotary query-key bi-
+ases via RoPE’s frequency hierarchy into local-
+to-global lookback windows across heads, and
+rescales each head’s output projection to match
+the initial variance of uniform attention. On a 5B-
+parameter MoE activating 8 of 512 routed experts
+per token, our initialization reaches the 20k-step
+validation loss of standard, local-convolution, and
+auxiliary-loss baselines using 39%, 26%, and 18%
+fewer tokens, respectively. It also activates atten-
+tion across all layers and keeps shallow experts
+actively learning without altering the model ar-
+chitecture or training objective. This approach
+is motivated by our finding that in bias-free ro-
+tary attention, purely positional scoring starts at
+a zero-gradient saddle point that deeper layers
+escape first. Once deeper layers monopolize lo-
+cal context, earlier attention layers stay idle and
+pass only single-token inputs to shallow experts,
+starving them of learnable signal.
+“Only those items which I notice shape my mind - without
+selective interest, experience is an utter chaos.”
+- William James, The Principles of Psychology
+(Chapter 11, “Attention”)
+1. Introduction
+In fine-grained sparse Mixture-of-Experts (MoE) pretrain-
+ing, increasing expert sparsity under AdamW (Loshchilov &
+Hutter, 2019) exposes a silent early-layer pathology: despite
+*Equal contribution.
+0.0
+0.2
+0.4
+⋯xt−6
+xt−5
+xt−4
+xt−3
+xt−2
+xt−1
+xt
+Step-0 attention weight
+ph(Δ) 
+h
++ Δ2
+2
+h
+h = 0 (
+0 = 1, local)
+0 < h < H − 1 (
+h = θ
+)
+h/H
+base
+h = H − 1 (global)
+Standard RoPE (1/t uniform)
+Causal
+mask
+Past token sequence (Δ = 1, 2, ⋯)
+Query
+Figure 1. Step-zero attention windows under standard RoPE versus
+Poisson Init. At query xt, standard RoPE (red dashed) gives every
+head uniform 1/t weight, supplying no local context. Poisson
+Init instead provides multi-scale context by initialization alone,
+shaping heads into causal Poisson windows (blue-to-gray) from
+sharp local to broad global scales.
+balanced routing and smooth loss curves, routed experts in
+shallow layers stop updating early in training and shrink in
+norm (Jin et al., 2026), wasting early-layer capacity and lim-
+iting pretraining efficiency. This degradation persists even
+in released open-weight MoE checkpoints such as MiMo-
+V2.5-Pro (Xiaomi MiMo Team, 2026) and Qwen3.5-35B-
+A3B (Qwen Team, 2026), where shallow routed experts
+exhibit 2–4× smaller weight norms than deeper layers and,
+in severe cases, low-rank collapse (Section A). To keep early
+layers expressive, current systems revert leading blocks to
+dense layers (e.g., DeepSeek-AI, 2024b; Kimi Team, 2025),
+add explicit local-context modules (e.g., Cheng et al., 2026;
+Dial, 2026), or attach a temporary early-layer auxiliary
+loss (LLAL; Jin et al., 2026). Yet these workarounds ei-
+ther alter the architecture or modify the training objective,
+and auxiliary supervision still distorts adjacent-layer spe-
+cialization rather than activating every layer. This motivates
+a simple question: can we keep all layers actively learning
+and accelerate standard sparse MoE pretraining?
+Answering this question requires understanding why shal-
+low experts starve in the first place. Rather than stemming
+from a routing defect, starvation arises because upstream
+1
+arXiv:2612.12933v3  [cs.LG]  13 Dec 2026
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+(a) Static token routing
+1
+10
+20
+31
+5
+10 15 20
+0
+50
+100
+Block index l
+Training step (k)
+Expert overlap (%)
+(b) Stalled updates (√v̂ < ϵ)
+1
+10
+20
+31
+5
+10 15 20
+0
+50
+100
+Block index l
+Training step (k)
+Weights (%)
+(c) Expert norm trajectory
+1
+10
+20
+31
+5
+10 15 20
+1
+2
+3
+Block index l
+Training step (k)
+Norm / initial
+Shallow MoE (l = 1–19)
+Deep MoE (l = 20–31)
+Boundary (l = 19 | 20)
+Figure 2. Evolution of routed experts across all 31 MoE blocks during 20k-step standard pretraining of a 5B sparse MoE, tracking
+(a) same-token top-8 routing overlap across contexts, (b) the share of parameters with
+√
+ˆv < ϵ, and (c) median expert Frobenius norms
+relative to initialization. Shallow blocks (red) develop high-overlap routing, widespread stalling, and norm shrinkage after an early peak,
+whereas deep blocks (blue) keep low-overlap routing, near-zero stalling, and continued norm growth.
+bias-free rotary attention (Su et al., 2024) fails to supply
+local context early in training: at initialization, every head
+averages uniformly over past tokens (Figure 1), and because
+distance-dependent attention relies on a bilinear product of
+near-zero, token-shared query and key components, posi-
+tional learning starts at a zero-gradient saddle point. Across
+depth, deeper layers accumulate stronger token-shared resid-
+ual features and therefore escape this saddle first; once they
+capture local context, earlier attention layers lose incentive
+to specialize and keep passing context-free single-token
+representations downstream. Without this context, shallow
+routed experts quickly run out of learnable signal, so their
+sparsely routed gradients fall below AdamW’s ϵ floor and
+weight decay steadily shrinks their weights.
+Motivated by this diagnosis, we introduce Poisson-Kernel
+Attention Initialization (Poisson Init), a closed-form,
+hyperparameter-free step-zero initialization that breaks this
+positional saddle point across every layer without altering
+the attention operator. Specifically, by adding lightweight,
+learnable query and key biases before rotation and initial-
+izing them from the rotary frequency hierarchy, Poisson
+Init shapes each head’s initial attention in every layer over
+lookback distance ∆≥0 into a causal Poisson window
+κh(∆) ∝τh/(τ 2
+h + ∆2), with scales τh spaced geometri-
+cally from sharp local focus to broad global context (Fig-
+ure 1). Because sharp local windows pool far fewer tokens
+than uniform attention, leaving the output projection Wo
+unscaled inflates initial residual variance, whereas simply
+zeroing it mutes step-zero context. We therefore rescale
+each head’s slice of Wo to match the initial variance of
+uniform attention. Together, these two steps leave the at-
+tention operator intact, so Poisson Init applies directly to
+multi-head (Vaswani et al., 2017), grouped-query (Ainslie
+et al., 2023), and multi-head latent attention (DeepSeek-AI,
+2024a) under unmodified FlashAttention (Dao et al., 2022).
+In 5B-parameter sparse MoE pretraining (8 of 512 routed
+experts per token across 31 MoE layers), Poisson Init
+reaches the 20k-step validation loss of standard training
+in 39% fewer tokens (lowering final loss by 0.085 nats),
+and matches short convolutions and LLAL in 26% and 18%
+fewer tokens. Behind these gains, it keeps attention and
+routed experts active across all 31 MoE layers, cuts stalled
+parameters from 25.0% to 0.3% in attention and from 45.6%
+to 1.1% in routed experts, and lets initialized heads special-
+ize to content rather than remaining fixed positional win-
+dows. More broadly, these results show that multi-scale
+positional priors need not be hard-wired as permanent ar-
+chitectural constraints such as dense early blocks, short
+convolutions, or fixed attention slopes (Press et al., 2022),
+but can be supplied purely at initialization while leaving
+every head free to adapt.
+In summary, we make the following contributions:
+• We trace shallow MoE expert starvation upstream to
+bias-free rotary attention, where deeper layers escape
+a positional saddle point first and monopolize local
+context.
+• We propose Poisson Init, a closed-form, hyperparam-
+eter-free initialization that shapes multi-scale Poisson
+windows from RoPE frequencies and rescales output
+projections to preserve initial variance, without chang-
+ing the architecture or training objective.
+• We show in 5B MoE pretraining that Poisson Init acti-
+vates all 31 MoE layers, nearly eliminates parameter
+stalling, and outperforms architectural and auxiliary-
+loss baselines in validation loss and token efficiency.
+2
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+2. Mechanistic Diagnosis
+2.1. Silent Early-Layer Starvation in Sparse MoE
+Pretraining
+In fine-grained sparse MoE pretraining, shallow routed ex-
+perts shrink in norm despite smooth loss curves and bal-
+anced routing, whereas deeper routed experts grow normally
+(Figure 2c)—a deficit also visible in released open-weight
+MoE checkpoints. AdamW explains how this decline oc-
+curs: when a coordinate’s second-moment scale
+√
+ˆv falls
+well below ϵ, adaptive updates are suppressed and decoupled
+weight decay dominates (Figure 2b). Dense shared experts
+in the same shallow blocks stay above ϵ because sparse
+top-k routing dilutes only individual routed-expert gradi-
+ents (Section B.3). Yet reducing ϵ restores expert norms
+without substantially restoring shallow-layer functional con-
+tributions (Jin et al., 2026), showing that norm shrinkage
+reflects a deeper loss of learnable signal.
+Because MoE experts operate token-wise, they rely on up-
+stream attention to supply cross-token context. Under stan-
+dard training, however, the model relies heavily on deeper
+attention while leaving shallow attention nearly unused, so
+shallow residual representations depend almost solely on
+current token identity. Without context, each token routes
+to nearly the same shallow experts every time (Figure 2a).
+Once those experts fit this static token-wise mapping, their
+task gradients fade, and sparse routing pushes
+√
+ˆv below
+ϵ. Conversely, restoring local attention at standard ϵ recov-
+ers both shallow attention and expert utility, reducing the
+question to why shallow attention fails to learn local context
+during training.
+2.2. Positional Learning and Cross-Layer Competition
+Under standard bias-free RoPE, independent zero-mean pro-
+jections give every past position the same expected score, so
+at position t ∈{1, . . . , T} each head starts as a 1/t uniform
+average over the prefix. Acquiring a content-independent
+preference for nearby tokens requires a token-shared com-
+ponent in queries and keys, which RoPE’s relative rotation
+converts into a distance-dependent score. Without biases,
+this component comes only from block l’s token-averaged
+input ¯xl through ¯ql = Wq,l¯xl and ¯kl = Wk,l¯xl. This purely
+positional term pairs ¯ql and ¯kl bilinearly, so its gradient
+vanishes at (¯ql, ¯kl) = (0, 0): content-dependent terms still
+receive gradients, but the positional term itself starts flat. In
+a linearized gradient-flow surrogate near this origin (Sec-
+tion C), positional alignment grows from α0 ≪1 at rate rl
+and escapes in time n⋆
+l :
+rl ∝χlgl
+ln T
+T
+and
+n⋆
+l ∝1
+rl
+ln 1
+α0
+,
+(1)
+where χl is the strength with which the shared input couples
+into the positional term and gl is the utility of local context
+to block l.
+Early in training, deeper blocks carry a much larger shared-
+input energy fraction than shallow blocks, consistent with a
+stronger χl and faster growth rate rl. They are also the first
+to develop local attention. Subsequently, attention gradients
+drop sharply in shallow blocks while remaining active in
+deeper ones. Equation (1) describes a single layer, but this
+trajectory points to cross-layer competition: once deeper
+blocks resolve local context, the learning pressure on shal-
+low blocks (gl, and hence rl) subsides before their heads
+escape uniformity.
+Together, this starting bottleneck and cross-layer competi-
+tion set two conditions for a remedy. First, attention must
+start away from the (0, 0) positional saddle at step zero,
+since learnable query–key biases initialized at zero enter the
+same bilinear term and start at the same stationary point.
+Second, initialization must cover every block: any subset
+left near (0, 0) stays largely unused once the initialized
+blocks capture local context. Covering every block lets each
+layer supply cross-token context to its MoE experts from
+step zero.
+3. Poisson-Kernel Attention Initialization
+Under standard initialization, bias-free rotary attention gives
+every past position the same expected score, so each head
+averages uniformly over the prefix rather than resolving
+local context. Poisson Init replaces this uniform averaging at
+step zero with multi-scale attention windows while leaving
+the attention operator unchanged (Figure 3, Algorithm 1).
+To form these windows, it adds learnable per-head query
+biases and a shared key bias before the position rotation,
+initializing them so that the H heads of each block look
+back through half-plane Poisson kernels from local to global
+scales. Because sharp local windows average over far fewer
+tokens and thus inflate output variance, it also rescales each
+head’s output projection to match the initial variance of
+uniform averaging.
+3.1. Multi-Scale Poisson Rotary Biases
+Consider a causal attention block with H heads over token
+positions t ∈{1, . . . , T} with rotary position embeddings
+(RoPE). Each head forms queries and keys of dimension
+dqk, of which drope = 2P coordinates are split into P
+two-dimensional rotary planes. At position t, plane f ∈
+{0, . . . , P −1} is rotated by R(tθf) ∈R2×2 through the
+angle tθf, with frequency θf = ρ−f and step ρ = θ1/P
+base.
+Pre-rotation biases.
+Before applying R(tθf), we add a
+per-head bias to each rotary query and a shared bias to each
+rotary key on every plane f:
+˜qh,f = qh,f + bq
+h,f ,
+˜kh,f = kh,f + bk
+f ,
+(2)
+3
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+Poisson Init
+Linear
+Fixed operator
+Input xt
+⋯
+to MoE FFN
+Wq
+Wk
+Wv
+RoPE
+RoPE
+RoPE
+Softmax Attention
++b q
+0
++b q
+H ¡ 1
+⋯
+b q
+h; f = e ¡¿hµf b k
+f
++b k
+b k
+f = (a; 0) >
+°0 ¹
+Wo; 0
+⋯
+°H ¡ 1 ¹Wo; H ¡ 1
+Figure 3. Poisson Init modifies a rotary attention block in two
+places while leaving RoPE and Softmax Attention unchanged.
+Before RoPE, adding learnable per-head query biases bq
+h and a
+shared key bias bk forms step-zero multi-scale Poisson windows.
+After Softmax Attention, rescaling each head’s initial output slice
+¯
+Wo,h by γh matches the variance of uniform attention.
+where qh,f, kh,f ∈R2 are the rotary query and key of
+head h ∈{0, . . . , H −1} on plane f, and bq
+h,f, bk
+f ∈R2
+stack across planes into bq
+h, bk ∈Rdrope. When a query at
+position t attends to a key ∆tokens earlier at position t −∆
+(0 ≤∆< t), taking the 1/
+√︁
+dqk-scaled inner product after
+rotating ˜qh,f and ˜kh,f splits the attention logit into three
+terms:
+ℓh(t, ∆) = ℓ0
+h(t, ∆) + ch(t, ∆) + sh(∆) ,
+(3)
+where ℓ0
+h is the bias-free logit and ch collects the two cross
+terms pairing each bias with a token-dependent query or
+key. In the bias–bias term, the query rotation R(tθf) and
+key rotation R((t −∆)θf) cancel to the relative rotation
+R(−θf∆), yielding a purely positional logit that depends
+on ∆alone:
+sh(∆) =
+1
+√︁
+dqk
+P −1
+∑︂
+f=0
+⟨︁
+bq
+h,f, R(−θf∆) bk
+f
+⟩︁
+.
+(4)
+At initialization, ℓ0
+h and ch have zero mean and the same
+marginal distribution at every lookback distance, so average
+attention across tokens closely follows head h’s positional
+attention:
+ph(∆) =
+exp(sh(∆))
+∑︁t−1
+∆′=0 exp(sh(∆′))
+.
+(5)
+Poisson-kernel initialization.
+Zero is a saddle point of the
+bilinear form in Equation (4): biases initialized at zero leave
+ph uniform and receive no gradient through the positional
+logit. To break this saddle point, Poisson Init aligns the two
+biases on every plane and damps each head’s query bias
+exponentially in frequency at a head-specific lookback scale
+τh:
+bk
+f = (a, 0)⊤,
+bq
+h,f = e−τhθf bk
+f .
+(6)
+Choosing the axis (1, 0)⊤is without loss of generality under
+isotropic Gaussian weight initialization, while placing the
+damping e−τhθf on the query side lets a single key bias bk
+serve all H heads. The shared amplitude a and per-head
+scales τh are set in closed form with no free parameters:
+a2 = 2
+√︁
+dqk ln ρ ,
+τh = θ h/H
+base .
+(7)
+Here τh grows geometrically from τ0 = 1 token to τH−1 =
+θ(H−1)/H
+base
+tokens across the inverse-frequency range 1/θf,
+and the critical factor 2 in a2—derived below—sets τh as
+the median lookback distance of head h.
+Log-frequency Riemann sum and Poisson kernel.
+Sub-
+stituting these biases into Equation (4), each plane con-
+tributes a damped cosine of the lookback distance:
+sh(∆) = 2
+P −1
+∑︂
+f=0
+e−τhθf cos(θf∆) ln ρ ,
+(8)
+where the weight e−τhθf acts as a smooth low-pass filter
+keeping frequencies below 1/τh. Softmax depends on sh
+only through the difference sh(∆) −sh(0), which replaces
+each cosine with cos(θf∆)−1. Because the log-frequencies
+ln θf = −f ln ρ are uniformly spaced by ln ρ, this differ-
+ence is a Riemann sum in ln θ (d ln θ = dθ/θ) that dis-
+cretizes the Frullani integral:
+2
+∫︂∞
+0
+e−τhθ cos(θ∆) −1
+θ
+dθ = −ln
+(︂
+1 + ∆2
+τ 2
+h
+)︂
+.
+(9)
+Exponentiating inside the softmax yields the half-plane Pois-
+son kernel on 0 ≤∆< t:
+κh(∆) ∝
+τh
+τ 2
+h + ∆2 .
+(10)
+Geometrically, head h views the sequence from height τh
+above the query and weights each past token by its inverse
+squared straight-line distance (Figure 1), making the H
+windows rescaled copies of a single profile spaced evenly
+on a log scale.
+A small number of rotary planes already realizes this ker-
+nel accurately: with respect to dθ, the Frullani integrand
+vanishes as O(θ∆2) near θ = 0 and decays as e−τhθ for
+θ ≫1/τh, rendering the tails outside [θ−1
+base, 1] negligible
+whenever ∆≪θbase and τh ≫1. Consequently, un-
+der standard RoPE settings (P = H = 16, θbase = 104,
+t = 4096), the total-variation distance between ph and κh
+4
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+normalized on 0 ≤∆< t stays below 0.05 for every head
+with h ≥1, and reaches only 0.10 at h = 0 where the
+fastest plane θ0 = 1 truncates the upper tail of τ0 = 1
+(Section D.2).
+Critical amplitude and median lookback.
+To see why
+the factor 2 in Equation (7) is fixed rather than tuned, con-
+sider a general amplitude a2 = α
+√︁
+dqk ln ρ (α > 0), which
+scales the Frullani integral by α/2 and yields the power-law
+family
+κh,α(∆) ∝(τ 2
+h + ∆2)−α/2 .
+(11)
+For α ≤1, its normalizer diverges with t, so the attention
+weight on any fixed neighborhood of the query vanishes in
+long contexts; retaining local attention requires exceeding
+the threshold α = 1. For α > 1, rescaling by r = ∆/τh
+and inverting r ↦→1/r rewrites the continuous tail inte-
+gral
+∫︁∞
+1 (1 + r2)−α/2 dr as
+∫︁1
+0 (1 + r2)−α/2rα−2 dr: more
+than half of the mass leaks beyond τh when 1 < α < 2,
+whereas the window contracts inside τh when α > 2. Only
+α = 2 splits the mass evenly at τh, calibrating τh directly
+as the median lookback distance of head h in long con-
+texts and leaving Poisson Init with no free hyperparameters
+(Section D.1).
+3.2. Variance-Preserving Output Projection
+Variance inflation.
+Each head projects its pooled value
+into the residual stream through an output slice Wo,h, so
+concentrating attention onto a few tokens inflates the vari-
+ance written to the residual stream. Under uncorrelated
+token values of equal variance, the pooled value variance of
+head h at position t is inversely proportional to its effective
+number of pooled tokens:
+Nh =
+1
+∑︁t−1
+∆=0 p2
+h(∆)
+.
+(12)
+Whereas the Poisson kernel κh pools Nh ≈πτh tokens,
+uniform attention pools t tokens at position t, whose aver-
+age variance across a sequence of length T corresponds to
+the harmonic mean Nu = T/ ∑︁T
+t=1 t−1. At T = 4096, the
+sharpest head pools only 4 tokens against Nu ≈460 for
+uniform attention; under the standard initialization ¯Wo,h,
+it would therefore write with over a hundred times the
+sequence-averaged variance of a uniform head.
+Per-head rescaling.
+Setting Wo = 0 removes this vari-
+ance spike, but blocks step-zero context delivery to the
+MoE layers as well as initial gradients into the value, query,
+key, and bias parameters. We instead evaluate Nh at mid-
+context tmid = ⌊T/2⌋+ 1 and rescale each head’s standard-
+initialized output slice via Wo,h = γh ¯Wo,h, where
+γh = min
+{︂
+1,
+√︃
+Nh
+Nu
+}︂
+.
+(13)
+Algorithm 1 Poisson Init for one rotary attention block
+Input: heads H, rotary planes P, query–key dimension dqk,
+RoPE base θbase, sequence length T, output projection ¯
+Wo at
+its standard initialization
+1: ρ = θ1/P
+base; θf = ρ−f for f = 0, . . . , P −1
+2: a2 = 2
+√︁
+dqk ln ρ; bk
+f = (a, 0)⊤for all f
+3: tmid = ⌊T/2⌋+ 1; Nu = T/ ∑︁T
+t=1 t−1
+4: for h = 0, . . . , H −1 do
+5:
+τh = θh/H
+base ; bq
+h,f = e−τhθf bk
+f for all f
+6:
+sh(∆) = 2 ln ρ ∑︁
+f e−τhθf cos(θf∆)
+(∆< tmid)
+7:
+ph = softmax(sh); Nh = 1/ ∑︁tmid−1
+∆=0
+p2
+h(∆)
+8:
+γh = min{1,
+√︁
+Nh/Nu}; Wo,h = γh ¯
+Wo,h
+9: end for
+Output: trainable biases bq, bk and the rescaled Wo
+Sharp heads (Nh < Nu) then match the step-zero output
+variance of uniform attention, while wide heads remain
+unchanged (γh = 1) and no slice of Wo is zeroed.
+4. Experiments
+4.1. Setup
+Architecture.
+Our experiments build on the modern
+ultra-sparse MoE architecture established by DeepSeek-
+V3 (DeepSeek-AI, 2024b) and used across recent frontier
+models such as Kimi K2 (Kimi Team, 2025), Mistral Large
+3 (Mistral AI, 2025), and GLM-5 (GLM-5 Team, 2026). In
+our backbone, each attention sublayer uses bias-free MLA,
+which compresses keys and values into a low-rank latent
+vector and splits queries and keys into non-rotary content
+dimensions and a shared RoPE subspace.
+Following attention, Block 0 applies a dense SwiGLU net-
+work, whereas every subsequent block uses a fine-grained
+MoE layer combining many small SwiGLU routed experts
+with an always-active shared expert. Each MoE layer scores
+routed experts with independent sigmoid gates, balances
+load without auxiliary losses via a dynamically updated
+per-expert selection bias, and adds the renormalized top-k
+expert outputs to the shared expert, a routing design also
+used in Marin “Mochi” (Dial, 2026). While several of these
+systems add extra leading dense blocks or local-context
+modules, we omit such early-layer additions to isolate the
+core MoE backbone.
+Scale and training.
+We instantiate this backbone at the
+5B scale (4.89B total and 0.24B active parameters) with
+L = 32 blocks of hidden size d = 768, H = 16 MLA
+heads (dqk = 96, P = 16 rotary planes, θbase = 104), and
+k = 8 of E = 512 routed experts selected per token in
+Blocks 1 through 31. We pretrain this model on FineWeb-
+Edu (Penedo et al., 2024) at sequence length T = 4096 and
+0.26M tokens per step using AdamW (ϵ = 10−8), keeping
+5
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+data order and random seeds identical across runs and evalu-
+ating validation loss on a fixed held-out 4M-token validation
+set (Sections E.1 and E.3). Under this shared setup, Base
+denotes standard pretraining using solely the final language
+modeling loss, whereas Poisson Init applies Algorithm 1 at
+step zero and trains its pre-rotation biases at the standard
+1× learning rate with zero weight decay.
+4.2. Baselines
+Beyond Base, we compare Poisson Init against four baseline
+families (details in Section E.2).
+Early-layer training interventions.
+Keeping the back-
+bone architecture unchanged, this approach applies lan-
+guage modeling supervision directly to shallow blocks early
+in training. LLAL attaches a temporary auxiliary loss after
+the first MoE block (Block 1) using the model’s final nor-
+malization layer and output head while linearly annealing
+its weight to zero.
+Local context augmentation.
+Rather than modifying
+attention or the training loss, this approach supplies
+neighboring-token context to shallow experts through an
+explicit local pathway. ShortConv implements this path-
+way in the shallow-to-middle MoE blocks (Blocks 1 through
+19) using a residual causal depthwise convolution motivated
+by recent short-convolution designs (Thinking Machines
+Lab, 2026). This convolution takes each block’s normalized
+MoE input zt and mixes in features from the three preced-
+ing positions using learnable per-channel weights {wδ}3
+δ=1,
+feeding z′
+t = zt +∑︁3
+δ=1 wδ ⊙zt−δ to the router and experts.
+Learnable positional parameterization.
+Moving inside
+attention, this approach tests whether local preferences
+emerge from training alone by giving rotary queries and
+keys learnable positional offsets without prescribing struc-
+tured windows. PosChannel forms these offsets in Blocks 0
+through 19 by passing a fixed token-shared random vec-
+tor through the existing projections, allowing the offsets to
+evolve with the projection weights.
+Structured attention initialization.
+Using the same pre-
+rotation biases in every block, these methods prescribe po-
+sitional windows at step zero. Local sets these windows
+on four heads per block to target discrete lookback off-
+sets ∆∈{1, 2, 3, 4} and zeroes their output-projection
+slices (with Local (Shallow) restricting this initialization
+to Blocks 0 through 19). Frequency Ladder instead spans
+local-to-global scales across all heads without hand-picked
+offsets, keeping biases only on slow RoPE planes (f ≥h)
+via hard low-pass cutoffs to form progressively wider win-
+dows while zeroing all output projections. We also evaluate
+the zeroed-output control Poisson (Wo = 0) and the phase-
+shifted complex-pole kernel Cauchy Init, which matches
+Poisson Init’s γh ¯Wo rescaling, 1× bias LR, and ϵ = 10−8
+while shifting each head’s peak from ∆= 0 to ∆= τh.
+4.3. Main Results and Analysis
+Pretraining performance.
+We first evaluate 20,000-step
+(5.2B-token) pretraining across Base, ShortConv, LLAL,
+PosChannel, and Poisson Init in Table 1 and Figure 4a.
+Under unmodified AdamW (ϵ = 10−8), Poisson Init
+reduces validation loss by 0.22 nats already at step 1k
+(3.8712 vs. 4.0916 in Base) and stays ahead throughout
+training, reaching 2.6953 at step 20k. Across identical
+ϵ = 10−8 baselines, this 20k-step loss improves over
+Base (2.7804) by 0.0851 nats, ShortConv (2.7469) by
+0.0516 nats, LLAL (2.7291) by 0.0338 nats, and PosChan-
+nel (2.7197) by 0.0244 nats. Measured in training tokens,
+Poisson Init reaches Base’s 20k-step loss at step 12.3k (39%
+fewer tokens), ShortConv’s at step 14.8k (26%), LLAL’s at
+step 16.3k (18%), and PosChannel’s at step 17.1k (14%).
+Layer utilization.
+The attention and routed-expert
+columns of Table 1 track parameter stalling and active lay-
+ers at step 20k: Base leaves 25.0% of attention parameters
+and 45.6% of routed-expert parameters stalled, with only
+14 of 31 attention layers and 28 of 31 expert layers active.
+ShortConv, LLAL, and PosChannel reduce attention stalling
+to 18.7%, 10.4%, and 5.2% and cut routed-expert stalling
+to 3.2%, 0.1%, and 4.3%. Yet lower stalling alone does
+not wake the full network: active attention reaches only 15,
+16, and 18 layers, and LLAL reduces active expert layers
+from 28 to 22 (versus 31 in ShortConv and PosChannel).
+By contrast, Poisson Init reaches 31 of 31 in both attention
+and routed experts while cutting stalled parameters to 0.3%
+and 1.1%, making it the only method to both relieve expert
+starvation and keep every layer active.
+Initialization variants and training overhead.
+Table 2
+compares the structured attention priors at their shared
+6,000-step checkpoint; the remaining baseline families and
+the ϵexpert controls appear in Table 6. Without a step-zero
+attention prior, 6k-step validation loss drops only modestly
+from 3.0179 in Base to 2.9994 in ShortConv, 2.9800 in
+LLAL, and 2.9669 in PosChannel, as every run leaves 4.5%–
+9.3% of attention parameters stalled (29.7%–40.9% in the
+worst block) and only 13 to 15 attention layers contributing.
+By contrast, every full-depth structured rotary initialization
+cuts 1k-step loss by 0.19–0.24 nats over Base, clusters at
+2.9382–2.9417 by step 6k (2.9394 under standalone Pois-
+son Init), clears mean attention stalling to 0.0%, and sus-
+tains both shallow-to-middle and deep attention across depth
+while activating all 31 routed-expert layers. These gains
+also come at negligible runtime cost (Section E.4): whereas
+ShortConv adds 4% per-step time throughout training and
+6
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+Table 1. Main 20k-step pretraining results for the 5B sparse MoE. Alongside 1k–20k validation loss, Tokens Saved gives the token
+reduction to reach Base’s 20k loss (— for Base). At step 20k across the 31 MoE blocks, Active Layers counts blocks whose solo attention
+or routed-expert masking raises loss by ∆L ≥0.005 nats, and Stalled Params is the mean percentage of parameters with
+√
+ˆv < 10−8.
+↑/↓indicate better direction; green and yellow mark first and second place (with ties) per column. Poisson Init achieves the lowest loss at
+every checkpoint (39% fewer tokens than Base) while activating all 31 attention and routed-expert layers.
+Validation Loss (nats) ↓
+Attention
+Routed Experts
+Method
+1k
+6k
+12k
+16k
+20k
+Tokens
+Saved ↑
+Active
+Layers ↑
+Stalled
+Params (%) ↓
+Active
+Layers ↑
+Stalled
+Params (%) ↓
+Base
+4.0916
+3.0179
+2.8636
+2.8155
+2.7804
+—
+14
+25.0
+28
+45.6
+ShortConv
+4.1177
+2.9994
+2.8363
+2.7846
+2.7469
+18%
+15
+18.7
+31
+3.2
+LLAL
+4.0760
+2.9800
+2.8193
+2.7674
+2.7291
+26%
+16
+10.4
+22
+0.1
+PosChannel
+3.9383
+2.9669
+2.8088
+2.7574
+2.7197
+30%
+18
+5.2
+31
+4.3
+Poisson Init
+3.8712
+2.9394
+2.7842
+2.7328
+2.6953
+39%
+31
+0.3
+31
+1.1
+4
+8
+12
+16
+20
+Step (k)
+2.7
+2.9
+3.1
+Val. loss (nats)
+(a) Validation loss
+−39% tokens
+0.5
+2
+6
+20
+Step (k)
+10
+20
+31
+Active attn. (/31)
+(b) Active attention
+5
+10
+15
+20
+Step (k)
+0.0
+0.4
+0.8
+B1–6 expert Δ
+(c) Shallow MoE utility
+0.5
+2
+6
+20
+Step (k)
+0
+50
+100
+Block-1 stalled (%)
+(d) Block-1 stalling
+1
+10
+19
+31
+MoE block l
+20
+60
+100
+Top-8 overlap (%)
+B20–31
+(e) Static token routing
+1
+10
+19
+31
+MoE block l
+0
+50
+100
+Stalled params (%)
+(f) Stalled routed experts
+1
+10
+19
+31
+MoE block l
+1
+2
+3
+Norm / initial
+(g) Expert weight norm
+1
+10
+19
+31
+MoE block l
+10−3
+10−2
+10−1
+Solo MoE Δ
+0.005
+(h) Expert contribution
+Base
+ShortConv
+LLAL
+PosChannel
+Poisson Init
+Figure 4. Quantitative comparison of the five 20k-step 5B sparse MoE pretraining runs. Training dynamics (top): over 20k steps, we
+track validation loss alongside how upstream attention activation relates to shallow routed-expert utility (joint removal loss rise ∆L across
+B1–B6) and Block-1 parameter stalling. Layerwise breakdown (bottom): at step 20k, we resolve across all 31 MoE blocks how each
+method shapes same-token top-8 routing overlap, parameter stalling, weight norms relative to initialization, and single-block expert
+removal ∆L. Active blocks satisfy single-block removal ∆L ≥0.005 nats, and stalled parameters satisfy
+√
+ˆv < 10−8. Gray bands in the
+top row span duplicate Base runs, and background shading in the bottom row marks the deep MoE blocks (B20–31).
+LLAL adds 5% during its auxiliary-loss phase, pre-rotation
+biases add only 544 scalars per block without changing the
+attention operator, keeping step time within 1% of Base.
+4.4. Layerwise and Head Analysis
+Layerwise attention contribution.
+To see where the con-
+tributing attention layers lie along depth, Figure 5 plots each
+MoE block’s loss increase ∆L under individual attention
+masking at step 20k (step-6k profiles across ten runs appear
+in Figure 12). In Base, ∆L stays almost entirely below
+the 0.005-nat threshold across shallow-to-middle Blocks 1
+through 19 (joint removal +0.09 nats across Blocks 1–19,
+vs. +4.03 nats across deep Blocks 20–31), and ShortConv
+leaves this depth profile nearly unchanged (15 of 31 blocks
+active; shallow joint removal +0.19 nats). Intervening with-
+out a full-depth multi-scale prior does not activate all layers,
+but instead shifts which blocks fall below threshold, con-
+sistent with cross-layer competition. Attaching LLAL after
+Block 1 concentrates shallow attention heavily into Blocks 1
+and 2 (∆L = 0.24 and 0.29 nats; joint removal +1.44 nats)
+while leaving all eight blocks in Blocks 3 through 10 be-
+low threshold (16 of 31). Conversely, adding unstructured
+offsets only to Blocks 0 through 19 in PosChannel wakes
+middle Blocks 3 through 19, yet leaves both ends of the net-
+work starved (18 of 31): within the initialized prefix, faster-
+escaping middle layers leave Blocks 1 and 2 below threshold
+(∆L < 0.005 nats, with 97% single-token residual variance
+after Block 2), while uninitialized deep Blocks 20 through
+31 drop to 4 of 12 active blocks (joint removal +0.19 nats).
+By contrast, prescribing multi-scale windows across all 32
+blocks from step zero in Poisson Init keeps every MoE block
+7
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+B0 B1–2
+B3–10
+B11–19
+B20–31
+Active attn.
+≥0.005 (/31)
+No step-0
+prior
+All-block
+prior
+Base
+14
+ShortConv
+15
+LLAL
+16
+PosChannel (B0–19)
+18
+Poisson Init
+31
+0
+1
+5
+10
+15
+20
+25
+31
+Dense FFN (B0)
+<0.005 (inactive)
+Solo attention-removal Δ (nats):
+0.005 0.01
+0.05
+0.1
+0.5
+Figure 5. Per-block attention contribution at step 20k for the 5B sparse MoE. Each cell reports the validation loss rise ∆L from removing
+that block’s attention output, and the right column counts active MoE blocks (∆L ≥0.005 nats across B1–B31, excluding dense B0).
+Baselines leave shallow or uninitialized deep bands largely inactive (14–18 active blocks), whereas Poisson Init activates all 31 blocks.
+Table 2.
+Structured attention priors at 6k steps for the 5B
+sparse MoE. Attn. Active counts active attention blocks (∆L ≥
+0.005 nats) in shallow B1–19 (of 19) and deep B20–31 (of 12);
+Experts Stalled is the share of routed-expert parameters with
+√
+ˆv < 10−8. Green and yellow mark first and second place (with
+ties). Local (Shallow) starves deep attention, whereas all four
+full-depth priors keep both shallow and deep blocks active with
+lower 6k loss and stalling.
+Val. Loss ↓
+Attn. Active ↑
+Experts
+Method
+1k
+6k
+B1–19
+B20–31
+Stalled
+(%) ↓
+Base
+4.0916
+3.0179
+2
+11
+21.2
+Local (Shallow)
+3.8893
+2.9498
+19
+1
+0.3
+Local
+3.9008
+2.9415
+18
+12
+0.4
+Frequency Ladder
+3.8474
+2.9417
+17
+12
+1.2
+Cauchy Init
+3.8723
+2.9382
+19
+11
+0.4
+Poisson Init
+3.8712
+2.9394
+19
+11
+0.5
+above threshold (31 of 31 at ≥0.005 nats and 23 of 31 at
+≥0.01 nats), sustaining balanced contributions across all
+four depth bands (joint Blocks 1–19 and 20–31 removals
++2.87 and +1.07 nats) without overloading Blocks 1 and 2
+(∆L ≤0.011 nats).
+Downstream MoE recovery and expert contribution.
+By waking shallow attention from step zero, Poisson Init
+injects surrounding context into early blocks (cutting post-
+Block-10 and post-Block-19 single-token residual variance
+from 99% and 96% in Base to 72% and 40% at step 20k) and
+reverses all three shallow MoE starvation symptoms from
+Figure 2 (Figure 4e–g). In routing (panel e), same-token
+top-8 expert overlap across Blocks 1 through 17 drops from
+87.9% in Base to 42.1% at step 20k (45.4% in ShortConv,
+32.8% in LLAL, and 51.1% in PosChannel), approaching
+deep Blocks 20 through 31 (29% to 36%) as routing be-
+comes context-dependent. Context-dependent routing in
+turn prevents routed-expert updates from stalling (panel f,
+≤0.16% across Blocks 5 through 30) and reverses shallow
+norm shrinkage (panel g), raising median expert norms in
+Blocks 1 through 19 from 0.95–1.36× initialization in Base
+to 2.02–2.97× under Poisson Init.
+Preventing stalled updates and restoring weight norms, how-
+ever, does not guarantee that every expert layer contributes
+when each block’s routed experts are masked individually
+(Figure 4h). Although LLAL eliminates stalled updates and
+restores norms across depth, it concentrates expert contribu-
+tion heavily onto Block 1 (∆L = 0.38 nats) and collapses
+Blocks 2 through 10 to 0.002–0.004 nats at step 20k. As a
+result, LLAL leaves only 22 of 31 expert layers above the
+0.005-nat threshold, fewer than Base (28 of 31, which drops
+below threshold only in Blocks 17 through 19), whereas
+Poisson Init keeps all 31 MoE blocks contributing.
+Training dynamics.
+Across the 20k-step trajectory (Fig-
+ure 4b), Base, ShortConv, LLAL, and PosChannel remain
+capped at 14 to 18 active MoE attention blocks, whereas
+Poisson Init reaches 29 by step 1k, 30 across steps 2k–
+6k, and all 31 from step 10k onward. Sustained upstream
+context keeps shallow experts learning throughout training
+(panel c): removing the routed experts of Blocks 1 through
+6 together plateaus at +0.34 nats from step 12.5k onward in
+Base and reaches +0.60 and +0.65 nats at step 20k in LLAL
+and PosChannel, whereas Poisson Init climbs to +0.79 nats
+(matched in expert removal only by ShortConv at +0.80,
+where inactive shallow attention routes local 3-gram sig-
+nal through the MoE convolution). Turning to parameter
+stalling in Block 1, the shallowest MoE layer (panel d), Base
+reaches 89% stalled routed-expert parameters by step 20k,
+PosChannel relapses from 22% at step 6k to 69% at step 20k
+because Blocks 1 and 2 fail to wake, and ShortConv climbs
+to 31%, whereas Poisson Init holds this share to 22% with-
+out requiring LLAL’s direct Block-1 supervision (0.4%).
+Attention head adaptation.
+Because Poisson Init pre-
+scribes positional windows only at step zero, Table 3 and
+Figure 6 test whether the 512 attention heads remain locked
+8
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+Base
+ShortConv
+LLAL
+PosChannel
+Poisson Init
+0%
+50%
+100%
+Attention heads (%)
+(a) Shallow–mid (Blocks 0–19)
+Base
+ShortConv
+LLAL
+PosChannel
+Poisson Init
+(b) Full depth (Blocks 0–31)
+Local (0–8 tokens)
+Short (9–64 tokens)
+Medium (65–256 tokens)
+Broad (>256 tokens)
+Figure 6. Distribution of attention-head lookback scales at step 20k
+for the 5B sparse MoE, grouped by each head’s empirical median
+lookback distance (tokens back reaching 50% cumulative attention
+weight). We compare shallow-to-middle Blocks 0–19 (320 heads,
+left) and all Blocks 0–31 (512 heads, right). Compared with
+baselines that remain skewed toward broad scales with scarce local
+heads, Poisson Init retains balanced multi-scale coverage.
+in fixed positional filters or adapt to content (full break-
+downs in Section B.1). At step 500, Poisson Init still re-
+flects its step-zero windows (H = 0.67, with 144 wide
+near-uniform heads). By step 6,000, near-uniform heads
+drop to 0 (0 at step 20,000, vs. 30 remaining in LLAL)
+while mean entropy falls to 0.53 and reaches 0.49 with
+375 focused heads by step 20,000, outperforming Base
+(0.59 and 220), ShortConv (0.61 and 227), LLAL (0.57
+and 289), and PosChannel (0.54 and 292; purely positional
+previous-token heads likewise fall from 19 at step 500 to
+7 at step 20,000, matching 6 in Base). Even as heads be-
+come content-selective, shallow-to-middle Blocks 0–19 re-
+tain balanced multi-scale coverage at step 20,000 (16% lo-
+cal, 25% short, 33% medium, and 27% broad heads under
+Poisson Init, whereas Base and ShortConv leave 94% and
+77% above 256 tokens with only 2 local heads ≤8 tokens,
+and LLAL leaves 76% above 256 tokens). Across head
+indices h = 0, . . . , 15, block-median lookbacks continue to
+span 2.0 to 501 tokens, shifting within-block scale correla-
+tion r only from +0.99 at step 500 to +0.71 at step 20,000,
+whereas all four baselines show no head-index ordering
+(r ∈[−0.03, +0.02]).
+4.5. Ablation Studies
+Effect of AdamW ϵ on routed experts.
+Because sparse
+top-k routing dilutes routed-expert gradient moments rel-
+ative to dense parameters (Section B.3), Table 4 com-
+pares unmodified Poisson Init against lowering routed-
+expert AdamW ϵ by 25× (+ Scaled expert ϵ, ϵexpert ≈
+3.9 × 10−10) across the full 20,000 steps. Validation losses
+remain virtually indistinguishable throughout pretraining
+(2.9394 vs. 2.9398 at step 6k and 2.6953 vs. 2.6948 at
+step 20k, differing by at most 0.0011 nats from step 6k on-
+ward and 0.0007 nats after step 14k, well within duplicate-
+Base rerun drift), while both runs hold stalled attention
+Table 3. Specialization across all 512 attention heads (32 × 16) in
+the 5B sparse MoE. Entropy is mean normalized attention entropy
+H ∈[0, 1]; Focused and Uniform count heads with H < 0.6
+and H > 0.9; Scale r is block-averaged Spearman correlation
+between head index h and median lookback distance. Bold marks
+the best step-20k value per column.
+Content Selectivity
+Multi-Scale
+Method
+Step Entropy ↓Focused ↑Uniform ↓
+Scale r ↑
+Base
+20k
+0.59
+220
+0
+−0.02
+ShortConv
+20k
+0.61
+227
+1
+−0.03
+LLAL
+20k
+0.57
+289
+30
++0.01
+PosChannel
+20k
+0.54
+292
+0
++0.02
+Poisson Init 0.5k
+0.67
+192
+144
++0.99
+Poisson Init
+6k
+0.53
+322
+0
++0.84
+Poisson Init 20k
+0.49
+375
+0
++0.71
+Table 4. Step-20k ablations on the 5B MoE testing 25×-lower
+routed-expert AdamW ϵ (+ Scaled expert ϵ) and zeroed Wo (vs.
+variance-matched γh ¯
+Wo); shading marks default Poisson Init. Ac-
+tive Attn. counts active attention blocks, B1 Stall is the stalled
+Block-1 routed-expert percentage, and B1–6 ∆L is the loss rise
+(nats) from jointly removing Blocks 1–6 routed experts. Duplicate-
+Base late-training loss drift is 0.0012–0.0016 nats (Section E.5).
+Variant
+Val.
+Loss ↓
+Active
+Attn. ↑
+B1
+Stall ↓
+B1–6
+∆L ↑
+Base
+2.7804
+14/31
+89.2 +0.34
+Poisson Init
+2.6953 31/31
+22.4 +0.79
++ Scaled expert ϵ
+2.6948
+31/31
+14.9 +0.85
++ Scaled expert ϵ, zeroed Wo
+2.7028
+26/31
+40.8 +0.74
+parameters to 0.3% and keep all 31 attention layers and all
+31 routed-expert layers contributing. Reducing ϵexpert by
+25× modestly trims the residual sub-10−8 tail in Block 1
+from 22.4% to 14.9% at step 20k (1.1% vs. 1.0% across
+all 31 blocks), confirming alongside Jin et al. (2026) that
+step-zero multi-scale context rather than ϵ scaling drives the
+pretraining gain.
+Rescaling the output projection Wo.
+Holding scaled ex-
+pert ϵ fixed in Table 4 (bottom two rows), zeroing Wo starts
+slightly lower at step 1k than variance-matched rescaling
+γh ¯Wo (3.8530 vs. 3.8630). However, rescaled non-zero Wo
+overtakes Wo = 0 right after warmup, leads by 0.0054 nats
+at step 6k (2.9398 vs. 2.9452), and widens its advantage to
+0.0080 nats by step 20k (2.6948 vs. 2.7028). Muting step-
+zero context with Wo = 0 weakens early-middle Blocks 3–
+10 attention (0.42 vs. 0.58 nats at step 20k, and 0.26 vs.
+0.51 nats at step 6k), drops contributing attention blocks
+from 31 to 26, lowers joint Blocks 1–6 expert contribution
+(+0.74 vs. +0.85 nats), and nearly triples Block-1 stalled
+expert parameters by step 20k (40.8% vs. 14.9%). Elimi-
+nating Block-1 stalling with auxiliary supervision cannot
+substitute for rescaled Wo (Section B.4): pairing zeroed-Wo
+9
+Poisson-Kernel Attention Initialization for Sparse MoE Pretraining
+Poisson or shifted Frequency Ladder with LLAL cuts Block-
+1 stalling to 0.1% and 0.0% at step 6k, yet re-suppresses
+attention in Blocks 3 through 10 and leaves step-6k valida-
+tion loss unchanged within rerun noise (2.9433 vs. 2.9452
+and 2.9402 vs. 2.9417), still trailing standalone Poisson Init
+(2.9394).
+Full-depth coverage and step-zero prior variants.
+Com-
+paring partial- and full-depth rotary initializations in Ta-
+ble 2 directly quantifies cross-layer competition: restricting
+discrete four-head offsets (∆∈{1, 2, 3, 4}) to Blocks 0
+through 19 in Local (Shallow) wakes shallow-to-middle at-
+tention (0.99 and 1.42 nats across Blocks 3–10 and 11–19)
+at the cost of starving uninitialized deep Blocks 20 through
+31 (14.0% mean and 82.7% worst-block attention stalling,
+with 0.08 vs. 1.15 nats deep ∆L in full-depth Local), drop-
+ping contributing attention blocks from 30 to 20 and degrad-
+ing step-6k validation loss from 2.9415 to 2.9498. Across
+full-depth priors at ϵ = 10−8, hyperparameter-free Poisson
+Init reaches 2.9394 at step 6k, matching or slightly improv-
+ing on Frequency Ladder (2.9417, where zeroed Wo leaves
+Blocks 3–10 at 0.24 nats) and Local (2.9415) without dis-
+crete offset lists or tuned amplitudes.
+Poisson versus shifted Cauchy kernels.
+Moving each
+head’s window peak away from ∆= 0 toward ∆= τh
+runs into discretization limits on P = 16 RoPE planes (Fig-
+ure 19): centering a narrow Cauchy peak at ∆= 1 on the
+sharpest head (τ0 = 1) causes severe truncation smearing
+(total-variation error TV = 0.38), whereas aligned Poisson
+damping matches its continuous target closely (TV = 0.10).
+At matched ϵ = 10−8, γh ¯Wo rescaling, and 1× bias learn-
+ing rate (Table 2), Cauchy Init reaches 2.9382 at step 6k
+alongside 30/31 active attention layers and 0.4% stalled
+routed experts, virtually indistinguishable from Poisson Init
+(2.9394, 30/31, 0.5%; gap 0.0012 nats, less than a third
+of the 0.0041-nat duplicate-Base drift). Thus breaking the
+RoPE zero-frequency saddle with a full-depth multi-scale
+local prior—rather than shifting peaks off ∆= 0—drives
+the pretraining gain, while aligned Poisson Init avoids high-
+frequency truncation smearing and requires no additional
+kernel hyperparameters.
+5. Related Work
+Fine-grained sparse MoE architectures (Dai et al., 2024;
+Krajewski et al., 2024; DeepSeek-AI, 2024b) with auxiliary-
+loss-free load balancing (Wang et al., 2025) substantially
+increase expert sparsity at low active compute, yet expose
+shallow routed experts to update stalling and weight-norm
+shrinkage under AdamW (Loshchilov & Hutter, 2019; Jin
+et al., 2026; Wen et al., 2026). Jin et al. (2026) address this
+pathology with a temporary early-layer language modeling
+auxiliary loss (LLAL). Frontier systems instead alter the
+architecture, keeping leading blocks dense (DeepSeek-AI,
+2024b; Kimi Team, 2025) or adding local convolutions and
+n-gram lookup modules (Allen-Zhu, 2025; Thinking Ma-
+chines Lab, 2026; Dial, 2026; Cheng et al., 2026) to supply
+neighboring-token context directly to experts.
+In contrast, we trace shallow expert starvation upstream to
+standard RoPE (Su et al., 2024): although its frequency
+planes separate local positional attention from longer-range
+semantics (Barbero et al., 2025), bias-free initialization
+starts as uniform averaging and withholds early cross-token
+context. Poisson Init activates this frequency hierarchy from
+step zero, supplying multi-scale context without modifying
+the architecture or objective.
+6. Limitations
+Our experiments are conducted with AdamW, where sparse
+early-layer gradients fall below ϵ and shrink under decou-
+pled weight decay; evaluating how Poisson Init interacts
+with orthogonalized and norm-constrained optimizers such
+as Muon and Muon Hyperball (Wen et al., 2026) remains
+important future work. In addition, Poisson Init relies on
+RoPE and is evaluated on an MLA sparse MoE backbone,
+leaving standard GQA/MHA architectures and non-rotary
+positional encodings untested.

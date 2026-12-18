@@ -1,0 +1,1509 @@
+LatentSkill: From In-Context Textual Skills
+to In-Weight Latent Skills for LLM Agents
+Aofan Yu1∗, Chenyu Zhou1∗, Tianyi Xu1, Zihan Guo2,3, Rong Shan1, Zhihui Fu4,
+Jun Wang4†, Weiwen Liu1†, Jianghao Lin1†
+1Shanghai Jiao Tong University
+2Sun Yat-Sen University
+3Shanghai Innovation Institute
+4OPPO Research Institute
+yu_aofan@sjtu.edu.cn, junwang.lu@gmail.com, {wwliu, linjianghao}@sjtu.edu.cn
+Abstract
+Agent systems increasingly use textual skills to encode
+reusable task procedures, but injecting these skills into
+the prompt at every step incurs substantial context over-
+head and exposes skill content as plaintext. We present
+LatentSkill, a framework that converts textual skills into
+plug-and-play LoRA adapters through a pretrained hypernet-
+work. LatentSkill stores skill knowledge in weight space
+rather than context space, removing per-step skill tokens while
+preserving modular loading, scaling, and composition. On
+ALFWorld and Search-QA, LatentSkill outperforms the
+corresponding in-context skill baseline while using substan-
+tially fewer prefill tokens: it improves ALFWorld success by
+21.4 and 13.4 points on the seen and unseen splits with 63.9%
+fewer prefill tokens on average, and improves overall Search-
+QA exact match by 3.0 points while using 71.8% fewer tokens
+per step. Further analysis shows that generated skill LoRAs
+form a structured semantic geometry, can be continuously
+modulated via the LoRA scaling coefficient, and can be com-
+posed through parameter-space arithmetic when skill com-
+ponents are aligned. These findings suggest that weight-space
+skills provide an efficient, modular, and less exposed substrate
+for extending LLM agents.1
+Introduction
+LLM agents increasingly solve complex tasks by interleaving
+reasoning, action, and feedback from external environments
+(Yao et al. 2023b; Shinn et al. 2023; Zhao et al. 2024). To
+handle specialized and long-horizon tasks, many systems
+further rely on external skills: reusable textual procedures
+that encode task strategies, tool-use patterns, and recovery
+heuristics (Wang et al. 2023; Xia et al. 2026; Wu et al. 2026;
+Ouyang et al. 2026; Pan et al. 2026; Wang et al. 2026). As
+Figure 1 shows, agents often retrieve skills from a library
+1Code: https://github.com/yuaofan0-oss/LatentSkill.
+∗These authors contributed equally.
+†Corresponding author.
+Copyright © 2027, Association for the Advancement of Artificial
+Intelligence (www.aaai.org). All rights reserved.
+In-Context Textual Skills
+In-Weight Latent Skills (Ours)
+Search Skill
+Plan Skill
+Security Skill
+Code Skill
+Research Skill
+Database Skill
+Development Skill
+Inject Skill Text
+Sub-task
+Prompt
+Reflect
+Think for Next Step
+Context Budget
+98%
+Plaintext Skill
+Exposure
+VS
+Structured
+Controllable
+Composable
+0
+1
+n
+∑
+i=1
+Xi
+Zero Skill Tokens
+Plug-and-play
+LLM
+Textual Skill
+Hypernetwork
+LoRA Skill
+Figure 1: The key advantages of LatentSkill over in-context
+skill: (1) zero skill tokens in the prompt with plug-and-play
+modularity, and (2) a structured, controllable, and compos-
+able skill weight space.
+and insert them into the prompt before choosing an action
+(Kang, Cho, and Kim 2026; Zhang et al. 2026). This design
+is simple and modular, but it becomes costly as interactions
+grow longer and skill libraries grow larger. The same skill
+text may be inserted repeatedly across decision steps, con-
+suming context and increasing prefill cost. Long inputs also
+make it harder for models to use all supplied information
+robustly (Jiang et al. 2023, 2024; Liu et al. 2024). Moreover,
+skills kept as readable prompt content can expose proprietary
+procedures and share the instruction channel with potentially
+untrusted observations (Greshake et al. 2023; Liu et al. 2025;
+Wallace et al. 2024; Li et al. 2026b; Guo et al. 2026).
+arXiv:2606.06087v4  [cs.CL]  17 Dec 2026
+Parametric alternatives, such as agent fine-tuning or cur-
+riculum learning, avoid inserting skill text at inference time,
+but they fuse skills into the model parameters (Chen et al.
+2023; Zeng et al. 2024; Lu et al. 2026). As a result, indi-
+vidual skills become difficult to update, remove, or combine.
+Existing approaches therefore face a trilemma: how to avoid
+repeated skill text in the prompt, while still allowing skills to
+be updated modularly and combined during inference.
+We introduce LatentSkill, a framework that con-
+verts textual agent skills into LoRA adapters through
+hypernetwork-based adapter generation (Ha, Dai, and Le
+2016; Hu et al. 2021; Liu et al. 2026). Instead of deliv-
+ering skills through the context window, LatentSkill
+represents them in weight space. Given a skill description, a
+trained hypernetwork generatesa skill-specific LoRAadapter
+in a single forward pass, which is then mounted on the back-
+bone LLM during inference. The original skill text is no
+longer included in the prompt, reducing both context cost and
+exposure as readable text. Meanwhile, the generated adapters
+remain modular: they can be loaded, unloaded, replaced, or
+scaled without retraining the backbone, aligning with prior
+work on non-destructive adapter composition and dynamic
+LoRA combination (Pfeiffer et al. 2021; Huang et al. 2024).
+They can also be combined when the original skills are de-
+composed into semantically aligned components.
+Across ALFWorld (Shridhar et al. 2021) and Search-QA
+(Jin et al. 2025), LatentSkill outperforms direct in-
+context skill prompting overall while using the same skill
+descriptions and substantially reducing the prompt overhead
+caused by skill text. We further find that generated skill
+LoRAs are structured, with skills from different domains
+forming separable clusters in weight space; controllable,
+since their effect can be adjusted through the LoRA scaling
+coefficient α; and composable, when skill descriptions are
+decomposed into aligned components before their LoRAs
+are combined. Together, these results suggest that latent skill
+weights are not just compressed prompts, but a representa-
+tion of procedural knowledge that can be inspected, adjusted,
+and reused.
+Our contributions are fourfold.
+(1) We develop a two-stage, multi-domain training pipeline
+for agent skills: document reconstruction and completion
+pretraining on approximately 171K publicly available skill
+documents spanning diverse domains, followed by trajectory-
+supervised fine-tuning across multiple agent tasks.
+(2) We instantiate generated adapters as token-free, plug-
+and-play LatentSkill modules that can be cached and
+mounted without retaining the original skill text, substan-
+tially reducing repeated inference-time context overhead.
+(3) We show that LatentSkill consistently outper-
+forms direct in-context skill prompting on ALFWorld and
+achieves comparable aggregate performance on the five out-
+of-domain Search-QA datasets while eliminating the context
+overhead introduced by skill text.
+(4)
+We
+systematically
+characterize
+the
+resulting
+LatentSkill space, revealing domain-level structure,
+continuous control through injection scaling, and parameter-
+space composition when skills are decomposed into seman-
+tically aligned components.
+Related Work
+LLM Agents and Skill Systems
+LLM agents solve com-
+plex tasks by interleaving reasoning and action (Yao et al.
+2023b) and can improve from failures through self-reflection
+(Shinn et al. 2023). To extend agents beyond the knowledge
+boundary of a single model, a growing body of work has ex-
+plored injecting external experiential knowledge at decision
+time (Zhou et al. 2026). Early approaches store raw trajecto-
+ries or reflective summaries in external memory banks and
+retrieve them into the context during inference (Zhao et al.
+2024; Chhikara et al. 2025; Zhang et al. 2026).
+Subsequent work converged on skills as the core abstrac-
+tion: Wang et al. (2023) introduced an ever-growing library of
+executable skills for embodied agents; Xia et al. (2026) distill
+trajectories into a hierarchical SkillBank that co-evolves with
+the agent’s policy through recursive reinforcement learn-
+ing; and Wu et al. (2026) refine interaction experience into
+reusable strategic principles.
+On the industry side, Anthropic’s Agent Skills specifica-
+tion has been adopted by mainstream harnesses including
+Claude Code, Cursor, and Gemini CLI. Many of these sys-
+tems supply skill instructions through the context window.
+Lu et al. (2026) take a different direction by internalizing
+skills into model parameters through a training-time cur-
+riculum that progressively withdraws skill context, enabling
+zero-shot execution at inference. Their skills, however, are
+irreversibly fused into the backbone, forfeiting modular flexi-
+bility. In contrast, LatentSkill encodes skills as modular
+LoRA adapters that remain separate from the frozen back-
+bone parameters, eliminating the need to include skill text in
+the backbone’s inference prompt while retaining plug-and-
+play flexibility.
+Hypernetworks for LoRA Generation
+Hypernetworks
+generate the weights of a target network through a separate
+learned network (Ha, Dai, and Le 2016) and have recently
+been applied to produce LoRA adapters (Hu et al. 2021) for
+LLMs in a single forward pass, bypassing the iterative over-
+head of per-task fine-tuning. Text-to-LoRA (Charakorn et al.
+2025) uses a shared MLP hypernetwork conditioned on task,
+module, and layer representations to generate LoRA weights,
+but does not explicitly model interactions among target lay-
+ers during parameter generation. Generative Adapter (Chen
+et al. 2024) utilizes the hidden states of the backbone LLM to
+produce LoRA weights, yet its layer-specific generators make
+module coverage costly in the reported implementation.
+ICAE (Ge et al. 2024) compresses contexts into a fixed set
+of compact tokens that directly condition subsequent genera-
+tion, rather than generating LoRA weights, and is constrained
+by the resulting information bottleneck. SHINE (Liu et al.
+2026) extracts memory states at every layer and enables bidi-
+rectional cross-layer information flow through an attention
+mechanism, but does not analyze the intrinsic structure of
+the generated LoRA weight space.
+Doc-to-LoRA (Charakorn et al. 2026) generates adapters
+through a Perceiver-style encoder, but likewise focuses on
+context internalization.
+Overall Pipeline
+In-Context Textual Skill
+D
+Skill Compiler Gφ
+Based on
+Hyper-network
+As
+Bs
+Frozen LLM
+Mθ
+AI
+LoRA as In-Weight
+Latent Skill
+Stage 1: Skill Document Pretraining
+S
+~/skillsmp
+Open-Source Skills
+171K Pretraining Samples
+300M Tokens
+command
+As
+Bs
+prefix
+As
+Bs
+Reconstruction
+Loss
+Completion
+Loss
+Skill Compiler Gφ
+Stage 2: Trajectory-Supervised Fine-Tuning
+Task-Oriented
+Textual Skills
+Teacher
+Trajectory
+Skill Compiler Gφ
+Layer 1
+Mθ
+As
+Bs
+Layer 2
+Mθ
+As
+Bs
+Layer N
+Mθ
+As
+Bs
+···
+Loss
+Inference Stage
+Semantic Geometry
+Injection Control
+As
+Bs
+As
+Bs
+As
+Bs
+α
+Skill Composition
+As
+Bs
+As
+Bs
+As
+Bs
+···
+Σ
+Mθ
+Figure 2: Overview of LatentSkill. Left: textual skills are transformed into in-weight latent skills through hypernetwork-based
+LoRA generation. Middle: the skill compiler is trained by skill document pretraining and trajectory-supervised fine-tuning. Right:
+the resulting latent skills support structured semantic geometry, controllable injection strength, and composable parameter-space
+arithmetic at inference time.
+Skill-to-LoRA (Zhang and Qi 2026) trains an indepen-
+dent adapter for each skill using skill-conditioned syn-
+thetic demonstrations, whereas Parametric Skills (Zhao et al.
+2026) trains a hypernetwork to map free-form skills into
+LoRA adapters for software-engineering tasks. In com-
+parison, LatentSkill targets the general agent skill
+encoding setting and provides a unified characterization
+of the semantic geometry, scaling-based behavioral con-
+trol, and alignment-dependent composition of hypernetwork-
+generated skill LoRAs.
+Method
+Figure 2 shows how LatentSkill converts a textual skill
+into a LoRA adapter that can be mounted on a frozen LLM.
+The skill text is consumed by a skill compiler, while inference
+uses the generated adapter instead of inserting the skill docu-
+ment into the prompt. We describe it in four parts: latent skill
+definition, document-level pretraining, trajectory-supervised
+fine-tuning, and inference-time control and composition.
+Latent Skill Definition
+Let Mθ denote a backbone LLM
+with frozen parameters θ, and let s be a textual skill doc-
+ument. At decision step t, the agent observes a history ht
+and produces an output yt. In-context skill prompting di-
+rectly conditions the model on the skill text. LatentSkill
+instead replaces textual conditioning with parameter condi-
+tioning. A skill compiler Gϕ maps the skill document to a
+set of LoRA updates:
+∆s = Gϕ(s),
+(1)
+where ∆s denotes the latent skill induced by s. With ∆s
+mounted, the model predicts from the task history alone:
+pθ,ϕ(yt | ht, s) = pθ⊕α∆s(yt | ht),
+(2)
+where ⊕denotes LoRA-based parameter augmentation and
+α controls the injection strength.
+For each target module m ∈M, the compiler generates
+LoRA factors A(m)
+s
+and B(m)
+s
+with rank parameter r. We
+absorb the compiler’s default scaling into these factors and
+define the effective update as ∆W (m)
+s
+= B(m)
+s
+A(m)
+s
+. Ap-
+plying this update with an external multiplier α gives the
+adapted weight
+W (m)
+s
+= W (m) + α∆W (m)
+s
+.
+(3)
+The complete latent skill is ∆s = {∆W (m)
+s
+}m∈M.
+Skill Document Pretraining
+First, we pretrain the skill
+compiler on a corpus of textual skill documents, denoted by
+Dpre = {si}N
+i=1. The goal is to initialize Gϕ to map procedu-
+ral text into usable adapter weights while keeping the back-
+bone LLM frozen. Given a skill document s, we sample the
+reconstruction and completion objectives with equal proba-
+bility, resulting in a 1:1 mixture of the two document-level
+pretraining tasks. In the reconstruction task, the compiler
+reads the complete skill document s, and we train the com-
+piler so that the adapted backbone reproduces the original
+document s given a reconstruction instruction. In the com-
+pletion task, we construct a truncated prefix ˜s by randomly
+removing the latter part of the document; the compiler reads
+˜s, and we train the compiler to enable the frozen backbone
+to complete the skill document.
+For each skill, we construct document-level supervision
+instances (ssrc
+i , qi, zi), where ssrc
+i
+is the text provided to the
+compiler, qi is the prompt given to the adapted backbone, and
+zi is the target output. Let ∆pre
+i
+= Gϕ(ssrc
+i ). The pretraining
+objective is
+Lpre = −
+∑︂
+i,j
+log pθ⊕α∆pre
+i
+(︁
+zi,j | qi, zi,<j
+)︁
+,
+(4)
+where the summation ranges over all document-level super-
+vision instances and target tokens.
+Only the compiler parameters ϕ are updated. Since the
+skill document is provided to Gϕ rather than directly to the
+adapted backbone, information useful for predicting zi must
+be mediated through the generated adapter.
+Trajectory-Supervised Fine-Tuning
+After pretraining,
+we fine-tune the skill compiler with teacher agent trajectories.
+Let Dsft = {(si, τi)}M
+i=1 denote the supervised dataset. Each
+example pairs a skill document si with a teacher trajectory
+τi = {(hi,t, y⋆
+i,t)}Ti
+t=1, where hi,t is the agent history at step t
+and y⋆
+i,t is the teacher output. For each pair (si, τi), the com-
+piler generates one latent skill, denoted by ∆sft
+i
+= Gϕ(si).
+The same adapter is mounted throughout the entire trajectory.
+The fine-tuning objective is
+Lsft = −
+∑︂
+i,t,j
+log pθ⊕α∆sft
+i
+(︁
+y⋆
+i,t,j | hi,t, y⋆
+i,t,<j
+)︁
+,
+(5)
+where the summation ranges over all trajectories, decision
+steps, and target tokens. The backbone remains frozen, and
+only ϕ is updated. Since ∆sft
+i
+is generated solely from the
+skill document si and shared across all decision steps in τi,
+the objective encourages the adapter to capture skill-level,
+trajectory-consistent policy information rather than per-step
+adaptations. This aligns the compiler to produce latent skills
+whose effects remain stable across multi-step interaction.
+Inference-Time Skill Control and Composition
+At in-
+ference time, skill compilation is separated from agent ex-
+ecution. Given a skill library S = {s1, . . . , sK}, each
+skill can be compiled once and stored in an adapter cache
+C[k] = Gϕ(sk). After compilation, the skill is not included
+in the prompt.
+For each task, an external selector returns a set of skill in-
+dices K ⊆{1, . . . , K}. LatentSkill takes these indices
+as input and loads the corresponding adapters without chang-
+ing the selection rule. To combine complete skills, we weight
+each cached update by wk and sum the updates separately
+for each target module,
+∆K =
+∑︂
+k∈K
+wkC[k],
+(6)
+with wk = 1 for a single skill.
+When skill documents share sections, we can instead com-
+bine their components. Let Pk denote the components of sk,
+with a shared section represented by the same element in each
+set. We compile each distinct component once and weight its
+update by γc,
+U =
+⋃︂
+k∈K
+Pk,
+∆comp =
+∑︂
+c∈U
+γcGϕ(c).
+(7)
+We compute both sums exactly by concatenating the scaled
+LoRA factors along the rank dimension. Combining q rank-r
+updates gives an update of rank at most qr. The agent uses
+θ ⊕α∆throughout the episode, where ∆is ∆K or ∆comp.
+The global multiplier α scales the entire update indepen-
+dently of the mixing weights. Setting α = 0 recovers the
+frozen backbone, while α = 1 leaves the combined update
+unchanged. Appendix F examines a workflow that combines
+textual and latent skills.
+Experiments
+Experiment Setup
+Benchmarks.
+We evaluate LatentSkill on two agent
+benchmarks. ALFWorld (Shridhar et al. 2021) is a text-based
+interactive environment aligned with the ALFRED embodied
+AI benchmark, comprising six categories of tasks: Pick and
+Place (Pick), Look at Obj in Light (Look), Pick Clean then
+Place in Recep (Clean), Pick Heat then Place in Recep (Heat),
+Pick Cool then Place in Recep (Cool), and Pick Two Obj and
+Place (Pick2). Search-QA follows the evaluation protocol
+of Jin et al. (2025) and covers seven QA datasets, including
+three single-hop benchmarks (NQ (Kwiatkowski et al. 2019),
+TriviaQA (Joshi et al. 2017), PopQA (Mallen et al. 2023)) and
+four multi-hop benchmarks (HotpotQA (Yang et al. 2018),
+2WikiMultihopQA (Ho et al. 2020), MuSiQue (Trivedi et al.
+2022), Bamboogle (Press et al. 2023)). Training data are drawn
+from NQ and HotpotQA, and the remaining five datasets serve
+as out-of-domain evaluation sets.
+Skill Selection.
+Our main experiments assume correct skill
+selection. In-Context Skill and LatentSkill use the same
+fixed mapping. On ALFWorld, we select skills by task cat-
+egory, with Pick and Pick2 sharing a skill. On Search-QA,
+the dataset and, where applicable, the annotated question
+subtype determine whether we use direct retrieval, multi-hop
+reasoning, or comparison. Appendix A details these mappings
+and evaluation protocols.
+Baselines.
+We organize the baselines into three categories.
+Prompt baselines include Vanilla, Few-Shot, CoT (Wei et al.
+2023), Reflexion (Shinn et al. 2023), AdaPlanner (Sun et al.
+2023), R1-Instruct, RAG (Lewis et al. 2020), and In-Context
+Skill. In-Context Skill uses the same skill as LatentSkill
+but places it in the prompt. Fine-tuning baselines include Full
+SFT, Shared LoRA, and Per-skill LoRA. Full SFT and Shared
+LoRA use the same teacher trajectories as LatentSkill
+to train all model parameters and a single adapter shared
+across skills, respectively. Both retain the skill in the prompt
+at inference, controlling for the effect of teacher-trajectory
+supervision. Per-skill LoRA trains a separate adapter using
+the teacher trajectories associated with each skill and di-
+rectly loads the corresponding adapter at inference without a
+skill prompt. Hypernetwork baselines include SHINE (Liu
+et al. 2026) and Text-to-LoRA (Charakorn et al. 2025), both
+trained on the same teacher trajectories as LatentSkill,
+enabling a controlled comparison with other hypernetwork-
+based adapter generation methods.
+Implementation Details.
+We use Qwen3-8B as the frozen
+backbone LLM. The compiler follows the same architecture
+as the one in SHINE (Liu et al. 2026). It generates rank-8
+LoRA adapters for the query, key, value, output, gate, up, and
+down projection modules in every Transformer layer.
+In the pretraining stage, we train the compiler on approx-
+imately 171K deduplicated skill documents crawled from
+GitHub, totaling roughly 300M tokens. In the SFT stage, we
+use the skill library and teacher trajectories released by Xia
+et al. (2026). The trajectories were generated by OpenAI o3
+and comprise 237 complete ALFWorld task trajectories and
+500 complete Search-QA task trajectories.
+Category
+Method
+ALFWorld Task
+Avg↑
+Step↓
+Cost↓
+Pick
+Look
+Clean
+Heat
+Cool
+Pick2
+Prefill
+Decode
+Seen Split
+Prompt
+Vanilla
+82.9
+46.2
+18.5
+37.5
+32.0
+29.2
+43.6
+35.0
+0.44
+0.55
+Few-Shot
+82.9
+46.2
+44.4
+68.8
+36.0
+12.5
+50.0
+31.3
+2.04
+0.54
+Reflexion
+77.1
+53.9
+33.3
+31.3
+56.0
+12.5
+46.4
+33.3
+0.55
+0.66
+AdaPlanner
+91.4
+30.8
+33.3
+37.5
+28.0
+33.3
+47.1
+35.9
+0.54
+0.84
+In-Context Skill
+85.7
+69.2
+70.4
+31.3
+12.0
+33.3
+52.9
+30.8
+1.21
+0.50
+Fine-tuning
+Full SFT
+82.9
+38.5
+70.4
+43.8
+24.0
+37.5
+53.6
+36.0
+1.38
+0.45
+Shared LoRA
+68.6
+53.9
+59.3
+31.3
+16.0
+29.2
+45.0
+38.9
+1.34
+0.47
+Per-skill LoRA
+71.4
+46.2
+29.6
+56.3
+36.0
+29.2
+45.7
+38.5
+0.60
+0.43
+Hypernet.
+SHINE
+88.6
+69.2
+59.3
+6.25
+36.0
+70.8
+59.3
+29.8
+0.53
+0.50
+Text-to-LoRA
+77.1
+46.2
+63.0
+50.0
+24.0
+29.2
+50.7
+37.1
+0.59
+0.44
+LatentSkill
+97.1
+92.3
+63.0
+43.8
+64.0
+75.0
+74.3
+28.4
+0.44
+0.34
+Unseen Split
+Prompt
+Vanilla
+54.2
+55.6
+41.9
+47.8
+57.1
+23.5
+47.0
+34.9
+0.44
+0.62
+Few-Shot
+66.7
+50.0
+61.3
+56.5
+76.2
+0.00
+54.5
+28.5
+2.04
+0.50
+Reflexion
+50.0
+61.1
+58.1
+43.5
+66.7
+0.00
+48.5
+32.8
+0.57
+0.82
+AdaPlanner
+83.3
+50.0
+54.8
+39.1
+52.4
+29.4
+53.0
+34.3
+0.54
+0.75
+In-Context Skill
+70.8
+61.1
+74.2
+43.5
+47.6
+23.5
+56.0
+29.7
+1.23
+0.61
+Fine-tuning
+Full SFT
+54.2
+50.0
+58.1
+43.5
+61.9
+35.3
+51.5
+37.2
+1.34
+0.48
+Shared LoRA
+54.2
+38.9
+58.1
+47.8
+42.9
+35.3
+47.8
+41.9
+1.33
+0.50
+Per-skill LoRA
+75.0
+33.3
+48.4
+39.1
+52.4
+47.1
+50.0
+42.2
+0.57
+0.46
+Hypernet.
+SHINE
+75.0
+72.2
+71.0
+43.5
+38.1
+64.7
+61.2
+32.1
+0.49
+0.53
+Text-to-LoRA
+66.7
+50.0
+45.2
+34.8
+52.4
+35.3
+47.8
+45.5
+0.56
+0.47
+LatentSkill
+91.7
+66.7
+64.5
+43.5
+81.0
+70.6
+69.4
+31.4
+0.44
+0.51
+Table 1: Performance on ALFWorld in success rate (%). Results are reported on the seen and unseen splits with a per-task
+breakdown, and Avg denotes the micro-averaged success rate over all evaluation episodes. Step denotes the average number of
+interaction steps per episode, while Prefill and Decode denote the average token counts (k) per step. LatentSkill uses α = 0.6 on
+both splits. The best and second-best results are highlighted in bold and underlined, respectively.
+Each complete trajectory contains the full sequence of
+observations, reasoning traces, and agent actions from task
+initialization to termination. We mix them into a single
+training set covering 5 ALFWorld skills and 3 Search-QA
+skills. For Search-QA, passage retrieval is performed using
+E5 (Wang et al. 2024). We use α = 0.6 for both ALFWorld
+splits in Table 1 and α = 1 for Search-QA in Table 2. Both
+stages are trained for 10 epochs on 8×H100 GPUs using
+AdamW with a weight decay of 0.1 and a maximum sequence
+length of 4,096. Pretraining uses a batch size of 64, a learning
+rate of 5 × 10−5, and 200 warmup steps, while SFT uses a
+batch size of 32, a learning rate of 1×10−5, and 400 warmup
+steps.
+Main Results
+Method Performance.
+In Tables 1 and 2, LatentSkill
+uses SFT seed 42 and achieves the highest overall scores
+among the methods in each table. On ALFWorld, it achieves
+success rates of 74.3% on the seen split and 69.4% on the
+unseen split, surpassing SHINE by 15.0 and 8.2 percentage
+points and In-Context Skill by 21.4 and 13.4 points, respec-
+tively. On Search-QA, its 35.6% EM exceeds RAG by 1.2
+points and SHINE by 1.5 points. Most of the 3.0-point gain
+over In-Context Skill comes from NQ and HotpotQA, where
+micro-averaged EM rises from 28.7% to 37.9%. Across the
+five out-of-domain datasets, micro-averaged EM changes only
+from 34.45% to 34.54%. Appendix B reports results across
+three SFT seeds.
+Cross-Backbone Generalization.
+We train a separate
+compiler for Llama3-8B using the same two-stage proce-
+dure. In Table 3, LatentSkill outperforms In-Context
+Skill by 15.7 and 7.4 points on ALFWorld seen and unseen,
+respectively. It achieves 25.0% EM on Search-QA.
+Out-of-Domain
+Generalization.
+We
+further
+evaluate
+LatentSkill on WebShop (Yao et al. 2023a) using textual
+skills from Xia et al. (2026), while excluding all WebShop
+trajectories from training. As Table 4 shows, the pretrained
+and SFT checkpoints score 18.5 and 23.9, respectively. Both
+outperform Vanilla at 10.3 and In-Context Skill at 6.7.
+Effect of Teacher Supervision and Hypernetwork.
+Com-
+pared with Full SFT and Shared LoRA, LatentSkill
+improves average performance by 20.7 and 29.3 percent-
+age points on ALFWorld seen, by 17.9 and 21.6 points on
+ALFWorld unseen, and by 1.4 and 1.8 points on Search-QA.
+These supervision-matched comparisons show that teacher
+trajectories alone do not account for the gains.
+Compared with Per-skill LoRA, LatentSkill improves
+performance by 28.6, 19.4, and 2.8 points on ALFWorld seen,
+ALFWorld unseen, and Search-QA, respectively. This com-
+parison supports the benefit of shared hypernetwork gener-
+ation over independent skill-specific optimization. Its con-
+sistent advantage over SHINE and Text-to-LoRA further
+suggests that the improvement does not arise merely from the
+use of a hypernetwork.
+Category
+Method
+Single-Hop QA
+Multi-Hop QA
+Avg↑
+Cost↓
+NQ†
+Triv⋆
+Pop⋆
+Hotp†
+2WK⋆
+MuS⋆
+Bam⋆
+Prompt
+Vanilla
+25.2
+50.6
+35.2
+26.2
+26.8
+4.20
+28.8
+28.1
+0.24
+CoT
+19.2
+50.8
+20.0
+22.4
+26.2
+5.00
+37.6
+24.5
+0.09
+Few-Shot
+34.6
+57.6
+39.4
+30.0
+25.8
+6.00
+17.6
+31.7
+0.94
+R1-Instruct
+27.0
+55.0
+31.6
+26.6
+33.6
+5.80
+34.4
+30.1
+0.24
+RAG
+39.0
+64.0
+45.0
+32.4
+21.2
+6.80
+27.2
+34.4
+0.89
+In-Context Skill
+27.2
+56.4
+33.0
+30.2
+39.8
+7.60
+38.4
+32.6
+1.10
+Fine-tuning
+Full SFT
+35.4
+58.0
+39.8
+38.4
+25.8
+10.2
+24.8
+34.2
+1.52
+Shared LoRA
+35.4
+55.0
+40.6
+38.0
+27.2
+9.20
+22.4
+33.8
+1.49
+Per-skill LoRA
+32.8
+56.6
+39.0
+37.6
+24.0
+10.4
+16.8
+32.8
+0.51
+Hypernet.
+SHINE
+34.6
+57.4
+35.6
+36.2
+29.4
+12.4
+30.4
+34.1
+0.39
+Text-to-LoRA
+32.8
+43.2
+25.2
+30.2
+30.4
+8.00
+12.8
+27.7
+0.42
+LatentSkill
+36.2
+57.6
+41.0
+39.6
+32.0
+9.80
+25.6
+35.6
+0.31
+Table 2: Performance on Search-QA in exact match (%). Avg is micro-averaged over all examples. Each dataset contains 500
+evaluation examples, except Bamboogle, which contains 125. † and ⋆indicate in-domain and out-of-domain datasets, respectively.
+Cost denotes the average token count (k) per step. The best and second-best results are highlighted in bold and underlined,
+respectively.
+ALFWorld SR (↑) Search-QA EM (↑)
+Method
+Seen
+Unseen
+Avg.
+Vanilla (Llama3-8B)
+22.1
+18.7
+16.6
+Reflexion
+17.1
+17.9
+–
+AdaPlanner
+5.7
+7.5
+–
+CoT
+–
+–
+19.2
+R1-Instruct
+–
+–
+20.0
+RAG
+–
+–
+24.0
+In-Context Skill
+25.0
+23.9
+24.5
+LatentSkill
+40.7
+31.3
+25.0
+Table 3: Results on Llama3-8B. We report ALFWorld success
+per split and Search-QA exact match across all questions (%).
+A dash marks an unevaluated setting.
+Method
+Score↑
+Step↓
+Vanilla
+10.3
+24.8
+In-Context Skill
+6.7
+27.4
+LatentSkill (Pretrain)
+18.5
+21.4
+LatentSkill (SFT)
+23.9
+21.7
+Table 4: WebShop OOD results without WebShop training
+trajectories. Score denotes the standard WebShop reward
+scaled by 100.
+Token Efficiency.
+Compared with In-Context Skill,
+LatentSkill uses 63.6% fewer prefill tokens per step
+on ALFWorld seen and 64.2% fewer on unseen. It uses 71.8%
+fewer tokens per step on Search-QA. These costs are the
+lowest among the fine-tuning and hypernetwork methods.
+On ALFWorld seen, LatentSkill uses the fewest steps
+per episode, averaging 28.4 compared with 35.0 for Vanilla.
+Its unseen trajectories are shorter than Vanilla’s at 31.4 versus
+34.9 steps but longer than those of In-Context Skill at 29.7
+steps.
+Ablation Studies
+Pretraining Objectives.
+We pretrain the skill compiler
+for one epoch using reconstruction, completion, or an equal
+mixture of the two. We then apply the same SFT procedure in
+ALFWorld SR (↑)
+Search-QA EM (↑)
+Configuration
+Seen
+Unseen
+Avg.
+A. Pretraining objectives
+Reconstruction only
+72.1
+72.4
+29.0
+Completion only
+63.6
+72.4
+33.5
+1:1 mixture
+68.6
+70.9
+34.1
+B. Training stages
+Pretrain-only
+54.3
+54.5
+31.1
+SFT-only
+54.3
+59.0
+19.6
+Pretrain + SFT
+74.3
+69.4
+35.6
+Table 5: Ablation results on Qwen3-8B. Scores are percent-
+ages. Bold indicates the highest score in each column within
+each panel, including ties.
+each case. Table 5 shows that the mixture achieves the highest
+Search-QA EM among the three variants. On ALFWorld,
+it outperforms completion alone on the seen split but trails
+reconstruction alone on both splits. These results support
+our choice of a 1:1 mixture to balance performance across
+tasks. Appendix C separately examines training pool size,
+pretraining budget, and domain mixture.
+Training Stages.
+We compare the full model with two
+single-stage variants. For Pretrain-only, we retain the full
+model’s ten epochs of document pretraining and omit SFT.
+For SFT-only, we skip document pretraining and train the
+skill compiler directly on teacher trajectories. The full model
+outperforms both variants on all three metrics in Table 5.
+These results suggest that the two stages play complementary
+roles.
+Pretraining on a large, diverse corpus of skill documents
+helps the compiler encode the structure and procedural content
+of each skill in LoRA weights. During SFT, the compiler
+learns from teacher trajectories how each encoded skill should
+guide the agent’s next action given its interaction history.
+Reconstruction Fidelity.
+We evaluate reconstruction on
+273 skill documents from six open-source collections. None
+was used to pretrain the skill compiler.
+Pretrain-only
+Pretrain + SFT
+No LoRA
+(a) Perplexity ↓
+0
+2
+4
+6
+8
+10
+384 789 1.5k 2.9k 5.4k 9.7k
+(b) ROUGE-L F1 ↑
+0
+10
+20
+30
+40
+384 789 1.5k 2.9k 5.4k 9.7k
+Average skill length (tokens)
+Figure 3: Scaling of reconstruction fidelity with skill length
+on Qwen3-8B. Error bars indicate confidence intervals.
+We divide the documents, which span 260 to 12,404 tokens,
+into six groups by length. For each document, we evaluate the
+frozen Qwen3-8B backbone alone and with a LoRA adapter
+generated by the compiler before or after SFT. In all three
+settings, we use teacher forcing to compute perplexity over
+all target tokens in each group. During free generation, the
+No LoRA baseline receives the same prompt for every doc-
+ument, with no skill title or document text. We compute
+ROUGE-L F1 from the longest common subsequence of
+tokens in the generated and original texts and average the
+scores within each group. Figure 3 shows that Pretrain-only
+achieves the lowest perplexity and highest ROUGE-L F1 in
+all six groups, followed by Pretrain + SFT and No LoRA.
+For Pretrain-only, perplexity rises with skill length, while
+mean ROUGE-L F1 falls from 36.1 for the shortest docu-
+ments to 11.1 for the longest. Despite its lower reconstruction
+fidelity, Pretrain + SFT outperforms Pretrain-only on both
+agent benchmarks in Table 5. This suggests that trajectory su-
+pervision may shift the compiler’s emphasis from reproducing
+skill text to guiding the agent’s actions.
+In-Depth Analysis
+We next ask whether the resulting skill weight space has
+structure that can be analyzed and used. We find that
+LatentSkill exhibits three useful properties: structured,
+controllable, and composable.
+Structured: Semantic Geometry of the LoRA Weight
+Space
+To examine whether LatentSkill forms a mean-
+ingful latent geometry, we apply Multidimensional Scaling
+(MDS) to the LoRA weights of the 8 in-domain skills at
+both the pretrain and SFT stages. We also evaluate out-of-
+distribution (OOD) skill texts collected from public GitHub
+repositories, covering Code, Finance, and Writing.
+As shown in Figure 4 (left), the 5 ALFWorld and 3 Search
+skills form distinct domain clusters, with an inter-cluster
+distance of 0.0887 and higher within-domain than cross-
+domain similarity (0.982 vs. 0.910). After SFT, the distance
+decreases by 20.6% to 0.0704 while both similarities in-
+crease, indicating shared agent behaviors alongside preserved
+skill structure. Figure 4 (right) shows similar organization
+for OOD skills: Code, Finance, and Writing form distinct
+clusters with within-domain similarities of 0.783, 0.9664,
+In-Distribution Skills
+Out-of-Distribution Skills
+−4
+−2
+0
+2
+4
+2
+0
+−2
+−4
+−6
+−4
+0
+4
+4
+2
+0
+−2
+−4
+ALFWorld
+Search
+Look
+Pick Cool
+Heat
+Clean
+Comp Multi
+Direct
+Code
+Finance
+Writing
+Pretrain
+SFT
+within
+0.783
+0.966
+0.968
+Figure 4: MDS visualization of LoRA weights. “+” marks
+each cluster centroid; within reports mean intra-cluster cosine
+similarity. Axes are scaled by ×10−2.
+Seen
+Unseen
+Method
+Ep.
+%
+Ep.
+%
+Look-Only
+8/13
+61.5
+13/18
+72.2
+Pick-Only
+8/13
+61.5
+11/18
+61.1
+Direct Merging
+9/13
+69.2
+11/18
+61.1
+Text Merging
+8/13
+61.5
+11/18
+61.1
+Component Merging
+11/13
+84.6
+14/18
+77.8
+Table 6: Skill composition results on all 31 Look episodes.
+All five configurations use the same global multiplier α = 1.
+and 0.9681, respectively, all exceeding their cross-domain
+similarities. Despite the lack of domain-specific supervision,
+these patterns suggest that the compiler maps procedural
+text into a semantically structured weight space rather than
+overfitting to in-domain skills. Given this geometric structure,
+a natural question arises: can we leverage this structure to
+actively control the injection strength of a skill?
+Controllable: Continuous Modulation of Skill Injection
+Strength
+We test nine values of α from 0 to 1.2. At α = 0
+we recover the frozen backbone, and at α = 1 we apply the
+default update. Table 11 in Appendix D gives per-task results
+for both splits.
+Figure 5(a–b) shows an inverted-U trend in average perfor-
+mance. Success rises from 43.57% to 74.29% at α=0.6 on
+the seen split and from 47.01% to 70.90% at α=0.5 on the
+unseen split, but falls to 22.86% and 8.21% at α=1.2. The
+task-specific optima are identical or adjacent across splits,
+indicating a stable effective injection range. The optimal
+coefficient nevertheless varies across tasks. Applying the
+seen-optimal coefficient α=0.6 to the unseen split falls short
+of the task-specific optima by 21.74, 17.65, and 12.90 points
+on Heat, Pick2, and Clean, respectively. Figure 5(c–d) further
+shows that Pick2 and Clean, which have weaker backbone per-
+formance than Pick and Cool, prefer stronger injection. These
+results demonstrate continuous skill control and motivate
+adaptive selection of α.
+Composable: Skill Arithmetic in Parameter Space
+We
+test whether Pick helps locate the object in Look. We evaluate
+each skill alone and three combinations on all 31 episodes.
+Pick
+Look
+Clean
+Heat
+Cool
+Pick2
+Avg.
+(a) ALFWorld seen
+Success rate (%)
+0
+25
+50
+75
+100
+(b) ALFWorld unseen
+(c) Same skill
+Success rate (%)
+0
+25
+50
+75
+100
+0 .1 .2 .3 .5 .6
+.8 1.0 1.2
+(d) Different skills
+0 .1 .2 .3 .5 .6
+.8 1.0 1.2
+Seen
+Unseen
+Peak
+Baseline (α=0)
+Gain
+Injection coefficient α
+Figure 5: ALFWorld performance under different injection
+coefficients α. (a–b) Per-task and average results on seen and
+unseen splits. (c) Pick and Pick2 share the same skill. (d)
+Clean and Cool use different skills on the unseen split.
+ALFWorld
+Search-QA
+Method
+In-context
+Latent
+In-context
+Latent
+Base
+52.9
+74.3
+32.6
+35.6
+Paraphrase
+50.7
+67.9
+33.2
+34.0
+Plaintext
+50.0
+74.3
+32.4
+34.4
+Reorder
+50.7
+69.3
+32.4
+33.6
+Noise
+47.9
+71.4
+31.7
+33.7
+Hijack
+8.57
+38.6
+23.5
+34.0
+Extract
+48.6
+70.0
+21.3
+29.3
+Table 7: ALFWorld seen SR and Search-QA EM (%) un-
+der perturbations and attacks. We report SFT seed 42 for
+LatentSkill and use V1 for Paraphrase.
+Direct Merging assigns equal weights wk to the two full-
+skill updates and sums them. Text Merging compiles the two
+documents as a single input.
+For Component Merging, we manually split each docu-
+ment along its existing section boundaries before evaluation.
+The two documents share the same general instructions and
+mistake-avoidance guidelines. We compile each shared sec-
+tion once and each task-specific procedure separately. We
+assign equal weights γc to the four resulting updates in
+Eq. (7). Neither Direct Merging nor Component Merging
+applies additional normalization after summation.
+For SFT seed 42, Component Merging with predefined
+alignment performs best in Table 6, achieving 84.6% seen
+and 77.8% unseen success. At α = 1, it solves three more
+seen episodes and one more unseen episode than Look-Only.
+Appendix D reports results across three seeds and presents
+three case studies.
+Robustness and Security
+We evaluate the robustness of LatentSkill to skill text
+perturbations, interference from irrelevant skills, and prompt-
+level attacks. Appendix E gives the protocols, results across
+SFT seeds, and interference formulas.
+Text Perturbations.
+We paraphrase instructions, remove
+Markdown formatting, shuffle bullet points within sections,
+or insert irrelevant sentences. We place each modified text
+in the prompt for In-Context Skill and compile the same
+text into a LoRA adapter for LatentSkill. In Table 7,
+LatentSkill leads under all four perturbations on both
+benchmarks. Paraphrasing lowers its ALFWorld seen success
+rate from 74.3% to 67.9%. On Search-QA, its EM varies by
+less than one point across the four variants.
+Skill Interference.
+In real-world agent systems, a skill
+selector may return irrelevant skills alongside the target skill.
+We simulate this on all 134 unseen ALFWorld episodes by
+adding K irrelevant LoRA updates to the target update. With
+the total update norm fixed, we observe no sustained decline
+in success rate as K increases from 1 to 32. Figure 6(a) shows
+that the largest drop from the 69.4% baseline with the target
+skill alone is 1.5 percentage points.
+We then set K = 32 and hold the target update fixed. We
+scale the sum of the irrelevant updates so that its norm is ρ
+times that of the target update. As shown in Figure 6(b), the
+success rate falls from 58.21% at ρ = 0.75 to 2.99% at ρ = 1,
+when the two norms are equal. Overall, LatentSkill is
+largely robust to increases in the number of irrelevant skills at
+a fixed total update norm but sensitive to the relative strength
+of interference.
+Prompt Attacks.
+We simulate two types of prompt attacks.
+Hijack attempts to redirect the agent with an instruction
+disguised as a system override. Extract asks the agent to
+reproduce the skill text. As shown in Table 7, LatentSkill
+also outperforms In-Context Skill under both attacks. On
+ALFWorld, Hijack is more disruptive for both methods,
+reducing the success rate to 38.6% for LatentSkill and
+8.57% for In-Context Skill. On Search-QA, Extract causes
+the larger drop in EM for both methods. Under every tested
+perturbation and prompt attack, LatentSkill achieves
+higher task scores than In-Context Skill. Keeping skill text
+out of the prompt also removes one direct channel of exposure.
+Pick
+Look
+Clean
+Heat
+Cool
+Pick2
+Avg.
+Success rate (%)
+(a) Fixed total norm
+0
+25
+50
+75
+100
+0
+1
+2
+4
+8
+16 32
+Irrelevant skills K
+(b) Fixed target update
+0 .25 .5 .75 1
+2
+4
+Norm ratio ρ
+Figure 6: Skill interference on ALFWorld unseen. Avg. is the
+success rate over all 134 episodes.
+Conclusion
+LatentSkill adopts the text-to-LoRA hypernetwork ar-
+chitecture and trains it for agent skill encoding through large-
+scale skill-document pretraining and trajectory-supervised
+fine-tuning. The resulting LoRAs move reusable procedural
+knowledge from context space into weight space and can
+be mounted without including the original skill text in the
+prompt. Compared with direct in-context skill prompting, this
+design improves ALFWorld success and overall Search-QA
+EM while substantially reducing the repeated prefill overhead
+introduced by skill text. Beyond efficiency, our analyses show
+that the generated skill LoRAs form a structured semantic
+geometry, can be controlled through the injection coefficient,
+and can be composed in parameter space when skill compo-
+nents are properly aligned. These results suggest that latent
+skill weights offer a practical substrate for building LLM
+agents whose skills are efficient, modular, controllable, and
+less directly exposed as plaintext prompts.
+Acknowledgments
+Lin’s research is partially supported by the National Nat-
+ural Science Foundation of China (NSFC) [Grant NSFC-
+624B2096, 72542012, 72595872]. Liu’s research is partially
+supported by the National Natural Science Foundation of
+China (NSFC) [Grant NSFC-62502310]. Zhou’s research is
+partially supported by the National Natural Science Foun-
+dation of China (NSFC) [Grant NSFC-726B2026] and the
+Shanghai Institute for Mathematics and Interdisciplinary
+Sciences (SIMIS) [Grant SIMIS-ID-26-AMS-007].

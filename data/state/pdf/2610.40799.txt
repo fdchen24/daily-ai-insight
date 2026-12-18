@@ -1,0 +1,3631 @@
+CaPtain: Post-Training Open
+Robot-Use Agents with a Physics Critic
+Yijia Fan, Xilin He, Yilei Jiang, Dongming Wu, Jiaxu Wang, Xiangyu Yue†
+MMLab, The Chinese University of Hong Kong
+NovaXBot
+†Corresponding author: xyyue@ie.cuhk.edu.hk
+(every tool is a low-level API, down to IK motion control)
+Black bowl onto plate
+1  look
+2  reach
+3  grasp
+4  lift
+5  place
+6  finish
+0
+50
+100
+LIBERO
+0.0
+55.4 73.8
+LIBERO-PRO
+0.3
+59.5 78.5
+LIBERO-Plus
+0.0
+48.6 66.1
+LIBERO-MAX
+0.0
+45.6 65.6
+Qwen3.5-4B
+CaPtain-4B-SFT
+CaPtain-4B
+VLA
+WAM
+continuous
+actions
+pre-trained VLA
+action
+expert
+noise
+observation
+action history
+Transformer
+joint latent
+video
+diffusion
+action
+diffusion
+images + task
+CaPtain-Harness
+CaPtain-4B
+Python
+sandbox
+low-level
+robot API
+code
+robot
+receipts + images
+CaPtain-4B
+One successful episode
+Results on LIBERO
+Different structures
+Real robot
+RoboDojo
+RoboTwin 2.0
+Robot-use agent (ours)
+Figure 1 CaPtain-4B is a robot-use agent: a 4B open model, trained with CaPtain, that controls a robot by
+writing code against low-level primitives. RL with our physics critic improves it over SFT across LIBERO and
+three perturbation suites; it reaches 78.5 on LIBERO-PRO and transfers to new benchmarks without training
+on them.
+Project Page
+·
+Code
+·
+Models & Data
+Abstract
+Robot-use agents operate a robot the way computer-use agents operate a computer: they observe camera images, write
+code against perception and motion primitives, and read back the results. Current capable agents are not trained: they
+prompt closed frontier models in every episode or delegate manipulation to vision-language-action (VLA) skills, while
+small open vision-language models (VLMs) fail outright. We present CaPtain, a post-training framework that turns a
+small open VLM into a robot-use agent that makes every manipulation decision itself. CaPtain-Harness exposes only
+low-level perception, measurement, and guarded-motion primitives, returns a text receipt after every call, and is shared
+across five simulated benchmarks and a real robot. In-harness supervised fine-tuning (SFT) teaches the interface, and
+multi-turn reinforcement learning (RL) refines the agent from its own interactions. To credit tens of requests from a
+single outcome, RL uses a physics critic that reads privileged simulator state, such as object poses and grasp states,
+and credits each request by its change in predicted success; the critic is removed at test time. From Qwen3.5-4B (0%
+zero-shot), CaPtain-4B reaches 73.8% on held-out LIBERO (55.4% after SFT) and 78.5% on LIBERO-PRO, the best
+open-weight agent without a VLA skill, above several frontier-model agents. Its RL gains hold on three perturbation
+suites (+17.6 to +21.2 points), and removing critic credit costs 7.1 points. Without training on the target benchmarks,
+it reaches 83.3% on SimplerEnv WidowX and beats Gemini-3-Pro on CaP-Bench; adapted only in simulated twins, it
+runs on two real arms without real-world data.
+1
+arXiv:2610.40799v3  [cs.RO]  17 Dec 2026
+1
+Introduction
+Computer-use and coding agents operate a computer by issuing commands and reading back the results, and
+they are now routinely post-trained with supervised fine-tuning (SFT) followed by multi-turn reinforcement
+learning (RL) [20, 26, 27, 79]. A robot-use agent operates a robot in the same way: it observes camera images,
+writes code against perception and motion primitives, and reads back what physically happened. It builds on
+language models that write robot programs [30, 48, 64]. Because the program is composed at test time, the
+agent inherits the generalization of the model that writes it. Frontier models make such agents strikingly
+capable: used directly as a robot policy, GPT-6 Astra ranks above every public entry on the RoboDojo
+leaderboard [97], and with a coding harness it solves 94.0% of LIBERO-PRO episodes [73].
+Existing robot-use agents, however, are not trained. One line of work prompts closed frontier models in
+every episode [14, 44, 45, 55, 100]; these agents cannot be adapted to new robots or tasks and cannot run
+on onboard compute. Because a robot-use agent acts through tens of short calls per episode, the latency of
+each call directly sets how long the robot waits between motions and how quickly it reacts when the scene
+changes. Another line of work delegates manipulation to pre-trained vision-language-action models (VLAs)
+or skills [23, 53, 70, 73]: the code decides which skill to call, but the skill decides how to grasp, approach,
+and place, so learning can at best re-sequence skills. Small open vision-language models (VLMs) fail outright
+when asked to control a robot directly; Qwen3.5-4B solves none of the LIBERO episodes in our harness. This
+raises a natural question: can a small open VLM be post-trained, like a computer-use agent, into a robot-use
+agent that makes every manipulation decision itself?
+Post-training at the level of low-level primitives requires three things. First, an interface that exposes every
+manipulation decision to learning: where to grasp, from which direction to approach, and when to close the
+gripper must be written by the policy, not hidden inside a skill. Second, a starting point: a base model that
+never completes an episode cannot explore productively in RL. Third, and most critically, credit assignment:
+an episode spans tens of requests, most of which only perceive or verify, while the outcome is observed once at
+the end and physical effects often surface several turns later. Robot learning offers a lever here that language
+agents lack: training runs in simulation, where object poses, grasp states, and sub-goal progress are known
+exactly, while the deployed policy acts from its cameras alone.
+We present CaPtain, a post-training framework that turns a small open VLM into a robot-use agent, with
+one component for each requirement. CaPtain-Harness exposes 22 low-level perception, measurement, and
+guarded-motion primitives and nothing higher, returns a text receipt of what physically happened after every
+call, and keeps the same policy-facing API across five simulated benchmarks and a real robot. In-harness SFT
+on synthetic trajectories in the exact multi-turn format of deployment teaches the base model the interface.
+Multi-turn RL with a physics critic then refines the agent from its own interactions, building on streaming
+RL [26] and asymmetric actor-critic training [62]. The critic reads the simulator’s privileged physical state
+and credits each request by how much it changes the predicted probability of success, evaluated at a fixed
+request index so that elapsed time alone earns no credit; at test time, the policy sees only images and receipts.
+Applied to Qwen3.5-4B, CaPtain yields CaPtain-4B. It raises held-out LIBERO success from 0% to 55.4%
+after SFT and to 73.8% after RL. On LIBERO-PRO, it reaches 78.5%, ranking highest among open-weight
+agents without a VLA skill and outperforming the frontier-model agents K1 [45] (77.2%), WAA [100] (75.6%),
+and ASPIRE [55] (71.7%). In the same harness it also exceeds GPT-6 Astra (68.5%), the frontier model that
+generated most of its SFT data; after SFT alone it is below (59.5%). The RL gains hold under perturbation,
+from +17.6 to +21.2 points across LIBERO-PRO [104], LIBERO-Plus [19], and LIBERO-MAX [102]. The
+physics critic drives these gains: removing its per-request credit costs 7.1 points, and a critic-free GRPO
+baseline ends below its SFT initialization. Without target-domain training, CaPtain-4B reaches 83.3% on
+SimplerEnv WidowX and 75.0 on CaP-Bench, surpassing Gemini-3-Pro, and completes tasks on a real robot
+after adaptation in simulation alone. Running locally on two consumer GPUs at 1.2 s per request, it completes
+tasks 4–15× faster than frontier models in the Codex harness and re-grasps a moved object within seconds
+where they take minutes.
+Contributions.
+1. CaPtain, a post-training framework for robot-use agents: in-harness SFT followed by multi-turn RL with a
+2
+physics critic that turns privileged physical state into per-request credit and is removed at test time.
+2. CaPtain-Harness, a low-level robot-use interface with grounded text receipts and without skills or a VLA,
+shared unchanged across five simulated benchmarks and a real robot.
+3. Open CaPtain-4B, data, and infrastructure: model weights, in-harness SFT data, and the full training
+infrastructure (harness, SFT code, and streaming multi-turn RL system).
+2
+Related Work
+Robot-use agents.
+Code as Policies [48] and VoxPoser [30] showed that a language model can control a
+robot by writing programs over perception and control APIs. Recent agents scale this with frontier models
+and richer harnesses [7, 23, 37, 97]. Many reach their headline results with frontier models and no weight
+updates [14, 17, 25, 29, 31, 44, 55, 84, 95], at up to $22 per episode [14], a regime reviewed by a recent survey
+of in-context robot learning [28]. Others orchestrate a frozen VLA as a skill [22, 53, 73, 75, 88, 101] or use
+privileged simulator state or a success oracle at test time [45, 76, 100]. Few works train the code-writing model.
+CaP-X [21] applies GRPO to a single-turn, text-only 7B code model, while Guava [50] trains Qwen3.5-4B
+primarily via SFT. PyRUA [73], SenseNova-RoboRSI [70], and AgenticRoboRL [53] train agents on top of
+VLA, motion-planner, or skill primitives. CaPtain trains a small open VLM directly over low-level primitives
+to act from images and receipts alone.
+End-to-end policies and perturbation suites.
+VLAs [2, 33, 34, 52, 57, 58, 61] and world-action models [80, 83,
+86, 90] reach 94–98% on standard LIBERO, and RL post-training of VLAs raises in-distribution success [10,
+41, 51, 54, 59, 74, 92]. Perturbation suites [19, 102, 104] show that these policies remain sensitive to changes in
+objects, layouts, and instructions, even after RL post-training [74]. We find that the RL gains of a code-writing
+policy persist across all three suites (§4.1).
+Credit assignment and privileged critics.
+PPO [69] with GAE [68] and critic-free GRPO [71] are standard for
+LLM RL, and turn-level credit assignment for multi-turn agents is an active topic [3, 9, 20, 26, 32, 42, 47, 78,
+81, 85, 94, 98, 105]. The closest works convert a value or progress difference into turn-level credit using a
+game solver [82], acceptance checks [56], a distance estimator [93], or rule-based simulator predicates [13].
+Privileged critics for LLMs [27, 72, 77, 106] do not observe physical state. In robotics, asymmetric actor-
+critic [1, 16, 62] and privileged teachers [8, 36, 39] use full simulator state for non-language actors, including on
+LIBERO [96, 99]. CaPtain brings this asymmetry to a code-writing language-model actor and learns a value
+function over privileged physical state, since continuous manipulation has neither a solver nor a checklist.
+3
+CaPtain
+CaPtain trains a small open VLM as a robot-use agent (Figure 2). The agent acts in CaPtain-Harness (§3.1),
+is initialized by SFT in the harness (§3.2), and is trained with multi-turn RL in which a physics critic credits
+each request (§3.3). Implementation details are in Appendices A.1 and B.4–B.6.
+3.1
+CaPtain-Harness
+A ReAct loop over requests.
+A task is given as a natural-language instruction and a TASK.md file that
+describes the API, the coordinate frames and the success criteria. The agent runs a ReAct-style loop [40, 89]
+in which actions are code. An episode is a sequence of requests t = 1, . . . , T with T ≤60. At request t the
+policy observes the history ht = (ℓ, o1, a1, . . . , at−1, ot), where ℓis the task description with the initial head
+and wrist images, ak is the output of request k, and ok is what the harness returned. Each request is one
+model call, at ∼πθ(· | ht): reasoning followed by one or more calls to a persistent python tool, whose cell
+results, receipts and images form ot+1. The loop ends when a reply contains no tool call, normally after
+finish(), or when a budget on requests, physical actions or wall time runs out. Context management, the
+Python session and backend portability are in Appendix A.2 (overview in Figure 6).
+3
+“pick up the black
+bowl next to the
+cookie box and
+place it on
+the plate”
+head cam
+wrist cam
+Qwen3.5-4B
+VLM
+instruction
+images
+receipts
+own past code
+1 obs = observe()
+2 bowl = segment(
+3  "black bowl", obs, "head")
+4 g = (
+5  measure_object_geometry(
+6    bowl))
+7 move_to(
+8  
+9  quaternion=q)
+10 move_to(gripper="close")
+Perceive
+observe
+segment
+point
+mark_point
+Measure
+measure_object_geometry
+check_motion
+Act
+move_to
+hold
+recover
+release
+finish()
+SAM3 / Molmo
+low-level only · no skills
+reach
+grasp
+place
+segment ✓
+black bowl @
+(0.42, −0.08, 0.91)
+move_to ✓
+reached · 0.31 m
+gripper ✓
+closed · 6.2 N
+new images
+next request · ≤ 60 per episode · ends with finish()
+synthetic agent
+episodes (our harness)
+supervise code
++ tool calls
+Qwen3.5-4B
+init
+4 rollouts per start
+MuJoCo / LIBERO
+simulator
+exact state
+object poses
+grasp state
+sub-goal progress
+critic: chance of success
+trained online
+1
+0
+grasp → +credit
+credit per request
+1
+14
+request
+Qwen3.5-4B
+policy never sees simulator state
+policy update
+real robot
+LIBERO
+RoboTwin 2.0
+RoboDojo
+critic removed
+local 4B model · no VLA
+position=g.center+dz,
+Top: inference in CaPtain-Harness  ·  Bottom: training and test
+Task
+Policy
+Python cell
+Low-level API
+Execution
+Receipt
+Stage 1 · SFT
+Stage 2 · Reinforcement training
+Test
+Figure 2 Overview of CaPtain. Top: inference, one episode in CaPtain-Harness: at each request the policy writes a
+Python cell against a low-level API and receives text receipts and new images, for up to 60 requests. measure_object_-
+geometry returns measurements only (center, extents, heights); the grasp offset dz and orientation q are computed by
+the policy. Bottom: training and test: SFT on synthetic agent trajectories, then RL in which a physics critic turns
+privileged physical state into per-request credit; the critic is removed at test time.
+Low-level primitives only.
+The robot module exposes 22 capabilities plus finish() (Appendix A.4). Perception
+includes RGB-D observation, text-prompted segmentation with SAM 3 [6], pointing with Molmo2 [15], and
+mark_point, which back-projects a pixel the model chose. Measurement returns object geometry and contact
+checks. Motion consists of move_to (an end-effector pose or a jaw command), hold, recover and release;
+read-only planning and state queries complete the API. There are no grasp, place or open-drawer skills and
+no VLA.
+Division of labor.
+The harness measures, checks and executes; the policy decides. Measurement tools return
+what the cameras show: masks and metric points of detections, and object geometry (center, extents, top
+and bottom heights, footprint, yaw and the offset to a destination); they never return a grasp pose or an
+approach. Check tools such as check_motion and inspect_contact_geometry only evaluate a pose that the
+policy has already proposed, reporting reachability or how the jaws would meet the object, without executing
+anything. Execution turns a commanded end-effector pose into a straight Cartesian motion with inverse
+kinematics, self-collision checks and force monitoring, and a jaw command into a gripper motion. Everything
+in between is computed by the policy in its own code: the grasp position derived from the measured geometry,
+the gripper orientation, the pre-grasp and approach heights, the speed and contact mode, when to close and
+open the jaw, where to release, and when to call finish() (Figure 2; full episodes in Appendix A.6). Every
+approach vector, grasp pose and jaw command is therefore exposed to post-training.
+Receipts and success.
+After each robot call, the harness appends a short receipt of what physically happened:
+for motions, the stop reason, executed distance, peak force and jaw opening before and after; for perception,
+the detection identity, metric position and offset to the destination. The agent can also attach up to four
+camera images per cell. A completion gate checks the agent’s recorded measurements and may reject finish()
+twice before accepting it. Host success is the benchmark’s goal predicate on the final state; strict success also
+requires the agent to end the episode with finish(), since a robot that does not declare completion cannot be
+deployed.
+4
+3.2
+Initialization: SFT in the harness
+Qwen3.5-4B [65] scores 0% zero-shot in CaPtain-Harness, so we first fine-tune it on synthetic agent trajectories
+that frontier coding agents, mainly GPT-6 Astra, generated in the harness: about 26k examples and 0.86B
+tokens, a third of them visual QA (Appendix B.1). Trajectories use the same chat template, system prompt,
+TASK.md, tool schema and receipt format as in RL and at test time. Given τ = (h1, a1, . . . , hT , aT ), we
+supervise only agent tokens:
+LSFT(θ) = −
+T
+∑︂
+t=1
+wt
+|at|
+∑︂
+j=1
+log πθ
+(︁
+at,j | ht, at,<j
+)︁
+,
+(1)
+where wt = 0 masks turns with repeated execution failures or recovery loops. Visual question-answering
+examples are added with weight 0.5. Since at includes reasoning, the model learns to plan and read receipts,
+not only to emit code. To prevent the model from copying pixel coordinates from earlier mark_point calls,
+we replace them in the history with a mask token with probability 0.2. We train all language-model weights
+and freeze the vision tower.
+3.3
+RL with the physics critic
+RL maximizes J(θ) = Eτ∼πθ
+[︁
+R(τ) + ∑︁
+t ct
+]︁
+, where R is a terminal return and ct ≤0 are small per-request
+costs. With low-level primitives, an episode has dozens of requests and one sparse outcome, and each request
+must be assigned credit for its share of that outcome.
+Privileged state.
+Before each request, the simulator records a snapshot st that the policy never sees. From it we
+compute 36 features x(st): end-effector and jaw state; goal bookkeeping; distances between end-effector, target
+and destination; target lift and displacement; and articulated-joint positions with held flags (Appendix A.1).
+We exclude counters of the policy’s own behavior, such as the number of perception calls or failed calls; they
+act as proxies for elapsed time and absorb credit from grasping (Appendix C.3).
+The physics critic.
+The critic predicts host success from the physical state, the request index and the task:
+Vϕ(st, t) = σ
+(︂
+1
+5
+∑︁5
+k=1 fϕk
+(︁
+[x(st); t; etask]
+)︁)︂
+,
+(2)
+an ensemble of five small MLPs with averaged logits. It is warm-started on episodes of an earlier policy and
+co-trained online as in SAO [26], with a few steps per round on
+LV (ϕ) = −
+∑︂
+i
+∑︂
+t
+[︂
+yi log Vϕ(si,t, t)
++ (1 −yi) log
+(︁
+1 −Vϕ(si,t, t)
+)︁]︂
+,
+(3)
+where yi ∈{0, 1} is the host success of episode i. Each round’s advantages use the critic from before that
+round’s update. The critic is used only in training and is removed at test time.
+Same-t credit.
+The credit of request t is the change in predicted success it causes, plus its cost:
+δt = ct + Vϕ(st+1, t) −Vϕ(st, t)
+(t < T),
+δT = cT + Ri −Vϕ(sT , T).
+(4)
+Both terms of each difference use the same index t. Predicted success falls as the request budget is used up,
+so a standard TD error with V (st+1, t+1) would charge every request for the passage of time. Holding t fixed
+removes this term: the value difference in δt is nonzero only if the physical state changed. For a request
+that only perceives or verifies, the one-step δt is therefore near zero, however many tokens it contains. Such
+requests still receive credit through generalized advantage estimation [68], AGAE
+t
+= ∑︁
+k≥0 λkδt+k with λ = 0.9,
+from the physical actions they enable. Unlike standard TD errors, these δt do not telescope to Ri −Vϕ(s1, 1):
+5
+LIBERO
+PRO
+3 suites
+PRO
+4 suites
+Plus
+PRO
+4 categ.
+MAX
+Dynamic
+MAX
+Base
+0
+25
+50
+75
+Success rate (%)
+0.0
+55.4
+73.8
+0.3
+59.5
+78.5
+0.2
+49.2
+68.6
+0.0
+48.6
+66.1
+0.0
+48.8
+68.8
+0.0
+40.0
+61.2
+0.0
+51.2
+70.0
+a  Host success
+LIBERO
+PRO
+3 suites
+PRO
+4 suites
+Plus
+PRO
+4 categ.
+MAX
+Dynamic
+MAX
+Base
+0.0
+52.1
+67.5
+≤0.3
+56.7
+71.5
+≤0.2
+45.1
+58.9
+0.0
+44.6
+59.0
+0.0
+48.1
+60.6
+0.0
+40.0
+50.0
+0.0
+45.0
+63.8
+b  Strict success
+Qwen3.5-4B (base)
+CaPtain-4B-SFT
+CaPtain-4B
+Figure 3 Base model, SFT, and RL across the LIBERO benchmark family: (a) host and (b) strict success (%) on the same
+episodes. Strict success of the base model is bounded by its host success (≤). Episode counts and exact McNemar
+tests (p < 10−5 on all primary suites) are in Appendix D.1 and Table 14.
+they measure physical progress, not the return, which enters through a group-relative outcome term over
+G=4 rollouts per start state:
+Ai,t =
+(︁
+Gi −Ggroup
+)︁
++
+(︁
+AGAE
+i,t
+−AGAE
+i,·
+)︁
+,
+(5)
+where Gi = Ri + ∑︁
+t ci,t. The first term ranks rollouts from the same start state; the second ranks requests
+within a rollout. Advantages are divided by a running standard deviation, and all tokens of request t, including
+its reasoning, share Ai,t. A request whose cells produced only Python errors receives no positive credit and
+incurs a small extra penalty.
+Returns and costs.
+The terminal return separates outcomes that matter for deployment: Ri = 1 for success
+with finish(), 0.25 for success without it, 0 for other failures, −0.1 when the budget is exhausted, and −0.3
+for finish() on a failed state. The costs ct penalize failed or rejected physical actions, physical actions well
+beyond the typical count for the task, and any activity after the scene is solved. If all goals have held for 15
+requests without finish(), the episode is stopped as a missed finish. On the hardest long-horizon tasks, failed
+episodes receive small one-shot sub-goal rewards, bounded below a missed finish (Appendix B.3).
+Policy update.
+We use the streaming single-pass update of SAO [26] with double-sided token masking. With
+rt,j = πθ(at,j | ·)/πold(at,j | ·),
+Lπ(θ) = −∑︁
+i,t,j mt,j rt,j Ai,t
++ β KLk3
+(︁
+πθ ∥πSFT
+)︁
+,
+(6)
+with mt,j = 1[0.2 < rt,j < 4]. Tokens whose ratio drifts too far are dropped rather than clipped; this also
+bounds the effect of asynchronous rollouts up to two policy versions old. At most eight requests per trajectory
+enter the policy gradient, sampled uniformly and reweighted by inclusion probability; the critic uses every
+request. The gradient-noise scale is in the thousands of episodes (Appendix B.7), so we accumulate over 1,024
+episodes per optimizer step (pseudocode in Appendix A.3).
+Training distribution.
+RL samples fresh start states across all 40 LIBERO tasks, mostly wide-layout scenes
+with randomized lighting, camera and materials (Appendix B.2), and excludes the 240 official evaluation
+states. Episodes are stopped early once the critic predicts near-certain failure for several consecutive requests,
+except in a small control slice.
+4
+Experiments
+Setup.
+We train only on the 40 original LIBERO tasks [49]. We evaluate on held-out LIBERO initial
+states 11–16 (240 episodes) and on three perturbation suites never seen in training: LIBERO-PRO [104],
+LIBERO-Plus [19] (stratified 700-case sample) and LIBERO-MAX [102] (80 Lite cases, static and in-episode
+perturbations); splits and protocols are in Appendix D.1.
+All evaluations use the RL rollout settings
+6
+Table 1 Comparison with published systems on LIBERO-PRO (success %). Frontier API : queries a closed frontier model
+at test time; VLA Skill: invokes a policy trained on LIBERO demonstrations; In-Domain Data: uses LIBERO
+demonstrations or LIBERO-PRO development states; In CaPtain-Harness: our runs on the same 600 three-suite
+episodes. Protocol notes are in Appendix D.1; the full LIBERO-family comparison is in Appendix D.3.
+Frontier
+VLA
+In-Domain
+LIBERO-PRO (%)
+System
+Policy Model
+API
+Skill
+Data
+3 Suites
+All 4 Suites
+End-to-end VLAs & VLA-assisted agents
+Harness VLA [101]
+Claude Opus 4.7 + π0.5
+✓
+✓
+✓
+87.7
+82.4
+AgenticRoboRL [53]
+Qwen3.5-9B + RL-tuned π0.5
+✗
+✓
+✓
+81.3
+71.0
+RLinf π0.5 [101]
+π0.5 (RL fine-tuned)
+✗
+✓
+✓
+56.2
+50.0
+π0.5 [104]
+π0.5 (SFT)
+✗
+✓
+✓
+12.8
+10.8
+Closed frontier-model robot-use agents
+OpenRUA [14]
+Claude Opus 5
+✓
+✗
+✗
+91.8
+87.0
+K1 [45]
+Gemini 3.7 Flash
+✓
+✗
+✓
+77.2
+–
+WAA [100]
+Gemini 3.7 Flash
+✓
+✗
+✗
+75.6
+–
+ASPIRE [55]
+Claude Opus 4.6
+✓
+✗
+✓
+71.7
+–
+RACaP [44]
+GPT-5.5
+✓
+✗
+✓
+45.0
+–
+RATs [95]
+Gemini 3.1 Pro
+✓
+✗
+✓
+43.8
+–
+CaP-Agent0 [21]
+3-model ensemble
+✓
+✗
+✗
+18.2
+–
+Open-weight robot-use agents (no VLA skill)
+SPARK [24]
+Qwen3.8-27B
+✗
+✗
+✓
+66.8
+–
+Guava [50]
+Qwen3.5-4B (SFT+GRPO)
+✗
+✗
+✗
+≈41.0
+–
+In CaPtain-Harness, same 600 episodes
+GPT-6 Astra
+GPT-6 Astra
+✓
+✗
+✗
+68.5
+–
+Guava [50]
+Qwen3.5-4B (SFT+GRPO)
+✗
+✗
+✗
+13.8
+–
+CaPtain-4B-SFT (ours)
+Qwen3.5-4B (SFT)
+✗
+✗
+✗
+59.5
+49.2
+CaPtain-4B (ours)
+Qwen3.5-4B (SFT+RL)
+✗
+✗
+✗
+78.5
+68.6
+(temperature 1, at most 60 requests per episode, no early stopping) without the physics critic; object
+coordinates are estimated online from RGB-D images. CaPtain-4B-SFT is the model after SFT; CaPtain-4B
+is the RL checkpoint at round 300 (75 optimizer updates, 76.8k episodes). RL takes 1.3k H100-hours and
+SFT 120 (Appendix B.5).
+4.1
+Main results
+In Figure 3, the base Qwen3.5-4B solves at most 0.3% on any suite: it exhausts its request budget misusing
+the interface. On held-out LIBERO, RL raises host success from 55.4% to 73.8% (55 episodes gained, 11 lost)
+and strict success from 52.1% to 67.5%. False finishes drop from 7.1% to 2.1% and requests per episode from
+39.1 to 32.6; per suite, host gains range from +13.3 (long) to +26.7 (goal; Appendix D.2).
+Robustness to perturbations.
+CaPtain-4B reaches 78.5% on LIBERO-PRO (3 suites), 66.1% on LIBERO-Plus
+and 61.2% on LIBERO-MAX Dynamic (Figure 3). The RL gain carries over to every perturbation suite,
+from +17.6 host points on LIBERO-Plus to +21.2 on LIBERO-MAX Dynamic; on LIBERO-Plus, all seven
+perturbation dimensions improve at p < 0.05 and six survive a Bonferroni correction (Appendix Figure 11b).
+Policies trained end-to-end on LIBERO do not hold up: π0.5 falls from 97% on LIBERO to 12.8% on
+LIBERO-PRO [104], and the RL-tuned RIPT-VLA stays at its base level on LIBERO-Plus (68.4 vs. 69.6 [19]).
+4.2
+Comparison with published systems
+As a standalone 4B policy over low-level primitives, CaPtain-4B (78.5%, Table 1) is above the open-weight
+agents SPARK (66.8%, 27B, ground-truth depth) and Guava (≈41%, 4B) and the frontier-API agents K1
+(77.2%), WAA (75.6%) and ASPIRE (71.7%). In CaPtain-Harness on the same 600 episodes, GPT-6 Astra,
+which generated most of our SFT trajectories, reaches 68.5% host and 58.5% strict success; CaPtain-4B-SFT
+7
+Table 2
+Zero-shot transfer.
+Trained only on LIBERO, CaPtain-4B is evaluated without further training against
+VLAs/WAMs trained on target-benchmark demonstrations and robot-use agents (RUA; success %). CaP-X (M/S):
+multi-/single-turn; CaP-RL is trained with RL on CaP-Bench; RoboDojo in Appendix E.2.
+(a) RoboTwin 2.0
+(Hard, 5,000 episodes)
+Method
+Type
+All 1-Arm
+PyRUA-Lean-4B [73] RUA+VLA 52.4
+–
+OpenWAM-α [83]
+WAM
+48.7
+–
+π0.5 [61]
+VLA
+46.0
+45.8
+X-VLA [103]
+VLA
+20.9
+–
+Xiaomi-R0 [5]
+VLA
+18.2
+–
+π0 [2]
+VLA
+16.3
+18.3
+RDT [52]
+VLA
+13.7
+14.0
+CaPtain-4B
+RUA
+22.6
+30.0
+(b) SimplerEnv
+(WidowX Visual Matching)
+Method
+Backbone
+SR
+ManiAgent [87]
+GPT-5
+86.8
+ManiAgent [87]
+Grok-4
+83.0
+PhysBrain 1.0 [46]
+VLA
+80.2
+SoFar [63]
+Agent
+58.3
+π0.5 [61]
+VLA
+57.1
+π0 [2]
+VLA
+27.1
+OpenVLA-OFT [34] VLA
+23.4
+CaPtain-4B
+Qwen3.5-4B 83.3
+(c) CaP-Bench
+(Cube Lift & Stack)
+Method
+Backbone
+SR
+CaP-X (M) [21]
+Gemini-3-Pro 73.5
+CaP-RL [21]
+Qwen2.5-7B
+62.0
+CaP-X (M) [21]
+GPT-5.2
+55.5
+CaP-X (M) [21]
+Opus 4.5
+54.0
+CaP-X (S) [21]
+Qwen2.5-7B
+14.5
+Base model
+Qwen3.5-4B
+5.0
+CaPtain-4B-SFT Qwen3.5-4B
+55.0
+CaPtain-4B
+Qwen3.5-4B
+75.0
+Table 3 RL ablations on held-out LIBERO (240 episodes). Each variant is one 128-round RL run (32 optimizer updates)
+from CaPtain-4B-SFT that changes one component. Successes as episode counts (%); ∆in points vs. CaPtain-4B at
+round 128.
+Variant
+Host
+Strict
+∆H
+∆S
+CaPtain-4B (round 128)
+174 (72.5)
+159 (66.2)
+–
+–
+w/o critic credit
+157 (65.4)
+142 (59.2)
+−7.1
+−7.1
+w/o same-t
+167 (69.6)
+134 (55.8)
+−2.9
+−10.4
+w/o early stop
+151 (62.9)
+122 (50.8)
+−9.6
+−15.4
+policy value head (MC)
+0 (0.0)
+0 (0.0)
+−72.5
+−66.2
+critic-free (GRPO)
+119 (49.6)
+82 (34.2)
+−22.9
+−32.1
+CaPtain-4B-SFT (no RL)
+133 (55.4)
+125 (52.1)
+−17.1
+−14.2
+stays below it (59.5%), and RL takes CaPtain-4B 10.0 and 13.0 points beyond it. Guava reaches 13.8% there:
+harness and post-training are tightly coupled. RL in CaPtain gains +19.4 points on the 4-suite average,
+against +5.9 for AgenticRoboRL, which trains a 9B planner around a frozen LIBERO VLA. A CaPtain-4B
+episode uses 52 GPU-seconds of policy compute ($0.03–0.06 at $2–4 per GPU-hour), against $0.18–22 for
+published code agents (Appendix D.2).
+4.3
+Ablations and analysis of the RL stage
+Table 3 removes one component of RL at a time. W/o critic credit keeps the critic for early stopping but gives
+all requests in an episode the group-relative outcome term of Eq. 5. W/o same-t uses the standard difference
+Vϕ(st+1, t+1) −Vϕ(st, t). W/o early stop never cuts an episode. Policy value head replaces the physics critic
+with a success predictor on the policy’s hidden state, using At = R −V (st) and no early stopping. Critic-free
+(GRPO) removes critic credit, early stopping and the sub-goal reward, keeping returns, costs, update rule
+and budgets. Per-request credit is worth 7.1 points of host and strict success. Without a fixed request index,
+strict success drops by 10.4 points and 42.5% of episodes hit the request cap (vs. 28.3%; Appendix C.4). The
+critic-free run ends below its SFT initialization: its training success matches CaPtain-4B until round 50 and
+then declines (Appendix C.1); only 82 of 240 test episodes call finish(). The policy value head collapses: from
+round 70 the policy ends failing episodes by stopping without finish(), and by round 116 every episode, since
+R −V (st) has no cost terms and penalizes the earliest-quitting failure least (Appendix C.2). Without early
+stopping, the 24–26% of rollouts judged lost by the critic (Appendix B.4) run to the request cap, adding
+negative outcome weight to perception and verification requests that successful episodes also need: host and
+strict success fall by 9.6 and 15.4 points.
+What the critic credits.
+On 18.8k episodes sampled across the RL run of CaPtain-4B (596k request states),
+the critic ranks rollouts from the same start state with AUC 0.874 (0.962 overall). Because Eq. 4 holds the
+request index fixed, it rewards requests that change the scene: perception-only requests make up 59% of
+requests but receive 0.95% of the one-step credit mass, whereas grasps account for 4.6% of requests and
+8
+1  ·  1 s
+2  ·  16 s
+3  ·  32 s
+4  ·  54 s
+5  ·  69 s
+1  ·  2 s
+2  ·  19 s
+3  ·  46 s
+4  ·  64 s
+5  ·  82 s
+a  SO‑101:  “Pick the green cube and stack it on yellow cube”
+b  XR1:  “Put the cube that has the color of the sky into the container that is not round.”
+Figure 4 Real-robot episodes on (a) the SO-101 and (b) the XR1 with new objects and layouts; five frames each with
+time stamps (full episodes on the project page). In (b), “the color of the sky” is the light-blue cube and “not round”
+the rectangular tray.
+Table 4 Real-robot results on the SO-101 with randomized layouts, 10 trials per task, after adaptation in simulation only.
+Task
+Goal
+SR (%)
+Pick
+lift the named cube off the table
+100
+Pick & place
+put the named cube on the named target
+100
+Stack
+put one cube on top of another
+80
+Ordered placement
+put cubes into a bowl in a given color order
+100
+receive 31.5%. With the standard difference, perception-only requests receive 19.6%, 20× more, as the time
+dependence of the value leaks into credit; this explains the strict-success loss in Table 3. GAE then passes
+credit from a physical action back to the perception requests that prepared it (46% of |A|; Appendices C.3
+and C.5).
+4.4
+Zero-shot transfer
+We evaluate CaPtain-4B, trained only on LIBERO, on RoboTwin 2.0 [12], SimplerEnv [43], CaP-Bench [21]
+and RoboDojo [11] without further training (Table 2; adaptation, protocols and details in Appendices A.5,
+D.1 and E.1).
+CaPtain-4B reaches 83.3% on SimplerEnv and 75.0 on CaP-Bench, outperforming CaP-X with Gemini-3-Pro
+and the 7B coder trained with CaP-RL on CaP-Bench itself. The RL gain carries over to new embodiments
+without target-domain training: RL adds 20 points over CaPtain-4B-SFT on CaP-Bench and 4.8 on a separate
+set of 250 randomized RoboTwin scenes (21.6% vs. 16.8%), where it also cuts false finishes from 45 to
+16. Without CaP-Gym’s step cutoff, CaPtain-4B completes 39 of 40 CaP-Bench trials. Under the official
+RoboTwin Hard protocol (5,000 episodes), CaPtain-4B reaches 22.6% without RoboTwin demonstrations,
+above X-VLA, π0 and RDT trained on them and below π0.5 (46.0%). On RoboDojo’s reach-limited ARX X5
+arms it scores 1.7 (Appendix E.2); most failures come from simultaneous two-arm motion and the limited
+reach of unfamiliar arms (Appendix E.3; episodes in Appendix E.4).
+4.5
+Transfer to real robots
+We deploy CaPtain-4B on two real arms through hardware backends of CaPtain-Harness with an unchanged
+policy API and no critic, after fine-tuning on episodes from each arm’s simulated twin (Appendix F.1); no
+real-world data is used.
+SO-101.
+The SO-101 is a low-cost five-joint arm with a parallel gripper, a fixed head camera, and a wrist
+camera; it lacks a force sensor, so its backend estimates contact forces from the servos (Appendix F.3). With
+randomized layouts and 10 trials per task, CaPtain-4B solves every pick, pick-and-place, and ordered-placement
+trial and 8 of 10 stacking trials (Table 4, Figure 4a; failures in Appendix F.4). It also follows instructions that
+9
+10
+30
+100
+300
+1000
+Robot time (s, log scale)
+CaPtain-4B (ours, local)
+DeepSeek-V4.1-Flash
+GPT-6.1-Sol (low)
+GPT-6.1-Sol (high)
+24 s
+101 s
+151 s
+357 s
+median time to success
+re-grasp after the object is moved
+Figure 5 Speed of CaPtain-4B versus frontier models in the Codex harness on the simulated SO-101 twin (robot time, log
+scale). Bars: median time to success; diamonds: re-grasp time after the target is moved, one per layout (not run for
+GPT-6.1-Sol low).
+require common sense, such as putting the only meat among three ingredients into a bowl (Appendix F.2).
+XR1.
+On an XR1 arm with head RGB-D and wrist cameras, CaPtain-4B completes tasks with new objects,
+layouts and indirect object references (Figure 4b; Appendix F.5).
+4.6
+Speed and reaction
+CaPtain-4B runs locally on two consumer GPUs at 1.2 s of robot time per request; quantization and speculative
+decoding cut model time per request from 5.1 s to 0.76 s (Appendix G). On the same tasks and layouts of
+the simulated SO-101 twin (Figure 5), CaPtain-4B completes tasks in a median of 24 s, against 101 s for
+DeepSeek-V4.1-Flash and 151 s and 357 s for GPT-6.1-Sol at low and high reasoning effort, 4–15× faster.
+When the target is moved during the first grasp, CaPtain-4B re-grasps it within 12–15 s on three of four
+layouts (69 s on the fourth), against 72–85 s for DeepSeek-V4.1-Flash and 236–890 s for GPT-6.1-Sol. Its
+median time to success ranges from 16.8 s (pick-and-lift) to 36.6 s (placing into a container).
+5
+Conclusion
+We presented CaPtain, which post-trains a small open VLM into a robot-use agent over low-level primitives
+with a physics critic used only in training. CaPtain-4B improves over SFT on LIBERO and three perturbation
+suites, transfers to new benchmarks and real robots, and reacts to a changing scene within seconds, suggesting
+that small, fast, post-trained models are a practical path for robot-use agents.
+References
+[1] Andrea Baisero and Christopher Amato. Unbiased Asymmetric Reinforcement Learning under Partial Observ-
+ability. In International Conference on Autonomous Agents and Multiagent Systems (AAMAS), 2022.
+[2] Kevin Black, Noah Brown, Danny Driess, Adnan Esmail, Michael Equi, et al. π0: A Vision-Language-Action
+Flow Model for General Robot Control. In Robotics: Science and Systems (RSS), 2025.
+[3] George Bredis, Stanislav Dereka, Viacheslav Sinii, Ruslan Rakhimov, and Daniil Gavrilov. Enhancing Vision-
+Language Model Training with Reinforcement Learning in Synthetic Worlds for Real-World Success. arXiv
+preprint arXiv:2508.04280, 2025.
+[4] Qingwen Bu, Yanting Yang, Jisong Cai, Shenyuan Gao, Guanghui Ren, Maoqing Yao, Ping Luo, and Hongyang
+Li. UniVLA: Learning to Act Anywhere with Task-centric Latent Actions. In Robotics: Science and Systems
+(RSS), 2025.
+[5] Rui Cai, Jun Guo, Xinze He, et al. Xiaomi-Robotics-0: An Open-Sourced Vision-Language-Action Model with
+Real-Time Execution. arXiv preprint arXiv:2602.12684, 2026.
+[6] Nicolas Carion, Laura Gustafson, Yuan-Ting Hu, Shoubhik Debnath, Ronghang Hu, et al. SAM 3: Segment
+Anything with Concepts. In International Conference on Learning Representations (ICLR), 2026.
+10
+[7] Daphne Chen, Archit Ritesh Jain, Eric Goossen, Emma Romig, Michael Murray, Nick Walker, and Maya Cakmak.
+A Few Words Go a Long Way: Language Guided Robot Policy Synthesis. arXiv preprint arXiv:2607.23784, 2026.
+[8] Dian Chen, Brady Zhou, Vladlen Koltun, and Philipp Krähenbühl. Learning by Cheating. In Conference on
+Robot Learning (CoRL), 2019.
+[9] Hanyang Chen, Mark Zhao, Rui Yang, Qinwei Ma, Ke Yang, et al. ERA: Transforming VLMs into Embodied
+Agents via Embodied Prior Learning and Online Reinforcement Learning. arXiv preprint arXiv:2510.12693,
+2025.
+[10] Kang Chen, Zhihao Liu, Tonghe Zhang, Zhen Guo, Si Xu, et al. πRL: Online RL Fine-tuning for Flow-based
+Vision-Language-Action Models. arXiv preprint arXiv:2510.25889, 2025.
+[11] Tianxing Chen, Yue Chen, Zixuan Li, Junyuan Tang, Kailun Su, et al.
+RoboDojo: A Unified Sim-and-
+Real Benchmark for Comprehensive Evaluation of Generalist Robot Manipulation Policies. arXiv preprint
+arXiv:2607.04434, 2026.
+[12] Tianxing Chen, Zanxin Chen, Baijun Chen, Zijian Cai, Yibin Liu, et al. RoboTwin 2.0: A Scalable Data
+Generator and Benchmark with Strong Domain Randomization for Robust Bimanual Robotic Manipulation. In
+International Conference on Machine Learning (ICML), 2026.
+[13] Yanzhe Chen, Zhijun Cao, and Mike Zheng Shou. Where Success Breaks: Failure-Boundary Learning for Robust
+Vision-Language-Action Models. arXiv preprint arXiv:2609.06114, 2026.
+[14] Zhaoyang Chu, Earl T. Barr, Claire Le Goues, Peter O’Hearn, Mark Harman, Federica Sarro, and He Ye.
+OpenRUA: Robot-Use Agents Are Zero-Shot Visuomotor Policies. arXiv preprint arXiv:2610.02459, 2026.
+[15] Christopher Clark, Jieyu Zhang, et al. Molmo2: Open Weights and Data for Vision-Language Models with
+Video Understanding and Grounding. In IEEE/CVF Conference on Computer Vision and Pattern Recognition
+(CVPR), 2026.
+[16] Daniel Ebi, Damien Ernst, Klemens Böhm, and Gaspard Lambrechts. Informed Asymmetric Actor-Critic:
+Leveraging Privileged Signals Beyond Full-State Access. In International Conference on Machine Learning
+(ICML), 2026.
+[17] Karim Elmaaroufi, Justin Svegliato, Sarunas Kalade, Graham Schelle, Sanjit A. Seshia, and Matei Zaharia.
+RHO: Your Coding Agent is Secretly a Roboticist. arXiv preprint arXiv:2606.16458, 2026.
+[18] Haoquan Fang, Jiafei Duan, Donovan Clay, Sam Wang, Shuo Liu, et al. MolmoAct2: Action Reasoning Models
+for Real-world Deployment. In Conference on Robot Learning (CoRL), 2026.
+[19] Senyu Fei, Siyin Wang, Junhao Shi, Zihao Dai, Jikun Cai, et al. LIBERO-Plus: In-depth Robustness Analysis of
+Vision-Language-Action Models. arXiv preprint arXiv:2510.13626, 2025.
+[20] Lang Feng, Zhenghai Xue, Tingcong Liu, and Bo An. Group-in-Group Policy Optimization for LLM Agent
+Training. In Advances in Neural Information Processing Systems (NeurIPS), 2025.
+[21] Letian Fu, Justin Yu, Karim El-Refai, Ethan Kou, Haoru Xue, et al. CaP-X: A Framework for Benchmarking and
+Improving Coding Agents for Robot Manipulation. In International Conference on Machine Learning (ICML),
+2026.
+[22] Liane Galanti, Dhruv Shah, and Tri Dao. Addressing the Orchestration Gap in Generalist Robots via Physical
+Agency. arXiv preprint arXiv:2607.21725, 2026.
+[23] Google DeepMind. Gemini 4 Argon for Robotics. Google Developers Blog, https://developers.googleblog.com/
+gemini-4-argon-for-robotics/, 2026. October 13, 2026.
+[24] Bryce Grant, Aryeh Rothenberg, Logan Senning, Zonghe Chua, Zach Patterson, and Peng Wang. Sequential
+Planning via Anchored Robotic Keypoints. arXiv preprint arXiv:2606.30613, 2026.
+[25] Meng-Hao Guo, Zhe-Han Mo, Jia-Jun Wang, Yi Zhang, Kejin Wang, et al. Transferring the Intelligence of VLMs
+to Robotic Control. arXiv preprint arXiv:2609.22966, 2026.
+[26] Zhenyu Hou, Yujiang Li, Jie Tang, and Yuxiao Dong. Single-Rollout Asynchronous Optimization for Agentic
+Reinforcement Learning. arXiv preprint arXiv:2607.07508, 2026.
+[27] Bo Huang, Fengxiang Li, Hao Xu, Haoyang Huang, Hongyi Fu, et al. KAT-Coder-V2.5 Technical Report. arXiv
+preprint arXiv:2607.05471, 2026.
+11
+[28] Haojian Huang, Zexi Li, Junhao Guo, Yehang Zhang, Wenxuan Peng, et al. In-Context Learning for Robots:
+Methods and Applications. arXiv preprint arXiv:2609.36012, 2026.
+[29] Runhan Huang, Xiangcheng Zhang, Haoyu Chen, Yitong Li, Yen-Jen Wang, et al. Scaling Online Exploration
+for Robot Agents. arXiv preprint arXiv:2610.22496, 2026.
+[30] Wenlong Huang, Chen Wang, Ruohan Zhang, Yunzhu Li, Jiajun Wu, and Li Fei-Fei. VoxPoser: Composable 3D
+Value Maps for Robotic Manipulation with Language Models. In Conference on Robot Learning (CoRL), 2023.
+[31] Yifan Kang, Zihan Wang, Zhiwen Fan, and Bangya Liu. Encore: Few-Shot Agentic Discovery of Manipulation
+Strategies. arXiv preprint arXiv:2609.37359, 2026.
+[32] Amirhossein Kazemnejad, Milad Aghajohari, Eva Portelance, Alessandro Sordoni, Siva Reddy, Aaron Courville,
+and Nicolas Le Roux. VinePPO: Refining Credit Assignment in RL Training of LLMs. In International Conference
+on Machine Learning (ICML), 2025.
+[33] Moo Jin Kim, Karl Pertsch, Siddharth Karamcheti, Ted Xiao, Ashwin Balakrishna, et al. OpenVLA: An
+Open-Source Vision-Language-Action Model. In Conference on Robot Learning (CoRL), 2024.
+[34] Moo Jin Kim, Chelsea Finn, and Percy Liang. Fine-Tuning Vision-Language-Action Models: Optimizing Speed
+and Success. In Robotics: Science and Systems (RSS), 2025.
+[35] Moo Jin Kim, Yihuai Gao, Tsung-Yi Lin, Yen-Chen Lin, Yunhao Ge, Grace Lam, Percy Liang, Shuran Song,
+Ming-Yu Liu, Chelsea Finn, and Jinwei Gu. Cosmos Policy: Fine-Tuning Video Models for Visuomotor Control
+and Planning. In International Conference on Learning Representations (ICLR), 2026.
+[36] Ashish Kumar, Zipeng Fu, Deepak Pathak, and Jitendra Malik. RMA: Rapid Motor Adaptation for Legged
+Robots. In Robotics: Science and Systems (RSS), 2021.
+[37] Vaishak Kumar. Act-Observe-Rewrite: Multimodal Coding Agents as In-Context Policy Learners for Robot
+Manipulation. arXiv preprint arXiv:2603.04466, 2026.
+[38] Woosuk Kwon, Zhuohan Li, Siyuan Zhuang, Ying Sheng, Lianmin Zheng, et al. Efficient Memory Management
+for Large Language Model Serving with PagedAttention. In ACM Symposium on Operating Systems Principles
+(SOSP), 2023.
+[39] Joonho Lee, Jemin Hwangbo, Lorenz Wellhausen, Vladlen Koltun, and Marco Hutter. Learning Quadrupedal
+Locomotion over Challenging Terrain. Science Robotics, 5(47):eabc5986, 2020.
+[40] Boxiu Li, Zimo Wen, Yijia Fan, Chuan Wen, Fan Yang, Hangxi Guo, Jiaao Wu, Jiachen Zhang, Junxiang Lei,
+Mukai Li, Ruize Tang, Runjing Gu, Shibo Hu, Sihan Chen, Sufeng Guo, Wanbo Zhang, Xian Zhang, Xiaoyu
+Chen, Xuanhe Zhou, Xuyao Huang, Yifei Gao, Yifei Shen, Yilin Chen, Yuheng Wu, Yuzhe Zhang, Zelong Zhao,
+and Zhijie Deng. Argus: A General-Purpose Agentic Reasoning Runtime for Long-Horizon Tasks. arXiv preprint
+arXiv:2608.05144, 2026.
+[41] Haozhan Li, Yuxin Zuo, Jiale Yu, Yuhao Zhang, Zhaohui Yang, et al. SimpleVLA-RL: Scaling VLA Training via
+Reinforcement Learning. In International Conference on Learning Representations (ICLR), 2026.
+[42] Junbo Li, Peng Zhou, Rui Meng, Meet P. Vadera, Lihong Li, and Yang Li. Turn-PPO: Turn-Level Advantage
+Estimation with PPO for Improved Multi-Turn RL in Agentic LLMs. In Conference of the European Chapter of
+the Association for Computational Linguistics (EACL), 2026.
+[43] Xuanlin Li, Kyle Hsu, Jiayuan Gu, et al. Evaluating Real-World Robot Manipulation Policies in Simulation. In
+Conference on Robot Learning (CoRL), 2024.
+[44] Zexi Li, Yehang Zhang, Haojian Huang, Bohan Zhou, Wenqian Li, et al. RACaP: Agentic Reasoning, Acting,
+and Coding as Policies for Evolvable Robot Learning. arXiv preprint arXiv:2609.29394, 2026.
+[45] Zexi Li, Yehang Zhang, Wenqian Li, Haojian Huang, Chenxu Wang, et al. Robo-Harness K1: Harnessing
+Robot-Use Agents via Perception Augmentation. arXiv preprint arXiv:2609.29389, 2026.
+[46] Shijie Lian, Bin Yu, Xiaopeng Lin, et al. PhysBrain 1.0 Technical Report. arXiv preprint arXiv:2605.15298,
+2026.
+[47] Dayang Liang, Lang Feng, Bo An, and Yunlong Liu. SAPO: Single-Rollout Autoregressive Policy Optimization
+for Agentic Reinforcement Learning. arXiv preprint arXiv:2608.19842, 2026.
+12
+[48] Jacky Liang, Wenlong Huang, Fei Xia, Peng Xu, Karol Hausman, Brian Ichter, Pete Florence, and Andy Zeng.
+Code as Policies: Language Model Programs for Embodied Control. In IEEE International Conference on
+Robotics and Automation (ICRA), 2023.
+[49] Bo Liu, Yifeng Zhu, Chongkai Gao, Yihao Feng, Qiang Liu, Yuke Zhu, and Peter Stone. LIBERO: Benchmarking
+Knowledge Transfer for Lifelong Robot Learning.
+In Advances in Neural Information Processing Systems
+(NeurIPS) Datasets and Benchmarks Track, 2023.
+[50] Haowen Liu, Xirui Li, Shaoxiong Yao, Peng Shi, Tianyi Zhou, Jia-Bin Huang, Furong Huang, and Jiayuan Mao.
+Guava: Distilling Frontier VLMs into a Compact Agent through a Robotic Manipulation Harness. arXiv preprint
+arXiv:2606.18363, 2026.
+[51] Jijia Liu, Feng Gao, Bingwen Wei, Xinlei Chen, Qingmin Liao, Yi Wu, Chao Yu, and Yu Wang. What Can RL
+Bring to VLA Generalization? An Empirical Study. In Advances in Neural Information Processing Systems
+(NeurIPS), 2025.
+[52] Songming Liu, Lingxuan Wu, Bangguo Li, Hengkai Tan, Huayu Chen, et al. RDT-1B: a Diffusion Foundation
+Model for Bimanual Manipulation. In International Conference on Learning Representations (ICLR), 2025.
+[53] Xinxin Liu, Bingxin Xu, Wenrui Bao, Ming Li, Wentao Bao, Chen Chen, and Yuzhang Shang. AgenticRoboRL:
+Bringing Coding-Agent Post-Training to Agentic Robotics. arXiv preprint arXiv:2610.28589, 2026.
+[54] Guanxing Lu, Wenkai Guo, Chubin Zhang, Yuheng Zhou, Haonan Jiang, Zifeng Gao, Yansong Tang, and Ziwei
+Wang. VLA-RL: Towards Masterful and General Robotic Manipulation with Scalable Reinforcement Learning.
+arXiv preprint arXiv:2505.18719, 2025.
+[55] Runyu Lu, Yubo Wu, Ethan Kou, Haotian Lin, Letian Fu, et al. ASPIRE: Agentic /Skills Discovery for Robotics.
+arXiv preprint arXiv:2607.00272, 2026.
+[56] Ming Ma, Yi Zhu, Yiran Zhong, Feida Zhu, Chonghan Liu, et al. ProCredit: From Outcome Rewards to Progress
+Credit in Agentic Reinforcement Learning. arXiv preprint arXiv:2609.27532, 2026.
+[57] NVIDIA, Johan Bjorck, Fernando Castañeda, Nikita Cherniadev, et al. GR00T N1: An Open Foundation Model
+for Generalist Humanoid Robots. arXiv preprint arXiv:2503.14734, 2025.
+[58] NVIDIA GEAR Team. GR00T N1.5: An Improved Open Foundation Model for Generalist Humanoid Robots.
+https://research.nvidia.com/labs/gear/gr00t-n1_5/, 2025. Project page, June 2025.
+[59] Mingjie Pan, Siyuan Feng, Qinglin Zhang, Xinchen Li, Jianheng Song, Chendi Qu, Yi Wang, Chuankang Li, Ziyu
+Xiong, Zhi Chen, Yi Liu, and Jianlan Luo. SOP: A Scalable Online Post-Training System for Vision-Language-
+Action Models. arXiv preprint arXiv:2601.03044, 2026.
+[60] Karl Pertsch, Kyle Stachowicz, Brian Ichter, Danny Driess, Suraj Nair, Quan Vuong, Oier Mees, Chelsea Finn,
+and Sergey Levine. FAST: Efficient Action Tokenization for Vision-Language-Action Models. In Robotics: Science
+and Systems (RSS), 2025.
+[61] Physical Intelligence, Kevin Black, Noah Brown, James Darpinian, Karan Dhabalia, et al. π0.5: a Vision-
+Language-Action Model with Open-World Generalization. In Conference on Robot Learning (CoRL), 2025.
+[62] Lerrel Pinto, Marcin Andrychowicz, Peter Welinder, Wojciech Zaremba, and Pieter Abbeel. Asymmetric Actor
+Critic for Image-Based Robot Learning. In Robotics: Science and Systems (RSS), 2018.
+[63] Zekun Qi, Wenyao Zhang, Yufei Ding, et al. SoFar: Language-Grounded Orientation Bridges Spatial Reasoning
+and Object Manipulation. In Advances in Neural Information Processing Systems (NeurIPS), 2025.
+[64] Chonghan Qin, Dongming Wu, Kaituo Feng, Jiaxu Wang, Xinlei Yu, Peiwen Sun, Yijia Fan, Xilin He, Bingao
+Chen, Weitong Lian, et al. Towards agentic robots: Model, data, environment, and harness. arXiv preprint
+arXiv:2610.20442, 2026.
+[65] Qwen Team. Qwen3.5: Towards Native Multimodal Agents. https://qwen.ai/blog?id=qwen3.5, 2026. Blog
+post, February 2026.
+[66] RoboDojo Team. RoboDojo Leaderboard. https://robodojo-benchmark.com/leaderboard, 2026. Accessed
+2026-10-24.
+[67] RoboTwin Team. RoboTwin 2.0 Leaderboard. https://robotwin-platform.github.io/leaderboard, 2026. Accessed
+2026-10-26.
+13
+[68] John Schulman, Philipp Moritz, Sergey Levine, Michael Jordan, and Pieter Abbeel. High-Dimensional Continuous
+Control Using Generalized Advantage Estimation. In International Conference on Learning Representations
+(ICLR), 2016.
+[69] John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov. Proximal Policy Optimization
+Algorithms. arXiv preprint arXiv:1707.06347, 2017.
+[70] SenseNova Team. SenseNova-RoboRSI: Recursive Self-Improvement for Embodied Agents. https://github.com/
+WillWangZiHuan/SenseNova-RoboRSI, 2026. 27B-Preview weights released; technical report forthcoming.
+[71] Zhihong Shao, Peiyi Wang, Qihao Zhu, Runxin Xu, Junxiao Song, et al. DeepSeekMath: Pushing the Limits of
+Mathematical Reasoning in Open Language Models. arXiv preprint arXiv:2402.03300, 2024.
+[72] Chengshuai Shi, Wenzhe Li, Xinran Liang, Yizhou Lu, Wenjia Yang, et al. Odysseus: Scaling VLMs to 100+
+Turn Decision-Making in Games via Reinforcement Learning. arXiv preprint arXiv:2605.00347, 2026.
+[73] Ruiyang Si, Jianxin Bi, Shunyu Yang, Rui Ni, Wenbo Huang, et al. Fewer Tokens, Better Action: GPT-6 Astra
+Robot Agents with 14% Higher Success Rate but 65% Fewer Tokens. arXiv preprint arXiv:2610.01939, 2026.
+[74] Shuhan Tan, Kairan Dou, Yue Zhao, and Philipp Krähenbühl. Interactive Post-Training for Vision-Language-
+Action Models. arXiv preprint arXiv:2505.17016, 2025.
+[75] Junyi Tang, Jie Peng, Zezhen Ding, Yuan Shen, and Tianlong Chen. AdaHVLA: Adaptive Harnesses for
+Long-Horizon Vision-Language-Action Execution. arXiv preprint arXiv:2609.29204, 2026.
+[76] Brian Y. Tsui, Alan Y. Fang, and Tiffany J. Hwu. Demonstration-Free Robotic Control via LLM Agents. In
+IEEE/RSJ International Conference on Intelligent Robots and Systems (IROS), 2026.
+[77] Siddarth Venkatraman, Matthieu Dinot, and Laurence Aitchison. Le Critique: Privileged Value Functions for
+LLM Reinforcement Learning. arXiv preprint arXiv:2608.16739, 2026.
+[78] Daoyu Wang, Qingchuan Li, Mingyue Cheng, Jie Ouyang, Shuo Yu, et al. CAPO: Critic-Guided Action-Aligned
+Policy Optimization for Advancing LLM Agent Capabilities. arXiv preprint arXiv:2604.18401, 2026.
+[79] Haoming Wang, Haoyang Zou, Huatong Song, Jiazhan Feng, Junjie Fang, et al. UI-TARS-2 Technical Report:
+Advancing GUI Agent with Multi-Turn Reinforcement Learning. arXiv preprint arXiv:2509.02544, 2025.
+[80] Jiayu Wang, Bin Zhu, Yue Yu, et al. MoWAM: Explicit Future Motion Prediction for Efficient World Action
+Models. arXiv preprint arXiv:2609.20709, 2026.
+[81] Kangrui Wang, Pingyue Zhang, Zihan Wang, Yaning Gao, Linjie Li, et al. VAGEN: Reinforcing World Model
+Reasoning for Multi-Turn VLM Agents. In Advances in Neural Information Processing Systems (NeurIPS), 2025.
+[82] Yu Wang, Yi-Kai Zhang, Wentao Shi, Ziang Ye, Yuchun Miao, et al. CAST: Game Solvers as Turn-Level
+Teachers for LLM Agents. arXiv preprint arXiv:2607.25308, 2026.
+[83] Yuran Wang, Siqiao Huang, Mingleyang Li, et al. OpenWAM: An Open, Modular Exploration Towards Systematic
+World-Action Model Pretraining. arXiv preprint arXiv:2609.07398, 2026.
+[84] Zimo Wen, Yijin Chen, Yuxuan Cao, Wendi Chen, Yanwen Zou, et al. RoboRSI: Stable, efficient, and reusable
+robot self-evolution in complex real-world environments. arXiv preprint arXiv:2610.12424, 2026.
+[85] Zhongwen Xu and Zihan Ding. Single-stream Policy Optimization. In International Conference on Learning
+Representations (ICLR), 2026.
+[86] Haodong Yan, Junfeng Li, Junjie He, et al. Robust-WAM: Bridging Generative Pretraining and Semantic
+Foresight in World-Action Models. arXiv preprint arXiv:2608.05903, 2026.
+[87] Yi Yang, Kefan Gu, Yuqing Wen, et al. ManiAgent: An Agentic Framework for General Robotic Manipulation.
+arXiv preprint arXiv:2510.11660, 2025.
+[88] Zhejian Yang, Yongchao Chen, Xueyang Zhou, Jiangyue Yan, Dingjie Song, Yinuo Liu, Yuting Li, Yu Zhang, Pan
+Zhou, Hechang Chen, and Lichao Sun. Agentic Robot: A Brain-Inspired Framework for Vision-Language-Action
+Models in Embodied Agents. arXiv preprint arXiv:2505.23450, 2025.
+[89] Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao. ReAct:
+Synergizing Reasoning and Acting in Language Models. In International Conference on Learning Representations
+(ICLR), 2023.
+14
+[90] Heng Yu, David D. Yuan, Juze Zhang, et al. OpenWAM: An Open Framework for Composable World-Action
+Models. arXiv preprint arXiv:2610.07922, 2026.
+[91] Tianyuan Yuan, Zibin Dong, Yicheng Liu, and Hang Zhao. Fast-WAM: Do World Action Models Need Test-time
+Future Imagination? arXiv preprint arXiv:2603.16666, 2026.
+[92] Hongzhi Zang, Mingjie Wei, Si Xu, Yongji Wu, Zhen Guo, et al. RLinf-VLA: A Unified and Efficient Framework
+for Reinforcement Learning of Vision-Language-Action Models. In Robotics: Science and Systems (RSS), 2026.
+[93] Bo-Wen Zhang, Junwei He, Maoqi Liu, Feiran Li, Song-Lin Lv, et al.
+T2SPO: Trajectory-to-Step Policy
+Optimization for Agentic Reinforcement Learning. arXiv preprint arXiv:2610.00388, 2026.
+[94] Chenchen Zhang. From Reasoning to Agentic: Credit Assignment in Reinforcement Learning for Large Language
+Models. arXiv preprint arXiv:2604.09459, 2026.
+[95] Junyi Zhang, Jiaxin Ge, Hanjun Yoo, Letian Fu, Zihan Yang, et al. Playful Agentic Robot Learning. arXiv
+preprint arXiv:2606.19419, 2026.
+[96] Rui Zhang, Qiwei Wu, Zhengyu Zhang, Tao Li, Hongyu Zhou, et al. A GPU-Parallel Framework for Heterogeneous
+Multi-Task Reinforcement Learning. arXiv preprint arXiv:2606.03335, 2026.
+[97] Wenbo Zhang, Kaixuan Wang, Yutao Ouyang, Xiaoyu Huang, Liyang Li, et al. An Unexpected Robot Policy:
+Early Evaluations of GPT-6 Astra on RoboDojo and Beyond. arXiv preprint arXiv:2609.24170, 2026.
+[98] Wenxuan Zhang, Yuhui Wang, Donggang Jia, Xiaoqian Shen, Jian Ding, Ivan Viola, Jürgen Schmidhuber, and
+Mohamed Elhoseiny. Hybrid Advantage Estimation with Unified Critic for VLM Agentic Reinforcement Learning.
+In European Conference on Computer Vision (ECCV), 2026.
+[99] Xiaopeng Zhang, Yueyang Weng, Qi Liu, Yongjin Mu, and Yanjie Li. Learning Robust Execution in Robotic
+Manipulation with Agentic Reinforcement Learning. arXiv preprint arXiv:2607.13818, 2026.
+[100] Yehang Zhang, Haojian Huang, Yifan Chang, Jianchong Su, Bohan Zhou, et al. World Action Agent: Harnessing
+VLMs for Robot Manipulation via World Action Rehearsal. arXiv preprint arXiv:2609.29964, 2026.
+[101] Yixian Zhang, Huanming Zhang, Feng Gao, Xiao Li, Zhihao Liu, et al. Harness VLA: Steering Frozen VLAs
+into Reliable Manipulation Primitives via Memory-Guided Agents. arXiv preprint arXiv:2607.08448, 2026.
+[102] Yunbei Zhang, Zijian Jin, Yuanzhe Liu, Janet Wang, Xilun Zhang, et al. LIBERO-MAX: Do Robot Policies
+Adapt When the World Changes? arXiv preprint arXiv:2609.36518, 2026.
+[103] Jinliang Zheng, Jianxiong Li, Zhihao Wang, et al. X-VLA: Soft-Prompted Transformer as Scalable Cross-
+Embodiment Vision-Language-Action Model. In International Conference on Learning Representations (ICLR),
+2026.
+[104] Xueyang Zhou, Yangming Xu, Guiyao Tie, Yongchao Chen, Guowen Zhang, Duanfeng Chu, Pan Zhou, and
+Lichao Sun. LIBERO-PRO: Towards Robust and Fair Evaluation of Vision-Language-Action Models Beyond
+Memorization. arXiv preprint arXiv:2510.03827, 2025.
+[105] Yifei Zhou, Andrea Zanette, Jiayi Pan, Sergey Levine, and Aviral Kumar. ArCHer: Training Language Model
+Agents via Hierarchical Multi-Turn RL. In International Conference on Machine Learning (ICML), 2024.
+[106] Yifei Zhou, Song Jiang, Yuandong Tian, Jason Weston, Sergey Levine, Sainbayar Sukhbaatar, and Xian
+Li.
+SWEET-RL: Training Multi-Turn LLM Agents on Collaborative Reasoning Tasks.
+arXiv preprint
+arXiv:2503.15478, 2025.
+15
+Appendix
+A
+CaPtain-Harness . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+A.1
+Implementation details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+A.2
+Harness details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+A.3
+One RL round. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+A.4
+Robot API. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+A.5
+Harness adaptation per transfer benchmark . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+A.6
+Example episode . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+21
+B
+Training . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+22
+B.1
+SFT details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+22
+B.2
+Diversity of tasks and layouts during post-training . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+22
+B.3
+Reward, costs and early stopping . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+22
+B.4
+RL infrastructure . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+B.5
+Compute accounting . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+B.6
+Lessons from RL on a multi-turn agent . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+B.7
+Gradient-noise analysis . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C
+RL analysis . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C.1
+Training curves of the RL ablations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C.2
+Collapse of the policy value head . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+C.3
+Why the critic sees only physical state . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+25
+C.4
+Host and strict success late in RL . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+C.5
+What the policy represents. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+26
+D
+LIBERO results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+D.1
+Additional LIBERO results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+D.2
+LIBERO breakdown and inference cost . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+29
+D.3
+Full LIBERO-family comparison . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+29
+E
+Zero-shot transfer . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+30
+E.1
+Per-benchmark transfer results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+30
+E.2
+RoboDojo . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+30
+E.3
+Failure taxonomy for zero-shot transfer . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+30
+E.4
+Zero-shot transfer episodes. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+30
+F
+Real robots . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+32
+F.1
+Simulated twins for real-robot adaptation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+32
+F.2
+SO-101 real-robot episodes. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+33
+F.3
+Contact and force estimation without a force sensor. . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+33
+F.4
+SO-101 failure cases . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+35
+F.5
+XR1 episode traces . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+36
+G
+Fast local inference . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+36
+16
+A
+CaPtain-Harness
+A.1
+Implementation details
+A.1.1
+Policy and harness
+CaPtain-Harness · Design
+Policy
+4B VLM
+Python cell
+receipts +
+images
+≤ 60 requests
+1 Persistent Python session
+bowl = segment(
+    "black bowl", obs, "head")
+g = measure_object_geometry(bowl)
+for k in range(2):
+    r = move_to(position=g.grasp,
+                quaternion=q)
+    if r["success"]: break
+    recover(max_distance_m=0.03)
+# req. 3
+# req. 4
+variables persist · calls never raise
+2 Low-level primitives only
+Perceive
+Measure
+Act
+Check/State
+observe
+segment
+point
+mark_point
+track_target
+measure_object_geometry
+inspect_contact_geometry
+compare_object_
+observations
+metric geometry
+move_to
+hold
+recover
+release
+check_motion
+preview_
+motion
+get_robot_
+state
+inspect before act
+not available
+grasp()
+place()
+open_drawer()
+VLA
+4 Receipts
+stop: contact · moved: 0.12 m
+peak: 6.2 N · jaw: 8 → 1 cm
+id: 7 · pos: (0.42, 0, 0.91) m
+offset to destination: 0.02 m
++ up to 4 images
+3 Guarded execution
+IK-level motion
+Cartesian path
+IK + self-collision check
+force monitor
+stop at contact
+5 Completion gate
+finish()→ OWN measurements
+gate checks; no simulator state
+may reject twice → episode ends
+host success
+strict success (+ finish)
+6 Portable
+backends
+same API
+for the policy
+backend adapters
+below
+LIBERO
+RoboTwin 2.0
+RoboDojo
+real robot
+Figure 6 Design of CaPtain-Harness. The policy writes Python into a persistent session ①that exposes only low-level
+primitives ②; motions are executed with IK and guarded contact ③, every call returns a receipt ④, a completion gate
+checks the agent’s own measurements ⑤, and environment-specific backends sit below the API ⑥. Receipt values are
+illustrative.
+Policy.
+The policy πθ is Qwen3.5-4B [65]: 32 layers with hybrid Gated-DeltaNet and full attention, plus a
+24-layer vision tower. It is served with vLLM [38] and sampled at temperature 1 with top-p 1, in training and
+in evaluation. Each request is one chat completion of at most 4,096 tokens with thinking enabled. The request
+uses the same chat template (system prompt, developer messages with TASK.md, tool schema) as the SFT
+trajectories, so training data and policy requests have identical format. The completion may contain calls to a
+single tool, python. The context window is 65,536 tokens, and older turns are compacted beyond 60k tokens.
+The python tool and receipts.
+The python tool executes code inside a persistent, sandboxed Python 3.11
+session (numpy, scipy, Pillow) with a pre-imported robot client module, allowing variables and helper
+functions to persist across requests. Robot calls never raise exceptions; instead, each returns a structured
+dictionary {success, executed, failure_category, message, value, diagnostics, budget} alongside a concise
+(≤300-character) text receipt appended to the cell output. Motion receipts report the stop reason, executed
+distance, peak contact force, and jaw opening before and after execution, whereas perception receipts report
+the detection identifier, metric position, and object-to-destination offset. The policy may attach up to four
+camera images per cell, with the conversation history retaining the twelve most recent images.
+Robot API.
+The API has 22 capabilities plus finish() (full list in Appendix A.4). They fall into five groups:
+• Perception: observe (head and wrist RGB-D at 512×512), segment (SAM 3 [6]), point (Molmo2-8B [15]),
+mark_point (back-projects a pixel the model chose itself), select_detection and track_target.
+• Measurement: measure_object_geometry, measure_image_points, inspect_contact_geometry, in-
+spect_release_geometry and compare_object_observations.
+• Motion: move_to, hold, recover and release. move_to takes either an absolute end-effector pose or a
+single jaw command.
+• Planning: the read-only checks check_motion and preview_motion.
+17
+• State: get_robot_state, gripper_state, robot_geometry, read_motion_trajectory and transform_-
+pose.
+There are no grasp or place macros. The policy must choose poses, approach directions and jaw commands
+itself. Motions are straight Cartesian sweeps executed by an operational-space controller. Damped least-
+squares IK and self-collision checks run before execution, and per-substep force monitoring applies a guarded
+stop at first contact or tolerates load in manipulation mode. TASK.md tells the policy the instruction, the
+API, the coordinate frames and the standards by which the final scene is judged. A host-side completion gate
+checks only the agent’s own recorded measurements, never simulator state. It can reject a finish() twice; a
+third call is accepted.
+Budgets and success.
+An episode may use at most 60 requests, 1,080 s of wall time and 150 physical actions
+(120 during RL). Host success is the benchmark’s goal predicate evaluated on the final state. Strict success
+additionally requires that the agent ended the episode by calling finish(). A false finish is a finish() on a
+failed state. Strict success is the deployable metric: a robot that never declares completion cannot be used.
+A.1.2
+RL
+Privileged state.
+Before each request t, the environment server records a hidden snapshot that the policy
+cannot access. From this mark we compute 36 features x(st):
+• end-effector position and jaw state;
+• goal bookkeeping: number of goals, number and fraction satisfied, active goal, and whether that goal
+involves a joint (articulated part) or contact;
+• distances: target to goal (raw and normalized), end-effector to target, and target to destination;
+• target lift and displacement, maximum displacement of any object, and the nearest-other-object distance;
+• joint position and change for articulated goals, plus held and ever-held flags.
+Counters of the policy’s own behavior, such as the number of perception calls or failed calls, are excluded so
+that elapsed time does not leak into the value estimate (Appendix C.3).
+Critic.
+The critic Vϕ(s, t) = σ
+(︁1
+5
+∑︁5
+k=1 fϕk([x(s); t; onehot(task)])
+)︁
+is an ensemble of five MLPs (three hidden
+layers of 256 units) whose logits are averaged. It predicts the probability of host success from the current
+state. We include the request index t explicitly but hold it fixed inside each difference (below), so elapsed
+time does not leak into the credit. The critic is warm-started on 1,000 episodes of an earlier policy (45k
+request states, held-out AUC 0.907, Brier 0.075). It is then co-trained online as in SAO: after each round of
+256 episodes it takes two AdamW steps of binary cross-entropy against host success over all request states of
+that round. Each round’s advantages use the critic before that round’s update.
+Advantage.
+For episode i with requests t = 1, . . . , T, we define:
+δt = ct + Vϕ(st+1, t) −Vϕ(st, t)
+(t < T),
+δT = cT + Ri −Vϕ(sT , T),
+(7)
+and AGAE
+t
+= ∑︁
+k λkδt+k with λ = 0.9 and no discount [68]. Each start state is rolled out G=4 times. We add
+a group-relative outcome term:
+Ai,t =
+(︁
+Gi −Ggroup
+)︁
++
+(︁
+AGAE
+i,t
+−AGAE
+i,·
+)︁
+,
+Gi = Ri + ∑︁
+t ct,
+(8)
+and divide by a running estimate of the advantage standard deviation, without re-centering. All tokens of
+request t share the advantage Ai,t. Holding t fixed inside each difference prevents elapsed time from leaking
+into δt, while online co-training keeps the value estimate calibrated to the improving policy. Physical state
+changes only through physical actions, so the one-step term Vϕ(st+1, t) −Vϕ(st, t) is near zero for requests
+that only perceive, regardless of how many tokens they contain. Such requests still receive credit through
+GAE from the physical actions they enable, and through the group outcome term.
+18
+Returns and costs.
+The terminal return Ri is:
+• 1 for host success with finish();
+• 0.25 for success without finish() (a missed finish);
+• −0.3 for a false finish;
+• −0.1 when a budget is exhausted;
+• 0 for any other failure.
+The immediate costs ct ≤0 penalize:
+• physical actions beyond 1.5× the median action count of the task’s SFT episodes (−0.008 each);
+• failed or rejected physical actions (−0.02 each);
+• actions and requests after the host first judges the scene solved (capped at −0.45 in total).
+The post-success cost pushes the policy to declare completion; without it, the missed-finish rate rose to about
+20% (Appendix B.3). For the eight hardest tasks (four from libero_10 and four from libero_goal) we add a
+staged one-shot subgoal reward. A failed episode that reaches rung d of an n-rung ladder (grasp, lift, place,
+joint opened, . . . ) receives 0.15 d/(n+1) ≤0.1125. Rungs are judged from hidden snapshots; place rungs and
+rungs for moving an object toward its goal must still hold at the end. The resulting ordering is: success >
+missed finish > partial progress > 0 > budget exhaustion > false finish.
+Policy update.
+Following SAO [26], we use single-pass, streaming RL with double-sided token masking
+(unlike SAO, with groups of G=4 rollouts per start). A token is kept only if 0.2 < πθ/πrollout < 4.0; it is then
+weighted by that ratio. We also apply a k3 KL penalty to the SFT model (β=0.002) on kept tokens. At
+most 8 requests per trajectory are trained, sampled uniformly and inclusion-weighted; the critic still uses
+all requests. Gradients are accumulated over K=4 rounds of 256 episodes (64 start groups × 4), i.e. 1,024
+episodes per optimizer step, matching the empirical gradient-noise scale (Appendix B.7). We use AdamW
+with a constant learning rate of 4.24 × 10−6 after warm-up, full fine-tuning with FSDP2, and at most two
+policy versions of staleness.
+Training distribution.
+RL samples from a pool of 7,360 fresh start states over all 40 LIBERO tasks (spatial,
+object, goal, long), of which 649 libero_object starts with a degenerate goal region are never drawn:
+• 5,600 wide-layout starts with light, camera and material perturbations;
+• 1,760 official initial states.
+The 240 official states used for evaluation (indices 11–16 of each task) are never drawn. To save rollout time,
+the critic also stops rollouts early: an episode is ended when Vϕ < 0.02 for five consecutive requests, except in
+a 5% control slice and on the hard tasks. A cut episode settles as budget-exhausted (R=−0.1), so the critic
+also shapes returns. A held-out monitor stream (every tenth episode) receives no gradient.
+Infrastructure and compute.
+The trainer occupies 8 H100s. A second 8-GPU node serves 6 vLLM policy
+servers, SAM 3 and Molmo, and renders 64–80 concurrent MuJoCo episodes. Weights are synchronized to
+vLLM by NCCL in under 1 s. A round takes 812–1,053 s on 16 GPUs. Per request, generation takes about
+2.6 s of the 6.7 s wall time, and the environment, tools and perception take the rest. The main checkpoint,
+CaPtain-4B, has seen 300 rounds, i.e. 75 optimizer updates on 76,800 episodes, for 1,290 H100-hours of wall
+time.
+A.2
+Harness details
+Context management.
+A long episode does not fit in the context window of a small model, so the harness
+manages the history explicitly. Tool outputs are truncated to a fixed token budget, at most 20 receipt lines are
+printed per cell, and only the 12 most recent images are kept. When the history approaches the context limit,
+the harness compacts it turn by turn. It keeps the initial task context and the most recent turns verbatim,
+and replaces the removed turns with a short notice that lists the commands they ran and warns that the
+scene may have changed since. Because the agent’s variables live in the Python session rather than in the
+prompt, detections, poses and helper functions survive compaction. Compaction behaves identically during
+RL rollouts and at test time, so the policy is trained on the inputs it will see.
+19
+A persistent Python session.
+The only tool is python, a sandboxed Python session with a pre-imported
+robot module. Variables persist across requests, so the agent can store detections, poses and its own helper
+functions and reuse them later. Robot calls do not raise exceptions; each returns a structured result with a
+success flag, a failure category, a message and a value. This lets the agent write ordinary control flow (if,
+loops, retries) around robot calls within a single request.
+Portability.
+The policy-facing API is unchanged across LIBERO, RoboTwin 2.0, RoboDojo, SimplerEnv,
+CaP-Bench and the real robot; backend adapters, some of which add benchmark-specific safeguards, are listed
+in Appendix A.5.
+A.3
+One RL round
+Algorithm 1 summarizes one RL round of CaPtain (§3.3).
+Algorithm 1 One RL round of CaPtain
+1: Sample 64 start states; roll out each G=4 times with πθ in CaPtain-Harness, recording the hidden snapshot
+st before every request
+2: Compute per-request credit δt with the current critic Vϕ (Eq. 4) and advantages Ai,t (Eq. 5)
+3: Update the critic on all request states of the round with LV
+4: Accumulate the policy gradient of Lπ on up to 8 sampled requests per episode
+5: Every 4 rounds, take an optimizer step on θ and synchronize the weights to the rollout servers
+A.4
+Robot API
+Table 5 lists the full CaPtain-Harness API used in all experiments: the 22 capabilities and finish(), each with
+a one-line description. Physical actions count against the action budget; all other calls are free.
+Table 5 The 22 capabilities plus finish(). Physical actions (counted against the action budget) are marked •.
+Capability
+Semantics
+observe
+head + wrist RGB-D (5122), calibration, robot state
+segment
+SAM 3 text segmentation (Molmo point fallback) →depth-
+backed detections
+select_detection
+bind a chosen detection to identity evidence (read-only)
+point
+Molmo pointing →deprojected, point-segmented evidence
+mark_point
+validate and back-project a model-chosen pixel →detection id
+track_target
+optical-flow tracking of a detection into a newer observation
+read_motion_trajectory
+page through the measured pose/joint/force trace of a motion
+get_robot_state, gripper_state
+measured EEF pose, joints, aperture, wrist force
+move_to•
+absolute EEF pose or one jaw command; guarded / manipulation
+contact mode
+hold•, recover•, release•
+keep pose; bounded reversal along the last trace; bounded open-
+ing under load
+preview_motion, check_motion
+read-only timing; IK, self-collision and surface check
+measure_image_points, transform_pose
+metric points at pixels; pose arithmetic
+robot_geometry
+EEF/pad reference, pad envelope, gripper limits
+inspect_contact_geometry
+project the finger-pad closing volume onto the target’s RGB-D
+inspect_release_geometry
+signed footprint clearance at a proposed release
+compare_object_observations
+target motion in robot frame across time
+measure_object_geometry
+symmetry-completed center, extents, yaw, object-to-destination
+offset; part motion
+finish(note)
+end the episode; the host scores the final state (no verdict
+returned)
+20
+A.5
+Harness adaptation per transfer benchmark
+Table 6 lists the backend changes per benchmark and marks each as generic, i.e. applicable to any benchmark,
+or specific to one benchmark or embodiment.
+Table 6 Backend changes per transfer benchmark (Scope: Generic applies to any benchmark; Benchmark-specific
+applies to a single benchmark or embodiment).
+Benchmark
+Change
+Scope
+RoboTwin 2.0
+Optional arm argument; a call without it goes to the arm nearer the target
+Generic
+Contact detection recalibrated for the Franka gripper
+Generic
+Tilted re-approach when IK fails; gripper closes on contact; grasp check reported in the
+receipt
+Generic
+Automatic hand-over for tasks that pass an object between arms
+Specific
+RoboDojo
+Success check that does not end the episode (the official check is final)
+Generic
+Simulated depth and camera calibration as perception inputs
+Specific
+Wrist force estimated from the last arm joint (the X5 has no wrist sensor)
+Specific
+Speed limits and IK initialization for the X5 arm
+Specific
+Return to the home pose before the official check; automatic grasp retry; a finish instruction
+in TASK.md
+Specific
+SimplerEnv
+Arm joint targets through the robot’s own drives instead of the delta end-effector controller;
+rendered depth and camera parameters, and an added wrist camera, as perception inputs
+Specific
+CaP-Bench
+CaP-Gym tasks rebuilt in robosuite 1.4; agent camera at CaP-Gym’s pose; wrist flip
+disabled
+Specific
+A.6
+Example episode
+Excerpt from a strict-success CaPtain-4B episode: “pick up the black bowl between the plate and the ramekin
+and place it on the plate” (libero_spatial task 0, official state 14; 14 requests in total). Code is verbatim, with
+long lines and printing trimmed ([...]). go is the policy’s own helper (§3.2). Receipts are shortened.
+# request 6 (after grasp): lift, re-observe, re-identify bowl and plate by clicking pixels, measure
+lift=go(np.array(obs2["value"]["robot_state"]["end_effector_position_m"])+[0,0,.12], q,
+speed=0.035, mode="manipulation")
+obs3=robot.observe(); image(obs3["value"]["images"])
+b2=robot.mark_point(obs3["value"]["observation_handle"],"agentview",.75,.421,label="held black bowl")
+p2=robot.mark_point(obs3["value"]["observation_handle"],"agentview",.78,.725,label="plate")
+g2=robot.measure_object_geometry(b2["value"]["detection_id"],p2["value"]["detection_id"])
+>>> go: True none bounded Cartesian sweep reached its endpoint [...]
+# request 7: carry the bowl by the measured object-to-destination offset
+transfer=np.array(obs3["value"]["robot_state"]["end_effector_position_m"])
+transfer[:2]-=np.array(g2["value"]["object_to_destination_xy_offset_m"])
+trans=go(transfer, q, mode="manipulation")
+>>> move_to: ok; stopped_reason=target_reached executed_distance_m=0.1681 max_observed_force_n=5.198
+# requests 8-10: head view is occluded by the held bowl -> re-measure from the wrist camera
+p3w=robot.mark_point(obs4["value"]["observation_handle"],"robot0_eye_in_hand",.53,.58,label="plate")
+b3w=robot.mark_point(obs4["value"]["observation_handle"],"robot0_eye_in_hand",.80,.62,label="black bowl")
+g3w=robot.measure_object_geometry(b3w["value"]["detection_id"],p3w["value"]["detection_id"])
+# request 11: open, retreat, settle, leave a note for itself
+opened=robot.move_to(gripper="open")
+retreat=go(release_pose+np.array([0,0,.14]), q, speed=0.035); settled=robot.hold(duration_s=1.0)
+>>> move_to: ok; gripper_open_fraction=0.04354->0.9904 ... hold: ok
+# request 13: fresh final measurement
+pf2=robot.mark_point(obs6["value"]["observation_handle"],"agentview",.70,.74,label="plate",
+granularity="object")
+finalg2=robot.measure_object_geometry(bf["value"]["detection_id"],pf2["value"]["detection_id"])
+>>> {’object_to_destination_xy_offset_m’: [0.0012, 0.0170], ’xy_distance_m’: 0.0171,
+’resting_height_consistent’: True}
+"The bowl is resting on the plate. Fresh measurements show a center offset of about 1.7 cm,
+within the required 2 cm tolerance."
+-> robot.finish(...)
+[host: success, agent_finished]
+The episode shows three behaviors of the RL policy. It grounds objects by clicking pixels and back-projecting
+them rather than calling text segmentation. When the held object occludes the head camera, it switches
+to the wrist camera. It verifies the final relation with a fresh measurement against the TASK.md tolerance
+before calling finish().
+21
+B
+Training
+B.1
+SFT details
+Table 7 CaPtain-4B-SFT data mix (25,961 rows, 861M tokens). Generating agents: GPT-6 Astra (654M tokens),
+GPT-6.1 Sol (63M), GPT-6 Sol (14M); RL policy (52M).
+Source
+Rows
+Tokens
+Share
+Broad-coverage trajectories (code-normalized, filtered)
+7,903
+348.9M
+40.5%
+Hard-task targeted trajectories (Round 2)
+5,090
+238.4M
+27.7%
+Hard-task targeted trajectories (Round 1)
+2,138
+99.3M
+11.5%
+Hard-task trajectories (60-request cap)
+925
+43.4M
+5.0%
+Self-generated RL rollouts (successful episodes)
+1,386 (267 episodes)
+52.3M
+6.1%
+Visual QA (loss weight 0.5)
+8,519
+78.8M
+9.2%
+Data generation.
+The synthetic episodes were generated by frontier coding agents (GPT-6 Astra and GPT-6.x
+Sol, see the table caption) acting in the same harness, with the same API, TASK.md and chat template as
+the 4B policy. The raw episodes contained 226 distinct variants of the same “preview, then move” helper.
+We rewrote all trajectories onto a single helper library of four functions (val, need, downq, go) that the
+model learns to write itself. Equivalence of each rewrite was checked call site by call site against a mock
+robot, and replaying 6 rewritten episodes changed robot commands by less than 1 cm. Turns with repeated
+execution failures or recovery loops (about 3.6% of requests) are masked from the loss, as are requests after a
+gate-rejected finish on one long-horizon task.
+Training.
+Only assistant turns are supervised. A text-hint mask replaces earlier mark_point pixel coordinates
+in the history with <masked> with probability 0.2. This forces the model to look at the image instead of
+copying coordinates. Training uses full fine-tuning of the language model with the vision tower frozen. The
+batch is 16 packed rows of at most 66k tokens. We use DeepSpeed ZeRO-3 in bf16, gradient clipping at 1.0,
+and 2,435 steps (1.5 epochs). The final model scores 42/80 on our 80-episode validation set.
+B.2
+Diversity of tasks and layouts during post-training
+Diversity of tasks and scene layouts in the post-training data is essential for keeping the visual grounding of
+the base model. In the official LIBERO initial states, each object occupies nearly the same position across
+episodes (per-object position standard deviation about 1.4 cm). Models fine-tuned on SFT data that start
+mostly from these states learned to reproduce object positions from the task identity rather than reading them
+from the image: replacing the input image left the likelihood of the predicted pixel coordinates unchanged.
+The policy had effectively memorized the layouts and lost the vision-language model’s ability to ground objects
+in new scenes. We therefore collect SFT data on wide-layout starts, whose per-object position standard
+deviation is about 15 cm, mix all task suites, and randomize lighting, camera pose and materials during RL.
+With this diversity, the mark_point coordinates depend on the current image (Appendix C.5).
+B.3
+Reward, costs and early stopping
+The post-success cost (every physical action at −0.008 plus −0.005 per request after the host first judges
+success, capped at −0.45) reduces missed finishes, which rose to about 20% per round without it. The action
+costs counter the growth of move_to calls per request under RL: from 0.69 to 1.05 in successful episodes and
+from 0.78 to 1.39 in failed ones. The request cap did not constrain the number of actions packed into one
+request. The staged subgoal reward is a one-shot, monotone ladder judged from hidden snapshots.
+• It applies to 8 hard tasks (libero_10 3/6/8/9; goal 0/3/5/7), from round 9 onward.
+• A grasp rung requires the object lifted by at least 5 cm with the end-effector within 13 cm.
+• A joint rung requires the articulated part to cover at least 20% of its initial distance to the goal position.
+The critic also stops rollouts early, for speed.
+22
+• An episode is cut when V < 0.02 for 5 consecutive requests after request 5. A deterministic 5% control slice
+is never cut.
+• An episode is stopped and settled as a missed finish once all goals have held for 15 consecutive requests
+without finish().
+B.4
+RL infrastructure
+Layout.
+Rollout and training run on separate 8-GPU nodes. The rollout node serves six vLLM policy
+replicas, SAM 3 and Molmo, and renders 64–80 concurrent MuJoCo episodes; the trainer uses FSDP2 on the
+other node. Rollouts are streamed: the environment server keeps generating while the trainer updates, and a
+request may come from a policy that is at most two versions old. New weights reach the rollout servers by
+NCCL in under one second, and checkpoints are written asynchronously, which reduces the blocking time of a
+checkpoint from about 500 s to 5–9 s.
+Speed-ups.
+Table 8 lists the optimizations we kept. Together they shortened a training round by 31%
+(1,812 s→1,246 s on the same benchmark round), after which training became trainer-bound.
+Table 8 RL infrastructure optimizations that passed the numerical gates below.
+Optimization
+Effect
+FlashInfer attention and a chunked-prefill budget of 8,192
+tokens in vLLM
++17.6% policy throughput (30.4→35.7 requests per
+minute per GPU); log-probabilities within the kernel
+noise floor
+Sensor artifacts in shared memory
+observe latency 2.2 s→0.16 s
+Harness fast loop and lazy rendering
+−27% episode wall time, bit-identical physics and
+responses
+Critic-based early stopping (5% control slice never
+stopped)
+24–26% of episodes cut early; no successful episode in the
+control slice would have been cut
+KL reference evaluated every 8 steps
+unbiased KL estimate at 1/8 of the reference cost
+Pack-level rank assignment
+balanced trainer ranks; identical log-probabilities,
+gradient cosine 0.9999
+Numerical gates.
+Every speed-up had to keep the trained objective unchanged: per-token log-probabilities
+and batch gradients of the new path had to stay within the difference between two runs of the reference path.
+The trainer uses FlashAttention-2 / SDPA.
+B.5
+Compute accounting
+• RL rounds. A round takes 812 s before the staged reward and 991–1,053 s after it on 16 H100s.
+• Rollout supply. 873–1,135 episodes per hour.
+• Per request. About 6.7 s, of which 2.6 s is in vLLM (0.3 s prefill, 2.1 s decode).
+• Trainer. About 0.53 s per packed sequence and 1,269–1,507 sequences per round. The time splits into 24%
+forward, 72% backward and 3% reference forward.
+• Weight sync and checkpoints. Weights are synchronized to all vLLM servers over NCCL in 0.8 s, and
+exporting a checkpoint takes 25 s.
+• Totals. 1,290 H100-hours for RL to CaPtain-4B (300 rounds) and 120 H100-hours for SFT (wall time ×
+GPUs). The critic warm start uses 16 GPU-hours of rollouts.
+B.6
+Lessons from RL on a multi-turn agent
+• Measure the gradient noise before choosing the batch. With two start states per optimizer step, the weight
+displacement from the SFT model grew as the square root of the number of steps and consecutive updates
+were nearly orthogonal: the policy performed a random walk. The gradient-noise scale of outcome-only
+advantages is in the thousands of episodes (Appendix B.7), so we accumulate 1,024 episodes per optimizer
+step.
+23
+• Start states must cover the whole task. A curriculum that started episodes at intermediate states of successful
+demonstrations placed every start after the grasp, because a grasp does not change the distance of the
+object to its goal; the policy then learned only to place held objects. We train from fresh initial states only.
+• Layout diversity keeps the model looking. Without diverse layouts, the model memorizes object positions and
+stops grounding its calls in the image (Appendix B.2).
+• Keep the policy’s behavior out of the critic. Counters of perception or failed calls act as proxies for elapsed
+time and move credit from grasps to perception (Appendix C.3).
+• Termination needs its own signal. A critic trained on task success values every post-success state near one,
+so the decision to stop receives no credit from the critic; post-success costs and a missed-finish return are
+needed to make the agent declare completion (Appendix C.4).
+B.7
+Gradient-noise analysis
+Table 9 Gradient-noise scale Bnoise (episodes) of advantage estimators on 109 groups × 16 SFT rollouts (offline; last
+four layers sketched). Lower is better.
+Estimator
+Bnoise
+GRPO (0/1 outcome)
+9.0k
+physics critic, λ=0
+12.6k
+physics critic, λ=0.9
+6.7k
+physics critic, λ=1
+6.5k
+For the 4B model, the simple noise scale at an early checkpoint was about 9,500 episodes (95% lower bound
+3,300). This motivated accumulating K=4 rounds (1,024 episodes) per update. Without accumulation,
+consecutive updates had near-zero cosine similarity.
+C
+RL analysis
+C.1
+Training curves of the RL ablations
+50
+100
+RL round
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+Training success
+CaPtain-4B
+w/o critic credit
+w/o same-t
+critic-free (GRPO-aligned)
+50
+100
+RL round
+0.000
+0.025
+0.050
+0.075
+0.100
+0.125
+0.150
+False-finish rate
+50
+100
+RL round
+0.0
+0.2
+0.4
+0.6
+Missed finish (
+) / exhausted (- -)
+Figure 7 Training curves of the RL ablations (Table 3), rounds 1–128. Per-round host success of the 256 training rollouts,
+false-finish rate, and missed-finish (solid) and budget-exhausted (dashed) rates; thick lines are 8-round moving averages.
+All runs are indistinguishable over the first 50 rounds. The gaps open later: CaPtain-4B still improves from
+rounds 51–100 to 101–128 (+3.4 points, 95% CI [+0.3, +6.0]), the two critic ablations plateau, and the
+critic-free run declines (−7.0, [−9.3, −5.0]); its 8-round moving average peaks at round 13 (55.9%) and ends
+at 38.5%.
+24
+Table 10 Training success of the RL ablations (%, per-round host success of the 256 training rollouts, averaged over round
+windows). ∆is the matched-round difference to CaPtain-4B. Brackets: 95% moving-block bootstrap intervals over
+rounds (block 8, 10,000 resamples); they reflect round-to-round noise of one seed per run, not seed-to-seed variance.
+Run
+Rounds 1–50
+Rounds 51–100
+Rounds 101–128
+∆rounds 101–128
+CaPtain-4B
+49.9 [48.9, 51.3]
+52.3 [50.6, 54.1]
+55.8 [53.1, 57.6]
+–
+w/o critic credit
+50.1 [49.1, 52.1]
+50.0 [48.5, 51.5]
+50.3 [48.8, 51.3]
+−5.4 [−7.2, −3.8]
+w/o same-t
+49.2 [48.3, 51.0]
+49.0 [47.0, 50.9]
+51.5 [49.8, 52.1]
+−4.3 [−6.5, −2.2]
+critic-free (GRPO)
+50.0 [48.4, 51.9]
+47.7 [46.3, 49.0]
+40.6 [38.8, 42.1]
+−15.1 [−18.1, −11.3]
+Table 11 Training rollouts of the policy-value-head ablation (256 per round). Stopped: the policy ends the episode without
+finish(); exhausted: the request budget runs out; ¯V : mean predicted success of the value head; ¯A: mean advantage
+before normalization.
+Round
+Success
+finish()
+False finish
+Exhausted
+Stopped
+Requests/ep.
+¯V
+¯A
+20
+0.570
+154
+22
+102
+0
+17.6
+0.79
++0.05
+65
+0.469
+107
+11
+149
+0
+18.1
+0.76
++0.04
+80
+0.512
+113
+11
+111
+32
+20.0
+0.82
++0.03
+92
+0.375
+67
+1
+2
+187
+10.6
+0.64
+−0.01
+100
+0.113
+13
+0
+0
+243
+5.9
+0.30
+−0.17
+128
+0.000
+0
+0
+0
+255
+1.7
+0.01
+−0.41
+C.2
+Collapse of the policy value head
+Table 11 traces the run. Until round 65 it behaves like the other ablations (training success 0.46–0.58). From
+round 70, failing episodes move to the one exit with zero return: budget exhaustion returns −0.1 and a false
+finish −0.3, but stopping without finish() returns 0 and also avoids the per-action costs. Between rounds
+70 and 92 exhausted episodes fall from 150 to 2 per round and false finishes to 1, while stopped episodes
+rise from 0 to 187; success still holds at 0.38–0.51. After round 92 the exit spreads to winnable episodes:
+finish() calls fall from 67 to 0, requests per episode from 10.6 to 1.7, and the predicted success and the mean
+advantage fall to near 0 and −0.4. At round 128 the policy writes one sentence of intent and repeats it until
+the 4,096-token limit; all 240 held-out episodes end this way. The KL to the SFT policy stays between 0.02
+and 0.045 throughout, so this is a slow drift of the objective, not an optimization instability.
+The value head predicts 0/1 success, so At = R −V (st) contains no term for costs and penalties, and among
+failing episodes the one that stops earliest receives the least negative advantage. The return ordering alone
+does not cause the collapse: the two ablations that keep the physics critic (w/o critic credit, w/o same-t) use
+the same returns and show no such drift (0–1 stopped episodes per round through round 128). The critic-free
+GRPO run, which shares the returns but has no physics critic, drifts the same way later: stopped episodes
+rise from 2 per round at round 80 to 99 at round 120. Both runs without the physics critic learn the cheapest
+failure; neither ablation that keeps it does.
+C.3
+Why the critic sees only physical state
+Credit statistics are computed on 18.8k episodes (596k request states) from 16 four-round windows spread over
+the RL run of CaPtain-4B; for comparison, the 9B values below come from offline rollouts of an earlier 9B
+policy (15k episodes). On the 4B run the critic reaches AUC 0.962, within-group AUC 0.874 and calibration
+error 0.008 (0.970, 0.904 and 0.006 on the 9B rollouts); the warm-start critic used for 4B RL reaches 0.907
+held-out AUC. The median ∆V of a successful grasp on the 4B run is +0.077.
+Giving the critic counters of the policy’s own actions raises within-group AUC on pre-grasp states from 0.773
+to 0.862, but the counters act as proxies for elapsed time and leak negative credit onto perception requests. A
+linear probe on the policy’s hidden state decodes the request index (R2 0.69 at layer 12; Appendix C.5), so a
+critic that reads hidden states can leak time into credit in the same way. Privileged physical state with a
+fixed request index avoids this leak, and lowers the gradient-noise scale on 9B SFT rollouts from 9.0k episodes
+under outcome-only GRPO to 6.7k (λ=0.9; Appendix B.7).
+25
+0
+100
+200
+300
+400
+RL round
+30
+40
+50
+60
+70
+80
+90
+Success rate (%)
+Round 300
+Host
+Strict
+Figure 8 Finish collapse. Evaluation of saved checkpoints during RL: 40 official seed-11 episodes plus 40 wide-layout
+episodes per checkpoint; dots are raw values and lines a 5-checkpoint moving average. After about round 340, host
+success stays flat while strict success falls.
+C.4
+Host and strict success late in RL
+Host and strict success diverge late in training (Figure 8). After about round 340, host success holds at about
+65% while strict success falls from about 60% to 44%. The lost episodes run out of requests while re-verifying
+solved scenes, while false finishes stay rare. Because strict success drops between rounds 300 and 400, we use
+the round-300 checkpoint as CaPtain-4B.
+The mechanism is over-verification. After the task is solved, the policy keeps measuring, re-observing and
+comparing instead of calling finish(). The return structure makes this a slow drift rather than a cliff:
+• a missed finish still earns 0.25;
+• the post-success cost is capped;
+• the critic, trained on host success, assigns V ≈1 to every post-success state.
+The critic therefore gives the decision to stop no credit; only the terminal return and the small post-success
+request cost distinguish it. This suggests giving the decision to finish its own target, e.g. success-and-finished.
+C.5
+What the policy represents
+We ask what CaPtain-4B reads from its inputs and what its hidden states encode. We compare CaPtain-4B
+(the RL checkpoint at round 300) with its SFT initialization, CaPtain-4B-SFT. Unless stated otherwise, the
+data are 478 trained requests from 239 episodes of the RL run (rounds 260–300, 40 LIBERO tasks). We score
+both models on the same token sequences. We compare the two models through paired differences on identical
+inputs. Brackets are 95% confidence intervals from a bootstrap over episodes.
+Measure.
+For a token class (e.g., the pixel coordinates of mark_point calls), we report ∆= log p(token |
+true input) −log p(token | modified input) in nats per token, averaged over the tokens of that class in a
+request. A large ∆means the tokens depend on the part of the input we modified.
+E1: coordinates are grounded in the image.
+We replace the images in the context with images from another
+start of the same task, or mask them (figure 9). With swapped images, the mark_point coordinates become
+0.515 [0.437, 0.598] nats/token less likely under CaPtain-4B and 0.377 [0.313, 0.444] under CaPtain-4B-SFT.
+The paired increase from RL is +0.139 [0.116, 0.163]. Code tokens other than coordinates move by only 0.005
+(CaPtain-4B) and 0.002 (CaPtain-4B-SFT). Masking all images gives a smaller effect on coordinates (0.322
+for CaPtain-4B, 0.253 for CaPtain-4B-SFT). Masking only the latest observation gives 0.130 for CaPtain-4B,
+so most of the evidence also sits in earlier observations kept in context.
+26
+coord
+label
+text
+code
+think
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+Δ log p per token (nats)
+= log p(true) − log p(condition)
+images from another start
+coord
+label
+text
+code
+think
+all images masked
+coord
+label
+text
+code
+think
+latest observation masked
+CaPtain-4B-SFT
+CaPtain-4B (RL r300)
+Figure 9 E1: visual grounding. ∆log p per token (nats) by token class when the images come from another start of
+the same task (left), when all images are masked (middle), and when only the latest observation is masked (right).
+Coordinates (coord) of mark_point calls depend on the images; object labels and code do not. Error bars: 95%
+bootstrap CI over episodes. 478 trained requests from rounds 260–300 (229 with coordinates).
+coord
+label
+text
+code
+think
+images
+latest receipt text
+older history
+0.25
+0.02
+0.00
+0.00
+0.06
+0.01
+-0.00
+0.02
+0.02
+0.20
+0.38
+0.22
+0.25
+0.14
+0.20
+CaPtain-4B-SFT
+coord
+label
+text
+code
+think
+0.32
+0.02
+0.02
+0.01
+0.09
+0.01
+0.00
+0.03
+0.03
+0.25
+0.39
+0.22
+0.23
+0.17
+0.25
+CaPtain-4B (RL r300)
+0.0
+0.1
+0.2
+0.3
+Δ log p per token (nats)
+Figure 10 E3: input attribution by occlusion. ∆log p per token (nats) when one input segment is removed (rows) for each
+output token class (columns), for CaPtain-4B-SFT (left) and CaPtain-4B (right). Same 478 requests as figure 9.
+E3: what each output reads.
+We remove one input segment at a time: the images, the text of the latest receipt,
+or the older history (figure 10). Coordinates depend on the images and the older turns, and not on the latest
+receipt text (0.01 for both models). The reasoning text reads the latest receipt (0.20 for CaPtain-4B-SFT,
+0.25 for CaPtain-4B). RL increases this dependence: the paired change is +0.054 [0.046, 0.062] nats/token
+for reasoning and +0.014 [0.011, 0.016] for code.
+E2: state probes.
+We fit linear probes on the hidden state at the generation position of each request. The
+targets are the privileged quantities the physics critic reads. For each target we report the best layer. Task
+and scene state are linearly decodable well beyond what task identity and time explain. For CaPtain-4B,
+whether the target object is held is decoded at AUC 0.956, against 0.82 for a probe on task identity and
+request index. The log end-effector–target distance is decoded at R2 0.413, against 0.01 for the same baseline.
+RL changes these probes only slightly (distance R2 +0.058 [0.026, 0.098]). Masking every image leaves the
+physical-state probes unchanged (held 0.956, distance 0.431). The physical state is therefore read mostly from
+the numeric receipts in context, not from the pixels.
+The probes also support the same-t design of the physics critic. The request index alone predicts eventual
+success at AUC 0.67, because successful episodes end with a long already-solved suffix. The request index
+is itself decodable from the hidden state (R2 0.69 at layer 12). A critic that reads the policy state would
+therefore see time. Comparing predicted success at a fixed request index removes this shortcut.
+Perception self-monitoring.
+We ask whether the policy doubts its own measurements when they are wrong.
+The data are 17 episodes from RL rounds 260–300. We take every successful measure_object_geometry
+result that the next request reacts to (274 results). We label a result bad if it measures the wrong object or is
+off by more than 2 cm, using privileged object positions. An LLM annotator labels, from the next request,
+whether the policy used, doubted, or rejected the result. The policy doubts or rejects 57 of 85 bad results
+(67%) and 13 of 189 good results (7%). Doubt separates bad from good results with AUC 0.87. On results
+the tool did not flag, the policy doubts 31 of 52 bad ones (60%) and 7 of 169 good ones (4%). The tool flag
+27
+alone catches 29 of 85 bad results.
+Summary.
+The policy grounds its coordinates in the current image, encodes the physical state of the scene,
+and notices many of its own bad measurements.
+D
+LIBERO results
+D.1
+Additional LIBERO results
+Evaluation protocol.
+LIBERO-PRO is reported as the 3-suite average over Spatial, Object and Goal (600
+episodes), the 4-suite average adding Long (800 episodes), and the 4-category split (160 episodes). LIBERO-
+MAX is evaluated under static (Base) and in-episode (Dynamic) perturbations. All evaluations run in
+CaPtain-Harness with the RL rollout settings: temperature 1, thinking on, at most 60 requests, 150 physical
+actions and 1,080 s per episode, and no early stopping. Comparisons between our models are paired on
+identical (suite, task, initial state) triples. Baseline numbers are taken from the respective papers.
+Table 12 LIBERO Held-Out (240 Episodes) Breakdown. Episode counts out of 240 overall, and per-suite Host/Strict counts
+out of 60.
+Model
+Host Strict Req. Cap False Finish Missed Finish Spatial Object
+Goal
+Long
+CaPtain-4B-SFT
+133
+125
+96
+17
+8
+47/46
+46/45
+25/21 15/13
+RL, round 128
+174
+159
+68
+10
+15
+54/54
+59/57
+35/31 26/17
+RL, round 292
+177
+156
+80
+4
+21
+56/56
+57/51
+38/35 26/14
+CaPtain-4B (RL, round 300)
+177
+162
+73
+5
+15
+58/58
+55/52
+41/36 23/16
+Per-suite paired gains of CaPtain-4B over SFT (host): spatial +18.3 (p=10−3), object +15.0 (p=0.035), goal
++26.7 (p=1.4×10−4), long +13.3 (p=0.13). The libero_10 task 5 predicate has a 3.5 mm offset that rejects
+correct flat placements; every model scores 0/6 on it. Raising the request cap from 60 to 120 on libero_10
+did not change success (17 vs. 18/60 for an earlier checkpoint). On LIBERO-PRO Pos+Task, a clean subset
+of 78 episodes per model uses initial state 11, which was never used in training. It gives the same picture:
+CaPtain-4B reaches 74.6% (3 suites) and 66.4% (all 4 suites) host success vs. SFT at 57.8% and 47.4%.
+Table 13 Exact two-sided McNemar p-values for paired comparisons between CaPtain-4B and CaPtain-4B-SFT across all
+LIBERO benchmark suites (corresponding to Table 14).
+Benchmark
+n
+Host p-value
+Strict p-value
+LIBERO
+240
+4×10−8
+7×10−6
+LIBERO-PRO (3 suites)
+600
+1×10−20
+2×10−14
+LIBERO-PRO (All 4 suites)
+800
+8×10−28
+1×10−16
+LIBERO-Plus
+700
+8×10−21
+5×10−15
+LIBERO-PRO (4 categories)
+160
+4×10−7
+3×10−3
+LIBERO-MAX Dynamic
+80
+2×10−3
+0.15
+LIBERO-MAX Base
+80
+2×10−3
+4×10−3
+Baseline protocol notes (Tables 1 and 2).
+In Table 1 (LIBERO-PRO Pos+Task): OpenRUA [14] uses latched
+success and a wider turn budget (100–500 turns); Harness VLA [101], K1 [45], and RATs [95] use test-time
+oracle signals, play experience, or memory collected on other seeds of the evaluated tasks; WAA [100] and
+SPARK [24] use privileged simulator geometry or ground-truth depth; ASPIRE [55], SPARK, CaP-Agent0 [21],
+and π0.5 [104] evaluate 50 trials per task; SPARK and RACaP [44] run at temperature T=0; K1 and RACaP
+evaluate 30 episodes per cell; and AgenticRoboRL [53] uses a 100–500 turn budget (its 6-cell average is
+recomputed from the paper’s per-cell numbers). In Table 2 (zero-shot transfer): on RoboTwin 2.0, PyRUA-
+Lean Coder-4B [73] evaluates 250 randomized scenes with latched success on native Aloha-AgileX hardware
+using a RoboTwin-trained VLA tool, whereas CaPtain-4B and the VLA/WAM baselines follow the official
+Hard protocol (100 trials per task across 50 tasks; single-arm VLA numbers are averaged over the 33 single-arm
+28
+tasks from the official leaderboard [12, 67, 83]); on RoboDojo [66], baselines run on official layouts while
+CaPtain-4B is evaluated on 15 layouts per task across all 42 tasks (single-arm GPT-6 Astra is averaged over
+the 32 single-arm tasks, reaching 31.9 Score / 26.8% SR); on SimplerEnv, PhysBrain 1.0 and π0.5 run under
+the official VLA step limit [46]; and on CaP-Bench, CaP-X (multi-turn) corresponds to the M2 visual-feedback
+setting while CaP-RL and CaP-X (single-turn) run in the open-loop S2 setting [21].
+D.2
+LIBERO breakdown and inference cost
+Table 14 SFT vs. RL across the LIBERO benchmark family. We report host and strict success rates (%) and the paired RL
+gain ∆(in percentage points) over CaPtain-4B-SFT across n evaluation episodes per suite. Exact McNemar p-values
+are in Appendix D.1 (p < 10−5 on all primary suites).
+Host Success (%)
+Strict Success (%)
+Benchmark
+n
+Base
+SFT
+CaPtain-4B
+∆
+SFT
+CaPtain-4B
+∆
+LIBERO
+240
+0.0
+55.4
+73.8
++18.3
+52.1
+67.5
++15.4
+LIBERO-PRO (3 suites)
+600
+0.3
+59.5
+78.5
++19.0
+56.7
+71.5
++14.8
+LIBERO-PRO (All 4 suites)
+800
+0.2
+49.2
+68.6
++19.4
+45.1
+58.9
++13.8
+LIBERO-Plus
+700
+0.0
+48.6
+66.1
++17.6
+44.6
+59.0
++14.4
+LIBERO-PRO (4 categories)
+160
+0.0
+48.8
+68.8
++20.0
+48.1
+60.6
++12.5
+LIBERO-MAX Dynamic
+80
+0.0
+40.0
+61.2
++21.2
+40.0
+50.0
++10.0
+LIBERO-MAX Base
+80
+0.0
+51.2
+70.0
++18.8
+45.0
+63.8
++18.8
+Spatial Object Goal
+Long
+0
+25
+50
+75
+100
+Success rate (%)
+77
+97
+75
+87
+35
+60
+22 27
+a  LIBERO, strict
+Bkgd.
+Cam.
+Lang.
+Light Layout Robot Noise
+51
+67
+48
+66
+57
+74
+44
+67
+47
+65
+55
+73
+38
+51
+b  LIBERO-Plus, host
+Spatial
+Pos
+Spatial
+Task
+Object
+Pos
+Object
+Task
+Goal
+Pos
+Goal
+Task
+Long
+Pos
+Long
+Task
+64
+89
+62
+90
+77
+100
+77
+98
+42
+54
+3540
+18
+41
+19
+37
+c  LIBERO-PRO, host
+CaPtain-4B-SFT
+CaPtain-4B
+Figure 11 Breakdown, CaPtain-4B-SFT vs. CaPtain-4B. (a) LIBERO strict success by suite. (b) LIBERO-Plus host
+success by perturbation dimension. (c) LIBERO-PRO host success by suite and perturbation type.
+Cost.
+A CaPtain-4B episode on LIBERO uses on average 32.6 requests (median 26), 16.6 physical actions
+and 7.3k output tokens, and takes 417 s of wall time on a GPU shared by eight episodes. This amounts to
+about 52 GPU-seconds of policy compute, or an estimated $0.03–0.06 per episode at $2–4 per GPU-hour,
+excluding perception services. Published code agents report $0.18–0.24 (SPARK, WAA, RACaP) to $8–22
+(OpenRUA) per episode. Appendix D.3 compares CaPtain-4B with published VLAs, world-action models
+and code agents on all four LIBERO-family benchmarks.
+D.3
+Full LIBERO-family comparison
+Table 15 collects published results on standard LIBERO, LIBERO-PRO, LIBERO-Plus and LIBERO-MAX
+for vision-language-action models (VLAs), world-action models (WAMs) and robot-use agents (RUAs), next
+to our models. Most VLAs and WAMs are fine-tuned on LIBERO demonstrations and reach 94–99% on
+standard LIBERO, but they retain only 20–87% of that success under the perturbations of LIBERO-Plus.
+CaPtain-4B, trained without any LIBERO demonstration, retains 90%. Baseline numbers are copied from
+the cited papers; “–” marks benchmarks a method has not reported.
+29
+E
+Zero-shot transfer
+E.1
+Per-benchmark transfer results
+RoboTwin 2.0.
+Under the Hard protocol (5,000 episodes), CaPtain-4B succeeds in 22.6% of episodes on
+all 50 tasks and 30.0% on the single-arm subset (33 of 50 tasks whose expert program moves one arm at a
+time), against 46.0% for π0.5 trained on RoboTwin demonstrations. On dual-arm robots, each motion tool
+takes an optional arm argument, routed by default to the arm nearer the target. On the 250 scenes used
+by PyRUA-Lean, RL improves over CaPtain-4B-SFT (21.6% vs. 16.8%) and cuts false finishes from 45 to
+16. PyRUA-Lean reaches 52.4% there with the native embodiment, a RoboTwin-trained VLA tool and a
+collision-aware planner.
+SimplerEnv.
+On the four WidowX visual-matching tasks (24 episodes each), CaPtain-4B succeeds in 83.3%
+of episodes, close to ManiAgent with GPT-5 (86.8) and above VLAs fine-tuned on Bridge data such as
+PhysBrain 1.0 (80.2) and π0.5 (57.1).
+CaP-Bench.
+On Cube Lift and Cube Stack under CaP-Gym’s step horizon, CaPtain-4B scores 75.0, above
+CaP-X with Gemini-3-Pro (73.5) and the 7B coder trained with CaP-RL on CaP-Bench (62.0); RL raises the
+score from 55.0 (CaPtain-4B-SFT). Without the step cutoff, CaPtain-4B completes 39 of 40 trials.
+E.2
+RoboDojo
+RoboDojo tests zero-shot cross-embodiment transfer from LIBERO’s single 7-DoF Panda to dual 6-DoF ARX
+X5 arms across 42 tasks. When the arm argument is omitted, the harness routes a call to the arm whose
+base is nearer the target, unless the active arm holds an object; a move_both tool moves both arms together.
+The single-arm subset contains the 32 tasks whose specification requires no simultaneous two-arm action,
+handover or navigation. We compare against the RoboDojo agent driven by GPT-6 Astra, DeepSeek-Flash or
+GPT-5.5, and two VLAs (RDT and OpenVLA-OFT) fine-tuned on the RoboDojo training set. GPT-6 Astra
+reaches a Score of 29.0; the other frontier models (DeepSeek-Flash 3.0, GPT-5.5 1.1) and the in-domain VLAs
+(RDT 0.5, OpenVLA-OFT 0.2) score low. Without RoboDojo data, CaPtain-4B reaches a Score of 1.7 (0.8%
+success; 2.0 and 1.0% on the single-arm tasks) and solves tasks in the Generalization and Open splits. Its
+main bottleneck is kinematic reach: the top-down workspace of the 6-DoF arm extends only ≈0.5 m from its
+base (Appendix E.3).
+E.3
+Failure taxonomy for zero-shot transfer
+We classified the first blocking failure of every failed episode (Table 17). Three classes dominate:
+• Bimanual coordination. On RoboTwin, tasks that require simultaneous two-arm motion succeed in 0 of 35
+instances in every configuration.
+• Embodiment reach. On RoboDojo, 21 of 46 first blockers are inverse-kinematics or reach failures of the
+6-DoF X5 arms.
+• Running out of requests. On RoboTwin, most episodes end at the request cap, often through re-verification
+of a solved scene; the round-400 checkpoint called finish in only 13–15 of 250 episodes. This matches the
+late-RL drift toward over-verification (Appendix C.4).
+In one test, a training-aligned variant of RoboTwin was not better than the official layout (p=0.86). The
+variant used a LIBERO-like camera, layouts moved into reach and LIBERO brightness. This suggests that
+viewpoint and lighting are not the main constraint there.
+E.4
+Zero-shot transfer episodes
+We show one successful CaPtain-4B episode from each of RoboTwin 2.0 and RoboDojo (Section 4.4). In both,
+the benchmark scored the episode as a success and CaPtain-4B ended it by calling finish(). The frames are
+the head-camera images that CaPtain-4B requested during the episode. Each label gives the model request
+whose code cell took the image and the time since the episode started. Code is verbatim except for cuts (#
+30
+...), comments added by us (#) and shortened receipts (»>). go is the policy’s own helper, which previews a
+move_to and then executes it (§3.2).
+RoboTwin 2.0 (dual Franka, randomized scene).
+Instruction: “Use an arm to place the plastic cup for drinks
+on the light gray round grainy coaster” (place_empty_cup; 7 model requests, 8 physical actions, 77 s).
+start · 0 s
+request 3 · 55 s
+request 4 · 60 s
+request 5 · 70 s
+Figure 12 RoboTwin 2.0 episode. The scene starts with distractors around the cup and coaster. CaPtain-4B grasps the
+cup by its rim, carries it by the measured cup-to-coaster offset, and releases it on the coaster.
+# request 2: click the cup and the coaster in the head image, measure both
+cup = robot.mark_point(obs["value"]["observation_handle"],"agentview",0.86,0.47,
+label="blue plastic cup")
+coaster = robot.mark_point(obs["value"]["observation_handle"],"agentview",0.51,0.50,
+label="light gray round grainy coaster")
+cid=cup["value"]["detection_id"]; cdid=coaster["value"]["detection_id"]
+geom=robot.measure_object_geometry(cid,cdid)
+# cup: cylinder, radius 4.1 cm
+# request 3: grasp the +y rim at rim height, close, lift to 22 cm, observe
+q=[0.0,2**-0.5,2**-0.5,0.0]
+objg=geom["value"]["object"]; destg=geom["value"]["destination"]
+grasp=np.array(objg["center_m"]); grasp[1]+=objg["footprint"]["radius_m"]-0.008
+grasp[2]=objg["top_z_m"]-0.023
+ic=robot.inspect_contact_geometry(cid,grasp.tolist(),q)
+r=go(above, q, speed=0.05)
+if r["success"]: r=go(grasp, q, speed=0.025, duration=25)
+# ... close, lift to 22 cm, observe
+# request 4: carry the cup by the measured cup-to-coaster offset
+transfer=lift.copy()
+transfer[:2]+=np.array(destg["center_xy_m"])-np.array(objg["center_xy_m"])
+r=go(transfer, q, speed=0.06, mode="manipulation")
+# requests 5-6: lower to 12 cm, open, retreat; fresh mark_point, measure_object_geometry
+>>> object_to_destination_xy_offset_m=[-0.00139, 0.006599]
+finish=robot.finish()
+# request 7, after writing the evidence to NOTES.md
+CaPtain-4B names both objects from the first image and measures them by clicking pixels and back-projecting
+them with depth. From the fitted cup radius, it places the grasp on the cup’s rim rather than at its center.
+After the release it measures again from a fresh image. The offset of 6.7 mm is below the 2 cm tolerance in
+TASK.md, and CaPtain-4B calls finish().
+RoboDojo (dual ARX X5, reachable-layout variant).
+Instruction: “Stack the three blocks with different
+textures” (stack_blocks, layout 1; 20 model requests, 21 physical actions, 413 s).
+# request 4: top-down descent to the purple block
+p=np.array(objp["value"]["object"]["center_m"]); p[2]=objp["value"]["object"]["top_z_m"]-.008
+r=go(p, q, speed=0.04, duration=30, angular=0.4)
+>>> move_to: FAILED controller_rejected; emergency_limit; max_observed_force_n=112.1
+# request 6: back off 18 mm along the executed path
+args=dict(max_distance_m=.018,max_duration_s=8.)
+pr=robot.preview_motion("recover",args)
+rr=robot.recover(**args) if pr["success"] else pr
+# request 7: re-measure, inspect pad contact, close -> jaws close empty
+# request 8: reopen, rotate the gripper 45 deg about the vertical, descend slower
+r=robot.move_to(gripper="open")
+q2=[0,math.cos(np.pi/8),math.sin(np.pi/8),0]
+grasp=np.array(pg3["value"]["object"]["center_m"]); grasp[2]=pg3["value"]["object"]["top_z_m"]-.009
+r=go(above, q2, speed=0.035, duration=30, angular=0.3)
+31
+start · 0 s
+request 8 · 218 s
+request 10 · 254 s
+request 13 · 325 s
+request 16 · 383 s
+Figure 13 RoboDojo episode (head camera, cropped to the right half of the table). CaPtain-4B lifts the purple block,
+puts it on the yellow block, then picks up the dark gray block and puts it on top.
+if r["success"]: r=go(grasp, q2, speed=0.015, duration=30, angular=0.3)
+# ... close, lift to 23 cm, observe: block held
+# requests 9-10: measure the yellow block, carry over it, lower, open, retreat
+transfer=lift.copy();transfer[:2]=dest[:2];transfer[2]=.16
+place=transfer.copy();place[2]=.10
+# requests 11-14: verify the pair, pick the dark gray block with q2, place it on purple
+# requests 15-19: fresh mark_point on all three blocks, pairwise measurements
+gd9=robot.measure_object_geometry(d9["value"]["detection_id"],p9["value"]["detection_id"],
+shape="box",cameras="primary")
+fin=robot.finish()
+The first guarded descent stops 23 mm short of the grasp depth on the arm’s force limit. CaPtain-4B backs
+off with recover, and a closure test at the new height closes on nothing. It then reopens the gripper, rotates it
+by 45◦, descends more slowly, and lifts the block. It repeats this grasp for the dark gray block. Before calling
+finish(), it checks the final stack in fresh images and measures the block tops at 7.0 cm (purple) and 10.5 cm
+(dark gray), one and two block heights above the 3.5 cm yellow block.
+F
+Real robots
+F.1
+Simulated twins for real-robot adaptation
+Simulation · head
+Simulation · wrist
+Real · head
+Real · wrist
+Figure 14 SO-101: simulated twin used for adaptation (left: head and wrist camera at the start of a training episode) and
+the real scene at test time (right: the first head and wrist images of the pick-and-place episode “Please place the green
+block on the brown mat.”).
+Each real arm is paired with a simulated twin of its kinematics and gripper, and CaPtain-4B is adapted
+on episodes collected in that twin only. The twin uses primitive objects and plain surfaces and does not
+reconstruct the real scene (Figure 14); it teaches the policy the conventions of the new embodiment, such as
+its reach, gripper geometry, and camera placement. On the real arm, the backend replaces the simulator with
+the arm, its head and wrist cameras, a kinematic model updated from the measured joints, and safety guards;
+the policy-facing API and receipts are unchanged. The XR1 of Figure 4b is adapted in the same way with a
+twin of the XR1.
+32
+F.2
+SO-101 real-robot episodes
+This subsection shows SO-101 episodes of CaPtain-4B for the tasks of Table 4 and for an instruction that
+requires commonsense reasoning about objects. The policy is the same in every episode, the instruction is
+the only input that changes, and the setup follows Section 4.5: a fixed head camera and a wrist camera,
+the unchanged policy-facing API of CaPtain-Harness, and no real-world training data. Table 18 lists the
+instructions verbatim together with the matching video on the project page (https://waltstephen.github.io/
+captain/), and Figure 15 shows the first head-camera image the policy receives (left) and five frames of each
+video. Videos are recorded by a third-person camera and have no audio.
+F.3
+Contact and force estimation without a force sensor
+The simulated arms that CaPtain-4B is trained on report a wrist force, and the contact-aware primitives of
+CaPtain-Harness rely on it: a guarded descent stops at first contact, a closing gripper reports whether it met
+an object, a release is checked for unloading, and every action receipt states the peak force seen and why
+the motion stopped. The SO-101 used in Section 4.5 has no force/torque sensor. We therefore estimate the
+external force on the hand from the servos themselves and feed this estimate into exactly the same detectors,
+with the same thresholds and the same receipts as in simulation. This subsection describes the estimator, its
+per-episode calibration, and how each primitive uses it.
+From servo tracking error to a hand force.
+Each joint of the SO-101 is a low-cost position-controlled servo,
+which behaves approximately as a proportional spring around its goal position. When the hand presses against
+something, the joints that carry the load fall behind their goals, so the position error is a proxy for joint
+torque. The arm is commanded at 20 Hz, and each control-step goal is spread over five intermediate servo
+goals so the servos follow a ramp. At every control step the estimator reads the measured joint positions and
+compares them not with the latest goal but with the span of goals sent during the last six steps (300 ms): a
+servo that simply lags a moving goal stays within that span and contributes nothing, whereas a joint that
+is blocked falls out of the span as the goals move on. Gravity sag is handled before this comparison: the
+measured joints are corrected with a model of the arm’s gravity load, and an integral trim, active while a
+joint’s goal is still, removes the remaining steady-state error. Errors below a deadband of 50 encoder steps
+are treated as friction and residual gravity error and ignored. The excess error is converted to a joint torque
+with a nominal servo stiffness of 20 N m/rad and mapped to a Cartesian force at the grip point through the
+transpose of the calibrated arm’s position Jacobian (pseudo-inverse over the five arm joints). Near the table,
+a hand goal that would bring the lowest fingertip below 3 mm under the table plane is not sent; the refused
+depth is added to the vertical force through a stiff virtual spring of 2000 N/m, so pushing into the table reads
+as an upward contact force even though the arm does not move. Finally, as in the simulated driver, forces
+below 0.6 N are reported as zero. The result is a three-dimensional force in the robot base frame that the
+driver reports in place of a wrist sensor reading.
+Held objects and placing.
+The jaw is handled separately. When a closing jaw stops moving (less than 4
+encoder steps over three consecutive control steps) before it reaches its commanded position, it has met an
+object; the jaw goal is then set only 120 steps past the stalled position, so the object is held with a light
+squeeze instead of the servo’s full torque. A jaw that stalls more than 60 steps wider than its fully closed
+position (about 2100 versus 2040 raw steps) therefore indicates an object between the jaws. While such an
+object is held and the hand is being lowered, a support under the object is felt only through the small extra
+load it adds, so the deadband on the arm joints is reduced from 50 to 20 encoder steps. This is what lets a
+placement stop on top of a lower block instead of pushing it aside.
+Per-episode calibration.
+Before each episode the arm traces a small horizontal triangle in free space (legs of
+15 mm), after a short stationary hold, and the force estimate is recorded throughout (20 stationary and 140
+moving samples in the logged episodes). From these samples CaPtain-Harness computes, exactly as it does
+for a simulated wrist sensor, a force bias (median during the hold), the noise scale of the force magnitude
+during motion (median and median absolute deviation), and per-axis noise. Contact thresholds are set to
+the median plus six times the noise scale, with a floor of 1 N. Because the deadbands absorb free-motion
+tracking error, the estimate stays at zero during the calibration motion on the real arm, the bias is zero, and
+33
+(a) Pick: “Pick the green cube for 10 seconds”
+(b) Pick & place: “Place the yellow square into the blue square on the white paper.”
+(c) Pick & place: “Place the yellow square into the blue square on the white paper.”
+(d) Pick & place: “Please place the green block on the brown mat.”
+(e) Stack: “Pick the green cube and stack it on yellow cube”
+(f) Stack: “Pick the green cylinder and stack it on yellow cube”
+(g) Ordered placement: “First, place the yellow block on the plate, then place the green block on the plate, and do not
+stack the two blocks.”
+(h) Commonsense: “Please select the only meat item shown in the picture and place it in the bowl.”
+Figure 15 SO-101 episodes. Left: the first head-camera image the policy receives. Right: five frames of the episode
+video, with the video time. In (f) the object to stack is a cylinder lying on its side; in (g) the agent places the yellow
+block first and keeps the two blocks apart; in (h) it identifies the shrimp as the only meat item among three toy
+ingredients and places it in the bowl.
+34
+the thresholds sit at the 1 N floor. The calibration also checks that the triangle returns to its start (within
+2 mm in the logged episodes).
+How the primitives use the estimate.
+All detectors are those of the simulated harness, applied to the estimated
+force:
+• Guarded motion. By default every arm motion is guarded: it stops as soon as the bias-corrected force
+exceeds the calibrated threshold (1 N) for three consecutive samples, or immediately when it exceeds five
+times the threshold. The receipt reports the stop reason contact detected, the distance actually travelled,
+and the peak force. Over 85 such contact stops logged on the real arm, the median reported peak was 5.9 N.
+• Manipulation motion. For motions where contact is expected (pushing, sliding), the policy supplies a load
+budget; the motion stops when the force stays above that budget for 0.25 s, or when the hand is loaded but
+advances less than 2 mm in 0.5 s (reported as a contact stall).
+• Stationary contact. Outside these detectors, a contact force above the threshold that persists for 0.25 s also
+stops the motion.
+• Grasping. While the jaw closes, the hand force is monitored against its value at the start of the closure; a
+rise of 5 N (on two samples) stops the closure, which catches a jaw that is pushing the object or the table
+rather than enclosing it. After closing, the gripper reports an object as detected when it was commanded
+fully closed but its measured opening stays above 2% of its range, i.e., the jaw stalled on something.
+• Release. While the jaw opens, the release is aborted if the force rises more than 2 N above the lowest value
+seen during the release, if the jaw opening goes backwards, or if a force of 18 N or more does not drop by at
+least 1 N within 0.5 s.
+• Safety. Any estimated force above 60 N stops every motion, independently of mode.
+Same interface as in simulation.
+The policy never sees servo errors or raw encoder steps. It receives a wrist
+force in the base frame, gripper state, and action receipts with the same fields as in simulation: the stop reason
+(e.g., target reached, contact detected, contact stall, release force rise), whether the endpoint was reached, the
+executed distance and displacement, the maximum observed force, and the gripper opening before and after.
+The contact thresholds come from the same calibration procedure and the same constants. Consequently
+CaPtain-4B uses the estimated force on the real arm exactly as it used the simulated one, through the same
+tools and receipts.
+F.4
+SO-101 failure cases
+This subsection analyzes where the remaining failures of CaPtain-4B on the SO-101 (Section 4.5, Table 4)
+come from. We analyzed the call logs of all 52 real-arm episodes, together with the camera images the policy
+received. Two properties of the platform account for most of the physical failures: the limited kinematics of a
+low-cost five-joint arm, and the millimeter-level precision of the camera-to-arm calibration. Figure 16 shows
+one representative case of each kind and a second calibration case.
+Kinematic limits of a five-joint arm.
+The SO-101 has five arm joints (base pan, shoulder, elbow, wrist flex,
+wrist roll) and a parallel gripper. A gripper pose has six degrees of freedom, so only a five-dimensional subset
+of poses is reachable: the gripper axis always lies in the vertical plane through the base axis, and a tilted
+approach is feasible only when its tilt points along that plane. CaPtain-Harness checks inverse kinematics at
+every sample of a requested straight-line motion, with the orientation interpolated between start and goal,
+and rejects the motion before execution if any sample is unreachable; the arm does not move and the policy
+receives a receipt that names the failure. Across the 52 episodes, 229 of 1381 motion commands (17%) were
+rejected this way, in 22 episodes. Most rejected requests asked for a tilted gripper (182 of 229); the rest were
+top-down poses at the edge of the workspace. Rejections cost time but are safe, and the policy usually changes
+its request: in the next motion it issues after a rejection, it changes the gripper orientation in 161 of 200 cases
+and the target position by more than 1 cm in 123 of 189 cases. Figure 16a shows a typical recovery in the
+commonsense episode of Appendix F.2. After releasing the shrimp into the bowl, the policy asks to lift the
+gripper while turning it to a top-down orientation; the request is rejected. Two further requests that keep the
+tilted grasp orientation but move straight across the table to the other side of the base are rejected as well,
+because the wrist cannot keep that orientation along the whole path. The policy then sends the arm to an
+35
+intermediate waypoint on the same side of the base, which is accepted, continues from there, takes a fresh
+image, confirms that the shrimp is in the bowl, and finishes.
+Precision of the camera-to-arm calibration.
+The policy localizes objects in the fixed head camera, whose pose
+relative to the arm is calibrated once. To quantify the residual error, we compared head-camera estimates
+of free cubes with the cube centers seen by the wrist camera looking straight down on them (141 views).
+The head-camera estimates carry a nearly constant horizontal offset of (−3.4, +6.7) mm (39 independent
+placements), which is subtracted; the remaining median error is 7.1 mm in a leave-one-episode-out evaluation.
+A second source of offset is the gripper: a held cube is pushed against the fixed jaw, and its center sits 5.8 mm
+(median of 20 wrist views) off the jaw center along the closing direction, which the commanded grasp point
+compensates with a 5.5 mm shift. For pick and pick-and-place these errors are small compared with the object
+and target sizes: in the successful episodes of Appendix F.2, the policy’s own final measurement places the
+object 6 to 13 mm from the target center. For stacking, the same error is a sizable fraction of a 3 cm cube,
+and the upper object can land on an edge of the lower one. In Figure 16b, the policy carries the green cube
+above its estimate of the yellow cube and opens the jaws; the green cube lands partly on the edge, tips the
+yellow cube, and slides onto the table beside it. In Figure 16c, the object is an upright cylinder; the wrist
+image at release shows the yellow cube at the edge of the view instead of under the gripper, and the cylinder
+falls off when the jaws open. In both cases the policy checks the outcome in the next image: it re-observes,
+re-marks the objects in the fresh image, and re-measures before acting again. The policy re-measures from a
+fresh image before every grasp and placement; the remaining failures occur where the residual offset meets a
+small support surface.
+F.5
+XR1 episode traces
+Tables 20 and 21 list, request by request, two XR1 episodes, reconstructed from the CaPtain-Harness call
+logs of CaPtain-4B: “Put the yellow cube in the wooden tray” and the episode of Figure 4b.
+G
+Fast local inference
+Why a local policy.
+CaPtain controls a robot through a closed loop of many short model calls: each call
+reads the latest tool receipts and images, reasons briefly, and emits a few lines of code that perceive, move,
+or grasp. A successful SO-101 episode in our setting uses 7–44 such calls, so the latency of a single call is
+multiplied by the length of the loop and directly determines how long the arm waits idle between motions.
+The same loop structure makes per-call cost, network availability, and reaction time matter: a policy that
+runs on the robot’s own GPUs incurs no API cost, does not depend on a remote service, and can respond to a
+change in the scene within one or two calls rather than after a long deliberation. We therefore optimize both
+the serving of the 4B model and the latency of the harness around it. All measurements in this section are on
+the simulated twin of the SO-101 arm (section F.2) with realistic perception (RGB only, monocular depth,
+segmentation and pointing models; no privileged state), one episode at a time, on two RTX 4090 GPUs. Time
+is reported as robot wall time: simulator wall time minus simulation-only work, plus the commanded motion
+time on the arm’s 20 Hz servo schedule, i.e. the time an episode would take on the physical arm.
+Serving the 4B policy.
+In bf16, model computation accounts for 88% of episode wall time, and decoding
+dominates it (91 output tokens/s for a single stream). We apply four lossless or near-lossless changes. (i)
+Weight quantization: all linear layers are quantized to 4-bit weights with 16-bit activations and the output
+projection to 8-bit weights, which doubles single-stream decode throughput (91→178 tokens/s) and reduces
+the policy weights to under 5 GB, so that the policy and the segmentation model share one 24 GB GPU while
+the pointing and depth models occupy the second. (ii) Speculative decoding with a multi-token-prediction
+(MTP) draft head: we attach an MTP head to the policy and fine-tune it on CaPtain-4B’s own recorded
+outputs, which raises the number of accepted tokens per verification step by 30% over the generic head; with
+four draft tokens the deployed system accepts 3.68 tokens per step, for 2.38 ms per generated token. The
+draft head proposes from a 16k-token subset of the vocabulary, and verification steps use a split-KV attention
+kernel, which reduces full-attention cost of a verification step from 1.9 ms to 0.22 ms per layer at batch size
+one. (iii) Prefill: prefill uses FlashAttention-2 kernels with an 8192-token batched-prefill budget, and the
+36
+prompt is kept append-only (old images are dropped in chunks rather than one at a time) so that consecutive
+requests reuse the prefix cache. (iv) Bounded deliberation: the thinking budget per call is capped at 256
+tokens; together with the fine-tuned MTP-4 head this lowers model time per request from 1.04 to 0.76 s
+(last row of table 22). The attention, vocabulary-subset, and prefix-caching changes produce greedy outputs
+identical to the unmodified server. Table 22 summarizes the effect on per-request latency.
+Harness-side latency.
+Outside the model, CaPtain-Harness adds 5 ms between a response and the next
+request, since tool code runs in a persistent sandbox. The remaining non-model cost is perception and
+motion. Perception calls are dominated by the segmentation model’s image encoder (0.36–0.42 s per call);
+CaPtain-Harness caches the encoder output per image, so repeated queries on the same observation (e.g.
+multi-view geometry estimation after pointing) skip re-encoding, which cuts perception time per episode from
+8.3 s to 6.7 s with identical responses. Motion commands are executed with a distance-aware velocity profile
+that accelerates to the arm’s speed limit and decelerates near the target, and gripper commands end as soon
+as the measured jaw position stops changing instead of after a fixed delay. In the final system a request takes
+1.22 s of robot time on average: 0.76 s model time, 0.27 s motion, 0.16 s perception and observation, and 0.03 s
+tool execution and harness overhead. A successful episode takes a median of 24.0 s of robot time (12.2–67.0 s);
+by task, 16.8 s for pick-and-lift, 25.3 s for pick-and-place onto a mat, and 36.6 s for placing into a container.
+Comparison with frontier models.
+We compare against frontier models running in the Codex harness, which,
+like CaPtain-Harness, lets the model solve the task by writing and executing code against the robot, on
+the same SO-101 twin with the same tasks, starting layouts, control rate, and speed limits. We evaluate
+GPT-6.1-Sol at low and high reasoning effort and DeepSeek-V4.1-Flash with thinking enabled. Table 23
+reports robot time on three shared episodes that all systems complete and the median over each system’s
+successful episodes. The frontier models complete the tasks but take 4–15× longer than CaPtain-4B in median
+time.
+Reaction to disturbances.
+Speed matters most when the scene changes. In a disturbance test, the target
+object is moved 6–10 cm to a new position at the moment the gripper first descends onto it (within 4 cm
+horizontally and below 3.5 cm above the object’s top); the new pose is identical for all systems on a given
+layout. We measure the robot time from the move until the object is next between the gripper jaws. On four
+layouts, CaPtain-4B re-grasps the object 11.7, 13.8, 15.0, and 69.0 s after the move, with successful episodes
+lasting 40.3–187.3 s in total. In the Codex harness, DeepSeek-V4.1-Flash re-grasps after 71.9–84.5 s and
+GPT-6.1-Sol at high effort after 235.5–889.5 s, with successful episodes lasting 1043.8 and 1228.7 s. Because
+CaPtain-4B issues a new short call roughly every second, it observes the change and re-plans within a few
+calls.
+37
+Table 15 LIBERO-family comparison (success %). Frontier: a frontier model is queried while the robot acts. Demos:
+trained on LIBERO demonstrations, directly or through a VLA skill. Bold: best among methods that use neither a
+frontier model at test time nor LIBERO demonstrations. Plus / LIBERO: LIBERO-Plus success as a percentage of
+standard LIBERO success, i.e. how much performance is retained under perturbation. Protocol differences are listed
+below the table.
+Method
+Family
+Frontier
+LIBERO
+LIBERO
+LIBERO-PRO
+LIBERO- LIBERO-MAX
+Plus /
+at test
+demos
+3 Suites
+4 Suites
+Plus
+Base
+Dyn.
+LIBERO
+CaPtain-4B (ours)
+RUA
+✗
+✗
+73.8
+78.5
+68.6
+66.1
+70.0
+61.2
+90
+CaPtain-4B-SFT (ours)
+RUA
+✗
+✗
+55.4
+59.5
+49.2
+48.6
+51.2
+40.0
+88
+Qwen3.5-4B (base)
+RUA
+✗
+✗
+0.0
+0.3
+0.2
+0.0
+0.0
+0.0
+–
+Vision-language-action models
+OpenVLA [33]
+VLA
+✗
+✓
+76.5
+0.0
+0.0
+15.6
+–
+–
+20
+OpenVLA-OFT [34]
+VLA
+✗
+✓
+97.1
+–
+–
+69.6
+64.3
+43.2
+72
+RIPT-VLA [74]
+VLA
+✗
+✓
+97.5
+–
+–
+68.4
+–
+–
+70
+π0 [2]
+VLA
+✗
+✓
+94.2
+0.0
+0.3†
+53.6
+–
+–
+57
+π0-FAST [60]
+VLA
+✗
+✓
+85.5
+–
+–
+61.6
+–
+–
+72
+π0.5 [61]
+VLA
+✗
+✓
+96.9
+12.8d
+10.8
+84.4†
+79.7
+65.7
+87
+UniVLA [4]
+VLA
+✗
+✓
+95.2
+–
+2.5
+42.9
+–
+–
+45
+GR00T N1.6 / N1.7j [57]
+VLA
+✗
+✓
+97.0†
+–
+–
+–
+69.3
+50.0
+–
+MolmoAct2 [18]
+VLA
+✗
+✓
+–
+18.6†
+–
+–
+80.3
+66.9
+–
+World-action models
+Cosmos-Policy [35]
+WAM
+✗
+✓
+98.5
+–
+–
+82.2†
+77.4
+59.3
+83
+Fast-WAM [91]
+WAM
+✗
+✓
+97.6†
+–
+–
+51.5†
+42.0
+24.0
+53
+GE-Act + Robust-WAM [86]
+WAM
+✗
+✓
+97.3
+–
+–
+80.9
+–
+–
+83
+OpenWAM-α [83]
+WAM
+✗
+✓
+99.3
+–
+–
+69.2
+–
+–
+70
+Robot-use agents
+OpenRUA [14]
+RUA
+✓
+✗
+–
+91.8a,g
+87.0
+–
+–
+–
+–
+Harness VLA (Opus
+4.7) [101]
+RUA
+✓
+✓
+96.0
+87.7b
+82.4
+–
+–
+–
+–
+AgenticRoboRL [53]
+RUA
+✗
+✓
+–
+81.3g,h,i
+71.0
+72.2
+–
+–
+–
+K1 [45]
+RUA
+✓
+✗
+–
+77.2b,f
+–
+–
+–
+–
+–
+WAA [100]
+RUA
+✓
+✗
+–
+75.6c
+–
+–
+–
+–
+–
+ASPIRE [55]
+RUA
+✓
+✗
+–
+71.7b,d
+–
+–
+–
+–
+–
+GPT-6 Astra in
+CaPtain-Harness
+RUA
+✓
+✗
+–
+68.5
+–
+–
+–
+–
+–
+SPARK [24]
+RUA
+✗
+✗
+–
+66.8c,d,e
+–
+–
+–
+–
+–
+RACaP [44]
+RUA
+✓
+✗
+–
+45.0e,f
+–
+–
+–
+–
+–
+Guava [50]
+RUA
+✗
+✗
+–
+≈41
+–
+–
+–
+–
+–
+CaP-Agent0 [21]
+RUA
+✓
+✗
+–
+18.2d
+–
+–
+–
+–
+–
+Protocols. Ours: host success; LIBERO on the held-out official initial states 11–16 (240 episodes); LIBERO-PRO Pos+Task with initial
+states 1–10, 100 episodes per cell; LIBERO-Plus on a stratified 700-case sample; LIBERO-MAX on the 80 Lite cases with independent
+Base and Dynamic rollouts. Baselines: LIBERO with 500 episodes per suite (Harness VLA: 100); LIBERO-Plus on the full 10,030
+instances; LIBERO-MAX on 8,000 pairs, with Dynamic replaying the Base prefix. alatched success; btest-time success oracle, or memory
+or programs built on other seeds of the evaluated tasks; cprivileged simulator geometry or ground-truth depth; d50 trials per task;
+eT =0; f 30 episodes per cell; gbudget of 100–500 turns; hsix-cell average recomputed from the per-cell numbers; iplanner trained on the
+LIBERO-PRO tasks with other initial states; jLIBERO for N1.6, LIBERO-MAX for N1.7; †evaluated by a later paper: Zhang et al. [101]
+(π0 PRO 8c), Wang et al. [83] (LIBERO-Plus of π0.5, Cosmos-Policy and Fast-WAM; LIBERO of GR00T N1.6 and Fast-WAM), Grant
+et al. [24] (MolmoAct2).
+Table 16 RoboDojo-Sim (dual 6-DoF ARX X5), zero-shot. Official leaderboard Score and success rate (SR, %).
+Method
+Backbone / Type
+Score
+SR
+RoboDojo Agent [97]
+GPT-6 Astra
+29.0
+22.5
+RoboDojo Agent [97]
+DeepSeek-Flash
+3.0
+1.9
+RoboDojo Agent [97]
+GPT-5.5
+1.1
+0.9
+RDT [52]
+In-domain VLA
+0.5
+0.1
+OpenVLA-OFT [34]
+In-domain VLA
+0.2
+0.0
+CaPtain-4B (ours, all 42)
+Qwen3.5-4B
+1.7
+0.8
+CaPtain-4B (ours, 1-arm 32)
+Qwen3.5-4B
+2.0
+1.0
+38
+Table 17 First blocking failure of failed transfer episodes (counts). Checkpoints: a checkpoint from an earlier RL run and
+CaPtain-4B-SFT, pooled; RoboTwin (dual Franka) and RoboDojo with earlier adapter versions.
+Failure Category
+RoboTwin (n = 437)
+RoboDojo (n = 46)
+Bimanual coordination required
+167
+1
+Contact / force guard triggered
+149
+4
+Reach / inverse kinematics (IK)
+22
+21
+Perception / viewpoint occlusion
+34
+8
+Request cap / looping
+19
+–
+Grasp failure (empty / slip)
+7
+6
+Post-contact / placement slip
+–
+6
+Other (tracking, false finish, tool misuse)
+39
+–
+Table 18 SO-101 episodes shown on the project page. Requests are model calls; actions are executed physical actions; time
+is the wall time of the episode.
+Task
+Instruction
+Video
+Requests
+Actions
+Time (s)
+Pick
+“Pick the green cube for 10
+seconds”
+01_pick.mp4
+10
+6
+47
+Pick & place
+“Place the yellow square
+into the blue square on the
+white paper.”
+02_pick_place_paper_a.mp4
+19
+12
+65
+Pick & place
+“Place the yellow square
+into the blue square on the
+white paper.”
+03_pick_place_paper_b.mp4
+14
+9
+57
+Pick & place
+“Please place the green
+block on the brown mat.”
+04_pick_place_mat.mp4
+20
+14
+73
+Stack
+“Pick the green cube and
+stack it on yellow cube”
+05_stack_cube.mp4
+18
+16
+69
+Stack
+“Pick the green cylinder
+and stack it on yellow
+cube”
+06_stack_cylinder.mp4
+8
+8
+43
+Ordered placement
+“First, place the yellow
+block on the plate, then
+place the green block on
+the plate, and do not stack
+the two blocks.”
+07_ordered_placement.mp4
+–
+–
+–
+Commonsense
+“Please select the only
+meat item shown in the
+picture and place it in the
+bowl.”
+08_meat_selection.mp4
+37
+13
+90
+39
+Signal
+What it detects
+What the policy sees
+Arm servo position error beyond the recent goals (50-step deadband)
+Hand
+pressing
+against the table or
+an object
+Motion stops; receipt
+reports contact de-
+tected, peak force, dis-
+tance travelled
+Same, with 20-step deadband while lowering a held object
+Support under a held
+object during placing
+Placement stops on
+the support; same re-
+ceipt
+Refused goal below the table plane (virtual spring)
+Hand pushed into the
+table
+Upward
+contact
+force; guarded stop
+Jaw stalling before fully closed
+Object between the
+jaws
+Gripper state reports
+an object detected
+and
+the
+measured
+opening
+Force rise during closing or opening
+Jaw pushing instead
+of grasping;
+object
+still loaded during re-
+lease
+Closure
+or
+release
+stops with the corre-
+sponding reason
+Table 19 Servo-derived signals on the SO-101 and how they reach the policy.
+Table 20 Real-robot trace (a). Instruction in TASK.md: “put the yellow cube in the wooden tray”. Times are seconds
+from episode start in the log and include model inference; the video in Figure 4 is shortened, so its time stamps differ.
+Request
+Time (s)
+Action
+Outcome
+1
+7.7
+observe(), robot_geometry()
+Head and wrist images; cube lies just
+outside the tray’s right edge
+2
+11.0–15.5
+mark_point on cube and tray in head image;
+measure_object_geometry
+Cube mask leaks into background
+(height 0.7 mm); not used
+3–5
+19.0–27.2
+segment("yellow
+cube"),
+segment("wooden
+tray"); select_detection bound to clicked points;
+re-measure
+First binding rejected (point outside
+mask); after a new click, cube 3.0 cm
+tall and tray interior clear
+6
+31.7
+inspect_contact_geometry, preview_motion
+Top-down grasp with cube between the
+jaws
+7
+34.9–43.2
+move_to 11 cm above the cube; observe
+target_reached; wrist view shows cube
+below gripper
+8
+45.9–52.2
+move_to down at 2.5 cm/s; observe
+target_reached, no contact stop
+9
+54.2
+move_to(gripper="close")
+Open fraction 1.00→0.33; cube between
+fingers
+10
+60.2–65.0
+Lift 11.5 cm; observe
+Cube rises with gripper; table spot
+empty
+11
+68.5–73.4
+move_to above tray center
+12 cm transfer, target_reached
+12–16
+76.3–98.7
+inspect_release_geometry;
+re-select
+cube
+(wrist) and tray (head); measure
+First query rejected as stale; release
+projection and occluded masks judged
+unreliable
+17
+101.3–105.5
+Raise 6 cm for clearance; observe
+Cube still held
+18
+111.9–114.5
+Measure held cube in wrist view
+Visible face about 3.3 cm above table,
+consistent with a held cube
+19
+117.4–127.7
+Lower to about 1 cm above tray floor at 2 cm/s
+17 cm descent, target_reached
+20
+131.4
+move_to(gripper="open")
+Open fraction 0.33→1.00; cube in tray
+21
+136.3–144.4
+Retreat 17 cm; hold(1 s); observe
+Gripper clear of tray
+22
+148.7–152.5
+Fresh mark_point on cube and tray; measure_-
+object_geometry
+Center inside tray footprint, resting
+height consistent, offset (2.0, −2.1) cm
+23
+157.2
+finish()
+Accepted; episode ends
+40
+(a) Unreachable pose, recovered: “Please select the only meat item shown in the picture and place it in the bowl.”
+(b) Calibration offset, stacked cube slides off: “Please clip the green square onto the yellow square, aligning the
+centers for stability.”
+(c) Calibration offset, cylinder falls off at release: “Pick the green cylinder and stack it on yellow cube”
+Figure 16 SO-101 failure cases, from the images the policy receives. (a) Head camera: after the release in the bowl; at
+the intermediate waypoint chosen after three motions are rejected as unreachable; final check before finishing. (b)
+Head camera with the green cube in the gripper after the grasp; head and wrist cameras after release: the green cube
+rests on the table next to the tilted yellow cube. (c) Wrist camera holding the cylinder before it is carried to the cube;
+wrist and head cameras after opening the jaws above the cube: the cube lies at the edge of the wrist view and the
+cylinder is no longer on it.
+41
+Table 21 Real-robot trace (b). Instruction in TASK.md: “Put the cube that has the color of the sky into the container
+that is not round.” Times as in Table 20.
+Request
+Time (s)
+Action
+Outcome
+1
+7.8
+observe(), robot_geometry()
+Head and wrist images
+2
+10.4–14.0
+Reasoning: the pale-blue cube matches the sky;
+the brown tray is rectangular and the white bowl
+is round, so it is excluded. mark_point on both;
+measure_object_geometry
+Cube 2.7 cm tall; tray center 11 cm
+away
+3
+18.1–18.2
+Re-measure with shape="box"; inspect_con-
+tact_geometry
+Cube footprint 3.4×3.5 cm; centered
+top-down grasp
+4
+22.4–35.7
+move_to 12 cm above cube; guarded descent at
+2.5 cm/s; observe
+Approach
+target_reached;
+descent
+stops (motion_stalled) about 4 mm
+above target with no force; cube be-
+tween open jaws
+5–7
+39.8–56.6
+Re-select cube (stale detection rejected; wrist
+camera has no depth, so head camera); inspect_-
+contact_geometry; close; lift 7 cm
+Open fraction 1.00→0.33; cube follows
+gripper
+8–13
+60.6–86.3
+Measure held cube and tray; raise 10 cm more
+Occluded masks of the held cube re-
+jected; cube still held
+14
+88.6–93.2
+move_to above tray center
+12 cm transfer, target_reached
+15
+95.4–104.7
+Lower toward tray floor at 2 cm/s
+Stops (motion_stalled) about 1 cm
+above endpoint, no force; cube over tray
+floor
+16
+110.5–118.8
+move_to(gripper="open"); retreat 15 cm; ob-
+serve
+Open fraction 0.33→1.00; cube resting
+in tray
+17–27
+125.1–172.2
+Fresh final measurement:
+mark_point, seg-
+ment("floor of the brown rectangular tray"), se-
+lect_detection
+Several tray masks rejected (table pix-
+els, point–mask mismatch); final: cen-
+ter inside footprint and volume, resting
+height consistent, offset (−1.4, 3.6) cm
+28
+175.4
+Re-measure as box
+Same result
+29
+176.9
+finish()
+Accepted; episode ends
+Serving configuration (realistic perception)
+Model s / request
+Robot-time s / request
+bf16
+5.14
+–
++ 4-bit weights
+2.85
+4.14
++ 8-bit output head, MTP-3 drafting, faster motion
+1.47
+2.76
++ append-only image history, perception caching
+1.31
+2.16
++ FA2 prefill, draft vocabulary subset
+1.04
+1.70
++ fine-tuned MTP-4 head, thinking budget 256 (final)
+0.76
+1.22
+Table 22 Per-request latency of CaPtain-4B on the SO-101 twin with realistic perception (one episode at a time, two
+RTX 4090). Robot-time includes model time, motion, perception, and observation. Each row adds to the previous one;
+the final system needs 6.8× less model time per request than bf16 serving.
+Robot time to success (s)
+Median over
+System
+mat
+container
+lift
+successes (s)
+s / request
+Codex + GPT-6.1-Sol (low)
+97.3
+129.1
+205.7
+150.8
+–
+Codex + GPT-6.1-Sol (high)
+402.2
+289.2
+819.6
+356.6
+–
+Codex + DeepSeek-V4.1-Flash
+70.7
+180.4
+68.7
+101.0
+2.8
+CaPtain-4B (local, 2×RTX 4090)
+16.5
+18.2
+16.0
+24.0
+1.22
+Table 23 Speed comparison with frontier models in the Codex harness on the SO-101 twin, same tasks and starting layouts.
+Per-task columns: one shared starting layout per task (pick-and-place onto a mat, place into a container, pick-and-lift).
+Latency of CaPtain-4B is robot time per request (model, motion, and perception); latency of DeepSeek-V4.1-Flash is
+the median model response time.
+42
