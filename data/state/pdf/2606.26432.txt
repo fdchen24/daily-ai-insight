@@ -1,0 +1,885 @@
+Embedding Foundation Model Predictions
+in Discrete-Choice Models with Structural Guarantees
+Yingshuo Wang1
+Xian Sun2
+Yanhang Li3
+Zhichao Fan4
+Zexin Zhuang5∗
+Abstract
+Tabular foundation models achieve strong accuracy on choice prediction tasks, but
+their predictions often violate the economic logic those tasks require: raising a
+price can increase predicted demand, implied estimates of willingness to pay are
+frequently negative or implausible, and unavailable alternatives receive nonzero
+probability. We propose TabFM-Logit, an adapter that takes a foundation model’s
+predicted choice probabilities as a precomputed feature and embeds them inside
+a multinomial logit’s utility. In Stage 1, we fit the multinomial logit’s structural
+coefficients by maximum likelihood with sign constraints. In Stage 2, we freeze
+those coefficients and fit a small neural correction operating on the foundation
+model’s predictions. We prove that this composition exactly preserves the multi-
+nomial logit’s marginal rate of substitution, so the analytically computable value
+of time becomes a mathematical guarantee rather than an empirical accident, and
+that training the two stages jointly breaks identifiability of the structural coeffi-
+cients. Counterfactual derivatives and response signs are therefore the multinomial
+logit’s by construction, and the foundation model contributes accuracy on observed
+choices. On respondents and households unseen in training, the adapter gains
+5.7–6.8 percentage points (pp) of test accuracy on Swissmetro, 1.5 pp on LPMC,
+and 3.3–3.6 pp on IoT-Wearables over the multinomial logit (4.2 pp on average),
+stays within 1.0 pp of the raw foundation model, maintains 100% cost monotonicity,
+and keeps the multinomial logit’s values of time exactly. The gain is largest where
+the multinomial logit is weakest and smallest where it is already strong. In every
+case it comes with the multinomial logit’s guarantees, which the raw foundation
+models lack.
+1
+Introduction
+Discrete choice models guide policy decisions with significant economic stakes: the value of time
+from commuter mode choice forecasts [Ben-Akiva and Lerman, 1985, Train, 2009] anchors the
+appraisal of rail and road investments worth billions, and estimates of willingness to pay from
+consumer discrete choice experiments set prices and predict how labeling regimes shift behavior. A
+choice model must do two things: forecast which alternative is chosen and how the choice responds
+to intervention.
+Multinomial logit utility models [Ben-Akiva and Lerman, 1985, Train, 2009] satisfy the second
+requirement by construction: a cost coefficient constrained to be negative gives monotone demand,
+the βtime/βcost ratio gives an interpretable willingness to pay, and unavailable alternatives receive
+zero probability. They satisfy the first only modestly. Modern machine learning models invert the
+trade-off, raising accuracy at the cost of breaking each structural property in turn [Hillel et al., 2021,
+van Cranenburgh et al., 2022, Zhao et al., 2020].
+∗1University of California, Berkeley, CA, USA.
+2Duke University, Durham, NC, USA.
+3Northeastern University,
+Boston, MA, USA.
+4University of Illinois Urbana-Champaign, IL, USA.
+5Southern Methodist University, Dallas, TX,
+USA.
+Correspondence to: Yingshuo Wang <yingshuow@berkeley.edu>.
+Code: https://github.com/willw96/
+TabFM-Logit.
+40th Conference on Neural Information Processing Systems (NeurIPS 2026).
+arXiv:2606.26432v3  [cs.LG]  16 Dec 2026
+Tabular foundation models such as TabPFN, a transformer trained on synthetic tabular tasks that
+predicts in context [Hollmann et al., 2023, 2025], and Mitra [Zhang et al., 2025] intensify the tension
+by raising the accuracy ceiling while inheriting the same structural failures. Existing remedies each
+carry costs. Monotonic neural networks [Sill, 1997, Wehenkel and Louppe, 2019, Sartor et al.,
+2025] eliminate monotonicity violations by construction but lose the trade-off ratio in closed form.
+Knowledge distillation [Hinton et al., 2015] into a multinomial logit student preserves the structural
+guarantees but stays at the multinomial logit’s accuracy (§5.2). Penalized fine-tuning trains the
+foundation model’s weights on each dataset with a penalty on violations, which discourages them but
+does not rule them out.
+We propose TabFM-Logit, an adapter that embeds the foundation model’s predicted probability vector
+inside a constrained multinomial logit as a precomputed feature. In Stage 1, we fit the structural
+coefficients by maximum likelihood under the usual MNL constraints with the correction held at
+zero. In Stage 2, we freeze those coefficients and fit a small neural correction. We prove that fitting in
+two stages preserves the structural marginal rate of substitution exactly, and that joint training of the
+structural coefficients and the correction does not: correction expressivity creates a ridge of solutions
+with equal likelihood, breaking identifiability.
+Under fixed q the foundation model enters the utility but not its derivatives, so the adapter preserves
+the multinomial logit’s counterfactual quantities rather than improving them: trade-off ratios and
+response signs are the structural model’s, and the foundation model contributes accuracy on observed
+choices. Letting the foundation model respond inside an intervention restores its influence on
+counterfactuals and gives up the guarantee. Section 5.3 measures this trade-off. The accuracy gain is
+largest where the structural model is weakest (Swissmetro) and smallest where it is already strong
+(LPMC). The guarantee is the method’s main contribution, and the accuracy gain is a measured,
+secondary benefit.
+Our contributions are:
+TabFM-Logit. A behavioral adapter that preserves the structural multinomial logit’s economic
+guarantees by construction while recovering most of a foundation model’s accuracy advantage on
+observed choices.
+Theory. Propositions 1 and 2 identify two-stage training as the design choice preserving structural
+identifiability and characterize the failure mode of joint training.
+Evaluation. Three discrete choice datasets and two foundation models, evaluated both on new
+choice situations and on respondents and households unseen in training, with bootstrap intervals.
+Five ablations, three baselines (a feature-augmented multinomial logit, TasteNet and knowledge
+distillation), calibration analysis with three post hoc methods, and a counterfactual evaluation of
+aggregate shares under fixed, recomputed and partial q.
+Audit pipeline. A behavioral audit recipe applicable to any discrete choice dataset and any prediction
+function, generalizing the audit of the value of time to willingness to pay for arbitrary noncost
+attributes and to aggregation by individual for panel data.
+2
+Related work
+Machine learning and economic consistency in choice modeling.
+Discrete choice modeling
+is the standard tool in transportation economics and consumer behavior [Ben-Akiva and Lerman,
+1985]. Recent work pushes machine learning into the field while exposing a tension with economic
+structure. Hillel et al. [2021] find that methodological pitfalls that bias performance estimates are
+common in published machine learning studies of mode choice and that, without a behavioral model,
+the consistency of their predictions is hard to check. Zhao et al. [2020] show that a random forest
+predicts mode choice better than logit models but gives behaviorally unreasonable elasticities and
+marginal effects when these are computed in the standard way. van Cranenburgh et al. [2022] pose
+the integration of machine learning with choice models grounded in behavioral theory as an open
+research question. Han et al. [2022] (TasteNet) propose a discrete choice model that learns taste
+parameters as neural network functions of individual characteristics, targeting interpretable taste
+parameters through learned heterogeneity rather than the decomposition into structure plus correction
+that we adopt here. This work builds on our workshop paper [Wang et al., 2026]. The present paper
+extends it with an additional dataset, formal preservation results, and a counterfactual evaluation
+of aggregate shares. Our work additionally derives a formal preservation result, evaluates across
+2
+foundation models, and characterizes joint training’s failure mode. The two compose rather than
+compete: a TasteNet can serve as Stage 1, and because the correction adds nothing to any attribute
+derivative under fixed q, the argument of Proposition 1 then preserves each individual’s trade-off
+ratio.
+Monotonic neural networks.
+Architectural approaches enforce monotonicity through weights with
+sign constraints and monotone activations [Sill, 1997, Sartor et al., 2025] or by integrating a network
+with positive output [Wehenkel and Louppe, 2019], eliminating violations of cost monotonicity but
+losing the trade-off ratio in closed form: with no global coefficients, the analogue of the value of
+time must be computed from gradients per observation rather than read off as βtime/βcost. Our adapter
+takes a different point: monotonicity and trade-off ratios come from the structural component, whose
+constrained parameterization is preserved throughout training, while the foundation model contributes
+a nondifferentiable side channel.
+Tabular foundation models and knowledge distillation.
+Tabular foundation models such as
+TabPFN [Hollmann et al., 2023, 2025] and Mitra [Zhang et al., 2025] achieve strong classification
+accuracy via in-context learning. Their published benchmarks emphasize predictive accuracy and
+do not include diagnostics of structural validity specific to choice modeling (monotone responses to
+cost, finite positive trade-off ratios, zero probability on unavailable alternatives) on every test row.
+Our audit fills this gap. Knowledge distillation [Hinton et al., 2015] into a multinomial logit student
+preserves structural guarantees but is bounded by the student’s expressive capacity: a plain MNL
+student parameterizes a utility strictly linear in the features, and the residual variance the foundation
+model captures lives above that ceiling. We position the foundation model differently: its predictions
+become an explanatory feature embedded inside a structurally constrained utility, with the foundation
+model’s parameters never modified.
+3
+Method
+3.1
+Setup and notation
+We consider a discrete choice setting with N observations indexed by i ∈{1, . . . , N}. Each
+observation has a feature vector xi ∈X, a set of available alternatives Ki ⊆{1, . . . , K}, and an
+observed choice yi ∈Ki. For panel data we additionally observe a subject identifier si. Multiple
+observations from the same subject are not exchangeable, so we cluster on si throughout.
+A choice model produces probabilities Pk(xi) ∈[0, 1] summing to one over Ki, i.e., a vector on
+the (K−1)-simplex ∆K−1. The standard multinomial logit (MNL) parameterizes these through a
+linear utility Vk(xi) = β⊤ϕk(xi) and the softmax Pk = exp Vk/ ∑︁
+j∈Ki exp Vj [Ben-Akiva and
+Lerman, 1985]. The feature transform ϕk selects from xi the columns that enter alternative k’s utility,
+typically including cost, time, alternative-specific constants, and sociodemographic interactions. We
+treat ϕk as fixed by the dataset’s specification and recover β by maximum likelihood.
+3.2
+Behavioral audit
+Every model is evaluated through three functionals that take only a prediction function x ↦→P(x) ∈
+∆K−1 as input. They read model outputs only and need no gradient access or knowledge of internals.
+Intervention protocol. For the adapter and the feature-augmented MNL we use the protocol with
+fixed q: when a cost or attribute is perturbed at row i, the foundation model’s probability vector qi is
+held at its value on the unperturbed xi, and the perturbation enters only V struct
+k
+. The protocol with
+recomputed q reruns the foundation model on the perturbed input. We use it for the raw foundation
+model, and for the adapter in Section 5.3. At deployment, q is computed once for each observed input,
+including inputs from individuals absent from training, and Proposition 1 holds at that input exactly
+as at a training row. Structural queries (trade-off ratios, responses to a cost change) are answered
+under fixed q. A counterfactual in which the foundation model itself responds to the perturbation is a
+different quantity, without the guarantee, and Section 5.3 evaluates it.
+The three functionals are: (1) Monotonicity. For each test row i and alternative k, perturb k’s
+cost upward by 1% of its observed range and check whether Pk falls. We report the rate over
+observations (aggregated by subject on panel data). (2) Trade-off ratio. The marginal rate of
+3
+substitution between noncost attribute a and cost b, reported in the standard sign convention of
+transportation economics so that value of time and willingness to pay for attributes that raise utility
+are positive: ρVOT
+a,b
+= (∂Pk/∂a)/(∂Pk/∂b) when both partials are negative (e.g., time and cost
+both lower utility), and ρWTP
+a,b
+= −(∂Pk/∂a)/(∂Pk/∂b) when ∂Pk/∂a is positive and ∂Pk/∂b is
+negative (a desirable noncost attribute vs cost). Estimated by finite differences scaled to 1% of each
+column’s observed range. (3) Availability compliance. For datasets in which the available set Ki
+varies across observations (e.g., Swissmetro, where the proposed Swissmetro option is not offered
+to some respondents), Leak(M) = Ei[∑︁
+k/∈Ki
+Pk(xi) | Ki̸ = {1, . . . , K}] is the mean predicted
+probability assigned to formally unavailable alternatives, over observations that have one. The
+multinomial logit applies softmax over Ki only, so its leak is mechanically zero. Black box predictors
+that ignore the availability mask can leak nonzero probability onto unavailable alternatives.
+3.3
+Behavioral adapter
+Architecture. For each observation i, alternative k, and a precomputed probability vector q(xi) ∈
+∆K−1 computed once by the foundation model from the raw input, the utility of the adapter,
+TabFM-Logit, is
+Vk(xi) =
+β⊤ϕk(xi)
+⏞
+⏟⏟
+⏞
+V struct
+k
+(economic structure)
++
+gk(q(xi))
+⏞
+⏟⏟
+⏞
+foundation model correction
+,
+(1)
+where g: ∆K−1 →RK is a small MLP (two hidden layers, width 32). To enforce cost/time
+monotonicity throughout training we reparameterize each such coefficient as β = −exp(θ).
+Training. We fit the model in two sequential stages. Stage 1: with the correction held at g ≡0, fit
+β by maximum likelihood under the sign constraints, recovering the standalone MNL estimate
+β∗. Stage 2: fix β = β∗and fit only g by maximum likelihood. The architecture realizes Stage 1
+cleanly because g’s output layer is initialized at zero. Hidden weights keep PyTorch’s default
+initialization. Because q(xi) is precomputed, ∂q/∂xi = 0, so monotonicity and trade-off ratios
+reduce to functions of β∗alone. Propositions 1–2 make this precise and identify joint training as
+the failure mode.
+3.4
+Propositions
+We use β∗for the Stage 1 maximum likelihood estimate and reuse the notation of (1).
+Proposition 1 (Preservation of the marginal rate of substitution by construction, fixed q). Let β∗be
+the Stage 1 maximum likelihood estimate, let g be any Stage 2 parameters in (1), and hold q fixed as
+in Section 3.2. For any two attributes j, j′ that enter the model only through V struct
+k
+(xi) = β⊤ϕk(xi),
+and for any xi at which ϕk is differentiable in xij and xij′,
+MRSj,j′(xi) ≡
+∂Vk(xi)/∂xij
+∂Vk(xi)/∂xij′
+= β∗
+j
+β∗
+j′
+.
+In particular, the analogue of the value of time, β∗
+time/β∗
+cost, is identical to the standalone multinomial
+logit’s value of time and is invariant to the choice of foundation model and to the choice of g. When
+q is recomputed, g contributes a chain rule term through q to each partial and the ratio no longer
+reduces to β∗
+j /β∗
+j′ in general.
+• Corollary (MRS from probability derivatives). With q fixed as above, restrict attention to
+attributes j, j′ that enter only alternative k’s utility. Then the audit estimator equals the structural
+coefficient ratio under the audit’s sign convention: ρVOT
+j,j′ (xi) = β∗
+j /β∗
+j′ and ρWTP
+j,j′
+(xi) =
+−β∗
+j /β∗
+j′, since the softmax derivative’s Pk(1 −Pk) factor cancels in the ratio (Appendix A.1).
+• Intuition. Fixed q forces ∂q/∂x = 0, so g vanishes from ∂Vk/∂xij and the ratio collapses to
+β∗
+j /β∗
+j′. Full proof in Appendix A.1.
+Proposition 2 (Joint training breaks structural identifiability). Assume that (i) there exists a contin-
+uous κk : ∆K−1 →R such that costk(x) = κk(q(x)) on the closure of the training support (cost
+recoverability), (ii) the correction class G is dense in C0(∆K−1, RK) [Cybenko, 1989, Leshno et al.,
+1993], and (iii) L(β, g) is minimized jointly rather than in two stages. Then for any joint minimizer
+(β(0), g(0)) there exists a family {(β(c), g(c)) : c ∈C} of distinct configurations achieving the same
+4
+loss (exactly if G contains the required corrections, to arbitrary precision otherwise), parametrized
+by β(c)
+cost = β(0)
+cost + c for c in an open interval C preserving sign constraints on βcost. Gradient descent
+within C selects a point that depends on initialization rather than the MNL MLE β∗.
+• Note (cost recoverability). The assumption depends on the dataset. Appendix B.1 covers partial
+recoverability.
+• Intuition. Subtracting c · κk(q) from gk shifts βcost by +c without changing pointwise utility:
+the structural increase c · costk in Vk is cancelled by the matching decrease in the correction.
+A3 (§6) is the empirical illustration. Full proof in Appendix A.2.
+4
+Experimental setup
+Datasets.
+We evaluate on three discrete choice datasets. Swissmetro [Bierlaire et al., 2001]: 10,719
+intercity travel choices (stated preference) among rail, the proposed Swissmetro, and car. LPMC
+[Hillel et al., 2018]: 81,086 London trips (revealed preference) among walk, cycle, public transport,
+and drive. IoT-Wearables [Johnson et al., 2020]: 6,362 choices (stated preference) among three
+Internet of Things wearable devices varying in price, functional features, and a security/privacy
+labeling scheme (panel data, 728 subjects). All splits are 70/15/15, and we evaluate two prediction
+targets. Row-level splits assign choice observations at random, stratified by the chosen alternative.
+Because respondents answer repeated tasks (nine each on Swissmetro) and people make several
+trips (LPMC), every Swissmetro test row and 80.5% of LPMC test rows then come from people
+who also appear in training, so these splits measure prediction of new choice situations for people
+already observed. Grouped splits measure prediction for new individuals: no respondent (Swissmetro,
+834/179/178 respondents) or household (LPMC, 12,331/2,642/2,643 households) appears in more
+than one split, using the identifiers in the raw data files. Both split types use the same rows and
+preprocessing. IoT-Wearables is split by subject (each subject’s rows go entirely to one split), so its
+two split types coincide. Table 1 and the protocol analyses use the row-level splits, and Table 2 the
+grouped splits.
+Models.
+Table 1 compares six models: the multinomial logit (Stage 1 of the adapter), the raw
+foundation model, a monotonic neural network with nonnegative weights and ReLU activations on
+cost [Sartor et al., 2025], TasteNet [Han et al., 2022], a feature-augmented multinomial logit, and our
+primary model, the adapter Vk = V struct
+k
++ gk(q) of (1). The foundation model is Mitra [Zhang et al.,
+2025] or TabPFN [Hollmann et al., 2023, 2025]. TabPFN predicts in context with no gradient steps.
+Mitra runs with the defaults of its AutoGluon implementation, which fine-tune it on each context
+for up to 50 gradient steps before it predicts (Appendix E), and Appendix F reports Mitra without
+fine-tuning. TasteNet is a neural network that maps individual characteristics to taste coefficients
+with sign constraints (Appendix H). The feature-augmented model adds α log qk to each alternative’s
+utility and fits all coefficients jointly by maximum likelihood. Three further variants appear in prose:
+a masked foundation model (Swissmetro, §5.1), a convex ensemble αPMNL + (1−α)PFM (§5.2),
+and knowledge distillation of each foundation model into the same constrained multinomial logit
+(§5.2, Appendix H). The correction network g is an MLP with two hidden layers of width 32 and an
+output layer initialized at zero (§3.3). Stage 1 and the feature-augmented multinomial logit are fit by
+maximum likelihood to convergence (L-BFGS, then Newton steps, until the largest gradient entry is
+below 10−8). Stage 2 uses Adam on the full batch (learning rate 0.005) until the validation NLL has
+not improved for 30 epochs, keeping the parameters with the lowest validation NLL.
+Foundation model inputs and cross-fitted training qi.
+Cost (or price), time (or duration) and
+availability indicators are among the foundation model inputs on every dataset (full lists in Ap-
+pendix E), so the foundation model can respond nonmonotonically to cost, which is why we hold
+q fixed (Section 3.2). The qi on training rows used by Stage 2 and by the feature-augmented
+multinomial logit come from stratified cross-fitting with k = 5 folds, so no row’s prediction was
+made by a model that saw its own label. Test qi are out of context by construction. On the grouped
+splits the folds are themselves grouped, so no training row’s qi is informed by the same person’s or
+household’s other rows. Appendix E compares cross-fitted qi on the training rows with qi fitted in
+sample, and adapter test accuracy differs by at most 0.3 pp. LPMC’s context (training plus validation
+rows, about 69,000) is outside TabPFN’s supported size range, so TabPFN is evaluated on Swissmetro
+and IoT-Wearables and Mitra on all three datasets. Validation qi, used for early stopping and for
+5
+fitting the post hoc calibrators, come from a fit whose context contains the validation rows. Section 7
+discusses the effect on Swissmetro calibration.
+Metrics and uncertainty.
+We report test accuracy, the monotonicity rate per row (aggregated by
+subject on IoT-Wearables), the trade-off ratio, the availability leak (Swissmetro only), and expected
+calibration error (ECE, 15 confidence bins of equal width) after post hoc calibration by scalar
+temperature scaling [Guo et al., 2017], vector temperature scaling or isotonic regression, each fit on
+validation and evaluated on test (Table 1 reports the best of the three). The trade-off ratio is the value
+of time on the transportation datasets and the willingness to pay for the function and label attributes on
+IoT-Wearables (for TasteNet, the median over test individuals). For each (dataset, foundation model)
+cell we draw 10 bootstrap samples of the training set with replacement and refit Stage 1 and Stage 2
+independently on each replicate. Validation and test splits are held fixed. We report the accuracy gain
+over the multinomial logit with two bootstrap 95% intervals (2,000 resamples) that capture different
+uncertainty: an interval across replicates (training variability on the fixed test set) and an interval from
+resampling the test set (finite test set), which resamples subjects on IoT-Wearables and respondents or
+households on the grouped splits. On the row-level Swissmetro and LPMC splits it resamples rows.
+Rows from one person are not independent, so these intervals understate uncertainty.
+5
+Main results
+Table 1: Headline results across three datasets and two foundation models (Mitra, TabPFN): row-
+level splits for Swissmetro and LPMC, the split by subject for IoT-Wearables (grouped splits in
+Table 2). Means over 10 bootstrap replicates of the training set (5 random initializations for TasteNet).
+For feat-aug the trade-off is the median over replicates, and the superscript counts replicates whose
+cost coefficient is at its zero bound (ratio undefined). Trade-off: value of time in CHF/hr (Swissmetro)
+and GBP/hr (LPMC, public transport / drive), willingness to pay in USD (IoT-Wearables, function /
+label). Monotonic NN and TasteNet use no foundation model, so their two columns coincide. The
+monotonic NN has no trade-off ratio in closed form. ‡ Not reported (LPMC exceeds TabPFN’s
+size range). Bold marks failures of behavioral validity: monotonicity below 100%, a trade-off ratio
+with the wrong sign, an implausible magnitude, a spread across replicates as large as its mean or a
+collapsed cost coefficient, or accuracy far below the multinomial logit.
+Acc. (%)
+Mono. (%)
+Trade-off
+ECE (%)
+Dataset
+Model
+Mitra
+TabPFN
+Mitra
+TabPFN
+Mitra
+TabPFN
+Mitra
+TabPFN
+Swissmetro
+MNL
+63.6
+63.6
+100
+100
+91.6
+91.6
+4.3
+4.3
+raw FM
+77.7
+76.2
+—
+96.4
+—
+72.5
+9.4
+8.7
+monotonic NN
+63.1
+63.1
+100
+100
+—
+—
+—
+—
+TasteNet
+70.2
+70.2
+100
+100
+73.8
+73.8
+3.6
+3.6
+feat-aug
+77.5
+76.2
+100
+100
+83.81
+1.29
+9.2
+8.9
+adapter
+76.2
+74.9
+100
+100
+91.6
+91.6
+7.6
+6.4
+LPMC
+MNL
+70.8
+70.8
+100
+100
+19.8/39.0
+19.8/39.0
+1.8
+1.8
+raw FM
+74.2
+‡
+—
+‡
+—
+‡
+0.9
+‡
+monotonic NN
+52.6
+52.6
+100
+100
+—
+—
+—
+—
+TasteNet
+72.4
+72.4
+100
+100
+8.3/25.1
+8.3/25.1
+1.3
+1.3
+feat-aug
+74.0
+‡
+100
+‡
+6.6/11.6
+‡
+0.9
+‡
+adapter
+72.9
+‡
+100
+‡
+19.8/39.0
+‡
+1.6
+‡
+IoT-Wearables
+MNL
+62.8
+62.8
+100
+100
+42.3/15.1
+42.3/15.1
+2.5
+2.5
+raw FM
+67.1
+67.0
+45.6
+40.8
+0.0/-0.1
+-10.5/-8.8
+4.2
+4.3
+monotonic NN
+64.0
+64.0
+100
+100
+—
+—
+—
+—
+TasteNet
+63.4
+63.4
+100
+100
+51.6/16.3
+51.6/16.3
+4.0
+4.0
+feat-aug
+67.3
+66.9
+100
+100
+20.9/8.51
+30.7/411.05
+4.2
+4.3
+adapter
+66.1
+66.4
+100
+100
+42.3/15.1
+42.3/15.1
+2.7
+3.1
+Table 1 reports test accuracy, monotonicity rate, trade-off ratio, and expected calibration error
+after calibration (ECE) in each cell for the six models of §4, and Table 2 reports accuracy on new
+individuals. We take in turn the raw foundation models’ failures (§5.1), the adapter’s recovery of
+behavioral validity (§5.2), and counterfactual aggregate shares (§5.3).
+6
+5.1
+The foundation models fail behavioral validity
+Mitra and TabPFN gain +3 to +14 pp of accuracy over the multinomial logit on the row-level splits,
+but the gains come with three distinct failures of behavioral validity. Monotonicity fails most on the
+dataset with the most predictive headroom per alternative. On IoT-Wearables, TabPFN is monotone in
+price on only 40.8% of test rows and Mitra on 45.6%. On Swissmetro TabPFN reaches 96.4%, still
+below the multinomial logit’s mathematical 100%. Trade-off ratios compound the issue: TabPFN’s
+willingness to pay on IoT-Wearables has the wrong sign for both attributes (−10.5 and −8.8 USD
+against the multinomial logit’s +42.3 and +15.1). Mitra’s willingness to pay on the binary IoT-
+Wearables indicators is locally inconclusive at the 1% perturbation scale, and flipping the indicators
+gives small values of both signs (Appendix C). Availability compliance fails on Swissmetro: over
+the 253 test rows with an unavailable alternative, TabPFN places on average 6 × 10−4 and Mitra
+2 × 10−3 of probability on it, against at most 4 × 10−10 for the multinomial logit and the adapter,
+whose availability mask makes the leak zero up to numerical precision. Masking the foundation
+model (zeroing unavailable alternatives and renormalizing) removes the leak but leaves accuracy
+unchanged, so the leak is a structural error rather than an artifact of probability redistribution.
+5.2
+The adapter recovers behavioral validity while keeping most of the accuracy gain
+Table 2: Accuracy on new individuals: test accuracy (%) when no respondent (Swissmetro),
+household (LPMC) or subject (IoT-Wearables) appears in more than one split, with q on training
+rows cross-fitted in folds that never split a group. IoT-Wearables is split by subject throughout, so its
+columns match Table 1. Means over 10 bootstrap replicates of the training set. Brackets are 95%
+bootstrap intervals that resample test respondents, households or subjects (2,000 resamples). TabPFN
+is not reported on LPMC (context outside its size range).
+Swissmetro
+LPMC
+IoT-Wearables
+Mitra
+TabPFN
+Mitra
+Mitra
+TabPFN
+MNL
+64.8
+64.8
+71.7
+62.8
+62.8
+Raw foundation model
+69.8
+72.5
+73.8
+67.1
+67.0
+Feature-augmented MNL
+71.6
+72.6
+73.8
+67.3
+66.9
+Adapter
+70.5
+71.6
+73.2
+66.1
+66.4
+Adapter −MNL (pp)
++5.7
++6.8
++1.5
++3.3
++3.6
+[+2.6, +9.2]
+[+3.7, +10.1]
+[+0.9, +2.1]
+[+1.4, +5.2]
+[+1.7, +5.6]
+Adapter −raw FM (pp)
++0.7
+−0.9
+−0.5
+−1.0
+−0.6
+[−2.1, +3.5]
+[−2.9, +1.0]
+[−1.1, +0.007]
+[−1.8, −0.4]
+[−1.1, +0.1]
+The adapter inherits the multinomial logit’s structural utility (with a sign constraint on the cost
+coefficient) and availability mask, so it satisfies 100% monotonicity, exact analytical trade-off ratios,
+and zero availability leak by construction on every cell. The empirical question is how much of the
+foundation model’s accuracy gain the adapter retains.
+The adapter recovers most of it. On the row-level splits it trails the raw foundation model by 0.6
+to 1.5 pp (Table 1), the price of full preservation of the multinomial logit’s economic guarantees.
+With the test set resampled, the 95% interval of its gain over the multinomial logit is [+10.4, +14.8]
+and [+9.2, +13.5] pp on Swissmetro (Mitra, TabPFN), [+1.7, +2.5] on LPMC, and [+1.4, +5.2]
+and [+1.7, +5.6] on IoT-Wearables (rows resampled on Swissmetro and LPMC, subjects on IoT-
+Wearables, intervals across replicates in Appendix G). On new individuals (Table 2) the gain is +5.7
+and +6.8 pp on Swissmetro and +1.5 pp on LPMC, every interval excludes zero, and the adapter
+lies between 1.0 pp below and 0.7 pp above the raw foundation model. The trade-off ratios match
+the structural multinomial logit by construction (Proposition 1) and are stable across replicates:
+91.6 ± 4.7 CHF/hr on Swissmetro, 19.84 ± 0.30 and 38.96 ± 0.70 GBP/hr on LPMC public transport
+and driving, and +42.28 ± 1.91 USD willingness to pay for functional features on IoT-Wearables.
+Two other models that keep structural guarantees reach lower accuracy than the adapter. Distilling
+each foundation model into the same constrained multinomial logit stays within 0.3 pp of the plain
+multinomial logit on every cell: distillation changes the training target, not the hypothesis class.
+TasteNet, which maps individual characteristics to tastes with sign constraints, lands between the
+multinomial logit and the adapter on every dataset (70.2, 72.4 and 63.4%). It keeps monotonicity but
+7
+replaces the population trade-off ratio with one per individual (Swissmetro median 73.8 CHF/hr).
+Details are in Appendix H.
+The feature-augmented multinomial logit reaches slightly higher accuracy than the adapter (+0.5
+to +1.3 pp depending on the cell, paired intervals in Appendix G), but its structural coefficients
+do not survive the joint fit. At its maximum likelihood estimate the cost coefficient falls to 0–17%
+of the multinomial logit’s (median by cell) and reaches its zero bound, where the trade-off ratio is
+undefined, in 16 of the 50 replicates (9 of 10 on Swissmetro with TabPFN): the α log qk term absorbs
+the cost variation that q already encodes, as in Proposition 2. The adapter, by contrast, inherits the
+multinomial logit’s trade-off ratios exactly under fixed q (Proposition 1). The convex ensemble
+baseline, α PMNL + (1 −α) PFM with α fit on validation, selects α ≤0.03 on every cell and so
+reduces to the raw foundation model (accuracy within 0.02 pp). Both baselines confirm that linear
+blending does not recover the adapter’s combination of accuracy and interpretability.
+Calibration.
+ECE after calibration is at or below the multinomial logit’s on LPMC and within 0.6
+pp of it on IoT-Wearables (Table 1). Swissmetro is the exception: the adapter’s ECE stays at 7.6%
+(Mitra) and 6.4% (TabPFN) against the multinomial logit’s 4.3% after scalar or vector temperature
+scaling or isotonic regression, and bootstrap ensembling does not close the gap. Section 7 traces
+the gap to the validation inputs of the calibrators. Full NLL, Brier, and uncalibrated ECE are in
+Appendix D.
+5.3
+Counterfactual evaluation of aggregate shares
+To test how each model would predict aggregate demand response to a small price increase, we
+evaluate every model on the test set under a +10% cost perturbation applied separately to each
+alternative, then aggregate predicted probabilities into a market share for the perturbed alternative.
+Table 3 reports the full result matrix.
+Table 3: Counterfactual change in aggregate share (pp) under a +10% cost perturbation, row-level
+splits. Adapter: fixed q, mean over 10 replicates (standard deviation at most 0.3 pp). Raw foundation
+model: refit once per cell and run on the perturbed input, shared with Table 4 and Appendix I. Bold
+marks monotonicity violations (∆share > 0 under a cost increase). ‡ TabPFN not reported on LPMC.
+Stage 1
+Adapter
+raw FM
+Dataset
+Scenario
+MNL
+Mitra
+TabPFN
+Mitra
+TabPFN
+Swissmetro
+train
+−0.41
+−0.20
+−0.20
+−1.89
+−1.69
+SM
+−1.56
+−0.94
+−0.99
+−6.33
+−3.44
+car
+−1.10
+−0.64
+−0.69
+−1.27
+−1.54
+LPMC
+PT
+−0.33
+−0.27
+‡
+−0.06
+‡
+drive
+−0.29
+−0.23
+‡
++0.98
+‡
+IoT-Wearables
+alt1
+−4.78
+−3.99
+−4.01
++2.97
++4.37
+alt2
+−5.16
+−4.62
+−4.63
+−3.39
+−1.95
+alt3
+−3.50
+−3.09
+−3.02
++2.60
+−0.27
+Across the 14 (dataset, foundation model, alternative) scenarios the structural multinomial logit and
+the adapter agree on the direction of the share change in every scenario: both predict a strictly negative
+change in aggregate share for the perturbed alternative. Adapter share changes recover 48–90% of
+the multinomial logit’s magnitude depending on cell. The gap reflects softmax saturation under
+the foundation model correction, not a violation of Proposition 1, which concerns ratios and signs,
+not magnitudes. The raw foundation model shows the monotonicity violations per observation of
+Section 5.1 propagating to aggregates that matter for policy: in 4 of 14 scenarios it predicts a positive
+change in aggregate share under a cost increase. The largest violation (TabPFN, IoT-Wearables
+alt1) reverses sign relative to both the multinomial logit and the adapter, a disagreement of 9 pp on
+consumer response to a 10% price increase.
+Letting the foundation model respond.
+Under fixed q the foundation model does not affect these
+responses. Table 4 shows what happens when it does. Recomputing q feeds the adapter the foundation
+model’s prediction on the perturbed input, and the partial protocol qλ = (1 −λ) qfixed + λ qrecomputed
+interpolates between the two. On Swissmetro the recomputed response is 2.6 to 8.3 times the response
+under fixed q and close to the raw foundation model’s. The value of time per observation then drifts
+8
+from the structural value, and the median drift grows steadily with λ (3–17% at λ = 0.25, 10–38%
+at λ = 1, with upper deciles above 1,000% in some cells). Recomputed q can also carry a wrong
+direction from the raw foundation model into the adapter: of the 4 scenarios in which the raw model
+has the wrong sign, this happens in one (LPMC drive cost, Mitra) in 8 of 10 replicates, with the
+correct sign kept up to λ = 0.75 (−0.05 pp). In the other three the adapter keeps the correct direction
+at every λ. The guarantee holds only at λ = 0, which all other results use (full curves in Appendix I).
+Table 4: Fixed versus recomputed q (+10% cost, row-level splits), one foundation model fit per cell.
+Response ratio: share change with recomputed over fixed q, range over alternatives. Drift: median
+absolute relative deviation of the value of time per observation from the structural value, range over
+alternatives (not computed for IoT-Wearables, which has no time attribute). Wrong: replicates with
+the wrong direction at λ = 1. TabPFN not reported on LPMC.
+Cell
+Response ratio
+Drift, λ=0.25
+Drift, λ=1
+Wrong
+Swissmetro / Mitra
+2.6–6.9×
+3–17%
+11–38%
+0
+Swissmetro / TabPFN
+2.7–8.3×
+3–12%
+10–30%
+0
+LPMC / Mitra
+−0.05 to 1.0×
+3–7%
+13–26%
+8/10 (drive)
+IoT-Wearables / Mitra
+0.7–1.3×
+—
+—
+0
+IoT-Wearables / TabPFN
+0.9–1.3×
+—
+—
+0
+6
+Ablations
+We run five ablations, each changing one element of the adapter, with the same bootstrap protocol
+and cross-fitted q on the training rows as Section 5.
+A1: log term only. Vk = V struct
+k
++ α log qk replaces the neural correction with the scalar log proba-
+bility term alone. It falls 0.8–1.7 pp below the adapter on every cell: a single scalar projection of
+the foundation model’s predictions recovers less of their information than the correction network.
+A2: both terms. Vk = V struct
+k
++ α log qk + gk(q) adds the scalar log probability term to the adapter.
+Accuracy is within 0.2 pp of the adapter on every cell. The extra term brings no empirical gain, so
+the adapter omits it.
+A3: joint training. Training β and g jointly under the same likelihood gives accuracy comparable
+to or slightly higher than the adapter (up to 1.4 pp), but the structural cost coefficient collapses on
+the transportation datasets by a factor of 2.8–4.3× (1.8–10× across individual replicates) as g(q)
+absorbs the variation induced by cost, and the implied value of time leaves the multinomial logit’s
+(66–74 against 91.6 CHF/hr on Swissmetro). The collapse does not reproduce on IoT-Wearables,
+where the joint βcost is about twice as large. Section 7 and Appendix B.1 relate this to Proposition 2.
+A4: degraded foundation model. We fit Mitra and TabPFN on 50%, 25%, and 10% of the Swiss-
+metro train+val context (row-level split), with the same cross-fitting of training qi (k = 5) as the
+headline cells. The accuracy gain decreases steadily as the context shrinks, from 12.6 to 6.2 pp
+(Mitra) and from 11.3 to 5.9 pp (TabPFN) between full and 10% context, with 10/10 bootstrap
+replicates positive at every level (Figure 1 in Appendix J). The adapter falls back toward Stage 1
+but does not collapse below it.
+A5: capacity sweep. Varying the correction network’s hidden width (16, 32, 64) and depth (1, 2
+layers) keeps accuracy within 0.4 pp of the adapter’s across all cells. The gain comes from the
+composition of structural utility plus foundation model correction, not from the capacity of the
+correction network.
+Table 13 (Appendix J) gives test accuracy for every variant. All five variants keep the structural
+utility with its sign constraints and fixed q, so all preserve 100% monotonicity by construction. A3’s
+structural coefficients are no longer the multinomial logit’s estimates, which illustrates Proposition 2
+empirically.
+7
+Discussion
+The boundary of fixed q. Under fixed q the foundation model improves accuracy on observed
+choices, and the counterfactual derivatives are the multinomial logit’s. Letting q respond to the
+9
+intervention moves the adapter’s response toward the raw model’s, with trade-off drift that grows
+with λ, and in one cell it imports a wrong direction (Section 5.3). The appropriate λ depends on
+the dataset and we have no validated rule for choosing it, so λ = 0 is the default. A principled
+bound on the drift under partial q that keeps counterfactual content appears to require constraining
+the foundation model itself. We leave this open.
+Calibration on Swissmetro. The adapter’s ECE after calibration stays elevated on Swissmetro
+(7.6% for Mitra, 6.4% for TabPFN) against the multinomial logit’s 4.3%. Scalar or vector
+temperature scaling, isotonic regression, and bootstrap ensembling over 10 seeds all fail to match
+the multinomial logit’s calibration when fit on the validation split. The cause is the validation
+inputs: validation qi come from a fit whose context contains the validation rows, so the foundation
+model is more accurate on them than on test rows (87.1% and 83.9% against 77.7% and 76.2%),
+and the calibrators, like Stage 2’s early stopping, are fit to these sharper inputs. Calibrators fit on
+inputs that are out of context bring the adapter’s ECE below the multinomial logit’s (Appendix D).
+Practitioners can detect the problem before deployment: a Kolmogorov–Smirnov test comparing
+the maximum class probability of q on validation rows with that on deployment rows needs no
+deployment labels and flags both Swissmetro cells (p = 0.002 and 0.008) and none of the others
+(p ≥0.87). When the check fires and calibration matters, switching off the correction returns the
+multinomial logit’s probabilities. The structural guarantees do not depend on calibration.
+Proposition 2 and the observed collapse. The collapse of the cost coefficient under joint training
+(ablation A3, §6) appears on Swissmetro and LPMC and not on IoT-Wearables, and it does not
+track predictive recoverability: the R2 of cost on q (out of fold) is 0.27–0.54 on the transportation
+datasets and 0.77–0.96 on IoT-Wearables (Appendix B.1). Three things should be kept apart.
+The R2 measures how much predictive information q carries about cost. It does not verify the
+exact recoverability the proposition assumes. Under that assumption the proposition guarantees a
+ridge of (β, g) pairs with equal likelihood. Where gradient descent stops on the ridge depends
+on initialization and the training resample, consistent with collapse factors that range from 1.8×
+to 10× across replicates. The proposition’s conclusion is this dependence on initialization. The
+collapse on the transportation datasets is an illustration, not its prediction.
+Adapter inherits Stage 1’s MNL specification. The adapter’s trade-off ratios are inherited from β∗
+by construction (Proposition 1). If the Stage 1 multinomial logit is misspecified for the deployment
+population, g cannot correct the implied trade-off ratio because g’s contribution to the structural
+derivative is zero under fixed q. Practitioners deploying the adapter to new domains should treat
+the analytical trade-off ratio as conditional on the Stage 1 specification.
+Toward debiased counterfactuals. Cross-fitting q on the training rows supplies the first half of
+double machine learning [Chernozhukov et al., 2018]. A Neyman-orthogonal score for the
+structural parameters would supply the second, letting the foundation model inform counterfactual
+estimation with debiasing guarantees rather than through raw derivatives. We see this as the
+principled direction beyond the boundary of fixed q.
+Broader impacts. More reliable choice models can improve the demand forecasts behind transport
+appraisal and pricing, and the audit lets practitioners check any predictor before deployment. The
+same tools can support price discrimination, and a misspecified Stage 1, including one that fits
+some demographic groups worse than others, passes its errors into every trade-off ratio the adapter
+reports. The audit and the Stage 1 specification should be checked for the population at hand.
+8
+Conclusion
+Discrete choice models guide policy decisions whose economic stakes are large and whose failure
+modes are not subtle. Tabular foundation models raise predictive accuracy beyond what structural
+utility models alone reach, but their predictions can violate basic economic logic: monotonicity in cost,
+sensible willingness to pay, zero probability on unavailable alternatives. We propose TabFM-Logit,
+an adapter that embeds foundation model predictions inside a structurally constrained utility model.
+Proposition 1 shows that fitting in two stages preserves the structural model’s marginal rate of
+substitution exactly, and Proposition 2 shows that joint training does not. Across three discrete choice
+datasets and two foundation models, the adapter stays within 1.5 pp of the raw foundation model’s
+accuracy for full structural validity by construction, and its gain over the structural multinomial logit
+holds on respondents and households unseen in training (+1.5 to +6.8 pp, every bootstrap interval
+above zero). The architecture works with any foundation model and slots in any prediction function
+whose probability output respects the contract of a precomputed q.

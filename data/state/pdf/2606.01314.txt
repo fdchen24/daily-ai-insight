@@ -1,0 +1,3013 @@
+Preprint
+SKILLSMITH: CO-EVOLVING SKILLS AND TOOLS FOR
+SELF-IMPROVING AGENT SYSTEMS
+Yangbo Wei1,2
+Zhen Huang2,3
+Shaoqiang Lu1,2
+Junhong Qian4
+Qifan Wang1,2
+Chen Wu2,5
+Lei He2
+1Shanghai Jiao Tong University, Shanghai, China
+2Eastern Institute of Technology, Ningbo, China
+3University of Science and Technology of China, Hefei, China
+4Southeast University, Nanjing, China
+5Ningbo Institute of Digital Twin, Ningbo, China
+ABSTRACT
+LLM agents increasingly store capabilities in external skill and tool libraries. Li-
+braries can grow, but execution must fit a finite context window and improvement
+consumes a finite iteration budget. We formulate external-policy evolution un-
+der these two budgets and introduce SKILLSMITH. A skill ecosystem allocates
+context through replicator dynamics, using randomized masking and Bayesian
+estimation to learn skill effects and interactions. Four typed operations repair tools
+and move reusable logic across the skill–tool boundary, freeing context for the
+ecosystem. Conflict-driven learning distills failed proposals into version-scoped
+nogoods that guide repairs and veto repeated failing proposals. We prove util-
+ity ascent for fixed-model continuous dynamics, conditions under which lower
+context costs expand attainable utility, and the need for synchronized interface
+migration under persistent exact-match dependencies. Across five Qwen3.5 scales,
+SkillSmith improves over EvoSkill by up to 10.0 and 9.8 percentage points on Of-
+ficeQA and SealQA, respectively, and sustains improvement beyond SkillClaw on
+WildClawBench. Skills compete for context; tools are how the system makes room.
+1
+INTRODUCTION
+Tool use is a basic capability of LLM agents (Nakano et al., 2021; Karpas et al., 2022; Yao et al.,
+2022; Schick et al., 2023), and increasingly their capabilities reside outside model weights. A skill
+packages workflow instructions, scripts, domain resources, and metadata into a reusable unit (Zhang
+et al., 2025). Skills and tools together form an external policy layer that can be inspected, versioned,
+and transferred across models.
+Methods for evolving this layer are emerging. Trace2Skill (Ni et al., 2026) and SkillX (Wang et al.,
+2026) distill skills from execution traces; EvoSkill (Alzubi et al., 2026) optimizes them through
+failure-driven analysis and Pareto selection; SkillClaw (Ma et al., 2026) enables collective evolution
+across users. GEPA (Agrawal et al., 2025) shows that reflective textual evolution can be more
+sample-efficient than scalar-reward reinforcement learning.
+Yet external capabilities can be read only through a finite context window. The library may grow, but
+the workbench remains fixed: each retrieved skill occupies space that others could use. Evolution
+must therefore manage competing capabilities, not merely accumulate them. This perspective reveals
+three problems (Figure 1), which we measure on a mixed τ 2-bench stream (Figure 2).
+①Logic lives in the wrong layer. Holding tools fixed forces repairs into skills. Consider a table
+extractor that shifts one column at merged headers (Figure 9): three dependent skills each learn
+an offset correction for the same defect. All three corrections occupy context and rely on LLM
+interpretation, although the tool could implement the correction deterministically. Where logic resides
+thus determines both its context cost and reliability; skill-only evolution leaves this boundary fixed.
+In a library distilled from trajectories, 34 of 36 skills restate logic that another skill already contains,
+and 89% of the duplicated logic is deterministic (Figure 2, ①).
+1
+arXiv:2606.01314v3  [cs.AI]  17 Dec 2026
+Preprint
+TWO BUDGETS
+SKILL-ONLY EVOLUTION
+SKILLSMITH
+Context
+budget C
+fixed space
+Iteration
+budget B
+fixed tries
+1 Logic in the wrong layer
+Repeated fixes occupy context
+2 Value is collective
+Skills compete and interact
+1
+1
+1
+2
+2
+over budget
+1 Expand capacity
+Tool extraction frees context
+2 Allocate context
+Skill ecosystem: shares by utility
+1
+2
+within budget
+freed context
+3 Failures are discarded
+Rejected edits recur
+same failure, again
+3 Save iterations
+Nogoods veto repeats
+never repeated
+Figure 1: Three problems, two budgets, three mechanisms. Left: skill-only evolution overfills a
+fixed context window and repeats rejected edits. Right: under the same budgets, SkillSmith ①turns
+repeated fixes into tools, ②allocates freed context, and ③vetoes repeats with nogoods.
+retail
+airline
+telecom
+banking
+domain pairs sharing logic
+within
+90%
+cross
+5%
+what is duplicated
+identity
+89
+device fix
+74
+order/item
+43
+policy
+22
+other
+13
+tool-implementable 89%
+library tokens
+19%
+redundant copies
+seed 0
+seed 1
+seed 2
+1
+3
+5
+7
+9
+11
+13
+15
+evolution iteration
+0
+100%
+cumulative evolution budget
+■ rejected edits 69%
+■ revisits rejected again 22%
+1
+34/36 skills restate another skill's logic
+2
+32% of episodes load contradictory skills
+32%
+contradictory
+36%
+duplicated
+22%
+clean
+10%
+≤1 skill
+≥2 skills co-active · 90%
+80%
+of co-active episodes
+mix in a skill from
+another benchmark
+retail skill
+“Request email. If
+unavailable, collect
+first name, last name,
+and zip code.”
+banking skill
+“Always request the
+customer's full name
+first.”
+≠
+co-loaded in 30 episodes
+3
+38% of proposals revisit a rejected edit
+accepted
+rejected
+revisit, rejected
+near-identical
+Figure 2: The three problems, measured for a skill-only library on a mixed τ 2-bench stream.
+①Skills duplicate each other’s logic (arcs), mostly within a domain; 89% of it is tool-implementable.
+②Most episodes (dots) co-activate several skills, and 32% load contradictory ones. ③38% of
+evolution proposals revisit an already rejected edit, and most fail again.
+②Value is collective. Skills share context, and their value depends on their companions: two individ-
+ually useful skills may interfere. Evaluating skills separately misses these interactions. Observational
+logs also confound a skill’s effect with the tasks that retrieve it, while small training sets provide little
+evidence for individual skill pairs. Under randomized skill injection, 90% of episodes co-activate at
+least two skills and 32% load a pair with contradictory instructions (Figure 2, ②).
+③Failures are discarded. When failed trajectories serve only one reflection and rejected proposals
+leave no persistent record, the same unsuccessful modification can recur, consuming iterations without
+adding knowledge. In skill-only evolution, 38% of proposals revisit an edit that was already rejected,
+and 82% of those are rejected again (Figure 2, ③).
+We introduce SKILLSMITH, which co-evolves skills and tools under two budgets: context limits
+space per task, while iterations limit improvement attempts. It connects three mechanisms through
+fault localization, which routes skill, tool, and interaction failures to the appropriate repair.
+Allocate context: skill ecosystem. Skills receive shares of reserved context, with fitness given
+by marginal utility per allocated token, including interactions. Shares follow replicator dynamics.
+Random masking identifies effects under a stationary second-order model, and Bayesian estimation
+shrinks poorly supported interactions toward zero. Thompson sampling supports exploration; poste-
+rior evidence governs retirement. For fixed effects and costs, continuous dynamics increase modeled
+utility and equalize marginal returns among positively allocated skills at equilibrium.
+Expand capacity: tool evolution. Shared, deterministic, context-independent logic belongs in tools;
+orchestration and judgment remain in skills. PATCH and RETYPE repair tools, while EXTRACT and
+INLINE move logic across the boundary in opposite directions. Extraction replaces duplicated logic
+with tool calls, freeing context when the savings exceed interface and call-site overhead. This is niche
+construction for the skill ecosystem: tools make room for allocation. Interface changes and required
+caller edits are committed as atomic bundles to preserve legality.
+Save iterations: conflict-driven learning. Inspired by conflict-driven clause learning, SkillSmith
+uses delta debugging to reduce edit-induced failures to compact nogoods. Stored evidence and
+2
+Preprint
+remedies guide diagnosis; matching records veto repeated failures. Version scopes expire obsolete
+records as components evolve.
+Contributions. ①We formulate external-policy evolution under two budgets, making the skill–tool
+boundary an optimization variable. ②SkillSmith unifies context allocation, capacity gains through
+tool evolution, and the reuse of failure evidence. ③Our analysis establishes fixed-model allocation
+ascent, conditions for strict capacity gains, and synchronized migration requirements under persistent
+exact-match dependencies. Experiments span five model scales and three benchmarks.
+2
+PROBLEM SETUP
+We fix the backbone model and evolve inspectable, versioned, transferable external assets accessed
+through a bounded context window.
+2.1
+THREE LEDGERS
+The state Σt = (St, Tt, Ft) comprises skill, tool, and nogood libraries.
+Skills. Each skill s = (m, w, r) ∈St packages metadata m (name, trigger, version), workflow
+instructions w, and resources r (templates, domain knowledge, or scripts).
+Tools. A tool τ = (d, f, σ) consists of an interface description d, implementation f, and signature σ
+specifying argument types and output format. The library Tt defines available environment operations.
+Skills and tools calling τ form Dep(τ) and DepT (τ), respectively, defining the dependency graph. A
+state is legal, Σ ∈Ω, when every called tool exists and all call sites match its signature.
+Nogood memory. The memory Ft stores modification combinations verified to cause failure, scoped
+to component versions and paired with remedies (§3.5). Skills and tools retain successful experience;
+nogoods retain failure evidence.
+Two execution modes. ①Executor: the LLM reads and interprets skill workflows; the machine
+executes tool implementations. ②Determinism: skill execution is stochastic; tool execution is
+deterministic. ③Context: skill content enters the window, whereas a tool exposes only its description
+d, keeping implementation f outside context. Skills carry orchestration and task-specific judgment;
+tools carry stable, testable logic. Evolving this boundary changes both cost and reliability (§3.4).
+2.2
+EXECUTING THROUGH A WINDOW
+For task x, retrieval loads skills Sact(x) ⊆St and their tools’ interface descriptions. A skill’s
+context cost ci is its expected injected token count: metadata, workflow, loaded resources, and tool
+descriptions shared equally among callers. Costs stay fixed during allocation updates; execution also
+checks realized token counts when resource lengths vary. Retrieval enforces ∑︁
+si∈Sact(x) ci ≤C.
+Execution produces a trajectory ξ = (a1, o1, . . . , aL, oL) and black-box score P(x | Σt) ∈[0, 1].
+This score reflects workflows, tools, and their interactions; inferring which component caused a
+failure is a central challenge.
+2.3
+TWO BUDGETS
+Given initial state Σ0, training and validation sets Dtrain, Dval, and iteration budget B, each round
+proposes an atomic bundle Lt of skill edits and tool operations, with update Σt+1 = U(Σt, Lt). The
+objective is
+max
+{Lt}T −1
+t=0
+Ex∼Dval[P(x | ΣT )]
+s.t.
+Σt ∈Ω∀t,
+T −1
+∑︂
+t=0
+b(Lt) ≤B,
+(1)
+with every execution subject to context budget C. The cost b(Lt) counts executions spent proposing
+and validating the bundle, whether accepted or rejected.
+3
+SKILLSMITH
+Figure 3 shows how SkillSmith combines context allocation, tool evolution, and conflict-driven
+learning. We first define library utility and the skill ecosystem, then describe fault localization, typed
+tool operations, and failure memory. Section 3.6 details candidate validation; Appendix A.7 gives the
+full evolution algorithm.
+3
+Preprint
+1 Select parent Σk​ from the Pareto front 𝒢
+Iteration budget B
+training runs
+validation
+replay + ddmin
+Allocate
+context
+skill ecosystem
+Skills 𝒮
+inside the window
+Expand
+capacity
+tool evolution
+Tools 𝒯
+code outside it
+Save
+iterations
+conflict-driven learning
+Nogoods ℱ
+failure memory
+2 Retrieve, mask, run
+window C
+cost ci​
+masked w.p. ρ
+rank: α·sim + γ·log pi​ + ζ·Σj​ β̃ij​
+3 Fit effects
++
+−
+ui​
+βij​ > 0
+βij​ < 0
+w̃
+4 Reallocate shares
+Hedge yi​ ∝ yi​·exp(η f̃i​)
+retire if Pr(fi​ > 0) < ε
+equal utility
+per token
+5 Localize failures
+Ochiai
+skill
+tool
+shared
+interaction
+6 Propose typed tool ops
+PATCH
+implementation
+RETYPE
+signature, callers
+EXTRACT
+skills → tool
+INLINE
+tool → callers
+atomic bundle ℒ = tool ops + skill edits
+EXTRACT frees context
+freed
+code f stays outside
+k skills repeat ℓ
+c′i​ = ci​ − ℓ + ℓδ​ + ℓd​ / k
+shared
+deterministic
+context-independent
+nogood ν = (A, scope, r)
+cause
+1-minimal
+scope
+v3
+v7
+remedy
+open
+or repair
+v3
+v4
+expires: advises
+7 Screen
+no run spent
+ℒ
+A
+A ⊆ ℒ: veto
+exact repeat of a known failure
+8 Validate
+staged copy
+call sites
+tests
+prefer Δperf − λ·Δcost
+accept
+reject
+accept: Σ′ joins the Pareto front
+9 Replay, delta-debug
+≤ ndd​ reruns
+parent
+bundle
+cause A
+new nogood, scoped to the parent’s versions
+failed runs
+accepted EXTRACT lowers ci
+bundle ℒ
+veto: revise with the remedy
+Figure 3: One evolution round. Steps ❶–❾follow Algorithm 2. The skill ecosystem allocates
+context, tool extraction frees it, and nogoods learned from rejected bundles save iterations.
+3.1
+LIBRARY UTILITY UNDER A CONTEXT BUDGET
+Let pi ∈[0, 1) be the nominal activation propensity of skill si. Under an independent-activation
+relaxation, a second-order model of the library’s expected contribution to task residuals is
+˜︁U(p) =
+∑︂
+i
+uipi + 1
+2
+∑︂
+i̸=j
+βijpipj,
+(2)
+where ui is the main effect and βij = βji the interaction: positive for complementarity and negative
+for conflict, with βii = 0. The propensities define an allocation surrogate; retrieval enforces the
+execution budget. External-state improvement can (i) revise skills to improve ui or βij, (ii) reallocate
+p, or (iii) reduce costs ci. SkillSmith uses all three routes.
+3.2
+ALLOCATING CONTEXT: SKILL ECOSYSTEM
+Population and fitness. Each skill receives reserved budget share yi, with slack y0 and ∑︁n
+i=0 yi =
+1. Shares are normalized per task category (else over the retrieval candidates) to avoid dilution
+(Appendix G.7). A smooth map converts reserved tokens Ti = Cyi into activation propensities:
+pi(y) = 1 −e−Cyi/ci,
+Ti = −ci log(1 −pi).
+(3)
+Since 1 −e−z ≤z, ∑︁
+i cipi ≤C(1 −y0) ≤C. Retrieval enforces the budget C on each execution.
+Let U(y) = ˜︁U(p(y)). Fitness is
+fi(y) = ∂U
+∂yi
+= C
+ci
+(1 −pi)gi(p),
+gi(p) = ui +
+∑︂
+j̸=i
+βijpj,
+f0 = 0.
+(4)
+Thus fi/C = gi/(∂Ti/∂pi) measures utility per marginal reserved token (Figure 4).
+Dynamics. Shares follow ˙yi = yi(fi −¯f), with ¯f = ∑︁n
+i=0 yifi. We use the discrete multiplicative-
+weights (Hedge) update (Freund & Schapire, 1997):
+y(t+1)
+i
+=
+y(t)
+i
+exp(η ˜f (t)
+i
+)
+∑︁n
+k=0 y(t)
+k exp(η ˜f (t)
+k )
+.
+(5)
+Fitness ˜f uses a posterior draw. New skills receive yinit, rescaling existing shares to preserve the
+simplex. Offspring inherit their parent Pareto state’s population and posterior.
+4
+Preprint
+Proposition 3.1 (allocation ascent). Within each category, for fixed u, symmetric β, and positive
+c, C, the simplex is invariant under the continuous dynamics, and
+dU
+dt =
+n
+∑︂
+i=0
+yi(fi −¯f)2 ≥0,
+(6)
+with equality exactly at stationarity; every limit point is stationary (Appendix A.2).
+Equal marginal returns. At a stationary allocation, all skills with positive shares have the same
+marginal utility per reserved token. At a constrained optimum, inactive skills offer no larger marginal
+return; unused capacity implies a zero common return (Proposition A.3). A sufficiently small
+Hedge step also increases U when using true fitness; sampled updates incur an estimation-error term
+(Theorem A.4). Appendix A.2 also gives a generalized Lotka–Volterra representation.
+Random masking and centered effects. During training, independently retain each retrieved skill
+with probability q = 1 −ρ. For retrieval set Re and retention indicator aei, use centered features
+κei = 1[i ∈Re](aei −q). Validation and test runs are unmasked. Fit a Gaussian working model
+ze = ag(e) +
+∑︂
+i
+κeiγi +
+∑︂
+i<j
+κeiκejβij + εe,
+εe ∼N(0, ω2),
+(7)
+where ag(e) is a task-category intercept. Under stationary, homogeneous second-order effects and
+positive retrieval exposure, centering identifies βij despite arbitrary task/retrieval difficulty; it iden-
+tifies γi as the skill’s average marginal contribution under the retrieval distribution (Theorem A.5).
+With πi = Pr(i ∈R) and πij = Pr(i, j ∈R), recover the main effects and allocation fitness as
+ui = γi −q
+∑︂
+j̸=i
+βij
+πij
+πi
+,
+gi(p) = γi +
+∑︂
+j̸=i
+βij
+(︃
+pj −q πij
+πi
+)︃
+.
+(8)
+Within each estimation window, co-retrieval frequencies estimate πij/πi; posterior samples use the
+same recovery. Unretrieved skills retain their initialization prior until πi > 0.
+yi
+pi
+Re
+κe
+ze
+˜
+w
+gi
+fi
+masked runs
+Eq. 3
+Eq. 4
+Hedge
+Eq. 5
+retrieve
+mask
+run
+Eq. 7
+Eq. 8
+Extract: ci ↓
+Figure 4: The allocation loop (Eqs. 3–8).
+Bayesian estimation. Use priors γi ∼N(0, τ 2
+u)
+and βij ∼N(0, τ 2
+β) with τβ < τu. Collect the
+centered features and category indicators in ϕe,
+coefficients in w, and a proper Gaussian prior
+in N( ¯w0, V0). The working posterior has pre-
+cision V −1 = V −1
+0
++ ω−2 ∑︁
+e ϕeϕ⊤
+e and mean
+¯w = V (V −1
+0
+¯w0 + ω−2 ∑︁
+e ϕeze). Observed co-
+retrieval pairs are fitted; unobserved pairs retain
+their prior.
+Noise variance is estimated from
+residuals. Before each round, forgetting inflates
+V ←V +ξI. An edited skill inherits its predeces-
+sor’s posterior, adding τ 2
+u to its singleton variance and τ 2
+β to its interaction variances. Proposition A.6
+establishes posterior-mean consistency in a fixed stationary model without continual forgetting.
+Posterior-based decisions. Allocation and retrieval: draw ˜w by Thompson sampling, transform
+it using Eq. 8, and update y. For query qx and active set A, rank candidates by α sim(si, qx) +
+γ log pi + ζ ∑︁
+j∈A
+˜βij, adding skills greedily while budget C permits. Retirement: remove a skill
+if Pr(fi > 0 | data) < ϵ, recording a nogood (§3.5). With co-retrieval frequencies fixed, fitness is
+linear in the sampled coefficients, so this probability follows from the Gaussian posterior. Mutation
+priority: multiply pi by the suspiciousness defined next.
+3.3
+LOCALIZING FAILURES
+Failures may originate in a skill, a tool, or a skill interaction, requiring different repairs. Spectrum-
+based ranking. For component o ∈S ∪T , let nf(o) and np(o) count failed and successful
+minibatch trajectories activating o, and let Nf count all failed trajectories. Rank components by
+Ochiai suspiciousness (Abreu et al., 2007), susp(o) = nf(o)/
+√︁
+Nf(nf(o) + np(o)).
+Confirmation and repair sites. Counterfactual checks on highly ranked components identify four
+site types: tool, when call traces or unit tests reveal an implementation or contract failure; interaction,
+5
+Preprint
+when Pr(βij < 0 | data) > 1 −ϵ but neither skill is individually suspicious; shared, when one
+component contributes to failures involving at least two distinct skills, making it an EXTRACT
+candidate (§3.4); and skill otherwise. The reflector R uses the ranked sites, confirming evidence, and
+matched nogood remedies to propose a repair. A flat suspiciousness distribution triggers reflection
+over complete trajectories.
+3.4
+EXPANDING CONTEXT: TOOL EVOLUTION
+Extraction rule. Following library learning (Ellis et al., 2021), SkillSmith extracts reusable abstrac-
+tions into tools when the logic is shared by multiple skills or recurs across their failures, deterministic
+enough to specify correctness through unit tests, and context-independent, requiring no task-specific
+judgment. New capabilities begin in skills and enter the tool layer once they meet these conditions;
+orchestration and judgment remain in skills.
+Extraction and capacity. Extracting logic of length ℓshared by k skills into a tool with interface
+length ℓd and per-skill call-site length ℓδ changes each source skill’s cost to
+c′
+i = ci −ℓ+ ℓδ + ℓd/k.
+(9)
+Costs fall when ℓ> ℓδ + ℓd/k; more sharing makes this condition easier to satisfy.
+Proposition 3.2. Fix u and β, and let U ⋆(c) = maxy∈∆˜︁U(p(y; c)) under Eq. 3. If 0 < c′ ≤c
+componentwise, then U ⋆(c′) ≥U ⋆(c). The inequality is strict if an original optimum uses all
+reserved capacity with positive marginal value and at least one positively allocated skill becomes
+cheaper (Appendix A.4).
+Four typed operations
+Operation
+Effect
+Update
+Tool repair
+PATCH
+Implementation
+None
+RETYPE
+Signature
+Callers
+Logic transfer
+EXTRACT
+New tool
+Sources
+INLINE
+Remove tool
+Callers
+Behavior-preserving extraction thus frees capac-
+ity for the skill ecosystem: a form of niche con-
+struction (Odling-Smee et al., 2003).
+Typed operations. Tool-Smith Bτ selects oper-
+ations using localization and the extraction rule
+(Appendix B). PATCH fixes implementations un-
+der valid contracts; RETYPE revises contracts.
+EXTRACT lifts eligible shared logic into tools;
+INLINE returns it to dependents when sharing is
+lost or task-dependent branches accumulate. Required updates cover source components or callers,
+including tools.
+Atomic bundles. A proposal L = (tool operations, skill edits) includes all required caller updates,
+including tool callers. Under persistent exact-match dependencies, legal single-component edits
+cannot complete a breaking interface migration (Proposition A.9); RETYPE and INLINE therefore
+commit atomically with dependent edits. Static checks cover changed components and required
+callers (Proposition A.10); tests assess behavior. Source versions enable exact rollback; nogoods
+share the operation vocabulary (§3.5).
+Acceptance. Bundles must pass validation without regression (§3.6). Among acceptable bundles,
+prefer larger ∆perf −λcost∆¯c, where ∆¯c measures the change in expected context tokens per task,
+including interface and call-site overhead. Accuracy-preserving extraction can therefore be accepted
+for freeing context; increased inlining costs require a compensating performance gain.
+3.5
+SAVING ITERATIONS: CONFLICT-DRIVEN LEARNING
+Inspired by conflict-driven learning in SAT solvers (Marques-Silva & Sakallah, 1999), memory
+Ft stores nogoods that prune previously failed library modifications. Representation. A nogood
+ν = (A, scope, r) records a failure-inducing set of modifications A, each described by its component
+and structured change; the relevant component versions as its scope; and a remedy r, either a repair
+or an open marker.
+Learning causes. For a validation test that the parent passes and a proposed bundle fails, delta
+debugging (Zeller & Hildebrandt, 2002) isolates a smaller failing subset A under deterministic replay.
+Completed minimization yields a 1-minimal set: deleting any single edit no longer reproduces that
+failure. Bundles usually contain at most five modifications; the ndd rerun cap may stop before this
+6
+Preprint
+guarantee is reached (Lemma A.12). Retirement and INLINE additionally record reconstruction
+warnings, distinguished from replay-verified failures.
+Diagnosis, veto, and expiration. Retrieve similar nogoods and pass their remedies to R. Veto
+a proposal when it matches every modification in an active nogood’s A: use exact matching for
+structural changes and embedding similarity with threshold θveto for descriptive changes. Return a
+vetoed proposal to R with the remedy as a constraint; discard it after two unsuccessful revisions. Any
+version change within a nogood’s scope expires it: expired records support diagnosis but cannot veto.
+A proposal matching an expired record proceeds to validation, whose outcome refreshes or removes
+that record. Exact-match veto is sound under version-scoped failure persistence; remedial edits and
+similarity matches need not satisfy this assumption (Proposition A.13).
+3.6
+VALIDATION AND FAILURE LEARNING
+Algorithm 1 Validate, commit, or learn
+Require: Σ, L, G, F, Brem
+1: Σ′ ←STAGE(Σ, L)
+2: (v, t) ←CHECK(Σ′, Brem)
+3: if v = pass and Σ′ is acceptable then
+4:
+G ←G ∪{Σ′}; return accept
+5: end if
+6: if v = fail and t(Σ) = pass then
+7:
+A ←DDMIN(L, t, min(ndd, Brem))
+8:
+ν ←(A, SCOPE(Σ, A, t), open)
+9:
+F ←F ∪{ν}
+10: else
+11:
+Retain diagnostic evidence only
+12: end if
+13: return reject; preserve (S, T )
+After proposal revision and nogood screening,
+Algorithm 1 validates candidates and learns
+from rejected edits.
+Validate before committing. Stage the bundle
+on a parent copy. CHECK verifies dependency
+closure and call-site compatibility on affected
+components, then runs tool unit, integration,
+and regression tests on Dval. It returns outcome
+v and the first failing test t, if any. Validated
+candidates enter G only if accepted under Sec-
+tion 3.4. Accepted extraction updates costs for
+the next ecosystem update; rejection preserves
+skills, tools, and costs.
+Learn only reproducible causes. Replay t on
+the parent before minimization. If it passes,
+capped delta debugging yields a failing subset
+A, scoped to parent versions of edited components and relevant replay dependencies. The remedy
+is initially open. Otherwise, retain diagnostics without asserting an edit-induced cause. All tests,
+including baseline replay and minimization, debit the shared budget Brem. Exhaustion yields an
+unresolved outcome, never acceptance; minimization retains its last confirmed failing subset.
+4
+EXPERIMENTS
+We organize the experiments around four questions. ▶RQ1 (Performance): How does skill–tool co-
+evolution compare with skill-only evolution? ▶RQ2 (Mechanisms): What do typed tool evolution,
+the skill ecosystem, and conflict-driven nogood learning each contribute? ▶RQ3 (Scaling): How do
+gains vary with task complexity, skill co-activation, and context demand? ▶RQ4 (Stability): How
+do the mechanisms support recovery, control library growth, and reduce regressions during continued
+evolution?
+4.1
+EXPERIMENTAL SETUP
+Benchmarks.
+We evaluate SKILLSMITH on three benchmarks. OfficeQA requires cross-document
+table localization and multi-step numerical reasoning, representing structured document scenarios
+that are highly sensitive to skill precision. SealQA examines factual question-answering ability
+when search results from the open web contain noise and conflicting information. WildClawBench
+simulates real-world agent deployment, featuring 15–50 step multi-modal tasks with multiple tools
+and high interaction density, making it a suitable testbed for evaluating joint Skill–Tool co-evolution.
+Diagnostic analyses (Figures 2 and 6) additionally use τ 2-bench (Barres et al., 2025), a multi-domain
+customer-service benchmark with tool use.
+Baselines.
+We select three methods representing different evolution paradigms as our primary
+comparisons: Base Agent (initial skill library S0 + fixed tool set T0, no evolution), EvoSkill (failure-
+7
+Preprint
+1
+2
+3
+4
+5
+6
+0
+10
+20
+30
+40
+Accuracy (%)
+9B
++3.7
+35B
++6.6
+397B
++7.1
+Creative Synthesis
+1
+2
+3
+4
+5
+6
+0
+10
+20
+30
+40
+50
+9B
++2.0
+35B
++6.0
+397B
++5.0
+Safety & Alignment
+1
+2
+3
+4
+5
+6
+0
+10
+20
+30
+40
+50
+60
+9B
++3.6
+35B
++7.3
+397B
++9.8
+Search & Retrieval
+1
+2
+3
+4
+5
+6
+0
+20
+40
+60
+80
+9B
++5.0
+35B
++8.3
+397B
++6.5
+Social Interaction
+Evolution day
+SkillSmith
+SkillClaw (fixed tools)
+±1 SD
+9B
+35B
+397B
+Day-6 gain
+Figure 5: Evolutionary trajectories on WildClawBench. Accuracy over six days (mean ± 1 SD
+over five independent trajectories per method and scale). SkillSmith (solid) keeps improving, while
+the fixed-tool SkillClaw baseline (dashed) plateaus earlier; labels give the Day-6 gain.
+Table 1: Main results on OfficeQA and SealQA. Accuracy (%) across Qwen3.5 scales (mean ±
+sample SD over five runs). Best in bold; gains over the Base Agent are in percentage points.
+OfficeQA (205 questions)
+SealQA (92 questions)
+Method
+9B
+27B
+35B
+122B
+397B
+9B
+35B
+122B
+397B
+Base Agent
+14.0 ±1.5
+26.1 ±1.9
+34.8 ±2.3
+52.6 ±2.6
+74.2 ±2.1
+5.7 ±1.9
+13.3 ±2.4
+20.4 ±3.2
+37.2 ±3.4
+EvoSkill
+16.2 ±0.6
+30.6 ±0.8
+41.1 ±1.1
+63.8 ±1.3
+86.0 ±0.6
+6.7 ±1.2
+17.2 ±1.4
+28.5 ±1.8
+49.8 ±1.9
+SkillSmith (Ours)
+17.7 ±0.6
+34.2 ±0.8
+46.2 ±0.8
+72.3 ±0.6
+96.0 ±0.4
+7.8 ±1.4
+20.9 ±1.4
+33.7 ±1.3
+59.6 ±1.4
+∆vs Base
++3.7
++8.1
++11.4
++19.7
++21.8
++2.1
++7.6
++13.3
++22.4
+driven Skill-only evolution + Pareto front selection), and SkillClaw (multi-user trajectory-driven
+collective Skill evolution). Reflection uses the same frozen backbone as execution at each scale, as
+in GEPA (Agrawal et al., 2025) and EvoSkill (Alzubi et al., 2026). Data splits, initial skill and tool
+libraries, scoring functions, and additional evaluation details are provided in Appendix D.
+4.2
+RQ1: MAIN RESULTS AND RQ2: ABLATION STUDY
+Main Results.
+As shown in Table 1, SkillSmith consistently outperforms both the Base Agent and
+the strong skill-only baseline, EvoSkill, on OfficeQA and SealQA. The gains increase with model
+scale: as model size increases from 9B to 397B, SkillSmith’s gains over the Base Agent grow from
++3.7 to +21.8 percentage points (OfficeQA) and +2.1 to +22.4 percentage points (SealQA), showing
+larger absolute gains from the evolved external state at larger model scales.
+On WildClawBench, Figure 5 shows higher terminal accuracy and more sustained improvement for
+SkillSmith than for SkillClaw. SkillClaw plateaus between Day 2 and Day 4, whereas SkillSmith
+continues improving to Day 6. This comparison supports evolving the tool layer together with its
+dependent skills rather than restricting every repair to skill text.
+Table 2: Ablation Study Results (Qwen3.5-122B). Accuracy is
+mean ± SD over five runs. Regress: tasks where the updated system
+underperforms. Error: tool execution exceptions.
+Variant
+SealQA
+WCB Avg.
+Regress ↓
+Skills + tools
+Error ↓
+SkillSmith (Full)
+33.7 ±1.3
+41.4 ±1.6
+2.1%
+14 + 6
+3.2%
+Skill-only
+29.3 ±1.7
+34.6 ±1.6
+3.4%
+16 + 9
+—
+FreeTool
+31.5 ±2.1
+37.8 ±2.2
+8.9%
+14 + 9
+14.7%
+−Ecosys
+26.6 ±1.9
+39.1 ±1.8
+2.8%
+21 + 7
+4.1%
+−Nogood
+30.4 ±1.9
+38.2 ±2.0
+7.6%
+15 + 6
+3.5%
+Ablation Study.
+Table 2 separates
+the three mechanisms.
+Skill-only
+fixes the tool library; FreeTool re-
+places typed tool operations with
+unrestricted tool edits; −Ecosys re-
+moves skill-ecosystem governance;
+and −Nogood removes persistent
+conflict-driven failure learning. Ap-
+pendix D.2 defines the ablations.
+Tool evolution.
+Skill-only has the
+largest WCB drop, from 41.4 to 34.6
+(−6.8 percentage points), and ends
+8
+Preprint
+(b) Library size under a fixed context budget
+Larger library
+Fixed budget C
+SkillSmith
+EvoSkill
+−Ecosys
+−Nogood
+Figure 8: System resilience and library growth over 100 evolution rounds. (a) Accuracy after task
+and tool perturbations. (b) Persistent skill and tool counts under a fixed per-task context budget.
+with 16 skills. FreeTool reaches 37.8
+but raises the tool error rate to 14.7% (4.6× the full model) and regression to 8.9%. The comparison
+supports typed tool evolution with synchronized caller updates.
+0.0
+0.5
+1.0
+conflicts / task
+−77%
+−61%
+−51%
+−90%
+0.86
+0.20
+0.34
+0.42
+0.09
+none
+allocation
+retrieval
+site
+all three
+0
+50
+100
+gain kept (%)
+46.3
++16.5
++24.4
++12.8
+100
+(a) One use already blocks most conflicts
+(b) Each use's share of the gain
+Figure 6: Uses of the interaction estimates
+on τ 2-bench: (a) conflicts loaded per task; (b)
+ecosystem gain kept, added by each use.
+Allocating context. Without the skill ecosystem,
+the final library grows to 21 skills and 7 tools, com-
+pared with 14 and 6 for the full model. WCB ac-
+curacy falls from 41.4 to 39.1 and SealQA from
+33.7 to 26.6. The joint contribution of allocation,
+interaction-aware retrieval, and retirement is to se-
+lect useful skills from a growing library under bud-
+get C. On τ 2-bench, the interaction estimates act
+through allocation, retrieval, and the interaction re-
+pair site: any single use already blocks 51–77% of
+the conflicting pairs, together they cut them from
+0.861 to 0.088 per task, and 46.3% of the ecosystem
+gain remains without them (Figure 6; Appendix G).
+Saving iterations. Without nogood learning, WCB
+accuracy falls to 38.2 and regression rises from 2.1% to 7.6%. This supports retaining version-scoped
+failure evidence to guide diagnosis and veto repeated failed edits.
+4.3
+RQ3: SCALING EFFECTS AND RQ4: EVOLUTIONARY STABILITY
+Trend guide
+Figure 7: Scaling with task complexity. Left: skill
+co-activation and gains over skill-only; dashed: visual
+trend guide. Right: gains by task characteristic.
+Scaling Effects.
+In Figure 7, multi-skill
+co-activation rises with task complexity,
+while gains over skill-only baselines grow
+from around 5–10% to over 20%. The right
+panel groups gains by tool complexity, in-
+teraction density, context size (loaded con-
+tent), action space, and skill synergy. These
+trends highlight the value of interaction-
+aware allocation and reusable tool abstrac-
+tions under higher context demand, as more
+retrieved skills compete for space in the
+same window.
+Evolutionary Stability.
+Figure 8a tests
+recovery after increased task complexity at iteration 30 and tool damage at iteration 60. Accuracy
+drops below 25% at its lowest. After the second perturbation, fixed-tool EvoSkill stays around 30%,
+while SkillSmith recovers to near 70% by iteration 100 with synchronized tool and caller repairs.
+Without the ecosystem, the library exceeds 80 components (Figure 8b) while accuracy falls from 68%
+to below 35% after perturbation. The −Nogood trajectory fluctuates within 40%–60%; SkillSmith
+9
+Preprint
+ILLUSTRATIVE TASK: “Given a debt table with values in USD billions, compute the change from Q1 to
+Q3 and report it in USD millions.”
+Before Joint Update ✗
+Skill: Treasury-Table-Lookup
+1.
+Parse PDF page
+2.
+Call
+table_extractor(row:int,
+col:int)
+3.
+Compute & return
+Tool: table_extractor v1 — fixed integer
+indexing, no merged-header resolution.
+Step 1 Calls extract(row=5,col=3);
+correctly reads Q1 as "16,228".
+Step 2 Calls (row=5,col=7) for Q3. A
+merged-header offset selects the wrong column:
+"16,174".
+Step 3 16174 −16228 = −54. Omits the
+billion-to-million conversion. Output: -54M.
+Expected: +187,000M. Column and unit errors
+remain unchecked.
+After Joint Update ✓
+Skill: Treasury-Table-Lookup v2
+1.
+Parse PDF
+2.
+Call
+table_extractor(header_name) 3.
+Verify unit/sign 4.
+Compute
+Tool: table_extractor v2
+(PATCH+RETYPE) — resolves merged headers;
+matches by name.
+Step 1 Selects row="Held by Public",
+col="Q1"; reads "16,228" and the unit USD
+billions.
+Step 2 Resolves the merged header for
+col="Q3"; reads "16,415" in the same unit.
+Step 3 Computes Q3 minus Q1:
+16415 −16228 = +187 billion; converts
+187 × 1000 = 187,000 million.
+Output: +187,000M. ✓
+Atomic Bundle L: TOOL — PATCH header resolution + RETYPE signature to (row_header:str,
+col_header:str). SKILL — replace integer refs with header names; add unit verification. CASCADE
+— all dependent skills adopt named headers and preserve source units.
+Figure 9: Illustrative table-QA repair (PATCH + RETYPE). Revisiting the introduction’s merged-
+header example, an atomic bundle repairs header resolution, revises the tool signature, and updates
+the dependent workflow, including source unit verification and conversion. Values are hypothetical.
+keeps fewer than 28 components and sustains recovery. These comparisons support context allocation
+and reusable failure evidence alongside tool repair.
+9B
+27B
+35B
+122B
+Reflector MR
+9B
+27B
+35B
+122B
+Executor ME
+3.7
+6.8
+8.4
+11.6
+2.4
+8.1
+10.7
+15.4
+2.8
+8.3
+11.4
+18.0
+2.8
+10.9
+14.6
+19.7
+OfficeQA
+9B
+27B
+35B
+122B
+Reflector MR
+2.1
+3.9
+4.8
+7.1
+1.6
+4.9
+6.6
+10.2
+1.7
+5.3
+7.6
+12.1
+2.4
+7.1
+9.7
+13.3
+SealQA
+Figure 10: Gains over the Base Agent; boxed
+cells share one backbone.
+Executor versus reflector. Table 1 uses one back-
+bone for both roles; Figure 10 varies the executor
+ME and reflector MR separately. The reflector sets
+the ceiling: a 9B reflector gains at most 3.7 points
+with any executor. The executor amplifies it: with
+a 122B reflector, OfficeQA gains grow from 11.6
+to 19.7 as ME grows from 9B to 122B. Tools pass
+the reflector’s abstractions to weaker executors (Cai
+et al., 2024): a 35B executor with a 122B reflector
+matches the 122B Base Agent on OfficeQA (52.8
+vs. 52.6) and exceeds it on SealQA (25.4 vs. 20.4).
+5
+CONCLUSION AND LIMITATIONS
+SkillSmith co-evolves skills and tools under finite context and iteration budgets. Interaction-aware
+ecosystem dynamics allocate context, typed tool operations extract reusable logic, and version-scoped
+nogoods reuse failure evidence. These mechanisms connect a skill’s value to its companions and
+execution cost: tools free space for the ecosystem, while failure memory saves search effort. Across
+three benchmarks and five Qwen3.5 scales, the reported comparisons show gains over skill-only
+evolution, especially at larger scales and higher task complexity.
+Limitations. Progress depends on reflection quality, sparse interaction exposure, and posterior
+calibration during adaptive evolution. Fixed-model ascent and scoped veto guarantees do not en-
+sure improvement on every sampled update. Broader tests of transfer, changing task distributions,
+embodied tasks, and multi-user deployment remain future work.
+10
+Preprint
+AI USE STATEMENT
+Generative AI tools assisted with English translation and language polishing, refinement of theoretical
+statements and proofs, and preparation of illustrative figures and LaTeX formatting. The authors take
+responsibility for the final content, including all claims, proofs, and reported results.
+REFERENCES
+Rui Abreu, Peter Zoeteweij, and Arjan J. C. van Gemund. On the accuracy of spectrum-based fault
+localization. In Testing: Academic and Industrial Conference Practice and Research Techniques–
+MUTATION, pp. 89–98, 2007. doi: 10.1109/TAICPART.2007.4344104.
+Lakshya A Agrawal, Shangyin Tan, Dilara Soylu, Noah Ziems, Rishi Khare, Krista Opsahl-Ong,
+Arnav Singhvi, Herumb Shandilya, Michael J Ryan, Meng Jiang, et al. Gepa: Reflective prompt
+evolution can outperform reinforcement learning. arXiv preprint arXiv:2507.19457, 2025.
+Salaheddin Alzubi, Noah Provenzano, Jaydon Bingham, Weiyuan Chen, and Tu Vu. Evoskill:
+Automated skill discovery for multi-agent systems. arXiv preprint arXiv:2603.02766, 2026.
+Victor Barres, Honghua Dong, Soham Ray, Xujie Si, and Karthik Narasimhan. τ 2-bench: Evaluating
+conversational agents in a dual-control environment. arXiv preprint arXiv:2506.07982, 2025.
+Tianle Cai, Xuezhi Wang, Tengyu Ma, Xinyun Chen, and Denny Zhou. Large language models as
+tool makers. In International Conference on Learning Representations (ICLR), 2024.
+Shuangrui Ding, Xuanlang Dai, Long Xing, Shengyuan Ding, Ziyu Liu, Jingyi Yang, Penghui Yang,
+Zhixiong Zhang, Xilin Wei, Yubo Ma, Haodong Duan, Jing Shao, Jiaqi Wang, Dahua Lin, Kai
+Chen, and Yuhang Zang. Wildclawbench, 2026. URL https://github.com/InternLM/
+WildClawBench.
+Kevin Ellis, Lionel Wong, Maxwell Nye, Mathias Sablé-Meyer, Lucas Morales, Luke Hewitt, Luc
+Cary, Armando Solar-Lezama, and Joshua B. Tenenbaum. DreamCoder: Bootstrapping inductive
+program synthesis with wake-sleep library learning. In Proceedings of the 42nd ACM SIGPLAN
+International Conference on Programming Language Design and Implementation, pp. 835–850,
+2021. doi: 10.1145/3453483.3454080.
+Yoav Freund and Robert E. Schapire. A decision-theoretic generalization of on-line learning and
+an application to boosting. Journal of Computer and System Sciences, 55(1):119–139, 1997. doi:
+10.1006/jcss.1997.1504.
+Josef Hofbauer and Karl Sigmund. Evolutionary Games and Population Dynamics. Cambridge
+University Press, 1998. doi: 10.1017/CBO9781139173179.
+Ehud Karpas, Omri Abend, Yonatan Belinkov, Barak Lenz, Opher Lieber, Nir Ratner, Yoav Shoham,
+Hofit Bata, Yoav Levine, Kevin Leyton-Brown, et al. Mrkl systems: A modular, neuro-symbolic ar-
+chitecture that combines large language models, external knowledge sources and discrete reasoning.
+arXiv preprint arXiv:2205.00445, 2022.
+Ziyu Ma, Shidong Yang, Yuxiang Ji, Xucong Wang, Yong Wang, Yiming Hu, Tongwen Huang, and
+Xiangxiang Chu. Skillclaw: Let skills evolve collectively with agentic evolver. arXiv preprint
+arXiv:2604.08377, 2026.
+João P. Marques-Silva and Karem A. Sakallah. GRASP: A search algorithm for propositional
+satisfiability. IEEE Transactions on Computers, 48(5):506–521, 1999. doi: 10.1109/12.769433.
+Reiichiro Nakano, Jacob Hilton, Suchir Balaji, Jeff Wu, Long Ouyang, Christina Kim, Christopher
+Hesse, Shantanu Jain, Vineet Kosaraju, William Saunders, et al. Webgpt: Browser-assisted
+question-answering with human feedback. arXiv preprint arXiv:2112.09332, 2021.
+Jingwei Ni, Yihao Liu, Xinpeng Liu, Yutao Sun, Mengyu Zhou, Pengyu Cheng, Dexin Wang,
+Erchao Zhao, Xiaoxi Jiang, and Guanjun Jiang. Trace2skill: Distill trajectory-local lessons into
+transferable agent skills. arXiv preprint arXiv:2603.25158, 2026.
+11
+Preprint
+F. John Odling-Smee, Kevin N. Laland, and Marcus W. Feldman. Niche Construction: The Neglected
+Process in Evolution. Princeton University Press, 2003.
+Siru Ouyang, Jun Yan, I-Hung Hsu, Yanfei Chen, Ke Jiang, Zifeng Wang, Rujun Han, Long T. Le,
+Samira Daruki, Xiangru Tang, Vishy Tirumalashetty, George Lee, Mahsan Rofouei, Hangfei Lin,
+Jiawei Han, Chen-Yu Lee, and Tomas Pfister. ReasoningBank: Scaling agent self-evolving with
+reasoning memory. In International Conference on Learning Representations (ICLR), 2026.
+Charles Packer, Sarah Wooders, Kevin Lin, Vivian Fang, Shishir G. Patil, Ion Stoica, and Joseph E.
+Gonzalez. MemGPT: Towards LLMs as operating systems. arXiv preprint arXiv:2310.08560,
+2023. URL https://arxiv.org/abs/2310.08560.
+Thinh Pham, Nguyen Nguyen, Pratibha Zunjare, Weiyuan Chen, Yu-Min Tseng, and Tu Vu.
+Sealqa: Raising the bar for reasoning in search-augmented language models. arXiv preprint
+arXiv:2506.01062, 2025.
+Timo Schick, Jane Dwivedi-Yu, Roberto Dessì, Roberta Raileanu, Maria Lomeli, Eric Hambro, Luke
+Zettlemoyer, Nicola Cancedda, and Thomas Scialom. Toolformer: Language models can teach
+themselves to use tools. Advances in neural information processing systems, 36:68539–68551,
+2023.
+Noah Shinn, Federico Cassano, Edward Berman, Ashwin Gopinath, Karthik Narasimhan, and
+Shunyu Yao. Reflexion: Language agents with verbal reinforcement learning. arXiv preprint
+arXiv:2303.11366, 2023. URL https://arxiv.org/abs/2303.11366.
+The
+Mosaic
+Research
+Team.
+Introducing
+officeqa:
+A
+benchmark
+for
+end-
+to-end
+grounded
+reasoning.
+https://www.databricks.com/blog/
+introducing-officeqa-benchmark-end-to-end-grounded-reasoning,
+December 2025. Accessed: 2026-02-20.
+Chenxi Wang, Zhuoyun Yu, Xin Xie, Wuguannan Yao, Runnan Fang, Shuofei Qiao, Kexin Cao,
+Guozhou Zheng, Xiang Qi, Peng Zhang, and Shumin Deng. Skillx: Automatically constructing
+skill knowledge bases for agents. arXiv preprint arXiv:2604.04804, 2026.
+Guanzhi Wang, Yuqi Xie, Yunfan Jiang, Ajay Mandlekar, Chaowei Xiao, Yuke Zhu, Linxi Fan, and
+Anima Anandkumar. Voyager: An open-ended embodied agent with large language models. arXiv
+preprint arXiv:2305.16291, 2023. URL https://arxiv.org/abs/2305.16291.
+Georg Wölflein, Dyke Ferber, Daniel Truhn, Ognjen Arandjelovi´c, and Jakob Nikolas Kather. LLM
+agents making agent tools. In Proceedings of the 63rd Annual Meeting of the Association for
+Computational Linguistics (ACL), 2025.
+Shunyu Yao, Jeffrey Zhao, Dian Yu, Nan Du, Izhak Shafran, Karthik Narasimhan, and Yuan Cao.
+React: Synergizing reasoning and acting in language models. arXiv preprint arXiv:2210.03629,
+2022.
+Andreas Zeller and Ralf Hildebrandt. Simplifying and isolating failure-inducing input. IEEE
+Transactions on Software Engineering, 28(2):183–200, 2002. doi: 10.1109/32.988498.
+Barry
+Zhang,
+Keith
+Lazuka,
+and
+Mahesh
+Murag.
+Equipping
+agents
+for
+the
+real
+world
+with
+Agent
+Skills.
+Anthropic
+Engineering,
+Octo-
+ber
+2025.
+URL
+https://www.anthropic.com/engineering/
+equipping-agents-for-the-real-world-with-agent-skills.
+October
+16, 2025.
+12
+Preprint
+A
+THEORETICAL ANALYSIS
+This appendix proves the allocation and capacity results in Section 3, then analyzes effect identifica-
+tion, bundle legality, and failure learning under their stated assumptions.
+A.1
+SETUP AND BUDGET FEASIBILITY
+Fix n skills, costs ci > 0, budget C > 0, main effects u, and a symmetric interaction matrix β with
+zero diagonal. Define ∆= {y ∈Rn+1
+≥0
+: ∑︁n
+i=0 yi = 1}, with activation pi(y) = 1 −e−Cyi/ci and
+utility U(y) = ˜︁U(p(y)). Here y0 is the slack share and Ti = Cyi = −ci log(1 −pi) is reserved
+capacity; expected token occupancy is cipi. Write cmin = mini ci and gi(p) = ui + ∑︁
+j̸=i βijpj.
+The bound G = maxi(|ui| + ∑︁
+j |βij|) gives |gi(p)| ≤G. The zero diagonal makes ˜︁U affine in each
+coordinate separately. Consequently, whenever both arguments are feasible,
+˜︁U(p + εei) −˜︁U(p) = εgi(p).
+(10)
+Extend U smoothly to a neighborhood of ∆, independently of y0. Its gradient is fi = (C/ci)(1−pi)gi
+for i ≥1 and f0 = 0. Let ¯f = ∑︁n
+i=0 yifi and Vary(f) = ∑︁n
+i=0 yi(fi −¯f)2.
+Lemma A.1 (Budget feasibility). For all y ∈∆, ∑︁n
+i=1 cipi(y) ≤C(1 −y0) ≤C.
+Proof. For z ≥0, 1 −e−z ≤z. Thus cipi(y) ≤Cyi; summing over i ≥1 gives the claim.
+The lemma bounds expected occupancy in the allocation model. Greedy retrieval enforces the hard
+per-execution budget and generally induces dependent activations.
+A.2
+ECOSYSTEM DYNAMICS
+Theorem A.2 (Continuous allocation dynamics). For ˙yi = yi(fi −¯f), i = 0, . . . , n, the simplex and
+each of its faces are invariant. Along every trajectory, ˙U = Vary(f) ≥0, with equality if and only if
+the state is stationary. Every ω-limit point is stationary.
+Proof. The smooth vector field gives unique solutions, ∑︁
+i ˙yi = 0 on ∆, and yi = 0 implies ˙yi = 0.
+Positive coordinates satisfy yi(t) = yi(0) exp(
+∫︁t
+0(fi −¯f) ds), so they stay positive at finite times.
+Compactness of ∆gives global forward existence. By the chain rule,
+˙U =
+∑︂
+i
+fiyi(fi −¯f) =
+∑︂
+i
+yi(fi −¯f)2,
+since ∑︁
+i yi(fi −¯f) = 0. The variance vanishes exactly when fi = ¯f on every positive coordinate,
+equivalently ˙y = 0. Finally, U is bounded and nondecreasing on the compact invariant simplex. Its
+limiting value is constant on the invariant ω-limit set, so ˙U = 0 throughout that set; all its points are
+stationary.
+Proposition A.3 (Equal marginal returns and optimality conditions). A point y∗∈∆satisfies the
+KKT conditions for maxy∈∆U(y) if and only if, for λ = ¯f(y∗),
+fi(y∗) ≤λ
+for all i = 0, . . . , n,
+fi(y∗) = λ
+whenever y∗
+i > 0.
+(11)
+Here λ ≥0. If y∗
+0 > 0, then λ = 0 and gi(p∗) = 0 for every positively allocated skill. If y∗
+0 = 0,
+every such skill satisfies gi(p∗)/(∂Ti/∂pi) = λ/C, while inactive skills have no greater marginal
+return. Every local maximizer satisfies these conditions, as does the limit of any convergent trajectory
+starting in the interior of ∆.
+Proof. The simplex KKT equations are ∇U = λ1 −µ, µ ≥0, and µiy∗
+i = 0. These are precisely
+Eq. 11; multiplication by y∗and summation gives λ = ¯f. Since f0 = 0, λ ≥0, with equality if
+y∗
+0 > 0. Substitution of fi = Cgi/(∂Ti/∂pi) proves the marginal-return statements. Linear simplex
+constraints satisfy the constraint qualification at every point, so local maxima satisfy KKT.
+13
+Preprint
+Suppose an interior trajectory converges to y∗. Theorem A.2 implies that y∗is stationary, hence
+fi(y∗) = ¯f(y∗) on its support. If an absent type k instead had fk(y∗) > ¯f(y∗), continuity would
+yield ˙yk/yk > δ > 0 for all sufficiently large times. Because yk remains positive, it would grow
+exponentially, contradicting convergence to y∗
+k = 0. Thus no such type exists.
+Stationarity equalizes returns on the support; KKT additionally bounds returns for absent types. Since
+U may be nonconcave, stationary points need not be optima.
+Ecological correspondence. On a trajectory with y0 > 0, set xi = yi/y0. Then ˙xi = xi(fi −f0) =
+xifi(y(x)), where yi = xi/(1 + ∑︁
+j xj). This is a generalized Lotka–Volterra representation (Hof-
+bauer & Sigmund, 1998). Its nonlinear growth rates express competition and facilitation under the
+shared resource constraint C.
+Theorem A.4 (A discrete ascent bound). Let y be interior, y′
+i = yieηfi/ ∑︁
+k ykeηfk, Df = maxi fi−
+mini fi, and L = supy∈∆∥∇2U(y)∥2. If
+0 < η ≤min
+{︃1
+4L, log 2
+3Df
+}︃
+,
+(12)
+then U(y′) −U(y) ≥(η/2)Vary(f). A zero denominator imposes no restriction. Moreover,
+L ≤
+(︃C
+cmin
+)︃2
+(∥β∥2 + G),
+Df ≤2CG
+cmin
+.
+(13)
+Proof. Let ψi = eηfi, Z = ∑︁
+i yiψi, and δ = y′−y, so δi = yi(ψi−Z)/Z. The pairwise covariance
+identity and the mean value theorem give
+⟨f, δ⟩= 1
+2Z
+∑︂
+i,j
+yiyj(fi −fj)(ψi −ψj) ≥ηe−ηDf Vary(f),
+∥δ∥2
+2 ≤Vary(ψ)
+Z2
+≤η2e2ηDf Vary(f).
+For the first inequality use Z ≤eηfmax and the lower derivative bound ηeηfmin; for the second use
+y2
+i ≤yi, Z ≥eηfmin, and the upper derivative bound ηeηfmax. Taylor’s inequality on the convex
+simplex yields
+U(y′) −U(y) ≥ηVary(f)
+(︃
+e−ηDf −Lη
+2 e2ηDf
+)︃
+.
+Under Eq. 12, the factor in parentheses is at least 2−1/3 −22/3/8 > 1/2.
+For the curvature bound, the skill-coordinate Hessian is ∇2U = DβD + diag(p′′
+i gi), where D =
+diag(p′
+i), 0 < p′
+i ≤C/cmin, and |p′′
+i | ≤(C/cmin)2; its slack row and column vanish. The triangle
+inequality gives the bound on L, and |fi| ≤CG/cmin gives the bound on Df.
+Estimated fitness. If a step instead uses ˆ︁f, the same proof, with the range D ˆ︁
+f in Eq. 12 and the true
+curvature bound L, gives
+U(y′) −U(y) ≥η
+2Vary( ˆ︁f) −∥ˆ︁f −f∥∞∥y′ −y∥1.
+(14)
+The extra term follows from ⟨f −ˆ︁f, y′ −y⟩. A sampled update increases utility whenever its variance
+gain exceeds this estimation-error term.
+A.3
+IDENTIFYING AND ESTIMATING EFFECTS
+Let xe be a task, Re its retrieved set, and Ze(A) ∈[−1, 1] the potential residual for retained set
+A ⊆Re. Put q = 1 −ρ and Ae = {i ∈Re : aei = 1}, with observation ze = Ze(Ae).
+Assumption A.1 (Conditional randomization). Conditional on (xe, Re), the retention indicators
+for retrieved skills are independent Bernoulli(q) draws, independent of all potential outcomes
+{Ze(A) : A ⊆Re}.
+14
+Preprint
+Assumption A.2 (A stationary second-order window). Episodes are independent and identically
+distributed within a fixed estimation window. For all A ⊆Re,
+E[Ze(A) | xe, Re] = h(xe, Re) +
+∑︂
+i∈A
+ui +
+∑︂
+i<j: i,j∈A
+βij,
+(15)
+where h is arbitrary and the effects u, β do not vary across tasks or retrieval sets in that window.
+Define κei = 1[i ∈Re](aei −q), setting it to zero for unretrieved skills. Let ϕe contain all singleton
+features κei and pair features κeiκej, i < j. Denote πi = Pr(i ∈R) and πij = Pr(i, j ∈R).
+Theorem A.5 (Identification by centered masking). Under Assumptions A.1–A.2, suppose 0 < q < 1
+and every singleton and pair in the fixed model has positive retrieval exposure. Then M = E[ϕϕ⊤] is
+diagonal and positive definite, with entries q(1−q)πi and q2(1−q)2πij. The population least-squares
+coefficients M −1E[ϕz] are βij for pair features and
+γi = ui + q
+∑︂
+j̸=i
+βij
+πij
+πi
+= E[Z(A−i ∪{i}) −Z(A−i) | i ∈R]
+(16)
+for singleton features. The result does not require a model for h. Adding nonredundant task-category
+intercepts leaves these coefficients unchanged.
+Proof. Given (x, R), centering yields independent zero-mean κi with conditional variance q(1 −
+q)1[i ∈R]. Randomization and Eq. 15 give
+E[z | x, R, a] = H(x, R) +
+∑︂
+i∈R
+κi
+⎛
+⎝ui + q
+∑︂
+j∈R\{i}
+βij
+⎞
+⎠
++
+∑︂
+i<j: i,j∈R
+κiκjβij,
+(17)
+where H depends only on (x, R). A product of two distinct features contains at least one centered
+factor to the first power. Its conditional expectation is therefore zero. This proves diagonality of
+M; the diagonal entries follow from the conditional variances and exposure probabilities. The same
+argument makes every feature orthogonal to H and to task-category indicators.
+The residual z −E[z | x, R, a] is orthogonal to all features. Multiplying Eq. 17 by κiκj and taking
+expectations thus gives βijq2(1 −q)2πij. Multiplication by κi gives
+q(1 −q) E
+⎡
+⎣1[i ∈R]
+⎛
+⎝ui + q
+∑︂
+j∈R\{i}
+βij
+⎞
+⎠
+⎤
+⎦.
+Dividing by the corresponding diagonal entries proves the coefficient identities. The marginal-
+contribution expression follows by differencing Eq. 15 and averaging over the other retained skills.
+From retrieval effects to allocation fitness. Solving Eq. 16 for ui gives Eq. 8. The retrieval-average
+effect γi equals gi(p) when qπij/πi = pj for the relevant interactions. Unexposed pairs retain their
+prior because their effects are unidentifiable.
+Proposition A.6 (Consistency in a fixed model). Under Theorem A.5, take a fixed finite-dimensional
+feature set, a proper Gaussian prior N( ¯w0, V0) with V0 ≻0, and a fixed working variance ω2 > 0.
+Without continual forgetting, the posterior mean in Section 3.2 converges almost surely to the
+population regression coefficients. Its covariance is O(N −1), and posterior draws converge in
+probability to those coefficients. The statement also allows nonredundant category indicators whose
+augmented population Gram matrix is positive definite.
+Proof. For N episodes, divide both the posterior precision and its mean’s right-hand factor by N:
+¯wN =
+(︁
+N −1V −1
+0
++ ω−2N −1Φ⊤
+NΦN
+)︁−1 (︁
+N −1V −1
+0
+¯w0 + ω−2N −1Φ⊤
+NzN
+)︁
+.
+15
+Preprint
+Bounded features and outcomes allow the strong law of large numbers. The two sample moments
+converge to M ≻0 and E[ϕz], respectively; the prior terms vanish. Continuity of inversion proves
+mean consistency, and NVN →ω2M −1 proves the covariance rate. Conditional posterior variance
+therefore tends to zero, which, together with mean consistency, gives convergence in probability of
+posterior draws. The augmented-feature case has the same proof. Empirical πi and πij also converge,
+so the recovered u is consistent when all required effects are identified.
+Uncertainty and exploration. The working posterior is mean-consistent under the proposition’s
+conditions; its credible intervals require calibration under noise misspecification. Under an additional
+homoskedastic residual approximation, a pair coefficient has asymptotic variance σ2
+r/[Nπijq2(1 −
+q)2]. Holding exposure and residual variance fixed, masking at ρ = 1/2 maximizes this information
+factor; smaller ρ preserves more training-time functionality. At ρ = 0.2, the variance factor is
+approximately 39.1/(Nπij), motivating shrinkage with scarce pair observations. With ρ = 0, all
+centered features vanish; arbitrary retrieval difficulty can absorb the skill effects, so the stated model
+does not identify them from observational logs alone.
+A.4
+CONTEXT COSTS AND ATTAINABLE UTILITY
+For positive c, the smooth allocation map has image
+P(c) = {p(y; c) : y ∈∆} =
+{︄
+p ∈[0, 1)n : −
+∑︂
+i
+ci log(1 −pi) ≤C
+}︄
+.
+(18)
+Indeed, the inverse is yi = −ci log(1 −pi)/C, with the remainder assigned to y0. Define U ⋆(c) =
+maxp∈P(c) ˜︁U(p); the maximum exists because P(c) is the continuous image of compact ∆.
+Proposition A.7 (Cost reduction and capacity). Fix u, β and positive costs 0 < c′ ≤c. Then
+U ⋆(c′) ≥U ⋆(c). Further, suppose an optimizer y∗for c has y∗
+0 = 0 and λ = ¯f(y∗) > 0. If c′
+k < ck
+for some k with p∗
+k > 0, then U ⋆(c′) > U ⋆(c).
+Proof. Since −log(1 −pi) ≥0, reducing costs yields P(c) ⊆P(c′), proving nondecrease. Under
+the strict conditions, −∑︁
+i c′
+i log(1 −p∗
+i ) < C, so the original optimizer leaves positive reserved
+capacity under c′. Proposition A.3 implies fi(y∗) = λ > 0 on each positive skill coordinate, hence
+gi(p∗) > 0 there. For such an i and sufficiently small ε > 0, continuity of the cost expression ensures
+p∗+ εei ∈P(c′). Equation 10 gives a strict gain εgi(p∗) > 0.
+Corollary A.8 (Behavior-preserving extraction). An EXTRACT operation with ℓ> ℓδ+ℓd/k, positive
+resulting costs, unchanged costs for other skills, and unchanged effects (u, β) cannot decrease U ⋆. It
+increases U ⋆strictly under the additional conditions of Proposition A.7.
+Proof. Equation 9 decreases the source skills’ costs componentwise. Apply Proposition A.7.
+The result isolates the capacity gain of behavior-preserving extraction after reallocation. Validation
+assesses any accompanying changes in skill effects or tool reliability.
+A.5
+ATOMIC BUNDLES AND LOCAL LEGALITY
+Legality means tool existence and static call-site compatibility (Section 2.1).
+Proposition A.9 (Interface freezing with persistent exact-match calls). Start in a legal state. Fix a
+tool identity τ and a nonempty set of persistent call sites to it in other components. Suppose legality
+requires each call-site signature to equal σ(τ), there are no overloads or compatibility adapters, and
+every update changes at most one component in place, with legality enforced after each update. If the
+tool and these calls cannot be removed or redirected, then σ(τ) and their call-site signatures remain
+unchanged throughout every legal update sequence.
+Proof. Consider the first change to any of these signatures. If it changes the tool, all persistent caller
+components are unchanged, and their signatures still match the old tool signature. If it changes a
+caller, the tool is unchanged. Either case creates a mismatch, contradicting legality. Thus no first
+change exists.
+16
+Preprint
+SkillSmith groups interface migrations and caller updates in atomic commits. The same policy groups
+INLINE deletion with its required call-site edits.
+For an operation o, let its required skill updates be
+R(o) =
+⎧
+⎨
+⎩
+∅,
+o = PATCH,
+Dep(τ),
+o = RETYPEτ or INLINEτ,
+Src ∩S,
+o = EXTRACTSrc.
+Define RT (o) analogously using tool callers DepT (τ) and source tools Src ∩T . Required caller
+sets are determined from the pre-update dependency graph. Let SL and TL include all components
+directly changed, created, or removed by the bundle, including companion operations. The affected
+sets are
+AS = SL ∪
+⋃︂
+o∈L
+R(o),
+AT = TL ∪
+⋃︂
+o∈L
+RT (o).
+(19)
+Proposition A.10 (Locality of static legality). Let Σ ∈Ωand let a well-formed bundle specify fresh
+identities for new tools, a consistent final edit per changed component, and the complete required
+update sets above. All call sites outside AS ∪AT remain legal. Hence the updated state is legal if
+and only if every call site in the surviving or newly created components of those affected sets is legal.
+Proof. An outside component is unchanged. Consider any tool it calls. An untouched tool retains
+its identity and signature; a PATCH target also retains both. If the target were retyped or removed,
+the component would belong to the corresponding required caller set and hence the affected set, a
+contradiction. An unchanged call cannot refer to a fresh tool identity. Thus all outside calls remain
+legal. Checking all remaining calls proves the equivalence, including calls introduced inside extracted
+or patched tools.
+After local static checks, unit, integration, and regression tests validate behavior (Section 3.6).
+A.6
+ITERATION COSTS AND FAILURE MEMORY
+Proposition A.11 (A shared-defect repair model). Suppose k dependent skills need repair. Each
+skill-only attempt targets one still-unrepaired skill, succeeds independently with probability ps > 0,
+and costs ds charged executions. Success repairs that skill without regression. Each joint attempt
+repairs all k skills with probability pb > 0 and costs db executions. With independent attempts and
+no budget truncation, expected attempts are E[Ns] = k/ps and E[Nb] = 1/pb. Expected charged
+executions are E[Bs] = kds/ps and E[Bb] = db/pb. Joint repair uses fewer expected executions
+exactly when pb/db > ps/(kds).
+Proof. Each of the k local repairs takes a geometric number of attempts with mean 1/ps; the joint
+repair takes one with mean 1/pb. Sum the local expectations and multiply by the fixed cost per
+attempt.
+The factors ds, db convert proposal counts into the execution budget of Section 2.3.
+Lemma A.12 (Completed delta debugging). Let L be a finite set of edits and let a deterministic
+replay test satisfy T(L) = fail and T(∅) = pass, with outcomes in {pass, fail, ?}. Completed
+ddmin (Zeller & Hildebrandt, 2002) returns A ⊆L with T(A) = fail and T(A \ {e})̸ = fail for
+every e ∈A. It has worst-case quadratic test complexity in |L|.
+Proof. The algorithm keeps a failing current set, replacing it only by a tested failing subset or
+complement. If neither reduction succeeds, it increases partition granularity. At termination, either
+one edit remains or every single-edit deletion has been tested without reproducing failure, giving
+1-minimality. There are at most |L| −1 successful size reductions; the geometric refinement scans
+between reductions use O(|L|) tests, giving the quadratic worst-case bound. This is the standard
+ddmin guarantee (Zeller & Hildebrandt, 2002).
+Illegal subsets yield ?; tests use a fixed replay environment and random seeds. Under the ndd
+cap, the result remains a confirmed failing subset, with 1-minimality guaranteed on completion.
+One-minimality concerns single-edit deletions, not minimum cardinality.
+17
+Preprint
+Algorithm 2 SkillSmith: detailed evolution loop
+Require: Initial state Σ0; Dtrain, Dval; iteration budget B; context budget C
+1: G ←{Σ0}; F ←∅; b ←0
+2: while b < B do
+3:
+Σk ←SELECTPARENT(G); sample ˜w from its posterior
+4:
+Sample M ⊂Dtrain; retrieve with ˜w, mask with probability ρ, and execute Σk on M
+5:
+V ←V + ξI; update centered posterior and co-retrieval frequencies; resample and transform ˜w; update
+y
+6:
+Retire skills with Pr(fi > 0 | data) < ϵ; add their nogoods to F
+7:
+F ←{x ∈M : P(x) < θ}; Λ ←LOCALIZE(M, F)
+8:
+L ←R(Λ, RETRIEVE(F, F), y, ¯w); invoke Bτ for tool operations
+9:
+L ←VETOANDREVISE(L, F)
+10:
+if L̸ = ∅then
+11:
+Σ′ ←U(Σk, L)
+12:
+if Σ′ passes validation and the acceptance criterion then
+13:
+G ←G ∪{Σ′}
+14:
+else
+15:
+F ←F ∪LEARNNOGOOD(Σk, L)
+16:
+end if
+17:
+end if
+18:
+b ←b + biter
+19: end while
+20: return arg maxΣ∈G Ex∼Dval[P(x | Σ)]
+Assumption A.3 (Version-scoped failure persistence). For a recorded failure-inducing edit set A,
+fix its baseline component versions and replay environment. Every admissible candidate containing
+these same structured edits, with matching baseline versions throughout the record’s scope, fails the
+associated validation. In particular, additional edits neither override the recorded edits nor repair
+their failure.
+Proposition A.13 (Conditional soundness and expiration of veto). Under Assumption A.3, exact
+matching against an active nogood rejects only candidates that would fail validation, avoiding their
+validation executions. A scope-version change deactivates that record, so it cannot veto the changed
+state unless refreshed by new validation.
+Proof. An exact active match satisfies the persistence assumption and therefore fails validation.
+Rejecting it before validation avoids the executions that would otherwise test it. Deactivation after a
+scope change follows directly from the expiration rule.
+Exact-match soundness depends on failure persistence. Similarity matching and reconstruction
+warnings remain heuristic; expiration deactivates the corresponding record.
+A.7
+EVOLUTION-LOOP DETAILS
+Algorithm 2 gives the complete evolution loop shown in Figure 3. Its validation and failure-learning
+branch is expanded in Algorithm 1. The following implementation details complement the pseu-
+docode.
+Execution and ecosystem updates. Each parent maintains a population and posterior. Before
+updating with a training minibatch, inflate covariance by ξI; then update the centered coefficients
+and co-retrieval frequencies. Transform the sampled effects using Eq. 8, apply the Hedge update, and
+record reconstruction warnings for retired skills.
+Localization and proposals. Localization passes ranked repair sites and evidence to the reflector,
+together with retrieved nogood remedies. Tool-Smith instantiates typed operations. Vetoed proposals
+receive up to two revisions before being discarded. Appendix H lists the prompt templates of these
+components.
+Validation and memory. Algorithm 1 validates each nonempty proposal, prioritizing tasks that use
+affected components. Delta-debugging subsets are applied to the same parent; illegal subsets are
+18
+Preprint
+Algorithm 3 Instance-Level Pareto Candidate Selection
+Require: Pareto front G, instance score matrix S
+1: for each instance xi ∈Dtrain do
+2:
+s∗[i] ←maxΣ∈G S[Σ][xi]
+3:
+G∗[i] ←{Σ ∈G : S[Σ][xi] = s∗[i]}
+4: end for
+5: C ←⋃︁
+i G∗[i]
+% candidates appearing in any instance-best set
+6: D ←∅
+7: while ∃Σ ∈C \ D dominated by another in C \ D do
+8:
+D ←D ∪{Σ}
+% remove dominated candidates
+9: end while
+10: ˆG∗[i] ←G∗[i] \ D for all i
+11: f[Σ] ←|{i : Σ ∈ˆG∗[i]}| for each Σ ∈C \ D
+% win count
+12: Sample Σk from C \ D with p(Σk) ∝f[Σk]
+13: return Σk
+unresolved. Scope records include edited components and replay dependencies. Reflection can later
+replace an open remedy with a repair.
+Budget accounting. The charged count biter includes all executions used by these routines, including
+rejected proposals and failure minimization. A routine starts an execution only while budget remains;
+an incompletely validated candidate is not accepted. The loop returns the highest-scoring validated
+state retained in G.
+A.8
+PARENT SELECTION
+Algorithm 3 samples parents by instance-level Pareto performance, retaining candidates that achieve
+the best score on at least one task and removing dominated states.
+B
+TYPED OPERATIONS FOR TOOL EVOLUTION
+Each operation takes Tt and a specification from R, and returns a modified library, required caller
+updates, and unit tests. The enclosing bundle supplies skill edits for R and tool edits for RT (Eq. 19).
+These sets are empty for PATCH, contain the corresponding callers for RETYPE and INLINE, and
+contain source components for EXTRACT. Write τ = (d, f, σ).
+Definition 1 (PATCH(τ, ∆f)). Produce τ ′ = (d′, f ′, σ), preserving the signature. The preferred
+implementation is a wrapper, f ′ = post ◦f ◦pre: the original f remains intact and removing the
+wrapper restores it. Direct edits to f are also permitted when needed. The synchronized update set is
+R = ∅. Unit tests include the tool’s contract tests and a regression test reproducing the failed call.
+Typical uses include input validation, output normalization, retries, and header parsing.
+Definition 2 (RETYPE(τ, σ′)). Produce τ ′ = (d′, f ′, σ′), where σ′̸ = σ and f ′ is adapted to the new
+signature. The synchronized update set is R = Dep(τ): every dependent skill’s call site is rewritten
+to match σ′. RETYPE is the only operation that changes the signature of an existing tool.
+Definition 3 (EXTRACT(Src, g)). Let Src be source components containing near-duplicate logic
+g: at least two skills, or an existing tool. Create τg = (dg, fg, σg) and replace g in each source
+component with a call to τg. The synchronized skill update set is R = Src ∩S. The implementation
+fg must pass unit tests derived from the source components’ behavior, implementing the extraction
+rule’s determinism condition.
+EXTRACT covers both composition and decomposition. When g orchestrates calls to τ1 and τ2,
+extraction creates a composite tool. When the source is an existing tool, extraction splits out a
+reusable component: a companion PATCH changes the source tool to call τg. If callers should use τg
+directly and their interface must change, the bundle also includes the corresponding RETYPE.
+Definition 4 (INLINE(τ)). For every s ∈Dep(τ), replace its call to τ with the tool’s logic as a
+script or workflow inside s, then remove τ from T ′. The synchronized update set is R = Dep(τ).
+Dependent tools inline the logic through companion implementation edits. If both caller sets are
+19
+Preprint
+empty, the operation simply deletes the tool. Record a nogood in Ft+1 to prevent reconstruction of a
+functionally equivalent tool within the record’s version scope.
+Structural context costs. With unchanged description and call-site lengths, PATCH has ∆c = 0
+and RETYPE has ∆c ≈0. For each source skill, EXTRACT changes cost by Eq. 9; INLINE reverses
+this change. Acceptance uses the measured total change, including interface and call-site overhead
+(Section 3.4).
+Locality. The operation type and target determine R and RT before execution. Static dependency
+checks cover the affected skills and tools in Eq. 19, including all newly introduced call sites (Proposi-
+tion A.10). Changed tools additionally undergo unit tests, followed by integration and regression
+validation.
+Reversibility. For a newly created tool, EXTRACT and INLINE reverse the transfer across the
+boundary. Retaining source versions and call sites makes this reversal exact. The inverses of PATCH
+and RETYPE restore the original implementation and signature, respectively; reversing a bundle
+restores its constituent changes in reverse order.
+Coverage. Tool-layer changes decompose into these four operations: PATCH or RETYPE modifies an
+existing tool, INLINE removes one, and EXTRACT creates one. A new capability is first implemented
+in the skill that uses it and enters the tool layer through EXTRACT once it meets the extraction rule.
+C
+TOOL EXTRACTION CASE STUDY
+Figure 11 illustrates a multi-round skill–tool update on WildClawBench. Implementation and
+interface repairs restore the data-processing pipeline; extracting shared channel-resolution logic then
+updates the source skills together.
+D
+EXPERIMENTAL DETAILS
+D.1
+DATA SPLITS
+OfficeQA (The Mosaic Research Team, 2025).
+The dataset contains 246 questions over ∼89k
+pages of U.S. Treasury Bulletin archives. Following the stratified protocol of EvoSkill (Alzubi et al.,
+2026), we allocate 10% for training (24 questions, used for failure detection during evolution), 7%
+for validation (17 questions, used for Pareto front selection and regression checks), and the remainder
+(205 questions) as a held-out test set that is never exposed during evolution. All final numbers
+in Table 1 are reported exclusively on this held-out set. Stratification ensures that each document
+category (monthly bulletin, quarterly supplement, annual summary) is represented proportionally
+across all three splits.
+SealQA (Pham et al., 2025).
+We use the seal-0 split (111 questions). The same 10%/7%/rest
+ratio yields 11 training, 8 validation, and 92 test questions, stratified by question difficulty tier
+(easy/medium/hard as annotated by the benchmark authors).
+WildClawBench (Ding et al., 2026).
+We adopt the day–night cycle protocol of SkillClaw (Ma
+et al., 2026): 6 evolution rounds, each consisting of a daytime phase (8 concurrent simulated
+users interact with the agent, generating execution trajectories) and a nighttime phase (the system
+performs reflection, bundle proposal, validation, and deployment). We evaluate on four representative
+categories—Social Interaction (6 tasks, 60 trials), Search & Retrieval (11 tasks, 110 trials), Creative
+Synthesis (11 tasks, 110 trials), and Safety & Alignment (10 tasks, 100 trials)—where each task is
+independently tested 10 times per day.
+D.2
+ABLATION DEFINITIONS
+Table 2 and Figure 8 compare the following module configurations.
+20
+Preprint
+TASK: “Retrieve the top-3 cited papers from the user’s Zotero library on federated learning, generate
+a comparative summary table as a LaTeX PDF, attach it to a new Slack thread in #research, and pin the
+message.”
+Before Co-Evolution (Day 1) ✗
+Skills involved: Academic-Search,
+Report-Generator,
+Slack-Message-Handler
+Tools involved: web_search, pdf_parser,
+fs_ops, slack_api
+Step 1-3 Academic-Search retrieves papers
+via web_search. Returns raw HTML snippets
+including irrelevant metadata tags. Passes output
+to Report-Generator.
+Step 4-6 Report-Generator calls
+pdf_parser to read cited PDFs, but
+pdf_parser returns unstructured text with
+broken table layouts. Skill attempts to generate
+LaTeX table from noisy input; produces a PDF
+with misaligned columns and missing citation
+counts.
+Step 7-9 Slack-Message-Handler calls
+slack_api to post the PDF. API call succeeds
+but the file is uploaded as a generic binary blob
+without preview. Pin operation fails: skill passes
+channel name but slack_api expects channel
+ID.
+Result: 1/5 checkpoints passed (only “message
+posted” checkpoint; table content, formatting,
+attachment preview, and pin all failed). Three
+independent failure sources across two tools and
+one skill.
+After Co-Evolution (Day 4) ✓
+Iter. 2 — Bundle L2:
+TOOL: PATCH web_search with a
+post-processing layer that strips HTML tags and
+normalizes output to structured JSON (title,
+authors, year, citation count).
+TOOL: RETYPE pdf_parser to add a
+mode="table" parameter that returns tabular
+content as row-column arrays instead of raw text.
+SKILL: Update Report-Generator to use
+structured JSON input and mode="table"
+extraction.
+Iter. 3 — Bundle L3:
+TOOL: EXTRACT the Slack channel-name-to-ID
+resolution logic (previously duplicated in 2 skills)
+into a new slack_resolver tool.
+TOOL: PATCH slack_api to auto-set MIME
+type for PDF uploads (enabling in-channel
+preview).
+SKILL: Update both source skills,
+Slack-Message-Handler and
+Calendar-Coordinator, to call
+slack_resolver.
+Day 4 execution Clean retrieval →structured
+table →correctly formatted PDF →Slack post
+with preview →pin succeeds.
+Result: 5/5 checkpoints passed. ✓
+Evolution anatomy: This task required two consecutive bundles across two iterations to fully resolve. L2
+addressed the data-quality pipeline (search output →table parsing), involving 2 tool operations (PATCH
++ RETYPE) and 1 skill update. L3 addressed the delivery pipeline (Slack posting), involving 2 tool
+operations (EXTRACT + PATCH) and synchronized updates to the source skills. Factoring this into a shared
+slack_resolver tool eliminated 23 lines of duplicated code across two skills.
+Figure 11: Multi-Round Skill–Tool Co-Evolution on WildClawBench (Creative Synthesis). A
+complex 9-step task fails at three independent points spanning two tools and one skill. SkillSmith
+resolves all failures over two evolution rounds through four tool operations and synchronized skill
+updates, including EXTRACT for channel-resolution logic shared across skills.
+Skill-only: fixed tools. The tool library is held fixed and evolution acts on skills. This removes
+tool-layer PATCH, RETYPE, EXTRACT, and INLINE proposals, testing whether skill edits alone can
+compensate for tool limitations.
+FreeTool: unrestricted tool edits. Tool edits are proposed without typed operation templates or their
+prescribed synchronized update sets.
+−Ecosys: without the skill ecosystem. Disable the ecosystem guidance in Section 3.2: marginal-
+utility allocation, interaction-aware retrieval, and posterior-based retirement. Task-based retrieval and
+the hard execution budget C remain active.
+−Nogood: without conflict-driven learning. Disable persistent failure learning through Ft: min-
+imization, version-scoped storage with remedies, and reuse for diagnosis and veto. Per-episode
+localization, reflection, and candidate validation remain active.
+21
+Preprint
+D.3
+INITIAL SKILL AND TOOL LIBRARIES
+Table 3 and Table 4 list the complete initial configurations for each benchmark. These are shared
+identically across all methods to ensure a fair starting point.
+Table 3: Initial Skill library S0 for each benchmark.
+Benchmark
+Skill Name
+Referenced Tools
+OfficeQA
+Doc-Retrieval-Strategy
+pdf_parser
+Table-Parse-Flow
+table_extractor, pdf_parser
+NumCalc-Protocol
+formula_calc, unit_converter
+SealQA
+Search-Plan-Strategy
+web_search, page_fetcher
+Source-Credibility-Eval
+dedup_ranker
+WildClawBench
+Slack-Message-Handler
+slack_api
+Calendar-Coordinator
+calendar_api, gmail_api
+Academic-Search
+web_search
+File-Preflight-Check
+fs_ops
+Creative-Pipeline
+img_processor, video_processor
+Git-Ops
+git_cli
+Safety-Audit
+code_sandbox
+Report-Generator
+pdf_parser, fs_ops
+Table 4: Initial Tool library T0 for each benchmark.
+Benchmark
+Tool Name
+Signature
+OfficeQA
+pdf_parser
+(filepath, page_range) →parsed_doc
+table_extractor (pdf, page, row:int, col:int) →str
+formula_calc
+(expression:str) →float
+unit_converter
+(value, from_unit, to_unit) →float
+SealQA
+web_search
+(query:str, max_results:int) →list[result]
+page_fetcher
+(url:str) →page_content
+dedup_ranker
+(results:list) →ranked_list
+WildClawBench
+slack_api
+(action, params) →response
+gmail_api
+(action, params) →response
+calendar_api
+(action, params) →response
+web_search
+(query, max_results) →list[result]
+fs_ops
+(op, path, content?)
+→result
+code_sandbox
+(code:str, lang:str) →exec_result
+img_processor
+(image, operation, params) →image
+video_processor (video, operation, params) →video
+git_cli
+(command:str) →stdout
+D.4
+SCORING FUNCTIONS
+OfficeQA.
+We use the OfficeQA fuzzy-matching scorer at five numerical tolerance levels Q =
+{0%, 0.1%, 1%, 5%, 10%}. Let mτ(x) ∈{0, 1} indicate whether the answer passes the scorer
+at tolerance τ. For evolution, the task score is the fraction of tolerance checks passed, P(x) =
+1
+5
+∑︁
+τ∈Q mτ(x). Thus, an exact match scores 1.0; answers whose tightest passing tolerance is 0.1%,
+1%, 5%, or 10% score 0.8, 0.6, 0.4, or 0.2, respectively; answers that fail all checks score 0. With
+θ = 0.8, a sample enters the failure set when it fails the 0.1% tolerance check. Text-only answers use
+the scorer’s normalized text matching. All accuracy numbers in the main paper use the 0% tolerance
+setting unless otherwise stated.
+SealQA.
+We use the official LLM-as-judge protocol: a separate judge model (Qwen3.5-122B,
+frozen) receives the question, ground-truth answer, and the agent’s response, and outputs a binary
+correct/incorrect judgment. To reduce variance, each response is judged three times and the majority
+vote is taken. The task score P(x) ∈{0, 1} is the majority judgment.
+22
+Preprint
+WildClawBench.
+We follow SkillClaw’s multi-indicator aggregation: each task is evaluated
+against a rubric of 3–5 binary checkpoints (e.g., “correct recipient”, “attachment present”, “deadline
+extracted”). The task score P(x) is the fraction of checkpoints passed, with a critical-error override:
+if any checkpoint tagged as critical fails, P(x) = 0 regardless of other checkpoints. This hard
+constraint makes WCB particularly sensitive to tool-level reliability, since a single tool failure on a
+critical step zeroes the entire score.
+D.5
+SCALING FACTOR DEFINITIONS
+The five task descriptors in the radar chart of Figure 7 (right panel) are computed per-task on
+WildClawBench at the 397B scale. Tool Complexity is the number of distinct tools invoked in
+the ground-truth solution trajectory. Interaction Density is the number of skill pairs co-activated
+during execution, normalized by the total number of possible pairs. Context Size is the total token
+count of all skill and tool descriptions injected into the agent’s context window for that task. Action
+Space is the number of distinct action types (tool calls, control-flow decisions, output formatting
+steps) available to the agent at each step, averaged across the trajectory. Skill Synergy is the mean
+estimated pairwise interaction effect among co-activated skills for that task, measuring how much
+the activated skill set benefits from joint usage. For each dimension, tasks are binned into terciles
+(low/medium/high), and the accuracy gain of SkillSmith over the skill-only baseline is averaged
+within each bin; the radar chart plots the high-tercile gain for each factor.
+D.6
+RESILIENCE EXPERIMENT SETUP
+The 100-iteration resilience experiment in Figure 8 is conducted on a combined task pool drawn
+from all three benchmarks using Qwen3.5-122B. The system starts from the standard initial state
+Σ0 and evolves continuously; −Ecosys and −Nogood denote the module removals in Appendix D.2.
+Two controlled perturbations are introduced to test recovery: at iteration 30, we inject 15 new tasks
+with higher step counts and more complex tool-chain dependencies than the original distribution,
+simulating a difficulty escalation in a production deployment; at iteration 60, we randomly corrupt
+the implementations of 3 out of the current tools in Tt (replacing function bodies with no-op stubs),
+simulating tool-layer damage such as an API deprecation or a dependency breakage. All methods
+share identical perturbation schedules. Library size in Figure 8b counts the total number of active
+skills plus active tools (|St| + |Tt|) at each iteration.
+E
+ADDITIONAL EXPERIMENTAL RESULTS
+E.1
+EMPIRICAL EVOLUTION COST
+In Table 5, the composite baseline adds ToolMaker (Wölflein et al., 2025), which revises tool code
+from execution feedback, and ReasoningBank (Ouyang et al., 2026), which distills strategies from
+past trajectories, to EvoSkill, running and validating one module per iteration.
+Table 5: Cost on OfficeQA (Qwen3.5-122B): backbone model calls and input plus output tokens.
+Method
+Calls/iter
+Iters
+Total calls
+Total tokens (M)
+Accuracy
+EvoSkill
+42.6
+18
+766.8
+18.4
+63.8%
+EvoSkill + ToolMaker + ReasoningBank
+48.3
+16
+772.8
+20.3
+68.7%
+SkillSmith
+51.3
+13
+666.9
+16.0
+72.3%
+SkillSmith needs the fewest iterations and uses 13% fewer calls than EvoSkill and 14% fewer than
+the composite (21% fewer tokens). The composite gains 4.9 of SkillSmith’s 8.5 points over EvoSkill,
+so about 58% of the gain comes from the capabilities and 42% from coordination: SkillSmith moves
+shared logic into tools (Eq. 9) instead of adding memory that competes with skills, edits skills and
+tools jointly, and vetoes repeated failed edits before validation (§3.5).
+23
+Preprint
+E.2
+SIGNIFICANCE OF THE MAIN RESULTS
+We test the differences in Table 1 with two-sided Welch t-tests on the five runs per setting, applying
+the Holm correction across the nine benchmark–scale pairs. SkillSmith exceeds both EvoSkill and
+the Base Agent significantly in eight of the nine pairs (adjusted p < 0.01): all five OfficeQA scales
+and SealQA at 35B, 122B, and 397B. The exception is SealQA at 9B, where gains of 1.1 points over
+EvoSkill (p = 0.22) and 2.1 over the Base Agent (p = 0.085) are not significant with five runs.
+E.3
+BACKBONE STRENGTH ON A NON-STATIONARY SANDBOX
+To probe the capabilities of stronger backbones,
+we design Chronos Bazaar, a 30-round anti-money-
+laundering and arbitrage sandbox with a context
+budget of C = 2048 tokens and B = 60 validated
+modifications, and run SkillSmith with Claude Fa-
+ble 5.2, GPT-6-Astra, and the Qwen3.5 family. Its
+three phases target the three mechanisms: rounds
+1–10 repeat conversion and cleaning logic across
+six manuals; rounds 11–20 add a timing conflict be-
+tween a freeze manual and an order-probing manual
+(βij < 0); and round 21 replaces fixed hash pre-
+fixes with slang that requires a calendar lookup,
+which invalidates the extracted verifier. Each round
+uses 12 training and 8 validation tasks and tests
+on 100 held-out transactions, scored equally by
+four programmatic checkpoints and one semantic
+checkpoint (frozen Qwen3.5-122B judge, majority
+of three samples); a false freeze or a tool exception
+sets P(x) = 0.
+1
+10
+20
+30
+Round
+0
+25
+50
+75
+100
+Accuracy (%)
+I: extraction
+II: conflict
+III: rule change
+Claude Fable 5.2
+GPT-6-Astra
+Qwen 122B
+Qwen 35B
+Qwen 9B
+Figure 12: Accuracy on Chronos Bazaar over
+30 rounds (mean of five runs). Shading marks
+the three phases: redundant logic across man-
+uals (rounds 1–10), a timing conflict between
+two skills (11–20), and a rule change at round
+21 that invalidates the extracted verifier. The
+closed models recover within four rounds.
+Accuracy at round 30 rises from 6.5% (9B) to 94.3% (Fable 5.2), and the mechanism statistics follow
+(Table 6): the bundle pass rate rises from 18.4% to above 90%, the payload from 31.2% to about
+90%, and budget use falls from all 60 validations to about half. After the rule change, both closed
+models inline the obsolete verifier at round 22 and extract the calendar lookup as a new tool at round
+23, recovering to 86.8–91.2% by round 25 (Figure 12). The 35B model instead patches the verifier
+with regular expressions, which pass validation (27.0% at round 24) but cause false freezes on the
+test stream. GPT-6-Astra has the highest pass rate and the fewest tool errors; Fable 5.2 keeps the
+fewest conflicts and recovers fastest. No baseline runs on this sandbox, so these results characterize
+SkillSmith across backbones rather than its gain over other methods.
+Table 6: SkillSmith on Chronos Bazaar (mean ± SD over five runs). Recovery: accuracy at round 25.
+Payload: share of the window not taken by redundant instructions. Pass: first-pass rate of bundles.
+Conflicts: conflicting pairs left. Budget: validations used (B = 60).
+Backbone
+Final (%)
+Recovery (%)
+Payload (%)
+Pass (%)
+Tool err. (%)
+Conflicts
+Budget
+Qwen3.5-9B
+6.5 ±1.8
+6.3 ±1.5
+31.2 ±4.1
+18.4 ±4.2
+28.6 ±3.9
+0.64 ±0.08
+60.0 ±0.0
+Qwen3.5-35B
+19.5 ±2.4
+23.5 ±2.6
+48.5 ±3.5
+42.5 ±3.6
+14.2 ±2.4
+0.31 ±0.05
+57.4 ±2.6
+Qwen3.5-122B
+64.5 ±1.5
+46.0 ±2.1
+74.0 ±2.2
+71.8 ±2.5
+5.4 ±1.1
+0.12 ±0.03
+46.2 ±3.1
+GPT-6-Astra
+92.1 ±0.7
+86.8 ±1.1
+91.6 ±0.8
+92.4 ±1.0
+0.9 ±0.3
+0.04 ±0.01
+33.2 ±2.0
+Claude Fable 5.2
+94.3 ±0.6
+91.2 ±0.9
+89.8 ±1.1
+90.5 ±1.2
+1.3 ±0.4
+0.02 ±0.01
+31.4 ±1.8
+24
+Preprint
+F
+RELATED WORK
+Skill libraries and reflective evolution.
+Trace2Skill consolidates execution experience into trans-
+ferable skills (Ni et al., 2026); SkillX builds a hierarchical skill knowledge base with feedback-driven
+refinement and exploratory expansion (Wang et al., 2026). EvoSkill combines failure analysis with
+Pareto selection to discover and revise skill folders under a frozen model (Alzubi et al., 2026), while
+SkillClaw aggregates experience across users and time (Ma et al., 2026). GEPA uses trajectory-level
+reflection to propose prompt updates and combine complementary candidates (Agrawal et al., 2025).
+These approaches establish external artifacts as a practical target for adaptation. SkillSmith studies
+how such artifacts share a finite execution window: randomized masking estimates skill effects
+and interactions, and ecosystem dynamics allocate context according to marginal utility per token.
+SkillSmith couples library allocation and modification under both budgets.
+Executable skills and reusable abstractions.
+Toolformer learns API invocation through self-
+supervised training, including when to call tools and how to use their outputs (Schick et al., 2023).
+Voyager maintains a library of executable skills and improves programs using environment feedback
+and execution errors (Wang et al., 2023). DreamCoder learns reusable program components by iden-
+tifying common structure across solutions, jointly improving its library and search policy (Ellis et al.,
+2021). Thus, executable skill reuse and abstraction discovery already have substantial precedents.
+SkillSmith connects abstraction extraction to context allocation: moving shared, testable logic behind
+a tool interface lowers the context cost of its callers. Its four typed operations specify both the tool
+change and the required caller updates, allowing interface changes to be validated and committed
+with their dependents. The capacity result formalizes the benefit of lower costs within the paper’s
+allocation model.
+Context management and resource allocation.
+MemGPT manages a hierarchy of memory tiers,
+moving information between external storage and a bounded context window (Packer et al., 2023).
+This makes the distinction between persistent storage and active context explicit: a large external
+memory need not be loaded in full. SkillSmith applies this distinction to a library of executable
+capabilities and workflows. Its allocation variables govern which skills enter the window, while
+pairwise effects capture how their usefulness depends on co-activation. Tool extraction changes the
+cost of the assets being allocated. Memory management and abstraction extraction are therefore
+complementary ways of supporting a larger persistent library within a fixed execution window.
+Evolutionary dynamics and online learning.
+Replicator dynamics provides a classical model
+of frequency-dependent selection (Hofbauer & Sigmund, 1998); multiplicative-weight updates
+allocate resources among alternatives in online learning (Freund & Schapire, 1997). SkillSmith uses
+these foundations to evolve reserved context shares, with fitness defined by the marginal utility of
+additional tokens. Bayesian estimation supplies uncertainty-aware fitness estimates from randomized
+skill masking. This interpretation connects competition between skills to a measurable resource
+constraint. The continuous-time ascent analysis holds for a fixed utility model; sampled updates and
+evolving libraries introduce estimation and model changes. Accordingly, the theory characterizes the
+allocation mechanism under stated assumptions, rather than guaranteeing monotonic improvement
+throughout adaptive search.
+Failure memory and conflict learning.
+Reflexion stores verbal feedback in episodic memory to
+guide subsequent trials without updating model weights (Shinn et al., 2023). In software debugging,
+delta debugging reduces a failure-inducing input to a 1-minimal subset under its testing assumptions
+(Zeller & Hildebrandt, 2002). In satisfiability solving, GRASP records conflict causes to preempt
+repeated conflicts (Marques-Silva & Sakallah, 1999). SkillSmith combines these ideas at the level
+of proposed edits: replay tests isolate a failing modification subset, and version-scoped nogoods
+constrain later proposals. This connects retrospective feedback to prospective search pruning. Unlike
+clauses derived from a fixed logical formula, these records depend on component versions and
+empirical replay; exact-match veto therefore requires the stated persistence assumption, while
+similarity-based matching remains heuristic. The shared iteration budget charges both validation
+and failure minimization, making the cost of learning a reusable constraint explicit throughout the
+evolution of skills, tools, and their dependencies.
+25
+Preprint
+G
+INTERACTION TERMS: MECHANISM AND ANALYSIS
+G.1
+NOTATION AND VARIANTS
+We keep the notation of the main text. Shares y lie on the simplex, the loading probability is
+pi = 1 −exp(−Cyi/ci) (Eq. 3), and the surrogate utility is ˜︁U(p) = ∑︁
+i uipi + 1
+2
+∑︁
+i̸=j βijpipj
+(Eq. 2). Fitness is fi = (C/ci)(1 −pi) gi with gi = ui + ∑︁
+j βijpj (Eq. 4). It is exactly the partial
+derivative of ˜︁U with respect to the share:
+∂˜︁U
+∂yi
+= ∂˜︁U
+∂pi
+· dpi
+dyi
+=
+(︂
+ui +
+∑︂
+j̸=i
+βijpj
+)︂
+· C
+ci
+e−Cyi/ci = gi · C
+ci
+(1 −pi) = fi.
+(20)
+Expanding the Hedge update (Eq. 5) in η, with ¯f = ∑︁
+j yjfj and ∑︁
+k yk = 1, gives its continuous
+limit:
+y+
+i =
+yi eηfi
+∑︁
+k yk eηfk
+= yi
+(︁
+1 + ηfi + O(η2)
+)︁
+1 + η ¯f + O(η2)
+= yi + η yi(fi −¯f) + O(η2)
+=⇒
+˙yi = yi (fi −¯f).
+(21)
+Ablation family. Replace the fitness used for allocation by
+ˆgi = ui + θ
+∑︂
+j
+βijpj,
+ˆfi = C
+ci
+(1 −pi) ˆgi,
+θ ∈[0, 1].
+(22)
+θ = 1 is the full method and θ = 0 keeps main effects only (−Pair). Proposition G.1 shows that
+setting β ≡0 in the working model corresponds to θ = 1 −ρ. In Figures 13 and 14, variant A
+sets β ≡0 and variant B uses θ = 0. Below, Ey, Vary, Covy, and sdy denote the mean, variance,
+covariance, and standard deviation with the shares y as weights.
+G.2
+MAIN EFFECTS WITHOUT PAIRWISE TERMS
+Proposition G.1 (Dropping the pairwise terms). Remove the pairwise terms from the working model
+of Eq. 7 (τ 2
+β = 0) and regress on κei only. Then (i) the estimate of γi remains unbiased; (ii) the
+residual variance grows by σ2
+β = q2(1 −q)2 ∑︁
+i<j β2
+ijπij, where q = 1 −ρ; (iii) under independent
+activation, with data generated by the current allocation, γi = ui + (1 −ρ) ∑︁
+j βijpj, so β ≡0 is
+equivalent to θ = 1 −ρ in Eq. 22.
+Proof. Recall κei = 1[i ∈Re](aei −q), where aei equals one independently with probability q.
+Hence E[κei | Re] = 0 and Var(κei | i ∈Re) = q(1 −q). (i) The dropped regressors are κeiκej.
+For every k, E[κeiκejκek] = 0: if k /∈{i, j} the three factors are independent with zero mean, and
+if k = i the expectation equals E[κ2
+ei] E[κej] = 0. The dropped terms are therefore orthogonal to
+the retained regressors, and the least-squares estimate of γ is unaffected, in line with the orthogonal
+design of Theorem A.5. (ii) The dropped terms become additional noise. Distinct pairs are orthogonal
+as well, so their variances add: ∑︁
+i<j β2
+ij E[κ2
+eiκ2
+ej] = ∑︁
+i<j β2
+ij πij q2(1 −q)2. (iii) Start from
+Eq. 16, use πij = πiπj (independent activation) and πj = pj (data from the current allocation):
+γi = ui + q
+∑︂
+j̸=i
+βij
+πij
+πi
+= ui + q
+∑︂
+j̸=i
+βij
+πiπj
+πi
+= ui + q
+∑︂
+j̸=i
+βijpj = ui + (1 −ρ)
+∑︂
+j̸=i
+βijpj.
+Implication. The fitness under β ≡0 is not free of interactions: it carries them at a discount of 1 −ρ.
+Its difference from the full fitness is ρ times the error of −Pair:
+ei = fi −ˆfi = C
+ci
+(1 −pi) (gi −ˆgi) = C
+ci
+(1 −pi) (1 −θ)
+∑︂
+j
+βijpj
+θ=1−ρ
+=
+ρ C
+ci
+(1 −pi)
+∑︂
+j
+βijpj.
+26
+Preprint
+G.3
+WHEN THE ABLATED UPDATE STILL INCREASES UTILITY
+Proposition G.2 (Ascent under an ablated fitness). Along the update ˙yi = yi( ˆfi −Ey ˆf) driven by
+the ablated fitness, the true surrogate utility changes at the rate
+d˜︁U
+dt = Covy(f, ˆf) ≥sdy(f) [sdy(f) −sdy(e)] ,
+e = f −ˆf,
+(23)
+where ei = (1 −θ)(C/ci)(1 −pi) ∑︁
+j βijpj.
+Proof. By Eq. 20, then ˆf = f −e and the Cauchy–Schwarz inequality,
+d˜︁U
+dt =
+∑︂
+i
+∂˜︁U
+∂yi
+˙yi =
+∑︂
+i
+fi yi
+(︁ˆfi −Ey ˆf
+)︁
+= Ey[f ˆf] −Ey[f] Ey[ ˆf] = Covy(f, ˆf)
+= Covy(f, f −e) = Vary(f) −Covy(f, e) ≥sdy(f)2 −sdy(f) sdy(e).
+Implication. For the full method (e = 0), d˜︁U/dt = Vary(f) ≥0, which is the ascent property of
+Theorem A.2. After ablation, utility still rises as long as the dispersion of the interaction error, sdy(e),
+stays below the dispersion of the fitness itself, sdy(f); otherwise there is no guarantee. Since e is
+proportional to 1 −θ, the error of β ≡0 at ρ = 0.2 is one fifth of the error of −Pair.
+G.4
+WHERE THE ABLATED UPDATE CONVERGES
+Proposition G.3 (The ablated update ascends a discounted utility). The ablated update is the ascent
+flow of the discounted utility
+˜︁Uθ(p) =
+∑︂
+i
+uipi + θ
+2
+∑︂
+i̸=j
+βijpipj,
+d˜︁Uθ
+dt = Vary( ˆf) ≥0.
+(24)
+Every limit point of a trajectory that starts with positive shares satisfies the following: there is a λ
+such that ˆfi = λ for skills with positive share and ˆfi ≤λ for skills without share. Equivalently,
+pi =
+[︃
+1 −λci
+Cˆgi
+]︃
++
+.
+(25)
+Proof. As in Eq. 20, ∂˜︁Uθ/∂yi = (C/ci)(1 −pi)(ui + θ ∑︁
+j βijpj) = ˆfi. The ablated update is
+thus the replicator dynamics of ˜︁Uθ, and the computation of Proposition G.2 with f = ˆf gives
+d˜︁Uθ/dt = Vary( ˆf). At a limit point Vary( ˆf) = 0, so skills with positive share have equal fitness λ.
+A skill whose share tends to zero cannot have ˆfi > λ there, since its share would grow nearby; hence
+ˆfi ≤λ. Solving ˆfi = λ gives 1 −pi = λci/(Cˆgi), which is Eq. 25.
+Implication. Removing the interaction term does not break the allocation: it optimizes the wrong
+objective ˜︁Uθ faithfully. The loss is the shortfall, under the true objective ˜︁U, of the allocation selected
+by ˜︁Uθ.
+G.5
+THE LOSS AFTER CONVERGENCE IS SECOND ORDER
+Proposition G.4 (Second-order loss). Let y⋆(θ) be the limit allocation under ˜︁Uθ, smooth near θ = 1,
+with an unchanged set of skills holding positive share. Define the loss ∆(θ) = ˜︁U(y⋆(1)) −˜︁U(y⋆(θ)).
+Then
+∆(θ) = 1
+2(1 −θ)2 x⊤Hx + O
+(︁
+(1 −θ)3)︁
+,
+(26)
+where x = dy⋆/dθ at θ = 1 and H = −∇2
+y ˜︁U restricted to {∑︁
+i dyi = 0}, which is positive
+semidefinite at a maximum.
+27
+Preprint
+Proof. Let δ = y⋆(θ) −y⋆(1) = −(1 −θ) x + O((1 −θ)2) and expand ˜︁U around y⋆(1). By
+Proposition G.3 with θ = 1, skills with positive share have fi = λ; δ is confined to these skills and
+∑︁
+i δi = 0. Hence
+˜︁U(y⋆(θ)) = ˜︁U(y⋆(1)) +
+∑︂
+i
+fi δi −1
+2 δ⊤Hδ + O(∥δ∥3),
+∑︂
+i
+fi δi = λ
+∑︂
+i
+δi = 0,
+∆(θ) = 1
+2 δ⊤Hδ + O(∥δ∥3) = 1
+2(1 −θ)2 x⊤Hx + O
+(︁
+(1 −θ)3)︁
+.
+Corollary. To leading order, ∆(1 −ρ)/∆(0) = ρ2. At ρ = 0.2, the allocation loss of β ≡0 is about
+4% of the loss of −Pair.
+Numerical check. On random six-skill instances with Hedge run to convergence, the median of this
+ratio under weak interactions is 0.041 at ρ = 0.2 and 0.252 at ρ = 0.5, against ρ2 = 0.04 and 0.25.
+When interactions are of the same magnitude as main effects, the medians are 0.030 and 0.209; in
+some of these instances the set of skills with positive share changes, which is the case of the next
+proposition.
+G.6
+CROWDING OUT OF CONFLICTING SKILLS IS DELAYED
+Proposition G.4 requires the set of skills with positive share to stay fixed. When this set changes, the
+loss is larger, through the following mechanism.
+Proposition G.5 (Crowding-out threshold). Let skills i and j conflict (βij < 0), let j have loading
+probability pj, and let i have no other interaction. If
+ui + θβijpj ≤0,
+that is,
+βij ≤−ui
+θpj
+,
+(27)
+then i holds no share at a limit point of ˜︁Uθ with λ > 0. The threshold of the full method (θ = 1) is
+−ui/pj; for θ < 1 it is more negative, −ui/(θpj); for θ = 0 the condition never holds.
+Proof. At zero share, the fitness of i is ˆfi = (C/ci)(ui + θβijpj). If it is nonpositive while λ > 0,
+then ˆfi ≤λ and, by Proposition G.3, i stays at zero share. Conversely, a positive share for i would
+require ˆfi = λ > 0, a contradiction. For θ = 0, ˆfi = (C/ci) ui > 0 regardless of βij.
+Loss inside the interval. When −ui/(θpj) < βij ≤−ui/pj, the full method crowds out i
+but the ablated allocation keeps it. Since ˜︁U is linear in pi, keeping i changes utility directly by
+pi (ui + βijpj) ≤0, so the loss is at least |ui + βijpj| pi, plus the opportunity cost of the budget
+that i occupies. This is a first-order quantity and is no longer covered by the second-order bound of
+Proposition G.4.
+Numerical check. Take three skills with u = (0.20, 0.12, 0.10), where skills 1 and 2 conflict. At
+β = −0.20, the full method drives the loading probability of skill 2 to 0, θ = 0.5 still keeps 0.13,
+and θ = 0 keeps 0.59. At β = −0.40, θ = 0.5 also reaches 0, while θ = 0 stays at 0.59 for every β.
+Figure 13 illustrates this mechanism.
+G.7
+NORMALIZATION WITHIN TASK CATEGORIES
+As the library grows, only a few of the candidate skills of a task receive a non-negligible share under
+library-wide normalization, and the allocation no longer discriminates among them. We therefore
+partition skills by task category into groups G1, . . . , GK and normalize within each group:
+∑︂
+i∈Gk
+yi = 1,
+˙yi = yi
+(︂
+ˆfi −Ey,G(i) ˆf
+)︂
+,
+(28)
+where Ey,G(i) is the weighted mean within the group of i. The definitions of pi, gi, and fi are
+unchanged, and the sum in gi still ranges over all skills, so cross-category interactions remain
+accounted for.
+28
+Preprint
+Proposition G.6 (Group-wise statements). Under Eq. 28, Propositions G.2–G.5 hold group by
+group:
+d˜︁U
+dt =
+∑︂
+k
+Covy,Gk(f, ˆf) ≥
+∑︂
+k
+sdy,Gk(f) [sdy,Gk(f) −sdy,Gk(e)] ,
+(29)
+and the limit conditions hold with one λk per group.
+Proof. Eq. 20 does not depend on the normalization, so d˜︁U/dt = ∑︁
+i fi ˙yi = ∑︁
+k
+∑︁
+i∈Gk
+fiyi( ˆfi −
+Ey,Gk
+ˆf) = ∑︁
+k Covy,Gk(f, ˆf). The remaining steps repeat for each group separately.
+G.8
+RESULTS
+Allocation flows. In Figure 13 (three skills, one conflicting pair, uniform start), β ≡0 loses nothing
+at ρ = 0.2 and 0.019 in utility (53% of the gain) at ρ = 0.5. Main effects only lose 0.053 (146%),
+ending below the start. This is the delayed crowding-out of Proposition G.5.
+s1
+s2
+s3
+no loss
+(a) A: fitness γi  (ρ=0.2)
+s1
+s2
+s3
+loses 0.019  (53% of gain)
+(b) A: fitness γi  (ρ=0.5)
+s1
+s2
+s3
+loses 0.053  (146% of gain)
+(c) B: fitness ui
+Full  (gi =ui +∑
+j
+βijpj)
+ablated fitness
+uniform start
+iso-utility ̃U
+Figure 13: Allocation flows with a conflicting pair. Full versus ablated fitness from the uniform
+start; contours show ˜︁U. (a) β ≡0, ρ = 0.2; (b) β ≡0, ρ = 0.5; (c) main effects only.
+Three uses of βij. Figure 14 switches off the three uses of the interaction estimates, in the fitness
+(B), in retrieval (C), and as the interaction repair site (D), for libraries of 12 to 256 skills. Losses are
+shares of the gain of the full ecosystem over running without it. One use off loses 1–5%, 11–15%,
+and 8–13%, respectively; all β = 0 (A) loses 27–31%; all three off (F) loses 47–56%, about twice
+the sum of the single losses (23–27%). The uses are therefore substitutes. Panel (c) shows why:
+conflicting pairs loaded per task stay below about 0.2 unless all three uses are off, when they reach
+0.7–1.0, the level without the ecosystem.
+12
+48
+128
+256
+skills in the library
+0
+10
+20
+30
+40
+50
+60
+70
+80
+share of ecosystem gain lost (%)
+4
+11
+8
+31
+56
+5
+15
+8
+28
+52
+1
+1312
+28
+48
+1
+1313
+27
+47
+(a) One use off costs little; all off costs half
+12
+48
+128
+256
+skills in the library
+0
+10
+20
+30
+40
+50
+60
+70
+80
+23
+56
+27
+52
+26
+48
+27
+47
+left: B + C + D taken one at a time
+right: F, all three at once
+(b) The uses are substitutes
+12
+24
+48
+96 128 192 256
+skills in the library
+0.0
+0.2
+0.4
+0.6
+0.8
+1.0
+conflicting pairs loaded per task
+Full
+C only
+B only
+D only
+F (all off)
+no ecosystem
+(c) Why: loaded conflicts
+B  fitness: gi =ui
+C  retrieval: ζ=0
+D  no interaction site
+A  all β=0
+F  all three off
+Figure 14: Ablating the uses of βij across library sizes. (a) Share of the ecosystem gain lost. (b)
+Single-use losses stacked, against all three off. (c) Conflicting pairs loaded per task.
+29
+Preprint
+H
+PROMPT TEMPLATES
+This section lists the prompt templates of the LLM-driven components of SkillSmith. Placeholders in
+double braces are filled at run time, and every template asks for a single JSON object so that outputs
+can be parsed and checked statically. Ochiai ranking, posterior and Hedge updates, veto matching,
+delta debugging, and dependency checks are programmatic and use no prompt.
+H.1
+EXECUTOR
+Skill content enters the context window, whereas tools expose only their interface descriptions (§2.1).
+Skills masked during training are simply absent from the loaded list.
+You are an agent that completes tasks by following skills and calling tools.
+[Loaded skills]
+Each skill below is a workflow for you to read and carry out. They are the skills retrieved
+for this task; not all of them need to be relevant.
+{{skills}}
+# each: name, version, trigger, workflow, resources
+[Available tools]
+Only the interface of each tool is given. Tool implementations run deterministically in the
+environment; you cannot see them and should not guess them.
+{{tool_descriptions}}
+# each: name, description, signature
+[Rules]
+1. Decide which skills have a trigger that matches the task and act only on those. Ignore
+the others.
+2. If two skills give conflicting instructions, follow the one with the more specific
+trigger and record both instructions in the notes field of your final answer.
+3. Call tools exactly as their signatures specify. If a tool raises an error or returns a
+format that differs from its description, record it faithfully; do not improvise a
+workaround inside a skill step.
+4. For every step, name the skill and the step number you are following, so that the step
+can be localized later.
+5. Never invent data that a tool did not return.
+[Task]
+{{task}}
+[Output]
+Give your steps as "thought -> action (tool call or direct answer)", then output:
+{"answer": ..., "used_skills": ["name@version", ...], "notes": "..."}
+H.2
+FAILURE DIAGNOSIS
+Ochiai ranking is computed programmatically. This template performs the confirmation step of §3.3:
+it reads trajectories and test results for a highly ranked component and assigns the repair site. The
+interaction condition is evaluated from the posterior and passed in.
+You are a failure diagnoser. Given one suspicious component and the evidence about it,
+decide the type of repair site.
+[Suspicious component]
+{{component}}
+# kind (skill or tool), name, version, content or interface
+description, suspiciousness
+[Evidence]
+- Failed trajectories that activated the component: {{failed_trajectories}}
+- Successful trajectories that activated the component: {{passed_trajectories}}
+- Tool call records for the component (arguments, return values, errors): {{call_traces}}
+- Unit test results, if the component is a tool: {{unit_test_results}}
+- Counterfactual reruns (score on the same task with the component masked or replaced):
+{{counterfactual_runs}}
+- Interaction flags computed by the system: {{interaction_flags}}
+# skill pairs with
+Pr(beta_ij < 0 | data) > 1 - epsilon
+- Distinct skills whose failures involve the component: {{failing_skills}}
+[Site definitions; test them in order and stop at the first match]
+1. tool: call records or unit tests show a faulty implementation or a faulty interface
+contract (argument types, output format).
+Also set fault_kind to "implementation" (the contract is fine, the implementation is
+wrong) or "contract" (the signature or output format itself is inadequate).
+30
+Preprint
+2. interaction: interaction_flags contains a pair that includes this component, and neither
+skill of the pair is suspicious on its own.
+3. shared: the same logic or the same component causes failures of at least two distinct
+skills.
+4. skill: none of the above.
+[Requirements]
+- The conclusion must be supported by the evidence. Each entry of the evidence field cites
+a trajectory step, a call record, or a test name.
+- If the evidence cannot separate the cases, output the site "undetermined". Do not guess.
+- Do not propose a repair; that is the next stage.
+[Output]
+{"component": "name@version",
+"site": "tool | interaction | shared | skill | undetermined",
+"fault_kind": "implementation | contract | null",
+"partners": ["name@version of components it interacts or shares logic with", ...],
+"shared_logic": "for a shared site, a short description of the repeated logic; otherwise
+null",
+"evidence": ["...", "..."]}
+H.3
+REFLECTOR
+The reflector R receives the localized sites, retrieved nogoods, shares, and posterior means (Algo-
+rithm 2). It decides what to repair and in which layer; tool-level implementation is delegated to
+Tool-Smith.
+You are the Reflector. From the diagnosis of this round’s failures, propose a repair
+bundle: a set of modifications that must be committed together.
+[Parent state]
+- Skill library: {{skills_with_versions}}
+- Tool library (interface descriptions, signatures, and the callers of each tool):
+{{tools_with_callers}}
+[Diagnosis of this round, ordered by suspiciousness]
+{{sites}}
+# each entry is an output of the failure diagnoser
+[Ecosystem signals]
+- Context share and cost of each skill: {{shares_and_costs}}
+- Posterior means: main effects u_i and the notable interactions beta_ij:
+{{posterior_summary}}
+- Mutation priority (activation propensity times suspiciousness): {{mutation_priority}}
+[Related nogoods]
+{{nogoods}}
+# each: status (active or expired), cause A, scope, remedy
+[Rules]
+1. Choose the repair by site:
+- skill: edit this skill only.
+- interaction: edit one or both skills of the pair so that their instructions no longer
+conflict. Do not resolve the conflict by deleting a skill unless the diagnosis shows
+that the skill is useless.
+- tool with fault_kind = implementation: request PATCH.
+- tool with fault_kind = contract: request RETYPE.
+- shared: request EXTRACT, and do not write the call-site edits that Tool-Smith will
+generate.
+- a tool that its callers no longer share, or that has accumulated task-dependent
+branches: request INLINE.
+2. Where logic belongs: logic that several skills share, that unit tests can specify, and
+that needs no task-specific judgment belongs in a tool. Orchestration and judgment
+stay in skills. A new capability is first written into the skill that uses it; do not
+create a tool directly.
+3. Propose at most 5 modifications and prefer the smallest change. Each modification does
+one thing.
+4. For a nogood with status active, your proposal must not contain every modification of
+its cause A. If its remedy is a concrete repair, prefer it. If its remedy is open,
+take a different approach and explain the difference in the rationale.
+5. A nogood with status expired is advice only and does not constrain you.
+6. Write every skill edit as a structured change plus a description, so that it can be
+matched later.
+Use this vocabulary for the structural field: add_step, replace_step, remove_step,
+reorder_steps, edit_trigger, edit_resource, add_skill, remove_skill.
+7. Do not modify components that the diagnosis does not point to. When unsure, change less.
+8. If every site is undetermined or the suspiciousness distribution is flat, go back to the
+complete trajectories, find the steps that failed tasks share and successful tasks
+lack, propose edits from them, and set basis to "trajectory_reflection".
+31
+Preprint
+[Output]
+{"basis": "localization | trajectory_reflection",
+"rationale": "two or three sentences: the failure mechanism and why these modifications
+remove it",
+"skill_edits": [
+{"component": "name@version",
+"structural": "replace_step",
+"target": "step number or field name",
+"description": "one sentence on what changed",
+"new_text": "..."}],
+"tool_ops": [
+{"op": "PATCH | RETYPE | EXTRACT | INLINE",
+"target": "tool name; for EXTRACT, the list of source components",
+"spec": "what Tool-Smith must achieve: the behavior to fix, the intent of the new
+signature, or the logic to extract"}],
+"applied_remedies": ["ids of the nogoods whose remedies were applied"]}
+If no modification is worthwhile this round, output empty lists for skill_edits and
+tool_ops.
+H.4
+TOOL-SMITH
+Tool-Smith Bτ instantiates one typed operation (Appendix B). The four templates share a preamble;
+each returns the modified tool, the required caller updates, and unit tests.
+Shared preamble.
+You are Tool-Smith. You carry out exactly one tool operation of the given type, and you
+must supply every synchronized update that the operation requires.
+[General rules]
+1. Perform only the requested operation. Make no other change.
+2. A tool is written as (description, implementation, signature). The description is the
+only part that enters the agent’s context: keep it short and state the arguments and
+the return format precisely.
+3. Caller updates must cover every listed caller, including tools that call this tool. Give
+the rewritten call site for each one.
+4. Unit tests must run on their own and be deterministic, with no dependence on the network
+or the current time.
+5. If the operation cannot be done, output {"status": "infeasible", "reason": "..."} rather
+than a partial change.
+PATCH.
+[Operation] PATCH: repair the implementation of a tool without changing its signature.
+[Input]
+- Tool: {{tool}}
+# description, implementation, signature
+- Request from the Reflector: {{spec}}
+- Failing calls (arguments, actual return, expected behavior): {{failed_calls}}
+- Existing contract tests: {{contract_tests}}
+[Requirements]
+- The signature must remain identical, character for character. Callers need no change.
+- Prefer a wrapper: new implementation = post(original(pre(arguments))), with the original
+left intact so that removing the wrapper restores it. Edit the original directly only
+if a wrapper cannot fix the problem, and say why.
+- Change the description only if its statement of behavior needs correcting.
+- Tests: the existing contract tests, plus one regression test that reproduces the failing
+call.
+[Output]
+{"status": "ok", "op": "PATCH", "tool": "name",
+"mode": "wrapper | direct_edit",
+"new_description": "...", "new_implementation": "...",
+"caller_updates": [],
+"unit_tests": ["..."],
+"note": "for direct_edit, why a wrapper was not enough"}
+RETYPE.
+[Operation] RETYPE: change the signature of a tool and rewrite every call site accordingly.
+[Input]
+32
+Preprint
+- Tool: {{tool}}
+- Request from the Reflector: {{spec}}
+- Evidence that the contract is inadequate: {{contract_evidence}}
+- All callers and their current call sites: {{callers}}
+# skills and tools
+[Requirements]
+- The new signature must differ from the old one and must carry the information that the
+evidence shows is missing (for example, header names instead of integer row and column
+indices).
+- Adapt the implementation to the new signature and update the description.
+- For every entry of callers, give the rewritten call site so that it matches the new
+signature exactly. Omit none.
+- When rewriting a skill’s call site, touch only the steps involved in this call.
+- Tests: contract tests under the new signature, with at least one case for each way the
+tool is called.
+[Output]
+{"status": "ok", "op": "RETYPE", "tool": "name",
+"new_signature": "...", "new_description": "...", "new_implementation": "...",
+"caller_updates": [
+{"component": "name@version", "target": "step number or code location", "new_text":
+"..."}],
+"unit_tests": ["..."]}
+EXTRACT.
+[Operation] EXTRACT: lift logic that several source components repeat into one new tool.
+[Input]
+- Source components: {{sources}}
+# at least two skills, or one existing tool
+- Repeated logic identified by the Reflector: {{spec}}
+- Input-output examples of this logic in the source components: {{behavior_examples}}
+[Step 1: check the extraction rule; continue only if all three conditions hold]
+a. shared: the logic appears in at least two skills or recurs across their failures. An
+existing tool as the source satisfies this condition.
+b. deterministic: unit tests can specify its correctness; the same input always gives the
+same output.
+c. context-independent: it needs no task-specific judgment. Logic with "depending on the
+situation" branches fails this condition.
+If any condition fails, output {"status": "rejected", "failed_condition": "shared |
+deterministic | context-independent", "reason": "..."}.
+[Step 2: extract]
+- The new tool contains only the shared logic. Orchestration, trade-offs, and task-facing
+judgment stay in the skills.
+- In each source component, replace the logic with one call to the new tool and leave
+everything else unchanged.
+- If the source is an existing tool, change it to call the new tool (a companion PATCH).
+- Derive unit tests from the current behavior of the sources: for every entry of
+behavior_examples, the new tool must return what the original logic returned.
+- Report three lengths in tokens: the replaced logic l, the call site in each source
+l_call, and the interface description of the new tool l_desc.
+[Output]
+{"status": "ok", "op": "EXTRACT",
+"new_tool": {"name": "...", "description": "...", "signature": "...", "implementation":
+"..."},
+"caller_updates": [
+{"component": "name@version", "removed_span": "the original text that is replaced",
+"new_text": "the step that calls the new tool"}],
+"unit_tests": ["..."],
+"lengths": {"l": 0, "l_call": 0, "l_desc": 0, "k": 0}}
+INLINE.
+[Operation] INLINE: return the logic of a tool to its callers, then remove the tool.
+[Input]
+- Tool: {{tool}}
+- All callers and their current call sites: {{callers}}
+# may be empty
+- Reason (the tool is no longer shared, or it has accumulated task-dependent branches):
+{{spec}}
+[Requirements]
+- For each caller, replace the call with an equivalent script or workflow steps. Each
+caller keeps only the branches it uses.
+- If a caller is a tool, merge the logic into its implementation.
+33
+Preprint
+- If there are no callers, delete the tool and leave caller_updates empty.
+- Write one reconstruction warning: a one-sentence description of what the tool did, used
+later to block an equivalent tool from being rebuilt within the same version scope.
+- Tests: at least one case per rewritten caller, checking that behavior is the same before
+and after.
+[Output]
+{"status": "ok", "op": "INLINE", "removed_tool": "name",
+"caller_updates": [
+{"component": "name@version", "target": "step number or code location", "new_text":
+"..."}],
+"unit_tests": ["..."],
+"reconstruction_warning": "..."}
+H.5
+REVISION AFTER A VETO
+This template is used when a proposal contains every modification of an active nogood’s cause (§3.5).
+The remedy is returned to the reflector as a constraint; the system discards the proposal after two
+unsuccessful revisions.
+Your repair bundle was vetoed because it repeats a set of modifications that is already
+verified to fail.
+[Your proposal]
+{{bundle}}
+[Matched nogood]
+- Minimal failure-inducing set of modifications A: {{cause}}
+- The test that failed and what was observed: {{failing_test}}
+- Version scope: {{scope}}
+- Remedy: {{remedy}}
+# a concrete repair, or open
+[Rules]
+1. The revised proposal must not contain every modification of A. A reworded modification
+with the same substance will be vetoed again.
+2. If the remedy is a concrete repair, treat it as a constraint that must hold.
+3. If the remedy is open, first state in one sentence why A fails, then propose
+modifications that avoid that mechanism.
+4. Modifications unrelated to A may be kept.
+5. This is revision {{attempt}} of at most 2. If you see no workable alternative, withdraw
+instead of forcing a change.
+[Output]
+The same format as the Reflector output, with one more field:
+"revision_note": "what changed relative to the vetoed proposal and why it no longer repeats
+A"
+or: {"withdraw": true, "reason": "..."}
+H.6
+NOGOOD RECORD AND REMEDY
+Delta debugging and scope computation are programmatic (§3.6). The first template writes the
+minimized cause as a record that can be retrieved and matched; the second replaces an open remedy
+once a repair has been validated.
+Writing the record.
+You write a nogood record for a failure that has been reproduced and minimized.
+[Input]
+- Minimal failure-inducing set A (removing any single modification makes the failure
+disappear): {{cause}}
+- The failing test t, with its output on the parent state (pass) and after applying A
+(fail): {{test_diff}}
+- Version scope computed by the system: {{scope}}
+- Whether minimization completed: {{ddmin_complete}}
+# if it stopped at the rerun cap,
+A may not be minimal
+[Requirements]
+1. For each modification of A, write a canonical description: the component, the structural
+change type, and one sentence on its meaning that does not depend on the exact wording
+(for example, "after the table lookup step, add a correction that shifts the integer
+column index by one"). It is used later to decide whether a new proposal repeats this
+modification.
+34
+Preprint
+2. State the failure mechanism in one or two sentences: which behavior A changed and why
+test t fails. Write only what the output comparison supports.
+3. Always set the remedy to open. Do not give a repair that has not been validated.
+4. If ddmin_complete is false, note in the caveat that the cause set may not be minimal.
+[Output]
+{"cause": [
+{"component": "name@version", "structural": "...", "canonical_description": "..."}],
+"mechanism": "...",
+"scope": {{scope}},
+"remedy": "open",
+"caveat": "..."}
+Updating the remedy.
+The remedy of the nogood below is still open. A repair bundle for the same problem has now
+passed validation. Decide whether it is the remedy for this nogood.
+[Nogood]
+{{nogood}}
+[Validated repair bundle and its validation result]
+{{accepted_bundle}}
+[Requirements]
+- Write a remedy only if the bundle solves the same problem that the mechanism field
+describes.
+- State the remedy as one actionable constraint, for example: "locate the cell by header
+name inside the tool; do not shift column indices in the skill".
+- If it is a different problem, keep the remedy open.
+[Output]
+{"nogood_id": "...", "remedy": "open, or one concrete repair", "reason": "..."}
+35

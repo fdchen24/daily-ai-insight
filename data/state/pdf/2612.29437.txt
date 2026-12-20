@@ -1,0 +1,973 @@
+JOINT DISCRETE DIFFUSION
+Andreas Bjerregaard♡
+Ole Winther♡♧
+anje@di.ku.dk
+ole.winther@bio.ku.dk
+♡University of Copenhagen
+♧Technical University of Denmark
+ABSTRACT
+Discrete diffusion language models can generate many tokens in parallel, but
+typically sample each token independently within a step. Quality breaks down dras-
+tically at low step counts, motivating tractable models of the joint token distribution.
+We introduce joint discrete diffusion (JoDD), which adds a small linear-chain con-
+ditional random field (CRF) head to a frozen diffusion backbone to model the
+joint distribution over missing tokens with exact full-vocabulary normalization,
+marginalization, and sampling. Two ideas make this work in practice: a low-rank
+contextual parameterization of the pairwise transitions that adds little overhead,
+and a reveal-all objective that scores all missing tokens at once. Standard small-
+reveal ELBO training rarely reveals neighboring tokens together and therefore
+weakly supervises token dependence; reveal-all training removes this bottleneck
+and lets a single head work on any denoising budget. Across four frozen backbones
+(iLLaDA, Dream, MDLM, and Duo), a single ∼100k-parameter head outperforms
+native decoding in half the steps (1.9× throughput) and matched token entropy.
+From human text-arena evaluations on iLLaDA, reviewers strongly prefer JoDD
+over both a 1.7× slower finetuned model and other joint approaches. Finally, a
+single cross-domain shared head extends these gains to math and code, matching
+finetuned accuracy roughly 1.2× faster — tasks where sampling multiple tokens
+per step is inherently difficult.
+§ Code: github.com/yhsure/joint-discrete-diffusion
+4
+8
+16
+32
+64
+Denoising steps
+0.8
+1.2
+1.6
+Qwen NLL / byte ↓
+A  iLLaDA 8B
+Native
+Joint discrete diffusion
+1×
+1.5×
+2×
+Relative to Native
+iLLaDA
+Dream
+SDLLM-MDLM
+SDLLM-Duo
+1.91×
+1.91×
+1.84×
+1.86×
+B  Throughput
+Figure 1: Fewer denoising steps with better generation scores. Qwen2.5-7B negative log-likelihood
+(NLL) on 256-token continuations from 1,024 held-out prompts (32-token prefixes). A: Native (frozen
+backbone) versus joint discrete diffusion on iLLaDA. B: Measured throughput relative to Native with
+twice as many steps (16 vs. 32 for iLLaDA, Dream, MDLM; 64 vs. 128 for Duo; batch size 8). See
+Figure 2 and Table 1A for full curves and scores.
+1
+INTRODUCTION
+Diffusion language models generate text by repeatedly predicting clean tokens from a masked or
+corrupted sequence (Sahoo et al., 2024; Ye et al., 2025). Each model evaluation can update many
+positions, making it possible to generate text with fewer evaluations than there are tokens. Standard
+decoders are trained to predict the marginal token distribution at each position. Sampling the
+marginals can produce incompatible choices even when the individual token marginals are strong.
+For example, “the cat meows” and “the dog barks” are both plausible completions, but independently
+sampling the last tokens could also lead to the wrongful “the cat barks.” Sampling with a lower rate
+of revealed tokens trades speed for accuracy.
+1
+arXiv:2612.29437v1  [cs.LG]  17 Dec 2026
+Joint Discrete Diffusion
+ICLR 2027
+We model the joint distribution of the missing tokens directly by attaching a small contextual
+conditional random field (CRF) (Lafferty et al., 2001) to a frozen diffusion backbone. The backbone
+supplies token predictions and global context, while the CRF couples neighboring tokens through
+low-rank pair factors built from shared vocabulary features and a context-dependent gate. The head
+adds only 72k–135k parameters yet allows exact normalization, marginalization, and joint sampling
+over the full vocabulary.
+Training a joint head with the standard masked-diffusion ELBO barely supervises token dependence.
+Each training step scores only the random subset of missing tokens revealed in a single reverse step,
+evaluating a subset marginal rather than the full joint. When each masked token is revealed with
+probability r, individual tokens are scored at rate r, whereas a pair of tokens is scored together only
+at rate r2. At small reveal rates, a model with strong marginals pays almost no penalty for missing
+their correlation.
+We therefore train with a reveal-all objective, scoring the complete conditional distribution of all
+missing clean tokens at once. Every pair is supervised on every update, and the full-joint KL
+divergence bounds all subset marginals (Appendix A.1); we formalize this and our other core
+theoretical results in Lean 4. Because the objective makes no reference to a step schedule, one trained
+head works across decoding budgets while the decoder chooses how many tokens to reveal per step.
+On iLLaDA, reveal-all training outperforms finite-step ELBO training in both generation quality and
+validation ELBO, and sampling jointly beats independent draws from the same CRF’s exact marginals.
+Across iLLaDA, Dream, SDLLM-MDLM, and SDLLM-Duo, one head per frozen backbone improves
+the quality–runtime tradeoff across budgets under fixed decoding schedules (Figure 2), beating the
+native models under both text evaluators in half the steps for 1.8–1.9× higher throughput (Figure 1).
+Related works.
+Chiu et al. (2021) and Yang et al. (2022) propose efficient structured hidden Markov
+models for large size vocabularies. Sun et al. (2019) augment non-autoregressive transformer-based
+models with a CRF head. Floquet et al. (2026), like our method, introduce a CRF head for discrete
+diffusion, but use mean field instead of exact inference and consider only small vocabulary sized
+problems. The Discrete Copula Diffusion sampler uses an auxiliary auto-regressive model whose
+computation can dominate runtime at small denoising budgets (Liu et al., 2025). Coupled Discrete
+Diffusion (CoDD) combines a probabilistic circuit with a window-based decoding scheduler (Li et al.,
+2026). Tensor-train diffusion (TTD) couples different positions with tensor-train along the sequence.
+Notably, CoDD, TTD, and our approach may all be viewed as different tensor-train parameterizations,
+described in detail in our unified view (Appendix C). We show that our approach, JoDD, outperforms
+CoDD and TTD. To our knowledge, this is the first work to demonstrate substantial practical gains
+from joint discrete diffusion.
+0.125
+0.5
+2
+0.8
+1.0
+1.2
+1.4
+1.6
+A  iLLaDA 8B
+0.125
+0.5
+2
+B  Dream 7B
+0.125
+0.5
+2
+C  SDLLM-MDLM 1.7B
+0.125
+0.5
+2
+D  SDLLM-Duo 1.7B
+Qwen NLL / byte ↓
+Time per continuation (s, log scale)
+Native
+CRF independent marginals
+Joint discrete diffusion
+Figure 2: Joint discrete diffusion improves the quality–runtime frontier. We train one CRF
+head per backbone and use it for every budget. Curves compare joint draws (orange), independent
+draws from the same head’s exact marginals (blue), and Native (gray), with decoding schedules fixed.
+Runtime measures throughput at batch size eight. All panels evaluate 256-token continuations from
+1,024 held-out prompts (32-token prefixes). Error bars are 95% bootstrap intervals.
+2
+Joint Discrete Diffusion
+ICLR 2027
+2
+JOINT DISCRETE DIFFUSION
+We first review discrete diffusion (Hoogeboom et al., 2021; Austin et al., 2021a; Sahoo et al., 2024;
+Shi et al., 2024), then introduce the joint CRF head, its parameterization, and training objective. Our
+derivation follows a different route than Sahoo et al. (2024) and Shi et al. (2024) while still ending
+up with an equivalent result for the usual case of independent tokens (see Appendix B.2). We work
+with text x of length L over a vocabulary V, so x ∈VL, and with partially revealed latent states
+z ∈(V ∪{mask})L. We write U(z) for the set of masked positions of z.
+2.1
+GENERATION AS A SEQUENCE OF REVEALS
+Let z0 be a fully or partially masked initial state. At step k, the model draws a set of positions Rk ⊆
+U(zk−1) from a reveal distribution ν(· | zk−1), samples their clean values from pθ(xRk | zk−1), and
+fills them in to form zk. After K steps every initially masked position is filled. Marginalizing over
+the reveal order gives the sequence likelihood, and Jensen’s inequality turns it into a lower bound:
+pθ(x) = Eν
+[︂K
+∏︂
+k=1
+pθ
+(︁
+xRk | zk−1
+)︁]︂
+,
+log pθ(x) ≥Eν
+[︂K
+∑︂
+k=1
+log pθ
+(︁
+xRk | zk−1
+)︁]︂
+.
+(1)
+Each step scores only the marginal of the model’s joint on the revealed subset Rk.
+Factoring the distribution over reveal sequences as ν(R1:K) = ∏︁K
+k=1 ν(Rk | zk−1), we assume for
+the ELBO derivation that ν reads only which positions are still masked, not the revealed token values.
+The mask pattern of zk−1 then depends only on z0 and R1:k−1, so ν(R1:K) does not depend on x;
+Equation (1) is the evidence lower bound with the reveal order as latent variable and ν itself as the
+variational distribution.
+In the simplest case, each masked position is revealed independently with constant probability r:
+ν
+(︁
+R | z
+)︁
+= r|R|(1 −r)|U(z)|−|R|,
+R ⊆U(z).
+(2)
+After k steps each position remains masked independently with probability 1−αk = (1−r)k. Because
+each term in Equation (1) depends only on the pair (zk−1, Rk), the expectation over orders reduces
+to drawing z by independently masking positions with probability 1 −αk−1 (written Mαk−1(x))
+and drawing R ∼Br(z) by independently revealing each mask with probability r:
+log pθ(x) ≥
+K
+∑︂
+k=1
+Ez∼Mαk−1(x), R∼Br(z)
+[︁
+log pθ
+(︁
+xR | z
+)︁]︁
+.
+(3)
+Training needs no trajectory roll-out; we simply draw k uniformly, sample z and R in closed form,
+and multiply by K.
+More generally, given any increasing reveal schedule αt from α0 = 0 to α1 = 1 on a grid 0 = t0 <
+· · · < tK = 1, step k reveals each remaining mask independently with probability
+rk = αtk −αtk−1
+1 −αtk−1
+,
+equivalently
+1 −αtk =
+k
+∏︂
+j=1
+(︁
+1 −rj
+)︁
+,
+(4)
+with constant rk = r recovering the geometric schedule above. Equation (3) holds unchanged with r
+replaced by rk, and the backbone sees the schedule only through α.
+2.2
+JOINT DISTRIBUTION OVER THE REVEALED TOKENS
+We compare two choices for the subset probability pθ(xR | z) in Equation (3) or the one-step reveal
+objective below.
+Factorized baseline.
+Standard discrete diffusion predicts each revealed token separately,
+pθ
+(︁
+xR | z
+)︁
+=
+∏︂
+i∈R
+ui(xi; z),
+(5)
+where ui(xi; z) is the backbone’s softmax probability. When only one token is revealed per step, this
+gives an any-order autoregressive model. Yet the factorization is also the entire limitation: the tokens
+a step reveals are conditionally independent given z.
+3
+Joint Discrete Diffusion
+ICLR 2027
+Our linear-chain CRF.
+We keep the backbone’s token probabilities ui and add pairwise compati-
+bility factors Ki between adjacent positions (favoring pairs like “cat meow” over “cat bark”), defining
+a linear-chain conditional random field (CRF) (Lafferty et al., 2001):
+pθ(x | z) = 1
+Z
+L
+∏︂
+i=1
+ui(xi; z)
+L−1
+∏︂
+i=1
+Ki(xi, xi+1; z),
+(6)
+where already-revealed positions i /∈U(z) are clamped to xi = zi via ui(c; z) = 1{c = zi}. For any
+subset R ⊆U(z), define the partition function
+Z(R) =
+∑︂
+xU(z)\R
+L
+∏︂
+i=1
+ui(xi; z)
+L−1
+∏︂
+i=1
+Ki(xi, xi+1; z),
+(7)
+which sums over the remaining unrevealed positions while fixing the tokens at R to xR, so Z = Z(∅).
+Scoring a revealed subset is then exact marginalization, given by the ratio
+pθ
+(︁
+xR | z
+)︁
+= Z(R)
+Z
+.
+(8)
+A clamped position splits the chain into independent segments, so the CRF couples tokens only
+within runs of consecutive masks, which shorten as generation proceeds. At inference time, sampling
+xRk ∼pθ(xRk | zk−1) needs no separate marginal for Rk. We draw one full clean sequence
+x ∼pθ(· | zk−1) by exact forward-filtering backward-sampling and reveal the chosen positions Rk,
+under any step budget or reveal rule (including confidence-based decoding).
+Uniform corruption (Duo).
+Duo replaces tokens rather than masking them, so no position is
+known to be clean, U(z) is the whole sequence, and nothing is clamped. Each observed zi acts as
+noisy evidence about the clean token, so the per-token factor ui combines the backbone’s clean-token
+probability πi with the uniform corruption likelihood,
+ui(c; z) ∝πi(c; z)
+[︁
+(1 −α) + α|V| 1{c = zi}
+]︁
+.
+(9)
+Nothing else changes w.r.t. the head. The pair factors and exact inference stay the same; a reverse
+step draws a clean sequence x ∼pθ(· | z) and applies Duo’s reverse transition independently at each
+position (Appendix B).
+2.3
+LOW-RANK CONTEXTUAL PARAMETERIZATION OF TRANSITIONS
+A linear-chain CRF permits exact normalization, marginalization, and sampling, but storing dense
+pairwise tables Ki would require O(L|V|2) entries, far too large for language-model vocabularies.
+We therefore write each pair factor as one plus a nonnegative low-rank product of dimension ρ:
+Ki(c, d; z) = 1 + ρ ηi(z)
+ρ
+∑︂
+a=1
+Aa(c)Ba(d),
+(10)
+A(c) = ReLU
+(︁
+W ⊤
+L ¯ec + bL
+)︁
+,
+(11)
+B(c) = ReLU
+(︁
+W ⊤
+R ¯ec + bR
+)︁
+,
+(12)
+where ¯ec is the unit-normalized row of the backbone’s frozen output embedding matrix for token c.
+Because ¯ec depends on the token alone, A and B are shared across all positions and cached once per
+backbone, while the ReLU keeps every feature nonnegative without normalizing over the vocabulary.
+The weights WL, WR and biases bL, bR learn which vocabulary items are compatible, while a scalar
+gate sets its strength at each edge from the backbone’s final hidden state hi(z),
+ηi(z) = exp
+{︁
+s + 2 tanh
+[︁
+(w⊤hi(z) + b)/2
+]︁}︁
+.
+(13)
+We use ρ = 16 for our frozen-backbone heads (72k–135k trainable parameters while the backbone
+stays frozen) and ρ = 64 for the shared multi-task head trained with LoRA adapters. As ηi →0,
+Ki →1 and we revert to independent tokens; initializing s = −3 sets ηi = e−3 ≈0.05, so the
+head starts close to the frozen independent model (parameterization and initialization details in
+Appendix B).
+4
+Joint Discrete Diffusion
+ICLR 2027
+Ki =
+Tokens-to-features [1, A]
+|V| × 17
+1
+A1(cat) · · · A16(cat)
+1
+A1(dog) · · · A16(dog)
+1
+A1(c3) · · ·
+A16(c3)
+1
+A1(c|V|) · · · A16(c|V|)
+.
+.
+.
+.
+.
+.
+.
+.
+.
+·
+Interaction strength
+17 × 17
+1
+16ηi
+16ηi
+0
+0
+·
+Features-to-tokens [1, B]⊤
+17 × |V|
+1
+B1(meow)
+.
+.
+.
+B16(meow)
+1
+B1(bark)
+.
+.
+.
+B16(bark)
+1
+B1(d|V|)
+.
+.
+.
+B16(d|V|)
+· · ·
+· · ·
+· · ·
+Figure 3: Rank-17 factorization of the pair factor Ki. Adding a constant 1 channel (blue) to the
+ρ = 16 learned feature channels (orange) factors Ki into |V| × 17, 17 × 17, and 17 × |V| matrices
+(Equation (10)); the highlighted cat row and meow column give Ki(cat, meow; z).
+The constant 1 in Equation (10) keeps every pair weight positive and adds one rank-one component,
+yielding the ρ + 1 = 17 factorization in Figure 3. Passing a length-|V| forward message across edge
+i avoids any |V| × |V| matrix multiply: we project the message through the |V| × 17 token-to-feature
+matrix, scale the 16 feature sums by ρ ηi(z), and project back through the 17 × |V| feature-to-token
+matrix. Exact dynamic programming for normalization, marginalization, and joint sampling therefore
+costs O(L|V|) instead of O(L|V|2) (Appendix B). In Appendix C, we place our CRF head, CoDD
+(Li et al., 2026), and tensor-train diffusion (TTD; Kim & Sung, 2026) in a single unified framework.
+2.4
+A ONE-STEP REVEAL OBJECTIVE
+Why not train the CRF head directly with the finite-step ELBO in Equation (3)? When each masked
+position is revealed independently with probability r, any single missing token is scored with
+probability r, whereas a pair of missing tokens is scored together only with probability r2. On an
+ambiguous pair like “cat meow” versus “dog bark” with equal single-word marginals, scoring one
+word cannot tell a factorized model from the true joint — only revealing both tests whether they
+agree. The ELBO therefore weights single-token errors by r and pairwise dependence errors by r2,
+so at small reveal rates it barely supervises token dependence (Appendix A, Figure 8).
+A direct fix is to score all missing tokens at once instead of a random subset R. Because pθ(xU(z) |
+z) ≤pθ(xR | z) for every R ⊆U(z), replacing R by U(z) in Equation (3) still gives a valid lower
+bound on log pθ(x), while supervising every missing pair on every update:
+log pθ(x) ≥
+K
+∑︂
+k=1
+Ez∼Mαk−1(x)
+[︁
+log pθ
+(︁
+xU(z) | z
+)︁]︁
+.
+(14)
+It is also cheaper to compute, since Z(U(z)) is simply the unnormalized weight of the clean sequence
+x and each update needs only one dynamic-programming pass for Z rather than two.
+Equation (14) still depends on a specific step count K and schedule α. To train one head for any
+budget, we sample the masked count m ∈{1, . . . , L} uniformly, mask a random subset U of size m
+to form z, and minimize the average joint NLL per masked token:
+Lall = Ex
+[︄
+1
+L
+L
+∑︂
+m=1
+EU
+[︂
+−1
+m log pθ
+(︁
+xU | z
+)︁]︂]︄
+.
+(15)
+This reveal-all objective matches the geometric schedule in Equation (14) up to a constant factor:
+because mk = L(1 −r)k−1 shrinks geometrically, the schedule spends ∝1/m steps near m
+masks, yielding the same 1/m weighting without fixing K or r. One fitted head thus serves every
+budget while the decoder chooses how many tokens to reveal per step. For Duo, we instead sample
+α ∈[0.001, 1) uniformly and score the complete clean sequence per token.
+Lean 4 proofs of the reveal-order ELBO, exact low-rank CRF inference and sampling, and the r2
+attenuation bound (including sharpness inside our rank-16 ReLU head) are provided in our repository.
+5
+Joint Discrete Diffusion
+ICLR 2027
+3
+EXPERIMENTS
+The central question for our work is whether a small head can compensate for taking fewer denoising
+steps by coordinating token choices within each step. We directly examine each of our contributions:
+how far we shift the speed–quality tradeoff, the benefit of revealing all missing tokens during training,
+and the gains from coordinating token choices. We use four frozen backbones: iLLaDA Base (8B),
+Dream Base (7B), SDLLM-MDLM Base (1.7B), and SDLLM-Duo Base (1.7B) (Nie et al., 2026;
+Ye et al., 2025; NVIDIA, 2026b;a). The first three use absorbing masking while Duo uses uniform
+corruption.
+Table 1: Faster generation and gains beyond factorized adaptation. GPT-2 NLL is per token,
+Qwen NLL per byte (lower is better), and time is seconds per continuation. A: Operating points with
+half as many steps as Native and their measured speedup in throughput. B: Fresh heads trained on
+identical data and corruptions (24,576 updates) on SDLLM-MDLM; the CRF (71.9k parameters) and
+factorized adapter (71.8k) have matched size, and CRF independent marginals uses the same CRF.
+A
+Better scores with half the steps
+Four backbones
+Steps
+GPT-2 NLL ↓
+Qwen NLL ↓
+Backbone
+Native
+Joint
+Native
+Joint
+Native
+Joint
+Speedup
+iLLaDA
+32
+16
+5.088
+4.692
+1.069
+0.977
+1.91×
+Dream
+32
+16
+5.396
+5.094
+1.170
+1.099
+1.91×
+SDLLM-MDLM
+32
+16
+5.297
+4.919
+1.124
+1.055
+1.84×
+SDLLM-Duo
+128
+64
+4.516
+4.156
+0.960
+0.896
+1.86×
+B
+Matched training exposure
+SDLLM-MDLM
+8 steps
+16 steps
+32 steps
+Method
+GPT-2 Qwen Time (s)
+GPT-2 Qwen Time (s)
+GPT-2 Qwen Time (s)
+Native
+6.536
+1.407
+0.169
+5.839
+1.252
+0.339
+5.354
+1.139
+0.678
+Factorized adapter
+6.516
+1.378
+0.188
+5.806
+1.223
+0.376
+5.318
+1.111
+0.752
+Tensor-train (rank 4)
+6.202
+1.284
+0.583
+5.596
+1.152
+0.751
+5.122
+1.057
+1.093
+CRF independent marginals
+5.944
+1.285
+0.202
+5.133
+1.107
+0.405
+4.636
+0.995
+0.809
+Joint discrete diffusion
+5.538
+1.187
+0.184
+4.919
+1.056
+0.368
+4.553
+0.978
+0.736
+Evaluation.
+We generate 256-token continuations from 32-token prefixes at temperature 1.0 unless
+stated otherwise, drawn from the same 1,024 held-out FineWeb texts (Penedo et al., 2024) tokenized
+by each backbone’s own tokenizer. Native is the factorized backbone with the same reverse process
+and reveal schedule as the CRF. We score each continuation with GPT-2-large NLL per token and
+Qwen2.5-7B NLL per UTF-8 byte (Radford et al., 2019; Qwen et al., 2025); lower scores indicate
+better agreement with these external text models. Runtime is generation time after warmup on one
+LUMI MI250X card, divided by the eight continuations in a batch, giving a throughput measure.
+We report pointwise 95% bootstrap confidence intervals, resampled across prompts (paired across
+methods) for NLL and across batches for runtime. Appendix D has training histories, full results, and
+further details.
+3.1
+JOINT PREDICTION IMPROVES THE QUALITY–RUNTIME FRONTIER
+Joint prediction adds computation to each denoising step, but can reduce the number of steps needed
+to obtain good text. Figure 2 shows that this tradeoff is favorable on all four backbones. At the
+operating points in Table 1A, joint discrete diffusion obtains better scores under both evaluators
+with half as many backbone calls as Native. The extra cost per step is approximately 5–9%, so the
+reduction in calls translates into 1.84–1.91× higher measured throughput. Example generations
+appear in Appendix Table 6.
+These gains are obtained with a single fitted head per backbone, reused across generation budgets.
+In a separate comparison on SDLLM-MDLM, joint discrete diffusion has significantly lower NLL
+under both evaluators and lower runtime than tensor-train joint modeling at all six budgets from 4 to
+64 calls (Appendix D.2).
+6
+Joint Discrete Diffusion
+ICLR 2027
+Native
+Factorized adapter
+Tensor train
+CRF independent marginals
+CoDD
+Joint discrete diffusion
+A
+8 steps
+1.1
+1.2
+1.3
+1.4
+7.3
+7.545
+7.7
+B
+16 steps
+1.0
+1.1
+1.2
+1.3
+7.3
+7.519
+7.7
+C
+32 steps
+0.9
+1.0
+1.1
+1.2
+7.3
+7.506
+7.7
+Qwen NLL / byte ↓
+Unigram entropy (nats)
+Figure 4: Quality beyond lower token entropy. Qwen2.5-7B NLL versus unigram entropy across
+temperature sweeps on SDLLM-MDLM 1.7B (1,024 documents, 256-token continuations; 95%
+bootstrap intervals). Filled markers compare all methods at matched entropy (dashed orange line:
+JoDD at T = 1); hollow circles show additional JoDD temperatures. See also Appendix D.4.
+Quality beyond lower token entropy.
+Lower evaluator NLL can often accompany a less varied
+token distribution. We therefore sweep backbone-logit temperature on the matched SDLLM-MDLM
+models of Table 1B (plus a CoDD head trained on the same examples and update budget) across 8, 16,
+and 32 steps on the full 1,024-document evaluation set. At every budget, joint discrete diffusion stays
+significantly below every baseline across the sweep, including when each baseline’s temperature is
+matched to JoDD (T = 1) in corpus unigram entropy (Figure 4). The same advantage holds under
+GPT-2-large as evaluator and using other models (Appendix D.4).
+3.2
+MATH REASONING AND CODE GENERATION
+We next evaluate a single iLLaDA 8B checkpoint with a more expressive rank-64 CRF head and
+low-rank adapters (Hu et al., 2022) across three tasks. The same head and adapters are used for all
+tasks and decoding budgets. We train with the reveal-all objective on text and intermediate states
+from Native math and code generations, keeping the original backbone weights fixed.
+We use standard few-shot settings: eight-shot chain-of-thought prompts for all 1,319 GSM8K math
+problems (Cobbe et al., 2021) and three-shot prompts for 498 MBPP coding problems (Austin et al.,
+2021b).1 GSM8K measures final answer accuracy; MBPP measures whether one generated program
+passes all three tests, including two unseen tests. We allow up to 1,024 generated tokens per problem.
+Finetuned Native
+Tensor train
+CoDD
+Joint discrete diffusion
+A
+GSM8K
+70
+75
+80
+85
+2
+4
+6
+8
+Accuracy (%) ↑
+B
+MBPP
+35
+40
+45
+50
+55
+1
+2
+3
+Accuracy (%) ↑
+C
+Text continuation
+0.9
+1.1
+1.3
+1.5
+0
+1
+2
+Qwen NLL / byte ↓
+Generation time (s)
+Figure 5: GSM8K, MBPP, and text continuation with iLLaDA 8B. Each method uses a single head
+across all tasks and decoding budgets. Error bars and shading in C show pointwise 95% confidence
+intervals. Appendix Table 4 shows average tokens committed per backbone call.
+1MBPP test questions 216 and 217 duplicate questions 872 and 602 in its original training split. Our model
+was trained on these examples, so all methods are evaluated on the remaining 498 test questions.
+7
+Joint Discrete Diffusion
+ICLR 2027
+For math and code, the decoder chooses how many tokens to reveal after each backbone call. It
+fixes one high-confidence token, conditions the joint on that choice, then accepts a group of further
+tokens whose conditional probability under the model is at least 1 −r, with backbone logits scaled
+to temperature 0.5. Smaller r requires greater confidence before revealing a group. Varying r gives
+the accuracy–runtime curves in Figure 5. Text continuation uses the same checkpoint with fixed
+denoising budgets.
+On GSM8K, JoDD reaches 83.12% accuracy in 4.84 seconds per answer, matching finetuned Native’s
+83.09% in 5.96 seconds (1.23× faster). On MBPP, it reaches 51.94% in 2.07 seconds, compared with
+51.20% in 2.51 seconds for finetuned Native (1.21× faster). Neither CoDD nor tensor train improves
+the quality–efficiency frontier over the baseline (Figure 5), while JoDD keeps a clear advantage
+across math, code, and text.
+3.3
+THE LEARNED DEPENDENCE IS MAINLY LOCAL
+Although the CRF only places pairwise factors between adjacent positions, the chain couples the
+full sequence and can represent longer-range dependence. We examine how far this dependence
+extends in the fitted iLLaDA head using 256 held-out documents with initially masked 128-token
+continuations. Mutual information under the joint is 1.00 bit between adjacent tokens, but already
+falls to approximately 0.007 bits at a separation of three tokens (Figure 6A). In other words, tokens
+three positions apart share less than 1% as much information as adjacent tokens. The straight line in
+the log scale plot clearly suggests that dependence decays exponentially with token separation.
+To see whether this dependence is useful for prediction, we reveal one correct token and measure
+the change in a held-out target token’s log probability. The joint can incorporate this token by
+conditioning its existing distribution, without another backbone evaluation. We observe its predictive
+gain is concentrated near the revealed token; rerunning the backbone gives larger gains over longer
+distances (Figure 6B). The head therefore coordinates nearby choices between backbone evaluations,
+while the backbone remains important for propagating evidence over longer distances. Consistent with
+this, cutting the chain into short independent blocks retains nearly all of the gain, while extending it
+across the full sequence barely changes generation quality or the range of dependence (Appendix D.3).
+1
+2
+3
+4
+5
+6
+7
+8
+Token separation
+0.00
+0.25
+0.50
+0.75
+1.00
+Mutual information (bits)
+A  Dependence in the joint
+1
+4
+8
+10−8
+10−4
+100
+Log scale
+1
+2
+3
+4
+5
+6
+7
+8
+Token separation
+0.0
+1.5
+3.0
+Target log-probability gain (bits)
+B  Gain from revealing a token
+Joint discrete diffusion (+0 calls)
+Rerunning backbone (+1 call)
+CRF independent marginals
+Figure 6: Local dependence and predictive gain between backbone calls. A: Mutual information
+versus token separation under the iLLaDA 8B joint head (inset: log scale). B: Target log-probability
+gain after revealing one true token, either by conditioning the cached joint (+0 calls) or rerunning the
+backbone (+1 call). Measured on 256 held-out documents (95% bootstrap intervals; Appendix D.3).
+3.4
+DIRECT SUPERVISION OF THE JOINT IMPROVES GENERATION
+To isolate the training objective, we continue two ELBO-trained iLLaDA heads under either finite-step
+ELBO or reveal-all training. Each pair receives 12,288 additional updates from identical weights,
+examples, and corruption draws, holding architecture and training history fixed.
+Reveal-all training substantially improves few-step generation under both evaluators for both starting
+heads (Appendix Figure 10A). On 256 held-out prompts, Qwen NLL falls by 0.11 and 0.14 nats/byte
+across the two heads. Both reveal-all heads also outperform Native under both evaluators at approxi-
+mately half its generation time, and achieve lower validation NELBO than continued ELBO training
+(Appendix Figure 11B).
+8
+Joint Discrete Diffusion
+ICLR 2027
+A small-reveal training loss can even prefer the factorized baseline over a much stronger joint model.
+On 256 held-out documents, our iLLaDA head from Figure 2 predicts the full missing sequence far
+better than Native: 2.175 versus 2.403 nats per missing token when all masks are revealed (r = 1).
+Yet on the exact same masked inputs, scoring only small random subsets at r = 1/8 gives Native a
+slightly lower NLL per expected revealed token (Appendix D.3, Figure 10C). Because small reveals
+barely supervise token dependence (Section 2.4), finite-step ELBO training can pull away from the
+better joint distribution.
+3.5
+JOINT SAMPLING CONTRIBUTES BEYOND BETTER MARGINALS
+Even with independent samples, finetuning a model can improve generation by changing individual
+token probabilities, so better scores alone do not establish that coordinated sampling is useful. To
+isolate its contribution, we compare joint draws with CRF independent marginals: independent draws
+from our fitted head’s exact single-token distributions, preserving the marginals without dependence.
+Joint sampling improves generation scores at 4–32 steps for iLLaDA, MDLM, and Dream (Appendix
+Figure 10B; e.g., lowering four-step iLLaDA Qwen NLL by 0.135 nats/byte). Improved marginals
+account for much of the gain over Native, and the coordination gain varies by backbone and budget.
+In a separate experiment on SDLLM-MDLM, we train a fresh CRF and a factorized adapter with
+matched capacity (≈72k parameters) and 24,576 updates. Joint sampling outperforms both the
+adapter and CRF independent marginals under both evaluators at 8, 16, and 32 steps (Table 1B, paired
+intervals excluding zero). A comparably sized factorized head hence does not reproduce the gains
+from joint prediction and only improves slightly over the frozen model (Appendix D.2).
+3.6
+HUMAN PREFERENCE
+To check whether lower NLL actually translates into better text for human readers, we run a blinded
+study on iLLaDA 8B in an LLM arena. Reviewers read a prompt and the first 60 words of two
+continuations and choose a winner or a tie. Across 320 comparisons from 16 reviewers, we compare
+JoDD against baselines at both matched and larger generation budgets.
+At matched generation time, reviewers favor JoDD over all three baselines: its preference scores
+are 79% against finetuned Native, 88% against CoDD, and 86% against tensor train (Figure 7B). It
+also scores 69% against finetuned Native taking 1.7× as long. All four preferences remain above
+50% when any single reviewer is omitted (panel C). At 3.2× the generation time, finetuned Native is
+finally preferred over JoDD (86%; Appendix D.1).
+0
+25
+50
+75
+100
+Human preference score (%)
+26.7 28.9 29.0
+56.7
+67.3
+91.5
+CoDD
+TT
+Native Native JoDD Native
+0
+1.6
+5
+Time (s)
+1.7×
+3.2×
+CoDD
+TT
+Native Native JoDD Native
+CoDD
+TT
+Native
+1.0×
+Native
+1.7×
+JoDD
+Native
+3.2×
+1.0×
+1.7×
+3.2×
+50
+55
+17
+12
+0
+50
+50
+29
+14
+2
+45
+50
+26
+21
+2
+83
+71
+74
+31
+24
+88
+86
+79
+69
+14
+100
+98
+98
+76
+86
+CoDD
+TT
+Native Native Native
+0%
+25%
+50%
+75%
+100%
+1.0×
+1.7×
+3.2×
+88
+86
+79
+69
+14
+0%
+50%
+100%
+A Overall preference
+B Pairwise human preference
+C Sensitivity to individual reviewers
+All reviewers
+One reviewer omitted
+Figure 7: Human preference for text continuations. A: Preference averaged equally over opponents,
+with generation time below. B: Preference for the row model over the column model. C: Preference
+for JoDD over each baseline, using all reviewers (orange) or omitting one at a time (gray). Ties
+count as half a win. Error bars in A are 95% confidence intervals over comparisons. Native denotes
+finetuned Native. Results use 320 comparisons from 16 participants.
+9
+Joint Discrete Diffusion
+ICLR 2027
+4
+DISCUSSION
+Our results suggest that a small joint head can effectively reduce the number of backbone evaluations
+needed for diffusion language generation. We see gains across language modeling, math, and code
+(Figure 5). Human reviewers strongly prefer our continuations over the baselines at similar generation
+times (Figure 7). The joint head helps in two ways: it improves individual token predictions and
+coordinates tokens sampled together. Both contribute to better generation, although their importance
+varies across backbones and decoding budgets. The independent-marginal comparisons show that
+better individual predictions alone do not explain the full benefit.
+Our measurements of token locality suggest a division of work between the backbone and the joint
+head (Figure 6). In the head analyzed there, dependence is concentrated among nearby tokens,
+and conditioning on a newly revealed token mainly improves the nearby predictions. In contrast, a
+new backbone evaluation helps propagate information over longer distances. These observations
+suggest that inexpensive local coordination can practically and efficiently complement the predictions
+supplied by the backbone.
+The training objective helps determine how strongly this dependence is supervised. When only small
+subsets are revealed, a model can predict individual tokens accurately while receiving relatively little
+penalty for errors in their dependence. Our reveal-all objective instead directly scores the complete
+missing sequence. Our controlled training comparisons and the flip in model ranking with reveal
+size support the practical importance of this (Appendix Figure 10A and C), and reveal-all training
+improves both generation quality and validation NELBO over continued ELBO training (Appendix
+Figure 11B).
+The mutual information between neighboring tokens goes from zero under independent sampling
+to about one bit in our model. With a small computational overhead, we can coordinate the tokens
+revealed in parallel: the cat can meow and the dog can bark. These results are the first proof that
+tractable joint prediction is a practical route to faster generation with dLLMs.
+ACKNOWLEDGMENTS
+This work grew out of a mountain retreat hosted by the Center for Basic Machine Learning Research
+in Life Science (MLLS). We thank Mikkel Rasmussen, Moust Holmes, and Javier Sáez-Maldonado
+for their early contributions; Anders Nørskov, Frederikke Isa Marin, and Anders Krogh for helpful
+discussions; and the participants of our human preference study. This research was supported by
+the Pioneer Centre for AI (DNRF grant number P1) and the Novo Nordisk Foundation through
+MLLS (NNF20OC0062606), the Quantum for Life Center (NNF20OC0059939, A.B.), and CAZAI
+(NNF22OC0077058, O.W.). We acknowledge the EuroHPC Joint Undertaking for awarding us
+access to the LUMI supercomputer, hosted by CSC (Finland) and the LUMI consortium, through a
+EuroHPC Development Access call, and for awarding project EHPC-DEV-2026D11-376 access to
+JUPITER Booster at the Jülich Supercomputing Centre (JSC), Germany.
+ETHICS STATEMENT
+Our method improves the efficiency of diffusion language models and shares their broader risks,
+including harmful or biased outputs. Our human study collected blinded preferences between text
+continuations from anonymous participants.
+10
+Joint Discrete Diffusion
+ICLR 2027
