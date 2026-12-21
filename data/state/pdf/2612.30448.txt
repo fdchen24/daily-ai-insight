@@ -1,0 +1,4221 @@
+PITA: Unified Multimodal Flow Modeling in Raw Pixel Space
+Yi Zhang1, Run Luo2, Xiaohao Liu2, Jiaheng Wei3, Lu Wang1, Xiaobo Xia1,†
+1University of Science and Technology of China
+2National University of Singapore
+3Hong Kong University of Science and Technology (Guangzhou)
+Project Page: https://yizhangagi.github.io/PITA/
+†Corresponding author
+Abstract
+Unified continuous multimodal flows model images and text inside a single flow-matching Trans-
+former, yet existing methods still operate in frozen latent spaces through external visual codecs.
+This design imposes a single-encoder trade-off between spatial structure and semantics, adds de-
+ployment overhead, and relies on lossy fixed-resolution representations. In this work, we propose
+PITA, a unified continuous multimodal flow operating directly on raw pixels without external
+visual encoders or decoders at inference. During training, PITA internalizes complementary ge-
+ometric and semantic priors into a middle Transformer layer through bidirectional dual-teacher
+alignment, paired with stabilized single-pass pixel-text flow modeling and confidence-gated par-
+allel text decoding.
+Controlled comparisons show that training-time dual-teacher supervision
+breaks the single-encoder trade-off of frozen codecs with less than half the deployed parameters,
+improves steadily with model scale, and also boosts the weaker modality of frozen-codec back-
+bones. Trained from scratch without pretrained language models, PITA matches or surpasses
+strong generation-only, LLM-initialized, and latent-flow baselines on text-to-image generation at
+half the sampling evaluations, while leading non-LLM unified models across most visual under-
+standing benchmarks. Combining zero visual-codec overhead with single-pass guided generation
+and few-step parallel decoding, it runs 1.6× faster on generation and 6.5× faster on visual ques-
+tion answering than JUICE-2B on a single GPU with far fewer deployed parameters. Operating
+directly in pixel space further enables local image editing with bit-exact preservation outside
+edited patches, order-free coupled spatial planning, and zero-shot resolution and aspect-ratio
+extrapolation.
+Corresponding: xiaoboxia@ustc.edu.cn
+1
+Introduction
+Unified multimodal models aim to handle visual understanding, image generation, and cross-modal interac-
+tion within a single network [14, 56, 68, 85, 96]. Early methods convert images into discrete visual tokens
+for autoregressive modeling [5, 89, 92], which causes quantization-induced information loss and slow autore-
+gressive generation. Hybrid methods pair autoregressive text modeling with continuous image diffusion or
+flow matching [61, 110], including recent encoder-free variants that operate directly on raw pixels atop pre-
+1
+arXiv:2612.30448v1  [cs.CV]  18 Dec 2026
+Visual Understanding
+VQAv2
+User:
+Which kind of meat is it?
+PITA: burger
+GQA
+Why does the cat look scared?
+PITA: dog
+AI2D
+What is just inside of the Cell coat? 
+A. Centriole  B. Goulash  C. Plasma membrane
+PITA: C. Plasma membrane
+Multi-Round Editing
+Internalizes 3D Feature Manifold 
+Input
+Round 1
+Round 2
+Detail Comparison
+Input (zoomed)
+Round 2 (zoomed)
+=
+Background
+Teddy cluster
+Dog cluster
+Raw Input
+L10 Patch PCA
+User:
+User:
+Zero-Shot Extrapolation 
+Image Generation
+Figure 1 Overview of PITA. PITA unifies image generation, visual understanding, and multi-round editing, while
+exhibiting zero-shot extrapolation and learning structured 3D feature representations.
+trained language models [54, 91]. Yet these hybrid designs still rely on asymmetric objectives and generation
+orders across modalities. More recently, unified continuous multimodal flows [40, 70, 82] have emerged as
+a symmetric alternative. By modeling both images and text as continuous states inside one flow-matching
+Transformer, they handle generation and understanding under a shared continuous flow formulation.
+However, existing continuous multimodal flows still rely on frozen external representation autoencoders
+(RAEs) [40, 82, 109]. With a frozen visual codec, a single encoder has to balance spatial structure against
+semantics, alongside extra deployment cost and lossy fixed-resolution features. In fact, operating directly
+in raw pixel space offers a more natural alternative. First, removing external visual codecs eliminates their
+parameter and encoding-decoding overhead while allowing the entire visual pathway to scale end-to-end. Sec-
+ond, without a frozen visual bottleneck, a single Transformer can jointly learn balanced features for both
+generation and understanding. Third, direct pixel modeling avoids codec reconstruction loss, enabling local
+editing with bit-exact preservation outside edited patches and flexible resolution scaling.
+In practice, training unified continuous flows directly in raw pixel space remains difficult and prone to
+failure [40, 82]. We identify three core challenges. First, raw pixels lack high-level semantic representations,
+making visual understanding hard to learn from scratch [40, 82]. Standard representation alignment [103]
+supervises only noisy generation inputs and leaves clean understanding inputs unaligned, whereas a single
+vision teacher reproduces the split between spatial geometry and vision-language semantics. Second, raw-pixel
+flow training suffers from unstable high-dimensional velocity regression, resolution-dependent signal-to-noise
+imbalance, and loss of fine detail under linear patch projection [41, 59, 104, 109]. Meanwhile, under standard
+unit-scale text noise, partially noised token embeddings remain separable enough for the model to exploit
+language-only shortcuts without attending to the image. Third, parallel text decoding in continuous flows
+faces a quality-latency trade-off: standard ODE integration collapses on open-ended text, SDE sampling [25]
+requires the full step budget, and unconstrained token clamping prematurely locks repeated adjacent tokens.
+2
+1 s
+2 s
+4 s
+8 s
+15 s
+T2I Latency  (↓)
+0.6
+0.7
+0.8
+0.9
+GenEval  (↑)
+Better ↖
+(a)  Text-to-Image Generation
+PITA (Ours)
+JUICE-2B-DINO
+JUICE-2B-SigLIP2
+MF-1
+FUDOKI
+Janus-Pro-1B
+D-DiT
+Janus
+1.6×–8.5× faster
+than latent flows
+250 ms
+500 ms
+1.0 s
+2.0 s
+3.0 s
+VQA Latency  (↓)
+82
+84
+86
+88
+POPE  (↑)
+Better ↖
+(b)  Visual Question Answering
+PITA (Ours)
+Janus
+Janus-Pro-1B
+MF-1
+FUDOKI
+D-DiT
+JUICE-2B-SigLIP2
+JUICE-2B-DINO
+3.9×–6.6× faster
+than latent flows
+Raw-Pixel Flow (Ours)
+Latent Flow / Diff. (No LLM)
+Discrete Flow (LLM)
+Discrete AR (LLM)
+Figure 2 Quality and latency trade-off across generation and visual understanding. PITA (red star) achieves
+the highest GenEval and POPE scores among the plotted models, while delivering 1.6×-8.5× and 3.9×-6.6× speedups
+over latent flow baselines on (a) text-to-image generation and (b) visual question answering, respectively.
+To address these challenges without external visual codecs, we propose PITA, a unified continuous flow
+Transformer operating directly on raw pixels and continuous text states. At the core of PITA is Dual Bi-REPA,
+a training-only bidirectional alignment objective that supervises a single middle Transformer layer with unit-
+normalized DINOv2 [69] and SigLIP2 [84] features across both noisy generation and clean understanding
+pathways.
+Both teachers and the projector are discarded after training, adding zero inference overhead.
+To stabilize pixel-space flow modeling and preserve local detail, we combine a convolution-free bidirectional
+pixel interface, Bi-PiT, with x-prediction, resolution-aware time shifting, and end-to-end single-pass guided
+training. For visual understanding, increasing the text noise scale with inverse-variance weighting removes
+text-only shortcuts and enforces visual grounding. For multi-step open-ended text generation, we introduce
+Manifold-Snap, a training-free confidence-gated decoder built on per-token timestep conditioning that waits
+for global syntax to stabilize, locks confident tokens directly onto their clean predicted endpoints without
+text re-encoding, suppresses adjacent duplicates, and exits early once all answer slots are locked.
+Extensive experiments establish three main findings. First, training-time dual-teacher supervision can in-
+ternalize complementary visual priors directly into a raw-pixel backbone. Under matched data and visual
+token counts, Dual Bi-REPA turns unaligned raw-pixel flows into strong unified models that avoid the single-
+encoder trade-off of frozen RAE baselines with less than half the deployed parameters. They scale steadily
+across model sizes, and applying the same objective to RAE backbones also boosts their weaker modality.
+Second, layerwise probing shows that a single pixel backbone internalizes both teachers into a shared middle-
+layer visual core with teacher-specific directions before recovering fine pixel detail in deeper blocks. Third,
+removing frozen visual codecs unlocks pixel-native capabilities including local editing with bit-exact preser-
+vation outside edited patches, order-free coupled planning on fine unseen grids, and zero-shot resolution and
+aspect-ratio extrapolation. Trained from scratch without a pretrained language model, PITA matches or sur-
+passes strong generation-only, LLM-initialized, and latent-flow baselines on text-to-image generation, while
+leading non-LLM unified models across most visual understanding benchmarks. Combining zero visual-codec
+overhead with single-pass guided generation and few-step parallel decoding, it runs 1.6× faster on generation
+and 6.5× faster on understanding than JUICE-2B on a single GPU with fewer deployed parameters.
+Before delving into details, we summarize our contributions as follows:
+• Raw-pixel unified continuous flow. We present PITA, a unified continuous multimodal flow operating
+directly on raw pixels without external visual encoders or decoders at inference, internalizing comple-
+mentary visual priors during training while unifying stabilized pixel generation and adaptive parallel
+text decoding in one backbone.
+3
+(a) PITA Raw-Pixel Unified Flow & Training-Only Dual Bi-REPA
+Trainable
+Frozen
+Removed at inference
+Dual Bi-REPA · Train Only
+DINOv2
+Geometry
+SigLIP2
+Semantics
+Unit-Sphere Target
+fn = 1/√2 [ f̃DINO ∥ f̃SigLIP2 ]
+LBi-REPA (Cosine)
+Gen (tI > 0)
+Und (tI = 0)
+Projector gφ
+0 codec params at inference
+Training Objective
+L = LFM + LBi-REPA + λCE LCE
+Raw Image xI
+Patchify
+clean xI
+Text xT
+Flan-T5-Small + Norm
+Image Flow
+High-Noise Text
+zI
+zT
+PITA Flow Transformer fθ
+Bi-PiT Pixel Encoder
+Text Preamble
+Early Flow Blocks
+×Lmid
+sImid
+Deep Flow Blocks
+×(L−Lmid)
+PITA Flow Block
+Vis (2D RoPE)
+Txt+Ctrl (1D)
+Norm → QKV
+Norm → QKV
+Joint QK-Norm Self-Attn
++
++
+SwiGLU FFN
+SwiGLU FFN
++
++
+1-Pass CFG
+Bi-PiT Pixel Decoder
+Readout Head HT
+Clean RGB x̂I  (x-pred)
+Vocabulary Logits ŷT
+(b) Unified Per-Token Flow Masking
+Clean img (tI=0)
+Noisy img (tI>0)
+Clean txt (tT=0)
+Noisy txt (tT>0)
+Text-to-Image
+tI: 1→0
+Visual Understanding
+tTans: 1→0
+Patch-Exact Local Edit
+mask tI>0
+Coupled Generation
+joint 1→0
+(c) High-Noise Text Grounding
+Low noise (σT ≤ 1)
+MT
+bird
+frog
+leaf
+xI
+×
+zT
+High noise (σT > σT⋆)
+MT
+bird
+frog
+leaf
+xI
+zT
+(d) Manifold-Snap Decoding
+t=1
+tlock
+t=0
+MT
+Warmup
+(ELF-SDE)
+ε1
+"on"
+ε2
+"the"
+ε3
+"desk"
+ε4
+<EOS>
+drift
+snap
+p ≥ τ
+snap
+p ≥ τ
+p < τ
+p < τ
+Early exit
+(<EOS>)
+Confidence snap
+Parallel refine
+Unanchored drift
+Figure 3 Overview of the PITA architecture.
+• Unified quality, efficiency, and pixel-native capabilities.
+Trained from scratch without pretrained
+language models, PITA achieves strong generation and understanding with lower inference latency
+and fewer deployed parameters than latent-flow baselines, while natively supporting patch-exact local
+editing, coupled spatial planning, and zero-shot resolution extrapolation.
+• Controlled paradigm study, scaling, and mechanistic analysis.
+Controlled comparisons show that
+training-time dual-teacher alignment breaks the single-encoder trade-off of frozen codecs and transfers
+to RAE backbones on their weaker modality. Pretraining across model sizes further verifies predictable
+scaling, and mechanistic probing explains how one backbone internalizes dual vision teachers at its
+middle layer before recovering high-frequency pixel detail.
+2
+The Proposed Method
+We present PITA, a unified continuous flow-matching model that operates directly on raw image pixels
+and continuous text without any external visual encoder or decoder at inference. We formulate the unified
+raw-pixel flow in Section 2.1, design a bidirectional pixel-text architecture in Section 2.2, internalize comple-
+mentary visual priors and stabilize dual-modality training in Section 2.3, and detail single-pass generation,
+adaptive text decoding, and pixel-native inference in Section 2.4.
+2.1
+Unified Raw-Pixel and Continuous-Text Flow
+Formally, PITA uses a single flow-matching Transformer fθ to map noisy RGB patches and continuous text
+states directly to their clean targets,
+(ˆxI, ˆxT ) = fθ(zI, zT ; tI, tT , ω),
+(1)
+where zI and zT denote the noisy pixel patches and text states at per-token noise levels (tI, tT ), ω ≥1 is
+the scalar guidance scale, and (ˆxI, ˆxT ) are the predicted clean states, with flow-matching and x-prediction
+preliminaries reviewed in Appendix A. By contrast, prior continuous unified flows [40, 82] rely on a frozen
+visual encoder EI and a separate decoder DI at inference,
+(ˆhI, ˆxT ) = f lat
+θ (zh, zT ; tI, tT ),
+hI = EI(xI),
+ˆxI = DI(ˆhI),
+(2)
+4
+where zh is the noisy version of the encoded latent hI.
+Frozen codecs EI and DI add heavy auxiliary
+parameters, fix the input grid, induce a single-encoder trade-off between geometry and semantics, and cap
+preservation at lossy reconstruction. Removing EI and DI eliminates these bottlenecks, while requiring one
+backbone fθ to learn both semantic abstraction and fine pixel generation directly from raw RGB patches.
+Input representations. For images, we partition an H×W RGB image into N = (H/p)(W/p) non-overlapping
+patches of size p × p to form xI ∈RN×dI, where dI = 3p2. For text, we map a token sequence of length L
+through a frozen Flan-T5-Small encoder [12] and rescale its hidden states by a fixed empirical factor to form
+xT ∈RL×dT , encoding question prefixes independently from answers on VQA pairs to prevent bidirectional
+answer leakage as detailed in Appendix D.1.
+Flow formulation and x-prediction. Each image patch and text token receives an independent noise level in
+[0, 1], collected as tI ∈[0, 1]N and tT ∈[0, 1]L, where 0 denotes clean data, and 1 denotes Gaussian noise [59].
+Given Gaussian noise ϵI, ϵT ∼N(0, I), linear interpolation constructs the noisy states as
+zI = (1 −tI) xI + tI ϵI,
+zT = (1 −tT ) xT + σT tT ϵT ,
+(3)
+where σT > 0 scales the text noise and each entry of tm multiplies its corresponding token for m ∈{I, T}.
+Because clean pixel patches and text embeddings occupy low-dimensional manifolds, directly regressing noisy
+velocity targets degrades in high-dimensional spaces [25, 41]. Following Li and He [41], fθ predicts clean
+endpoints (ˆxI, ˆxT ) so both modalities stay close to their clean data manifolds for stable raw-pixel generation
+and token locking, inducing the predicted velocity against the exact conditional target,
+ˆvm =
+zm −ˆxm
+max(tm, 0.05),
+v⋆
+I = ϵI −xI,
+v⋆
+T = σT ϵT −xT ,
+(4)
+where clamping the denominator at 0.05 prevents gradient divergence as entries of tm approach 0, as analyzed
+in Appendix C.2.
+Unified task formulation. Varying (tI, tT ) unifies four multimodal tasks under one set of weights. For text-to-
+image generation, we fix tT = 0 and integrate tI from 1 to 0. For visual understanding, we fix tI = 0 and set
+question prefix entries of tT to 0 while integrating answer entries from 1 to 0. For coupled joint generation,
+we fix observed context tokens to 0 while integrating target entries of tI and tT synchronously from 1 to
+0. For local image editing, we fix tT = 0 and unedited entries of tI to 0 while integrating only the edited
+region from 1 to 0. Because tI acts directly on raw RGB patches rather than compressed latents, pinning
+unedited patches at tI,n = 0 preserves their pixels bit-exact without codec drift, and varying the patch grid
+N supports zero-shot resolution and aspect-ratio scaling.
+2.2
+Model Architecture
+PITA comprises a bidirectional pixel interface, a shared multimodal Transformer backbone, and a detached
+text readout head, as shown in Figure 3.
+Bidirectional pixel interface. Without a visual codec, a unified model handles both extracting fine details
+from clean raw images for understanding and generating sharp RGB textures. A linear patch projection
+discards intra-patch spatial structure, while output-only pixel layers designed for generation [104] leave clean
+visual inputs unrefined and rely on noisy skip connections that conflict with x-prediction.
+We therefore
+design a convolution-free bidirectional pixel interface, Bi-PiT. At the input, pooled intra-patch attention
+captures local sub-pixel structure and merges it into the linear patch projection through a noise-aware gate,
+remaining fully active on clean images while fading out on pure noise to avoid noise amplification. At the
+output, lightweight pixel Transformer blocks apply pixel-wise AdaLN and compressed cross-patch attention
+to predict clean RGB patches without noisy skip connections, maintaining x-prediction stability and smooth
+patch boundaries as detailed in Appendix C.1.
+Unified Transformer backbone. Noisy text states zT first pass through a short 1D-RoPE text preamble before
+joining visual tokens. Per-token timestep embeddings and compact in-context control tokens for (tI, tT , ω)
+5
+Table 1 Text-to-image generation on GenEval and DPG-Bench. Best results are in bold, “–” denotes unreported
+scores in the original papers, and † marks autoregressive token steps.
+GenEval
+DPG
+Model
+Vis. Enc.
+Params NFE Single Two Count Color Pos. Attr. Overall ↑Overall ↑
+Generation-Only Models
+SDXL
+SD-VAE
+2.6B
+50
+0.98
+0.74
+0.39
+0.85
+0.15
+0.23
+0.55
+74.65
+Hunyuan-DiT
+SD-VAE
+1.5B
+100
+0.97
+0.77
+0.71
+0.88
+0.13
+0.30
+0.63
+78.87
+SD3-Medium
+SD3-VAE
+2.0B
+50
+0.98
+0.74
+0.63
+0.67
+0.34
+0.36
+0.62
+84.08
+Unified Models with Pretrained LLM Initialization
+Show-o
+MAGVIT-v2
+1.3B
+50
+0.98
+0.80
+0.66
+0.84
+0.31
+0.50
+0.68
+67.27
+Janus
+SigLIP+VQ
+1.3B
+576†
+0.97
+0.68
+0.30
+0.84
+0.46
+0.42
+0.61
+79.68
+JanusFlow
+SigLIP+VAE
+1.3B
+60
+0.97
+0.59
+0.45
+0.83
+0.53
+0.42
+0.63
+80.09
+Janus-Pro-1B
+SigLIP+VQ
+1.5B
+576†
+0.98
+0.82
+0.51
+0.89
+0.65
+0.56
+0.73
+82.63
+Harmon
+MAR-VAE
+1.5B
+64
+0.99
+0.86
+0.66
+0.85
+0.74
+0.48
+0.76
+–
+FUDOKI
+SigLIP+VQ
+1.5B
+64
+0.96
+0.85
+0.56
+0.88
+0.68
+0.67
+0.77
+83.63
+Unified Models without Pretrained LLM Initialization
+UniDisc
+VQGAN
+1.4B
+64
+0.92
+0.47
+0.15
+0.67
+0.13
+0.19
+0.42
+–
+Muddit
+Meissonic VQ
+1.0B
+32
+0.98
+0.72
+0.54
+0.82
+0.19
+0.41
+0.61
+–
+D-DiT
+SD-VAE
+2.0B
+56
+0.97
+0.80
+0.54
+0.76
+0.32
+0.50
+0.65
+–
+MF-1
+SigLIP2+RAE
+1.6B
+128
+0.99
+0.92
+0.73
+0.90
+0.81
+0.58
+0.821
+83.44
+JUICE-2B-DINO
+WebSSL-DINO+RAE
+2.1B
+50
+0.99
+0.95
+0.81
+0.93
+0.85
+0.78
+0.883
+84.38
+JUICE-2B-SigLIP2 SigLIP2+RAE
+2.1B
+50
+0.99
+0.93
+0.78
+0.91
+0.85
+0.73
+0.866
+85.22
+PITA (Ours)
+None
+2.1B
+25
+0.99
+0.93
+0.82
+0.92
+0.84
+0.81
+0.886
+85.38
+replace trunk-wide AdaLN, keeping the shared blocks simple and symmetric. All tokens are then processed
+jointly by bidirectional Transformer blocks with modality-specific projections, joint QK-Norm self-attention,
+and modality-specific SwiGLU feed-forward layers. Visual tokens use isotropic 2D RoPE, supporting fine-
+tuning and zero-shot scaling across resolutions and unseen aspect ratios without architectural changes.
+Detached text readout head. Rather than training a separate text decoder [40, 82], we attach a detached
+cross-modal readout head HT that maps predicted clean text endpoints ˆxT and stop-gradient backbone
+states sI directly to logits over the Flan-T5 subword vocabulary. Stop-gradient isolation prevents discrete
+classification gradients from perturbing continuous flow training while supporting open-vocabulary decoding
+and confidence estimation.
+2.3
+Training Objectives
+We train PITA end-to-end by combining stabilized multimodal flow matching, bidirectional dual-teacher
+representation alignment, and detached discrete text readout supervision.
+Multimodal flow matching. Over noisy target tokens, we minimize the continuous velocity matching loss,
+LFM = E
+[︁
+∥ˆvI −v⋆
+I∥2
+2 + λT ∥ˆvT −v⋆
+T ∥2
+2
+]︁
+,
+(5)
+stabilized for unified raw-pixel modeling through three coupled mechanisms.
+Resolution-aware time shifting. Because raw pixel patches contain high spatial redundancy, uniform timestep
+sampling under-trains the high-noise regime that governs global layout [41]. We therefore apply a resolution-
+aware time shift tshift [40, 82] whose shift factor α scales with image resolution as detailed in Appendix C.2,
+stabilizing both native training and zero-shot resolution extrapolation.
+Single-pass guided flow. Standard two-pass classifier-free guidance [24] doubles inference cost and extrapolates
+off the bounded RGB manifold in raw pixel space, causing color overshoot at large guidance scales [13]. Unlike
+two-stage guidance distillation [65], we embed guidance directly into end-to-end training by conditioning fθ
+on a guidance scale ω ≥1 and replacing v⋆
+I on guided text-to-image batches with an online EMA-guided
+target [19],
+vcfg
+I (ω) = v⋆
+I + (ω −1)
+(︁ˆvθ−(zI, xT ) −ˆvθ−(zI, ∅)
+)︁
+,
+(6)
+6
+384 × 384
+448 × 448
+512 × 512
+Zero-Shot Extrapolation
+Figure 4 Qualitative text-to-image results across multiple resolutions.
+where ˆvθ−denotes the velocity induced by the EMA weights θ−. On unguided and null-prompt batches with
+ω = 1, this target reduces identically to the conditional velocity v⋆
+I. As shown in Lemma C.2, minimizing
+this objective recovers exact two-pass guidance when ˆvθ−matches the marginal velocity field, while enabling
+single-pass generation that halves inference NFE and empirically suppresses high-scale pixel overshoot as
+verified in Table 10.
+High-noise text grounding.
+Without a frozen semantic vision encoder, a raw-pixel backbone can bypass
+visual perception during understanding if small text noise scales σT leave noisy states zT close to their clean
+token embeddings. Raising σT relative to token embedding separation suppresses this text-only shortcut
+and strengthens visual grounding, as formalized in Theorem C.1, while inversely scaling λT with text noise
+variance keeps multimodal gradients balanced.
+Middle-layer dual-teacher bidirectional alignment.
+Training a unified raw-pixel model without external
+visual codecs raises three problems that existing representation alignment does not resolve. First, standard
+REPA [103, 104] supervises only noisy generation inputs, leaving the clean image pathway used for visual un-
+derstanding unaligned. Second, aligning to a single vision teacher reproduces the single-encoder split between
+spatial geometry and vision-language semantics. Third, supervising layers close to the output interferes with
+high-frequency pixel generation.
+We address all three with Dual Bi-REPA, which internalizes complementary priors from frozen DINOv2 [69]
+and SigLIP2 [84] teachers into a single middle Transformer layer across both noisy and clean image pathways.
+For each patch n, we unit-normalize both teacher features onto a shared sphere and project the middle-layer
+visual state smid
+I,n through a lightweight MLP gϕ,
+fn =
+1
+√
+2
+[︂
+fDINO,n
+∥fDINO,n∥2⃦⃦⃦
+fSigLIP2,n
+∥fSigLIP2,n∥2
+]︂
+,
+ˆfn =
+gϕ(smid
+I,n )
+∥gϕ(smid
+I,n )∥2
+,
+(7)
+where ∥denotes feature concatenation. We supervise ˆfn via cosine alignment on both pathways,
+LBi-REPA = λgen EtI>0
+[︂
+1 −⟨ˆfn, fn⟩
+]︂
++ λclean EtI=0
+[︂
+1 −⟨ˆfn, fn⟩
+]︂
+,
+(8)
+averaged over all N patches. Anchoring both teachers at one middle layer drives early blocks to abstract raw
+7
+Table 2 Visual understanding across eight standard benchmarks. Best scores without LLM initialization are
+in bold; “–” denotes unreported scores.
+Model
+Vis. Enc.
+Params
+VQAv2
+SQA
+POPE
+OK-VQA
+MMB
+AI2D
+MME-P
+GQA
+Unified Models with Pretrained LLM Initialization
+Show-o
+MAGVIT-v2
+1.3B
+69.4
+–
+80.0
+–
+–
+–
+1097.2
+58.0
+Janus
+SigLIP
+1.3B
+77.3
+–
+87.0
+–
+69.4
+–
+1338.0
+59.1
+JanusFlow
+SigLIP
+1.3B
+79.8
+–
+88.0
+–
+74.9
+–
+1333.1
+60.3
+Janus-Pro-1B
+SigLIP
+1.5B
+–
+–
+86.2
+–
+75.5
+–
+1444.0
+59.3
+Show-o2
+3D-VAE+Sig.
+1.5B
+–
+–
+83.0
+–
+67.4
+69.0
+1450.9
+60.0
+Harmon
+MAR-VAE
+1.5B
+–
+–
+87.6
+–
+65.5
+–
+1155.0
+58.9
+FUDOKI
+SigLIP
+1.5B
+–
+–
+86.1
+–
+73.9
+–
+1485.4
+57.6
+Unified Models without Pretrained LLM Initialization
+Muddit
+Meissonic VQ
+1.0B
+68.2
+–
+–
+–
+–
+–
+–
+57.5
+D-DiT
+SD-VAE
+2.0B
+60.1
+–
+84.0
+25.3
+–
+–
+1124.7
+59.2
+MF-1
+SigLIP2
+1.6B
+72.6
+–
+86.1
+39.1
+67.2
+–
+–
+58.3
+JUICE-2B-DINO
+WebSSL-DINO
+2.1B
+68.8
+73.7
+82.3
+28.7
+55.8
+31.9
+960.2
+55.7
+JUICE-2B-SigLIP2
+SigLIP2
+2.1B
+73.1
+80.6
+84.0
+33.9
+66.0
+34.4
+1115.7
+58.6
+PITA (Ours)
+None
+2.1B
+72.0
+81.9
+87.6
+39.2
+59.3
+46.5
+1169.1
+59.3
+pixels into a unified geometric and semantic representation while leaving deeper blocks free to recover sharp
+RGB detail, and both teachers and gϕ are completely removed at inference.
+Readout supervision and total objective.
+Following Hu et al. [25], we train the text readout head HT
+on detached backbone states using a token-level cross-entropy loss LCE, preventing discrete classification
+gradients from perturbing the continuous flow trunk. The total training objective combines all three terms,
+L = LFM + LBi-REPA + λCE LCE,
+(9)
+with all loss weights and optimization schedules detailed in Appendix D.
+2.4
+Inference and Adaptive Text Decoding
+At inference, PITA operates directly on raw RGB pixels and continuous text states without any external
+visual encoder or decoder.
+Single-pass raw-pixel generation. For text-to-image generation, we condition fθ on clean prompt states
+at tT = 0 and the desired guidance scale ω, then integrate the induced velocity ˆvI from Gaussian noise to
+clean pixels via Euler steps along the shifted schedule. Because guidance is internalized inside fθ, every step
+requires a single forward evaluation rather than two, and the final state directly yields the generated RGB
+image with no latent decoding step.
+Adaptive text decoding. For visual understanding, we hold clean image pixels and question prefixes fixed
+at zero noise and denoise answer slots in parallel using ELF-SDE [25]. Short-answer VQA converges within
+a two-step 4-NFE schedule without requiring token locking. For multi-step open-ended generation such as
+image captioning, we introduce Manifold-Snap, which exploits our per-token timestep conditioning without
+retraining. After an initial warmup window allows global syntax to stabilize, Manifold-Snap uses the de-
+tached readout head HT to identify unlocked slots whose confidence exceeds an annealed threshold, rejects
+adjacent token duplicates on natural-language tasks, and locks accepted slots directly onto their on-manifold
+conditional predictions ˆxT,c,ℓat tT,ℓ= 0 with zero text re-encoding overhead. Once an EOS token locks, all
+trailing positions lock as PAD, and decoding exits early as soon as all answer slots are locked, improving
+quality, fluency, and latency while preserving the single-step stability of Proposition C.3 on unlocked slots.
+On structured planning tasks where repeated consecutive actions are valid, duplicate suppression is disabled.
+8
+Table 3 Default single-GPU inference efficiency on an NVIDIA H200 GPU. Best values are in bold, † denotes
+autoregressive token decoding steps, and timings reflect end-to-end execution under each model’s default canvas
+length.
+Model
+Res.
+Aux. ↓
+Total ↓
+T2I NFE
+T2I ↓
+VQA NFE
+VQA ↓
+Janus-Pro-1B
+3842
+0.44B
+2.09B
+576†
+7.54 s
+AR†
+312 ms
+MF-1
+2242
+0.91B
+2.55B
+128
+13.49 s
+32
+1446 ms
+JUICE-2B-DINO
+2242
+0.81B
+2.91B
+50
+2.52 s
+32
+2429 ms
+JUICE-2B-SigLIP2
+2242
+0.93B
+3.03B
+50
+2.57 s
+32
+2474 ms
+PITA 665M
+3842
+0.04B
+0.70B
+25
+1.07 s
+4
+243 ms
+PITA 2.1B
+3842
+0.04B
+2.22B
+25
+1.59 s
+4
+373 ms
+Local editing and coupled planning. For local image editing, patches disjoint from the edit mask stay fixed
+at zero noise throughout sampling, preserving bit-exact source pixels outside edited patches by construction.
+Along mask boundaries, unmasked sub-patch pixels are pinned to their forward linear trajectory during
+intermediate steps, blending lighting smoothly without post-processing pixel replacement. For coupled spatial
+planning, visual and textual targets are denoised synchronously under a shared schedule without fixing a
+modality generation order. Complete sampling algorithms are provided in Appendix C.3, with the exact
+preservation scope summarized in Remark C.4.
+3
+Experiments
+We first outline the models, training setup, and evaluation protocols in Section 3.1, followed by full-scale
+generation, understanding, and efficiency results in Section 3.2. Next, Section 3.3 compares raw-pixel and
+frozen-codec paradigms and evaluates pixel-native planning, local editing, and zero-shot extrapolation. Fi-
+nally, Section 3.4 presents component ablations, scaling behavior, and representation analysis.
+3.1
+Experimental Setup
+Models and training. We train PITA from scratch in raw pixel space at 199M, 665M, and 2.1B parameters
+on public datasets without pretrained language models. All three scales are pretrained at 256×256 on image-
+text and VQA data.
+The 2.1B model is then fine-tuned at 384×384.
+Unless noted otherwise, all main
+generation, understanding, efficiency, and editing results use this single 2.1B model with single-pass 25-NFE
+generation and 4-NFE VQA decoding. In controlled 199M and 665M studies against frozen-codec latent
+flows, cross-architecture transfer, and ablations, all models are trained from scratch on identical data under
+matched batch size, visual tokens, and step budgets, alongside exact training FLOPs. We run all training
+and latency measurements on NVIDIA H200 GPUs, totaling about 10,000 GPU hours. Full architecture,
+data, and training details appear in Appendices D.1 and D.3.
+Evaluation and baselines. We evaluate text-to-image generation on GenEval [20] and DPG-Bench [26], visual
+understanding across eight benchmarks including VQAv2 [21], GQA [28], POPE [44], MME-Perception [18],
+MMBench-dev [52], AI2D [33], OK-VQA [62], and ScienceQA-IMG [58], and open-ended captioning on
+COCO Karpathy 5k [32, 48]. We additionally evaluate localized masked editing on PIE-Bench++ [27, 31],
+coupled spatial planning on multi-route JMaze and VSP FrozenLake [93], and zero-shot 512×512 resolution
+extrapolation. At full scale, we compare PITA against generation-only models [16, 45, 71], unified models
+initialized from pretrained language models [9, 61, 88, 92, 94, 97, 98], and unified models trained from
+scratch [40, 46, 77, 81, 82], spanning external visual tokenizers and encoders [2, 15, 17, 42, 73, 84, 102, 106, 109].
+In controlled experiments, we compare directly against frozen-codec latent flows built on DINOv2+RAE and
+SigLIP2+RAE. All controlled runs, ablations, and local 2.1B evaluations share one harness, while the main-
+table VQAv2 reports EvalAI test-dev2015 alongside matched local val2014 comparisons in Appendix D.4.
+9
+0.1
+0.3
+0.5
+0.7
+Score
+GenEval
+50
+60
+70
+80
+Score
+POPE
+650
+800
+950
+1100
+Score
+MME-Perception
+35
+45
+55
+65
+Score
+VQAv2
+10k
+20k
+30k
+45k
+60k
+Training Steps
+0.1
+0.3
+0.5
+0.7
+Score
+GenEval
+10k
+20k
+30k
+45k
+60k
+Training Steps
+50
+60
+70
+80
+Score
+POPE
+10k
+20k
+30k
+45k
+60k
+Training Steps
+650
+800
+950
+1100
+Score
+MME-Perception
+10k
+20k
+30k
+45k
+60k
+Training Steps
+35
+45
+55
+65
+Score
+VQAv2
+(a) 665M
+(b) 199M
+Raw-Pixel + Dual Bi-REPA
+SigLIP2 + RAE
+DINOv2 + RAE
+Raw-Pixel
+Figure 5 Controlled paradigm scaling from 10k to 60k steps at the 665M and 199M scales.
+3.2
+Main Results
+Text-to-image generation. As shown in Table 1, PITA achieves 0.886 on GenEval and 85.38 on DPG-Bench
+without any visual encoder or decoder, matching or surpassing all listed generation-only, LLM-initialized,
+and latent-flow baselines at half the NFE of JUICE-2B. In particular, it achieves strong counting at 0.82 and
+attribute binding at 0.81. Combining x-prediction with resolution-aware time shifting and single-pass guided
+training preserves fine local details and accurate multi-object composition directly in native 384×384 pixel
+space, as shown in Figure 4. Additional qualitative results are shown in Appendix G.
+Visual understanding. Table 2 presents visual understanding results across eight benchmarks using 4-NFE
+decoding. Without sacrificing generation quality, PITA outperforms JUICE-2B-DINO across all eight bench-
+marks, surpasses JUICE-2B-SigLIP2 on six of them, and achieves the best performance among unified mod-
+els without LLM initialization on six benchmarks. PITA also matches LLM-initialized unified models on
+GQA and POPE while surpassing Show-o and Harmon on MME-Perception. These perception gains come
+from middle-layer dual-teacher alignment and direct raw-pixel inputs, whereas the remaining gap to LLM-
+initialized models on knowledge-heavy benchmarks such as MMBench reflects training from scratch without
+a pretrained language model.
+Inference efficiency.
+In Table 3, removing external visual codecs cuts auxiliary parameters from 0.81B–
+0.93B to 0.04B and total deployed parameters from 2.55B–3.03B to 2.22B. Under default budgets, PITA
+2.1B runs 1.6× faster than JUICE-2B and 8.5× faster than MF-1 on generation, and 6.5×–6.6× faster than
+JUICE-2B and 3.9× faster than MF-1 on VQA. At 665M, PITA also runs faster than autoregressive Janus-
+Pro-1B on both tasks with one-third the total parameters. As detailed in Appendix D.5, removing the visual
+codec accounts for the parameter savings and eliminates encoder overhead, keeping PITA’s VQA latency
+comparable to or lower than that of JUICE-2B at equal NFE. End-to-end speedups come primarily from
+halving generation NFE through single-pass CFG and decoding VQA in 4 NFE.
+3.3
+Controlled Paradigm Comparison
+Modality trade-offs and training scaling. Figure 5a compares RAE-based latent flows against raw-pixel
+models at the 665M trunk scale from 10k to 60k steps under identical data, batch size, and visual token
+budgets, and Figure 6a shows the same trajectories against exact training FLOPs accounting for teacher and
+EMA forwards in Appendix D.2. Freezing the visual encoder and decoder adds heavy auxiliary parameters
+and creates a persistent modality trade-off: DINOv2 + RAE favors generation yet stalls on MME-Perception,
+whereas SigLIP2 + RAE leads in understanding at the cost of weaker generation. Without alignment, Raw-
+Pixel fails even at 60k steps, whereas Raw-Pixel + Dual Bi-REPA makes unified pixel-space modeling viable
+10
+0.5
+1.5
+2.5
+3.5
+Training FLOPs (×1019)
+0.1
+0.3
+0.5
+0.7
+Score
+GenEval
+0.5
+1.5
+2.5
+3.5
+Training FLOPs (×1019)
+50
+60
+70
+80
+POPE
+0.5
+1.5
+2.5
+3.5
+Training FLOPs (×1019)
+650
+800
+950
+1100
+MME-Perception
+0.5
+1.5
+2.5
+3.5
+Training FLOPs (×1019)
+35
+45
+55
+65
+VQAv2
+0.2
+0.7
+1.2
+1.7
+Training FLOPs (×1019)
+0.1
+0.3
+0.5
+0.7
+Score
+GenEval
+0.2
+0.7
+1.2
+1.7
+Training FLOPs (×1019)
+50
+60
+70
+80
+POPE
+0.2
+0.7
+1.2
+1.7
+Training FLOPs (×1019)
+650
+800
+950
+1100
+MME-Perception
+0.2
+0.7
+1.2
+1.7
+Training FLOPs (×1019)
+35
+45
+55
+65
+VQAv2
+(a) 665M
+(b) 199M
+Raw-Pixel + Dual Bi-REPA
+SigLIP2 + RAE
+DINOv2 + RAE
+Raw-Pixel
+Figure 6 Controlled paradigm dynamics versus exact training FLOPs at the 665M and 199M scales.
+Table 4 Cross-architecture transfer of Dual Bi-REPA to frozen RAE backbones at 665M. Better scores within
+each backbone pair at 30k steps are in bold.
+RAE Backbone
+GenEval ↑
+DPG ↑
+POPE ↑
+MME-P ↑
+Frozen DINOv2 + RAE
+0.628
+71.3
+77.8
+660.2
++ Dual Bi-REPA
+0.636
+72.9
+75.5
+750.2
+Frozen SigLIP2 + RAE
+0.611
+72.9
+81.9
+1036.4
++ Dual Bi-REPA
+0.664
+75.5
+82.9
+810.9
+with zero external visual codecs and fewer than half the deployed parameters. By 60k steps, it overtakes
+SigLIP2 + RAE on GenEval, closely approaches it on POPE, and surpasses DINOv2 + RAE across all three
+understanding benchmarks under both step and FLOPs budgets.
+Effect of backbone scale. Comparing Figure 5b with Figure 5a and Figure 6b with Figure 6a shows how
+codec overhead shifts with model scale. At 199M, the frozen encoder and decoder account for roughly 80%
+of deployed parameters in the RAE baselines, yet SigLIP2 + RAE struggles on compositional generation
+while DINOv2 + RAE stalls on understanding. By 60k steps, Raw-Pixel + Dual Bi-REPA surpasses both
+RAE baselines on GenEval and MME-Perception with roughly one-fifth the deployed parameters. Scaling
+the trunk from 199M to 665M improves Raw-Pixel + Dual Bi-REPA across all four benchmarks, narrows
+its POPE and VQAv2 gaps to SigLIP2 + RAE, and widens its understanding lead over DINOv2 + RAE,
+consistent with our full-scale 2.1B results in Section 3.2.
+Cross-architecture transfer. To test whether Dual Bi-REPA generalizes beyond raw pixels, Table 4 applies
+the same objective to both frozen RAE backbones at the 665M scale over 30k steps. On DINOv2 + RAE,
+Dual Bi-REPA produces a large gain on MME-Perception and improves GenEval and DPG-Bench, with only
+a slight drop on POPE. This gain comes from the SigLIP2 teacher supplying semantic supervision that the
+geometry-oriented DINOv2 latents lack. On SigLIP2 + RAE, it improves GenEval, DPG-Bench, and POPE,
+but causes a sharp drop on MME-Perception. Because the frozen SigLIP2 encoder already compresses images
+into semantic latents, aligning the flow trunk to geometric DINOv2 features creates a tension between fixed
+semantic inputs and geometric supervision, hurting fine-grained perception. Overall, Dual Bi-REPA transfers
+across both latent and pixel backbones. Applying it directly to raw pixels avoids this pre-compressed latent
+bottleneck and achieves balanced generation and understanding without external visual codecs.
+11
+R, R, R, R, U, R, 
+U, U, U, U, R
+U, L, U, U, L, U, 
+U, U, R, R
+D, D, R, D, D, R, 
+D, R, R
+(a) Planning on unseen VSP Level 8 grids. 
+Input 
+PITA Round1
+Juice Round1
+PITA Round2
+Juice Round2
+(b) local editing in raw pixel space.
+Figure 7 (a) Planning on unseen VSP Level 8 grids. (b) Local editing in raw pixel space.
+Order-free coupled spatial planning. Following JUICE, we fine-tune our 2.1B model on multi-route JMaze
+and VSP FrozenLake, with results presented in Table 5 and Figure 7a.
+Under the same 16-call budget,
+coupled pixel-and-text sampling far outperforms independent and text-first decoding on both benchmarks
+and closely matches hand-ordered image-first decoding without fixing a generation order. On in-distribution
+JMaze, coupled PITA surpasses JUICE-DINO and matches JUICE-SigLIP2 closely. On unseen VSP Level 8
+grids, coupled PITA outperforms JUICE-SigLIP2 by a wide margin with high visual validity, text accuracy,
+and joint consistency. As broken down in Table 21, this gain closes the visual-to-text drop of JUICE-SigLIP2
+on long consecutive repeated-move runs [40], with adjacent duplicate suppression disabled so valid repeated
+actions stay intact.
+Table 5
+Coupled spatial planning on JMaze and VSP FrozenLake. Best results are in bold, and “–” denotes
+scores not reported in the original paper.
+JMaze J (%)
+VSP Success (%)
+Model / Sampling
+ID
+OOD
+Lv3-6
+Lv7
+Lv8
+JUICE-DINO (Coupled)
+81.7
+–
+–
+–
+–
+JUICE-SigLIP2 (Coupled)
+93.7
+–
+99.8
+94.0
+69.0
+PITA (Indep.)
+45.6
+74.6
+99.5
+94.0
+88.0
+PITA (Text→Img)
+50.6
+81.0
+99.5
+94.0
+88.0
+PITA (Img→Text)
+93.6
+95.1
+100.0
+99.0
+97.0
+PITA (Coupled)
+93.6
+95.1
+99.8
+98.0
+97.0
+Table 6 Background preservation in local editing on PIE-Bench++. Best results across 161 local-mask scenes are
+in bold.
+Background
+Out-of-Patch
+Model
+PSNR ↑
+LPIPS ↓
+SSIM ↑
+LPIPS ↓
+Exact ↑
+JUICE-SigLIP2
+21.23
+0.0875
+0.640
+0.0518
+0%
+JUICE-DINO
+22.05
+0.0732
+0.683
+0.0416
+0%
+PITA (Ours)
+29.17
+0.0394
+0.928
+0.0000
+100%
+Local editing and zero-shot extrapolation.
+Operating directly in pixel space lets PITA pin every patch
+disjoint from the edit mask at tI = 0, keeping unedited patches bit-exact without post-hoc pixel replacement.
+On PIE-Bench++, using 40 single-pass steps at α = 3.5 with sub-patch trajectory pinning, Table 6 shows
+12
+Input
+L2 (Edges)
+L10 (Object)
+L24 (Texture)
+Input
+σT = 3.0
+σT = 0.5
+σT = 1.0
+σT = 2.0σ
+(a) Layerwise visual emergence on clean raw pixels.
+(b) Visual grounding transition across text noise scale.
+Figure 8 (a) Layerwise patch features on clean raw pixels. (b) Cross-modal attention maps across text noise scales
+σT .
+that a single unified PITA model outperforms both JUICE-2B baselines on all native background preservation
+metrics without edit-specific fine-tuning. Mask-straddling boundary patches are denoised jointly under sub-
+patch guidance to blend smoothly across the edit border, yielding finite whole-background PSNR alongside
+100% out-of-patch exactness. As verified in Table 23, sub-patch guidance improves background preservation
+over patch-only pinning while achieving the highest whole-image CLIP alignment and competitive edit-region
+CLIP scores. By contrast, native frozen RAE codecs lose fine detail and accumulate blur across multi-round
+edits, as shown in Figure 7b. Without a fixed-resolution visual codec, PITA further extrapolates zero-shot
+to 512×512 resolution and unseen aspect ratios by adjusting the time shift, as detailed in Appendix D.5.
+(a) Subspace Geometry
+(b) Subspace Control Landscape
+(c) Layerwise Depth Trajectory
+(d) Multi-Rank Overlap Spectrum
+Figure 9
+3D mechanistic analysis of internal repre-
+sentations in PITA.
+Table 7 Controlled ablations on the 665M raw-pixel
+model at 30k steps. Best results are in bold, and the
+default setting is shaded.
+Configuration
+DPG ↑
+VQAv2 ↑
+POPE ↑
+PITA, Dual Bi-REPA
+70.0
+56.7
+80.4
+Pathway symmetry, fixed Dual L8
+Noisy only, 0.5 / 0.0
+69.5
+49.0
+67.7
+Strong noisy, 1.0 / 0.0
+69.9
+47.3
+66.0
+Clean only, 0.0 / 0.5
+20.9
+57.2
+78.9
+Alignment teacher and target depth
+No REPA
+45.3
+44.5
+53.0
+DINOv2 L8, bi.
+67.2
+53.9
+78.8
+SigLIP2 L8, bi.
+68.5
+57.3
+80.2
+DINO L7 + SigLIP2 L12, bi.
+69.4
+57.4
+79.3
+Raw-pixel flow and text-interface components
+w/o Bi-PiT, linear patchify
+69.9
+54.7
+79.9
+w/o 1-Pass CFG, unguided
+60.2
+54.6
+79.9
+w/o tshift
+65.8
+56.5
+80.1
+Zero-T5, learned table
+62.5
+47.7
+53.2
+13
+Figure 10 Scaling behavior of PITA.
+3.4
+Ablations and Representation Analysis
+Bidirectional dual-teacher alignment.
+The top two blocks of Table 7 ablate alignment pathway symme-
+try, teacher choice, and supervision depth at 665M. With fixed dual teachers at L8, noisy-only supervision
+preserves generation but severely degrades VQAv2 and POPE even when its weight is doubled, whereas
+clean-only supervision preserves understanding but collapses generation on DPG-Bench. Removing align-
+ment altogether hurts all three metrics. Under bidirectional supervision, DINOv2 alone is weaker across
+tasks, SigLIP2 alone strengthens understanding at the cost of generation, and splitting teachers across L7
+and L12 lowers DPG-Bench and POPE. Applying both teachers bidirectionally at L8 achieves the best unified
+balance across generation and understanding with zero inference overhead.
+Raw-pixel flow and text-interface components. The lower block of Table 7 ablates the remaining flow-
+training and interface components on the same 665M backbone.
+Evaluating unguided sampling without
+single-pass CFG or removing time shifting tshift sharply degrades DPG-Bench while leaving understanding
+largely intact, confirming that both are essential to stabilize raw-pixel generation. In Zero-T5, replacing frozen
+Flan-T5-Small embeddings with a learned table removes all pretrained weights at inference. Basic alignment
+still emerges, though pretrained text embeddings remain valuable for prompt binding and understanding.
+Replacing the bidirectional pixel interface with linear patch projections keeps DPG-Bench comparable while
+clearly degrading VQAv2, confirming the value of noise-gated sub-pixel encoding on clean inputs.
+Confidence-gated parallel text decoding. Table 8 compares parallel text decoding strategies on COCO
+Karpathy 5k under a 16-step budget at equal CFG. Standard ODE integration collapses on open-ended
+captioning, whereas ELF-SDE restores fluency at full-step latency. Full-Clamping at τ = 0 raises CIDEr
+over ELF-SDE, but prematurely locks repeated adjacent tokens and sharply inflates generative perplexity.
+In contrast, Manifold-Snap waits until global syntax stabilizes, locks high-confidence slots onto their clean
+predictions without adjacent duplicates, locks trailing positions as PAD after EOS, and exits early once all
+answer slots are locked, achieving the lowest latency at 1534 ms, highest CIDEr at 65.1, and lowest generative
+perplexity at 36.9. Additional ablations and statistical tests appear in Appendix E.
+Scaling behavior. Figure 10 tracks Stage-1 pretraining across 199M, 665M, and 2.1B backbones over 94.4B
+matched tokens. All four training losses, including total, image flow, text flow, and Dual Bi-REPA, decrease
+smoothly and separate monotonically with model scale, with the widest gaps on text flow and representation
+alignment. Downstream performance follows the same trend across generation and understanding, with the
+2.1B model achieving the largest margins on compositional generation and knowledge-intensive VQA while
+14
+continuing to improve through the end of pretraining.
+Table 8
+Parallel text decoding ablation on COCO Karpathy 5k.
+Evaluated under a 16-step budget on the
+pretrained 2.1B backbone, with best results in bold.
+Decoding Strategy
+Latency ↓
+CIDEr ↑
+Gen-PPL ↓
+Standard ODE
+2131 ms
+7.2
+54.4
+ELF-SDE
+2139 ms
+59.0
+41.2
+Full-Clamping (τ = 0)
+2219 ms
+63.3
+58.4
+Manifold-Snap (Ours)
+1534 ms
+65.1
+36.9
+Mechanistic analysis of learned representations. Layerwise probing of the 2.1B PITA model shows how a
+single raw-pixel backbone supports both understanding and generation. On clean images, alignment to both
+vision teachers peaks at the middle supervision layer, where patch features group foreground objects as shown
+in Figure 8a, while deeper layers recover high-frequency pixel detail as illustrated in Figure 9. In Figure 8b,
+sweeping the text noise scale σT reveals a sharp visual grounding transition consistent with Theorem C.1
+and Table 9: small noise allows a text-only shortcut with diffuse attention, whereas larger σT suppresses this
+shortcut and focuses attention on foreground objects. Subspace probes in Figure 9 and Appendix F further
+show that Dual Bi-REPA forms a shared visual core well above the random baseline k/d while expanding
+teacher-specific readout directions, confirming that the raw-pixel backbone internalizes complementary ge-
+ometric and semantic priors directly into a single middle layer. Finally, same-checkpoint guidance sweeps
+in Table 10 confirm that single-pass guidance avoids the pixel overshoot and prompt-following collapse of
+two-pass CFG at high guidance scales.
+4
+Conclusion
+In this work, we presented PITA, showing that a unified continuous multimodal flow can operate directly
+on raw pixels without external visual encoders or decoders at inference. Instead of deploying pretrained
+vision models as frozen bottlenecks, PITA internalizes their complementary geometric and semantic priors
+during training, resolving the single-encoder trade-off with fewer deployed parameters and faster single-GPU
+inference. Direct pixel modeling also supports capabilities that are difficult to achieve in frozen latent spaces,
+including patch-exact local editing, order-free spatial planning, and zero-shot resolution scaling. More broadly,
+our findings suggest that unified multimodal models do not need to depend on fixed visual codecs, laying the
+groundwork for simpler, end-to-end native multimodal foundation models.
+5
+Limitations and future work
+Because PITA is trained from scratch without a pretrained language backbone, its efficiency gains mainly
+show up at inference time. Training remains compute-intensive, and the model still lags behind language-
+initialized counterparts on knowledge- and text-heavy benchmarks. Following prior fixed-canvas continuous
+multimodal flows [40], our text branch targets single-turn understanding, captioning, and short structured
+outputs rather than multi-turn dialogue or long-horizon interleaved generation.
+On the visual side, raw-
+pixel token counts scale quadratically with spatial resolution. Dual Bi-REPA still relies on frozen vision
+teachers during training, and our evaluation is currently limited to static images. Moving forward, one could
+pair raw-pixel flows with chunk-causal decoding [82] or pretrained language models for open-ended dialogue,
+introduce adaptive patching for high-resolution images and video, and drop vision teachers in favor of fully
+self-supervised pixel objectives. Code and model checkpoints will be released upon publication.
+References
+[1] Manoj Acharya, Kushal Kafle, and Christopher Kanan. TallyQA: Answering complex counting questions. In
+AAAI, 2019.
+15
+[2] Jinbin Bai, Tian Ye, Wei Chow, Enxin Song, Qing-Guo Chen, Xiangtai Li, Zhen Dong, Lei Zhu, and Shuicheng
+Yan. Meissonic: Revitalizing masked generative transformers for efficient high-resolution text-to-image synthesis.
+In ICLR, 2025.
+[3] James Betker, Gabriel Goh, Li Jing, Tim Brooks, Jianfeng Wang, Linjie Li, Long Ouyang, Juntang Zhuang,
+Joyce Lee, Yufei Guo, et al. Improving image generation with better captions. Technical report, OpenAI, 2023.
+[4] Ali Furkan Biten, Rubèn Tito, Andrés Mafla, Lluís Gómez, Marçal Rusiñol, Ernest Valveny, C. V. Jawahar,
+and Dimosthenis Karatzas. Scene text visual question answering. In ICCV, 2019.
+[5] Chameleon Team. Chameleon: Mixed-modal early-fusion foundation models. arXiv preprint arXiv:2405.09818,
+2024.
+[6] Jiuhai Chen, Zhiyang Xu, Xichen Pan, Yushi Hu, Can Qin, Tom Goldstein, Lifu Huang, Tianyi Zhou, Saining
+Xie, Silvio Savarese, Le Xue, Caiming Xiong, and Ran Xu. BLIP3-o: A family of fully open unified multimodal
+models-architecture, training and dataset. arXiv preprint arXiv:2505.09568, 2025.
+[7] Junying Chen, Zhenyang Cai, Pengcheng Chen, Shunian Chen, Ke Ji, Xidong Wang, Yunjin Yang, and Benyou
+Wang. ShareGPT-4o-Image: Aligning multimodal models with GPT-4o-level image generation. arXiv preprint
+arXiv:2506.18095, 2025.
+[8] Shoufa Chen, Chongjian Ge, Shilong Zhang, Peize Sun, and Ping Luo. PixelFlow: Pixel-space generative models
+with flow. arXiv preprint arXiv:2504.07963, 2025.
+[9] Xiaokang Chen, Zhiyu Wu, Xingchao Liu, Zizheng Pan, Wen Liu, Zhenda Xie, Xingkai Yu, and Chong Ruan.
+Janus-Pro: Unified multimodal understanding and generation with data and model scaling.
+arXiv preprint
+arXiv:2501.17811, 2025.
+[10] Zhihong Chen, Xuehai Bai, Yang Shi, Chaoyou Fu, Huanyu Zhang, Haotian Wang, Xiaoyan Sun, Zhang Zhang,
+Liang Wang, Yuanxing Zhang, Pengfei Wan, and Yi-Fan Zhang. OpenGPT-4o-Image: A comprehensive dataset
+for advanced image generation and editing. arXiv preprint arXiv:2509.24900, 2025.
+[11] Bowen Cheng, Ishan Misra, Alexander G. Schwing, Alexander Kirillov, and Rohit Girdhar. Masked-attention
+mask transformer for universal image segmentation. In CVPR, 2022.
+[12] Hyung Won Chung, Le Hou, Shayne Longpre, Barret Zoph, Yi Tay, William Fedus, Yunxuan Li, Xuezhi
+Wang, Mostafa Dehghani, Siddhartha Brahma, et al. Scaling instruction-finetuned language models. Journal
+of Machine Learning Research, 25(70):1–53, 2024.
+[13] Hyungjin Chung, Jeongsol Kim, Geon Yeong Park, Hyelin Nam, and Jong Chul Ye.
+CFG++: Manifold-
+constrained classifier free guidance for diffusion models. In ICLR, 2025.
+[14] Chaorui Deng, Deyao Zhu, Kunchang Li, Chenhui Gou, Feng Li, Zeyu Wang, Shu Zhong, Weihao Yu, Xiaonan
+Nie, Ziang Song, et al. Emerging properties in unified multimodal pretraining. arXiv preprint arXiv:2505.14683,
+2025.
+[15] Patrick Esser, Robin Rombach, and Björn Ommer. Taming transformers for high-resolution image synthesis. In
+CVPR, 2021.
+[16] Patrick Esser, Sumith Kulal, Andreas Blattmann, Rahim Entezari, Jonas Müller, Harry Saini, Yam Levi, Do-
+minik Lorenz, Axel Sauer, Frederic Boesel, et al. Scaling rectified flow transformers for high-resolution image
+synthesis. In ICML, 2024.
+[17] David Fan, Shengbang Tong, Jia-Cheng Zhu, Koustuv Sinha, Zhuang Liu, Xinlei Chen, Michael G. Rabbat,
+Nicolas Ballas, Yann LeCun, Amir Bar, and Saining Xie. Scaling language-free visual representation learning.
+In ICCV, 2025.
+[18] Chaoyou Fu, Peixian Chen, Yunhang Shen, Yulei Qin, Mengdan Zhang, Xu Lin, Jinrui Yang, Xiawu Zheng,
+Ke Li, Xing Sun, et al. MME: A comprehensive evaluation benchmark for multimodal large language models.
+arXiv preprint arXiv:2306.13394, 2023.
+[19] Zhengyang Geng, Mingyang Deng, Xingjian Bai, J. Zico Kolter, and Kaiming He. Mean flows for one-step
+generative modeling. arXiv preprint arXiv:2505.13447, 2025.
+[20] Dhruba Ghosh, Hannaneh Hajishirzi, and Ludwig Schmidt. GenEval: An object-focused framework for evalu-
+ating text-to-image alignment. In NeurIPS, 2023.
+16
+[21] Yash Goyal, Tejas Khot, Douglas Summers-Stay, Dhruv Batra, and Devi Parikh. Making the V in VQA matter:
+Elevating the role of image understanding in visual question answering. In CVPR, 2017.
+[22] Jack Hessel, Ari Holtzman, Maxwell Forbes, Ronan Le Bras, and Yejin Choi. CLIPScore: A reference-free
+evaluation metric for image captioning. In EMNLP, 2021.
+[23] Martin Heusel, Hubert Ramsauer, Thomas Unterthiner, Bernhard Nessler, and Sepp Hochreiter. GANs trained
+by a two time-scale update rule converge to a local nash equilibrium. In NeurIPS, 2017.
+[24] Jonathan Ho and Tim Salimans. Classifier-free diffusion guidance. In NeurIPS Workshop on Deep Generative
+Models and Downstream Applications, 2021.
+[25] Keya Hu, Linlu Qiu, Yiyang Lu, Hanhong Zhao, Tianhong Li, Yoon Kim, Jacob Andreas, and Kaiming He.
+ELF: Embedded language flows. In NeurIPS, 2026.
+[26] Xiwei Hu, Rui Wang, Yixiao Fang, Bin Fu, Pei Cheng, and Gang Yu. ELLA: Equip diffusion models with LLM
+for enhanced semantic alignment. arXiv preprint arXiv:2403.05135, 2024.
+[27] Mingzhen Huang, Jialing Cai, Shan Jia, Vishnu Suresh Lokhande, and Siwei Lyu.
+Paralleledits: Efficient
+multi-aspect text-driven image editing with attention grouping. In NeurIPS, 2024.
+[28] Drew A. Hudson and Christopher D. Manning.
+GQA: A new dataset for real-world visual reasoning and
+compositional question answering. In CVPR, 2019.
+[29] Justin Johnson, Bharath Hariharan, Laurens van der Maaten, Li Fei-Fei, C. Lawrence Zitnick, and Ross Girshick.
+CLEVR: A diagnostic dataset for compositional language and elementary visual reasoning. In CVPR, 2017.
+[30] Keller Jordan, Yuchen Jin, Vlado Boza, Jiacheng You, Franz Cesista, Laker Newhouse, and Jeremy Bernstein.
+Muon: An optimizer for hidden layers in neural networks, 2024.
+URL https://kellerjordan.github.io/
+posts/muon/.
+[31] Xuan Ju, Ailing Zeng, Yuxuan Bian, Shaoteng Liu, and Qiang Xu. Pnp inversion: Boosting diffusion-based
+editing with 3 lines of code. In ICLR, 2024.
+[32] Andrej Karpathy and Li Fei-Fei. Deep visual-semantic alignments for generating image descriptions. In CVPR,
+pages 3128–3137, 2015.
+[33] Aniruddha Kembhavi, Mike Salvato, Eric Kolve, Minjoon Seo, Hannaneh Hajishirzi, and Ali Farhadi. A diagram
+is worth a dozen images. In ECCV, 2016.
+[34] Aniruddha Kembhavi, Minjoon Seo, Dustin Schwenk, Jonghyun Choi, Ali Farhadi, and Hannaneh Hajishirzi.
+Are you smarter than a sixth grader? textbook question answering for multimodal machine comprehension. In
+CVPR, 2017.
+[35] Yuval Kirstain, Adam Polyak, Uriel Singer, Shahbuland Matiana, Joe Penna, and Omer Levy. Pick-a-pic: An
+open dataset of user preferences for text-to-image generation. In NeurIPS, 2023.
+[36] Simon Kornblith, Mohammad Norouzi, Honglak Lee, and Geoffrey Hinton. Similarity of neural network repre-
+sentations revisited. In ICML, pages 3519–3529, 2019.
+[37] Ranjay Krishna, Yuke Zhu, Oliver Groth, Justin Johnson, Kenji Hata, Joshua Kravitz, Stephanie Chen, Yannis
+Kalantidis, Li-Jia Li, David A. Shamma, Michael S. Bernstein, and Li Fei-Fei. Visual genome: Connecting
+language and vision using crowdsourced dense image annotations. International Journal of Computer Vision,
+123(1):32–73, 2017.
+[38] Bohao Li, Yuying Ge, Yixiao Ge, Guangzhi Wang, Rui Wang, Ruimao Zhang, and Ying Shan. SEED-Bench:
+Benchmarking multimodal large language models. In CVPR, 2024.
+[39] Chenliang Li, Haiyang Xu, Junfeng Tian, Wei Wang, Ming Yan, Bin Bi, Jiabo Ye, Hehong Chen, Guohai Xu,
+Zheng Cao, et al. mPLUG: Effective and efficient vision-language learning by cross-modal skip-connections. In
+EMNLP, 2022.
+[40] Jiahan Li, Huangyuan Su, Shengbang Tong, Shusheng Yang, Ruihan Guo, Suozhi Huang, Hexu Zhao, Pratyusha
+Sharma, Sherry Yang, Jiatao Gu, Rob Fergus, and Kyunghyun Cho. JUICE: Unified multimodal modeling in
+pretrained representation spaces. arXiv preprint arXiv:2610.28801, 2026.
+[41] Tianhong Li and Kaiming He. Back to basics: Let denoising generative models denoise. In CVPR, 2026.
+17
+[42] Tianhong Li, Yonglong Tian, He Li, Mingyang Deng, and Kaiming He. Autoregressive image generation without
+vector quantization. In NeurIPS, 2024.
+[43] Xiang Lisa Li, John Thickstun, Ishaan Gulrajani, Percy Liang, and Tatsunori B. Hashimoto. Diffusion-LM
+improves controllable text generation. In NeurIPS, 2022.
+[44] Yifan Li, Yifan Du, Kun Zhou, Jinpeng Wang, Wayne Xin Zhao, and Ji-Rong Wen. Evaluating object halluci-
+nation in large vision-language models. In EMNLP, 2023.
+[45] Zhimin Li, Jianwei Zhang, Qin Lin, Jiangfeng Xiong, Yanxin Long, Xinchi Deng, Yingfang Zhang, Xingchao
+Liu, Minbin Huang, Zedong Xiao, et al. Hunyuan-DiT: A powerful multi-resolution diffusion transformer with
+fine-grained chinese understanding. arXiv preprint arXiv:2405.08748, 2024.
+[46] Zijie Li, Henry Li, Yichun Shi, Amir Barati Farimani, Yuval Kluger, Linjie Yang, and Peng Wang. Dual diffusion
+for unified image generation and understanding. arXiv preprint arXiv:2501.00289, 2025.
+[47] Bin Lin, Zongjian Li, Xinhua Cheng, Yuwei Niu, Yang Ye, Xianyi He, Shenghai Yuan, Wangbo Yu, Shaodong
+Wang, Yunyang Ge, et al. UniWorld-V1: High-resolution semantic encoders for unified visual understanding
+and generation. arXiv preprint arXiv:2506.03147, 2025.
+[48] Tsung-Yi Lin, Michael Maire, Serge Belongie, James Hays, Pietro Perona, Deva Ramanan, Piotr Dollár, and
+C. Lawrence Zitnick. Microsoft COCO: Common objects in context. In ECCV, pages 740–755, 2014.
+[49] Yaron Lipman, Ricky T. Q. Chen, Heli Ben-Hamu, Maximilian Nickel, and Matt Le.
+Flow matching for
+generative modeling. In ICLR, 2023.
+[50] Fangyu Liu, Guy Emerson, and Nigel Collier. Visual spatial reasoning. Transactions of the Association for
+Computational Linguistics, 11:635–651, 2023.
+[51] Xingchao Liu, Chengyue Gong, and Qiang Liu. Flow straight and fast: Learning to generate and transfer data
+with rectified flow. In ICLR, 2023.
+[52] Yuan Liu, Haodong Duan, Yuanhan Zhang, Bo Li, Songyang Zhang, Wangbo Zhao, Yike Yuan, Jiaqi Wang,
+Conghui He, Ziwei Liu, Kai Chen, and Dahua Lin. MMBench: Is your multi-modal model an all-around player?
+In ECCV, 2024.
+[53] Zhiheng Liu, Weiming Ren, Haozhe Liu, Zijian Zhou, Shoufa Chen, Haonan Qiu, Xiaoke Huang, Zhaochong An,
+Fanny Yang, Aditya Patel, et al. TUNA: Taming unified visual representations for native unified multimodal
+models. arXiv preprint arXiv:2512.02014, 2025.
+[54] Zhiheng Liu, Weiming Ren, Xiaoke Huang, Shoufa Chen, Tianhong Li, Mengzhao Chen, Yatai Ji, Sen He, Jonas
+Schult, Belinda Zeng, Tao Xiang, Wenhu Chen, Ping Luo, Luke Zettlemoyer, and Yuren Cong. Tuna-2: Pixel em-
+beddings beat vision encoders for multimodal understanding and generation. arXiv preprint arXiv:2604.24763,
+2026.
+[55] Ilya Loshchilov and Frank Hutter. Decoupled weight decay regularization. In ICLR, 2019.
+[56] Jiasen Lu, Christopher Clark, Sangho Lee, Zichen Zhang, Savya Khosla, Ryan Marten, Derek Hoiem, and
+Aniruddha Kembhavi. Unified-io 2: Scaling autoregressive multimodal models with vision, language, audio, and
+action. In CVPR, pages 26429–26445, 2024.
+[57] Pan Lu, Liang Qiu, Jiaqi Chen, Tanglin Xia, Yizhou Zhao, Wei Zhang, Zhou Yu, Xiaodan Liang, and Song-
+Chun Zhu. IconQA: A new benchmark for abstract diagram understanding and visual language reasoning. In
+NeurIPS Datasets and Benchmarks, 2021.
+[58] Pan Lu, Swaroop Mishra, Tanglin Xia, Liang Qiu, Kai-Wei Chang, Song-Chun Zhu, Oyvind Tafjord, Peter
+Clark, and Ashwin Kalyan. Learn to explain: Multimodal reasoning via thought chains for science question
+answering. In NeurIPS, 2022.
+[59] Yiyang Lu, Susie Lu, Qiao Sun, Hanhong Zhao, Zhicheng Jiang, Xianbang Wang, Tianhong Li, Zhengyang Geng,
+and Kaiming He. One-step latent-free image generation with pixel mean flows. arXiv preprint arXiv:2601.22158,
+2026.
+[60] Run Luo, Xiaobo Xia, Lu Wang, Longze Chen, Renke Shan, Jing Luo, Min Yang, and Tat-Seng Chua. Next-omni:
+Towards any-to-any omnimodal foundation models with discrete flow matching. In ICLR, pages 147298–147334,
+2026.
+18
+[61] Yiyang Ma, Xingchao Liu, Xiaokang Chen, Wen Liu, Chengyue Wu, Zhiyu Wu, Zizheng Pan, Zhenda Xie,
+Haowei Zhang, Xingkai Yu, et al. JanusFlow: Harmonizing autoregression and rectified flow for unified multi-
+modal understanding and generation. In CVPR, 2025.
+[62] Kenneth Marino, Mohammad Rastegari, Ali Farhadi, and Roozbeh Mottaghi. OK-VQA: A visual question
+answering benchmark requiring external knowledge. In CVPR, 2019.
+[63] Ahmed Masry, Do Xuan Long, Jia Qing Tan, Shafiq Joty, and Enamul Hoque. ChartQA: A benchmark for
+question answering about charts with visual and logical reasoning. In Findings of ACL, 2022.
+[64] Minesh Mathew, Dimosthenis Karatzas, and C. V. Jawahar. DocVQA: A dataset for VQA on document images.
+In WACV, 2021.
+[65] Chenlin Meng, Robin Rombach, Ruiqi Gao, Diederik P. Kingma, Stefano Ermon, Jonathan Ho, and Tim
+Salimans. On distillation of guided diffusion models. In CVPR, 2023.
+[66] Shen Nie, Fengqi Zhu, Zebin You, Xiaolu Zhang, Jingyang Ou, Jun Hu, Jun Zhou, Yankai Lin, Ji-Rong Wen,
+and Chongxuan Li. Large language diffusion models. arXiv preprint arXiv:2502.09992, 2025.
+[67] Yasumasa Onoe, Sunayana Rane, Zachary E. Berger, Yonatan Bitton, Jaemin Cho, Roopal Garg, Alexander
+Ku, Zarana Parekh, Jordi Pont-Tuset, Garrett Tanzer, Su Wang, and Jason M. Baldridge. DOCCI: Descriptions
+of connected and contrasting images. In ECCV, 2024.
+[68] OpenAI. GPT-4o system card. arXiv preprint arXiv:2410.21276, 2024.
+[69] Maxime Oquab, Timothée Darcet, Théo Moutakanni, Huy Vo, Marc Szafraniec, Vasil Khalidov, Pierre Fer-
+nandez, Daniel Haziza, Francisco Massa, Alaaeldin El-Nouby, et al. DINOv2: Learning robust visual features
+without supervision. Transactions on Machine Learning Research, 2024.
+[70] Jiho Park, Sanghyun Lee, Junwan Kim, Seonghu Jeon, Seungyeon Back, Jungbin Cho, Deva Ramanan, and
+Seungryong Kim. Unified continuous diffusion for multimodal modeling. arXiv preprint arXiv:2612.06732, 2026.
+[71] Dustin Podell, Zion English, Kyle Lacey, Andreas Blattmann, Tim Dockhorn, Jonas Müller, Joe Penna, and
+Robin Rombach. SDXL: Improving latent diffusion models for high-resolution image synthesis. In ICLR, 2024.
+[72] Alec Radford, Jong Wook Kim, Chris Hallacy, Aditya Ramesh, Gabriel Goh, Sandhini Agarwal, Girish Sastry,
+Amanda Askell, Pamela Mishkin, Jack Clark, et al. Learning transferable visual models from natural language
+supervision. In ICML, 2021.
+[73] Robin Rombach, Andreas Blattmann, Dominik Lorenz, Patrick Esser, and Björn Ommer. High-resolution image
+synthesis with latent diffusion models. In CVPR, 2022.
+[74] Subham Sekhar Sahoo, Marianne Arriola, Yair Schiff, Aaron Gokaslan, Edgar Marroquin, Justin T. Chiu,
+Alexander Rush, and Volodymyr Kuleshov. Simple and effective masked diffusion language models. In NeurIPS,
+2024.
+[75] Dustin Schwenk, Apoorv Khandelwal, Christopher Clark, Kenneth Marino, and Roozbeh Mottaghi. A-OKVQA:
+A benchmark for visual question answering using world knowledge. In ECCV, 2022.
+[76] Noam Shazeer. GLU variants improve transformer. arXiv preprint arXiv:2002.05202, 2020.
+[77] Qingyu Shi, Jinbin Bai, Zhuoran Zhao, Wenhao Chai, Kaidong Yu, Jianzong Wu, Shuangyong Song, Yunhai
+Tong, Xiangtai Li, Xuelong Li, and Shuicheng Yan. Beyond text-to-image: Liberating generation with a unified
+discrete diffusion model. In ICLR, 2026.
+[78] J Michael Steele. The Cauchy-Schwarz master class: an introduction to the art of mathematical inequalities.
+Cambridge University Press, 2004.
+[79] Jianlin Su, Murtadha Ahmed, Yu Lu, Shengfeng Pan, Wen Bo, and Yunfeng Liu. RoFormer: Enhanced trans-
+former with rotary position embedding. Neurocomputing, 568:127063, 2024.
+[80] Keqiang Sun, Junting Pan, Yuying Ge, Hao Li, Haodong Duan, Xiaoshi Wu, Renrui Zhang, Aojun Zhou, Zipeng
+Qin, Yi Wang, et al. JourneyDB: A benchmark for generative image understanding. In NeurIPS, 2023.
+[81] Alexander Swerdlow, Mihir Prabhudesai, Siddharth Gandhi, Deepak Pathak, and Katerina Fragkiadaki. Unified
+multimodal discrete diffusion. arXiv preprint arXiv:2503.20853, 2025.
+19
+[82] Hongyuan Tao, Xinggang Wang, Lianghui Zhu, Yongkang Li, Yunchao Wei, Bin Feng, Shaoyu Chen, Qian Zhang,
+Chang Huang, and Kai Yu. Multimodal flow: Unified flow modeling of language and vision in embedding spaces.
+arXiv preprint arXiv:2609.40362, 2026.
+[83] Shengbang Tong, Ellis Brown, Penghao Wu, Sanghyun Woo, Manoj Middepogu, Sai Charitha Akula, Jihan
+Yang, Shusheng Yang, Adithya Iyer, Xichen Pan, et al. Cambrian-1: A fully open, vision-centric exploration of
+multimodal LLMs. In NeurIPS, 2024.
+[84] Michael Tschannen, Alexey Gritsenko, Xiao Wang, Muhammad Ferjad Naeem, Ibrahim Alabdulmohsin, Nikhil
+Parthasarathy, Talfan Evans, Lucas Beyer, Ye Xia, Basil Mustafa, et al.
+SigLIP 2:
+Multilingual vision-
+language encoders with improved semantic understanding, localization, and dense features.
+arXiv preprint
+arXiv:2502.14786, 2025.
+[85] Michael Tschannen, André Susano Pinto, and Alexander Kolesnikov. Jetformer: An autoregressive generative
+model of raw images and text. In ICLR, pages 85995–86016, 2025.
+[86] Ramakrishna Vedantam, C. Lawrence Zitnick, and Devi Parikh. CIDEr: Consensus-based image description
+evaluation. In CVPR, 2015.
+[87] Alex Jinpeng Wang, Dongxing Mao, Jiawei Zhang, Weiming Han, Zhuobai Dong, Linjie Li, Yiqi Lin, Zhengyuan
+Yang, Libo Qin, Fuwei Zhang, Lijuan Wang, and Min Li. TextAtlas5M: A large-scale dataset for dense text
+image generation. arXiv preprint arXiv:2502.07870, 2025.
+[88] Jin Wang, Yao Lai, Aoxue Li, Shifeng Zhang, Jiacheng Sun, Ning Kang, Chengyue Wu, Zhenguo Li, and Ping
+Luo. FUDOKI: Discrete flow-based unified understanding and generation via kinetic-optimal velocities. arXiv
+preprint arXiv:2505.20147, 2025.
+[89] Xinlong Wang, Xiaosong Zhang, Zhengxiong Luo, Quan Sun, Yufeng Cui, Jinsheng Wang, Fan Zhang, Yueze
+Wang, Zhen Li, Qiying Yu, et al. Emu3: Next-token prediction is all you need. arXiv preprint arXiv:2409.18869,
+2024.
+[90] Zhou Wang, Alan C. Bovik, Hamid R. Sheikh, and Eero P. Simoncelli. Image quality assessment: From error
+visibility to structural similarity. IEEE Transactions on Image Processing, 13(4):600–612, 2004.
+[91] Cong Wei, Xuanchi Ren, Bryan Chu, Weiming Ren, Huan Ling, Jiahui Huang, Laura Leal-Taixé, Sanja Fidler,
+Wenhu Chen, Zian Wang, and Jay Zhangjie Wu. PixelUMM: Encoder-free unified image and video understanding
+and generation. arXiv preprint arXiv:2609.38597, 2026.
+[92] Chengyue Wu, Xiaokang Chen, Zhiyu Wu, Yiyang Ma, Xingchao Liu, Zizheng Pan, Wen Liu, Zhenda Xie,
+Xingkai Yu, Chong Ruan, and Ping Luo. Janus: Decoupling visual encoding for unified multimodal understand-
+ing and generation. In CVPR, 2025.
+[93] Qiucheng Wu, Handong Zhao, Michael Saxon, Trung Bui, William Yang Wang, Yang Zhang, and Shiyu Chang.
+Vsp: Diagnosing the dual challenges of perception and reasoning in spatial planning tasks for mllms. In ICCV,
+2025.
+[94] Size Wu, Wenwei Zhang, Lumin Xu, Sheng Jin, Zhonghua Wu, Qingyi Tao, Wentao Liu, Wei Li, and
+Chen Change Loy. Harmonizing visual representations for unified multimodal understanding and generation.
+arXiv preprint arXiv:2503.21979, 2025.
+[95] Xiaoshi Wu, Yiming Hao, Keqiang Sun, Yixiong Chen, Feng Zhu, Rui Zhao, and Hongsheng Li.
+Human
+preference score v2: A solid benchmark for evaluating human preferences of text-to-image synthesis. arXiv
+preprint arXiv:2306.09341, 2023.
+[96] Yecheng Wu, Zhuoyang Zhang, Junyu Chen, Haotian Tang, Dacheng Li, Yunhao Fang, Ligeng Zhu, Enze Xie,
+Hongxu Yin, Li Yi, et al. Vila-u: a unified foundation model integrating visual understanding and generation.
+In ICLR, pages 93620–93638, 2025.
+[97] Jinheng Xie, Weijia Mao, Zechen Bai, David Junhao Zhang, Weihao Wang, Kevin Qinghong Lin, Yuchao Gu,
+Zhijie Chen, Zhenheng Yang, and Mike Zheng Shou.
+Show-o: One single transformer to unify multimodal
+understanding and generation. In ICLR, 2025.
+[98] Jinheng Xie, Zhenheng Yang, and Mike Zheng Shou. Show-o2: Improved native unified multimodal models. In
+NeurIPS, 2025.
+20
+[99] Zhiyang Xu, Chao Feng, Rulin Shao, Trevor Ashby, Ying Shen, Di Jin, Yu Cheng, Qifan Wang, and Lifu Huang.
+Vision-Flan: Scaling human-labeled tasks in visual instruction tuning. In Findings of ACL, 2024.
+[100] Lehan Yang, Daiqing Qi, Wenhao Zhang, Avery Li, Yiqing Yang, Yifan Li, Yu Kong, Haitian Zheng, Zhifei
+Zhang, Zhe Lin, Varun Jampani, and Sheng Li. PixelDense: Dense prediction as representation alignment for
+pixel diffusion. arXiv preprint arXiv:2610.00483, 2026.
+[101] Ling Yang, Ye Tian, Bowen Li, Xinchen Zhang, Ke Shen, Yunhai Tong, and Mengdi Wang. MMaDA: Multimodal
+large diffusion language models. arXiv preprint arXiv:2505.15809, 2025.
+[102] Lijun Yu, José Lezama, Nitesh B. Gundavarapu, Luca Versari, Kihyuk Sohn, David Minnen, Yong Cheng, Agrim
+Gupta, Xiuye Gu, Alexander G. Hauptmann, et al. Language model beats diffusion — tokenizer is key to visual
+generation. In ICLR, 2024.
+[103] Sihyun Yu, Sangkyung Kwak, Huiwon Jang, Jongheon Jeong, Jonathan Huang, Jinwoo Shin, and Saining Xie.
+Representation alignment for generation: Training diffusion transformers is easier than you think. In ICLR,
+2025.
+[104] Yongsheng Yu, Wei Xiong, Weili Nie, Yichen Sheng, Shiqiu Liu, and Jiebo Luo.
+PixelDiT: Pixel diffusion
+transformers for image generation. arXiv preprint arXiv:2511.20645, 2025.
+[105] Xiang Yue, Yuansheng Ni, Kai Zhang, Tianyu Zheng, Ruoqi Liu, Ge Zhang, Samuel Stevens, Dongfu Jiang,
+Weiming Ren, Yuxuan Sun, et al. MMMU: A massive multi-discipline multimodal understanding and reasoning
+benchmark for expert AGI. In CVPR, 2024.
+[106] Xiaohua Zhai, Basil Mustafa, Alexander Kolesnikov, and Lucas Beyer. Sigmoid loss for language image pre-
+training. In ICCV, 2023.
+[107] Biao Zhang and Rico Sennrich. Root mean square layer normalization. In NeurIPS, 2019.
+[108] Richard Zhang, Phillip Isola, Alexei A. Efros, Eli Shechtman, and Oliver Wang. The unreasonable effectiveness
+of deep features as a perceptual metric. In CVPR, 2018.
+[109] Boyang Zheng, Nanye Ma, Shengbang Tong, and Saining Xie.
+Diffusion transformers with representation
+autoencoders. In ICLR, pages 35791–35820, 2026.
+[110] Chunting Zhou, Lili Yu, Arun Babu, Kushal Tirumala, Michihiro Yasunaga, Leonid Shamis, Jacob Kahn,
+Xuezhe Ma, Luke Zettlemoyer, and Omer Levy. Transfusion: Predict the next token and diffuse images with
+one multi-modal model. In ICLR, 2025.
+[111] Shaobin Zhuang, Zhipeng Huang, Canmiao Fu, Xiaoqiang Zhou, Hao Lu, Ying Zhang, Chen Li, Jing Lyu,
+and Yali Wang.
+WeGen2:
+Native pixel-space modeling for unified multimodal creation.
+arXiv preprint
+arXiv:2612.01618, 2026.
+21
+Appendix for PITA
+A
+Preliminaries
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+A.1
+Continuous Flow Matching . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+A.2
+Classifier-free Guidance and x-Prediction . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+B
+Related Work . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+23
+C
+Additional Method Details
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C.1
+Bidirectional Pixel Interface Formulation . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+24
+C.2
+Unified Training Objective, Time Shifting, and Dual Bi-REPA . . . . . . . . . . . . . . . . . . . . . .
+25
+C.3
+Inference and Sampling Algorithms
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+28
+D
+Implementation and Evaluation Details
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+31
+D.1
+Model Specifications and Training Setup
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+31
+D.2
+Controlled Comparison Protocol . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+32
+D.3
+Training Data, Curriculum, and Decontamination
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+32
+D.4
+Evaluation Benchmarks and Latency Protocol
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+34
+D.5
+Step Scaling, Resolution Extrapolation, and Decoding Details
+. . . . . . . . . . . . . . . . . . . . . .
+34
+E
+Additional Ablations . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+36
+F
+Additional Mechanistic Analysis . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+39
+G
+Additional Qualitative Results . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+40
+22
+A
+Preliminaries
+A.1
+Continuous Flow Matching
+Flow matching [49, 51] learns a continuous-time transport between a clean data distribution pdata and a
+standard Gaussian prior N(0, I). Consistent with Section 2.1, we adopt the reverse time convention t ∈[0, 1],
+where t = 0 corresponds to clean data x ∼pdata and t = 1 corresponds to Gaussian noise ϵ ∼N(0, I). Linear
+interpolation defines a conditional probability path and its exact conditional velocity field as
+zt = (1 −t)x + tϵ,
+v⋆(zt | x) = dzt
+dt = ϵ −x.
+(10)
+A neural velocity field vθ(zt, t) is trained by minimizing the conditional flow-matching objective,
+LCFM(θ) = Et, x, ϵ
+[︂⃦⃦
+vθ(zt, t) −(ϵ −x)⃦⃦
+2
+2
+]︂
+.
+(11)
+Because the conditional squared error is minimized by the conditional expectation, the unique Bayes-optimal
+solution of Equation (11) equals the marginal velocity field ¯v(zt, t) = E[ϵ −x | zt, t], which generates the
+same marginal densities as Equation (10). At inference, samples are drawn by initializing z1 ∼N(0, I) and
+integrating the probability flow ODE backward from t = 1 to t = 0 along a schedule 1 = t0 > t1 > · · · >
+tK = 0,
+dzt
+dt = vθ(zt, t),
+zts+1 = zts −(ts −ts+1) vθ(zts, ts).
+(12)
+A.2
+Classifier-free Guidance and x-Prediction
+For conditional generation given context c, classifier-free guidance [24] randomly replaces c with a null
+condition ∅during training so a single model estimates both conditional and unconditional velocities. At
+inference, two-pass guidance combines both predictions with scale ω ≥1,
+vcfg(zt, c, t; ω) = vθ(zt, ∅, t) + ω
+(︁
+vθ(zt, c, t) −vθ(zt, ∅, t)
+)︁
+,
+(13)
+which doubles the number of forward evaluations per step and motivates our single-pass guided formulation
+in Section 2.3 and Lemma C.2. Finally, instead of regressing noisy velocities directly in high-dimensional
+spaces, x-prediction [41] parameterizes a clean-data predictor ˆxθ(zt, t) and induces the velocity via
+ˆvθ(zt, t) = zt −ˆxθ(zt, t)
+t
+,
+(14)
+keeping network outputs on the clean data manifold while remaining equivalent to weighted clean-data
+regression over the unclamped regime t ≥tmin as detailed in Appendix C.2.
+B
+Related Work
+Unified multimodal models. Unified multimodal models integrate visual understanding and image generation
+within a single framework [60]. Discrete models map images into discrete tokens for autoregressive [5, 89]
+or discrete diffusion and flow modeling [77, 81, 88, 97, 101], while Janus [92] and Janus-Pro [9] decouple the
+understanding encoder from the generation tokenizer. Hybrid models pair autoregressive text generation atop
+pretrained language models with continuous image diffusion or flow [6, 46, 53, 61, 94, 98, 110]. Recent raw-
+pixel hybrid variants including Tuna-2 [54], PixelUMM [91], and concurrent WeGen2 [111] remove external
+visual codecs by projecting pixel patches into pretrained language backbones with asymmetric autoregressive
+text and continuous image branches, where WeGen2 focuses on multimodal creation via a sparse mixture-
+of-transformers architecture with two-pass pixel flow. Closest to our work, JUICE [40] and MF-1 [82] train
+a symmetric continuous flow-matching Transformer from scratch across both modalities without pretrained
+language models. However, their competitive models still rely on frozen image encoders and separate rep-
+resentation decoders at inference, while the raw-pixel baseline explored in JUICE falls far behind its latent
+counterparts. In contrast, PITA retains a fully symmetric continuous multimodal flow without pretrained
+23
+language models or inference-time visual codecs, and brings raw-pixel performance to competitive parity on
+both generation and understanding.
+Pixel-space generative models. Recent image generation models train diffusion and flow Transformers di-
+rectly on raw pixels without autoencoders.
+JiT [41] predicts clean image patches under a shifted noise
+schedule, PixelDiT [104] adds a pixel-level refinement pathway atop patch tokens, PixelFlow [8] operates
+across multiple spatial scales, and Pixel MeanFlow [59] adapts MeanFlow [19] for few-step pixel generation.
+While manifold-constrained guidance such as CFG++ [13] mitigates off-manifold drift during two-pass sam-
+pling, guidance distillation [19, 65] folds guidance into a single forward pass. Unlike generation-only pixel
+models, PITA handles both clean visual inputs and noisy generation targets through a bidirectional pixel
+interface, and embeds single-pass EMA guidance into raw-pixel training to combine half-NFE efficiency with
+high-guidance manifold stability.
+Representation alignment. REPA [103] accelerates diffusion training without inference overhead by aligning
+intermediate denoiser features with a frozen vision teacher, a strategy extended to raw-pixel generation in
+PixelDiT [104] and to multi-teacher pixel supervision in PixelDense [100]. However, prior alignment methods
+supervise only noisy generation inputs and leave clean understanding inputs unaligned. In contrast, Dual
+Bi-REPA aligns a single middle layer to complementary geometric and semantic teachers across both noisy
+generation and clean understanding pathways during training, and discards all teachers and projectors at
+inference.
+Continuous language flows. Diffusion-LM [43] and Embedded Language Flows [25] generate text by denoising
+continuous token embeddings and mapping the final states to discrete words, an approach extended to
+multimodal modeling by JUICE [40] and MF-1 [82]. Meanwhile, discrete masked diffusion models such as
+MDLM [74] and LLaDA [66] demonstrate confidence-based iterative unmasking. Motivated by these works,
+our method uses elevated text noise to encourage visual grounding. It locks confident predictions directly
+onto their clean predicted endpoints during sampling, preserving parallel refinement while improving lexical
+accuracy.
+C
+Additional Method Details
+C.1
+Bidirectional Pixel Interface Formulation
+This subsection formalizes the convolution-free bidirectional pixel interface introduced in Section 2.2. Let
+p denote the patch size, dpix the sub-pixel channel width, dcomp the compacted token dimension, rada the
+AdaLN bottleneck rank, and d the Transformer hidden size, with concrete values listed in Appendix D.
+Bottom-up pixel encoder. Given noisy patch vectors zI,n ∈R3p2
+and per-patch noise levels tI,n ∈[0, 1], a
+linear skip branch with 2D sinusoidal positional encodings forms the base patch token h(0)
+I,n = WskipzI,n +
+p2D
+n
+∈Rd. In parallel, each patch is reshaped into p2 RGB pixels zpix
+I,n ∈Rp2×3 and lifted to sub-pixel tokens
+u(0)
+n
+= zpix
+I,nWin + Psub ∈Rp2×dpix. Inside each patch, full-resolution pixel queries attend to spatially pooled
+keys and values over local pixel neighborhoods, reducing intra-patch attention cost while preserving pixel-
+level detail. Stabilized RMSNorm [107] on inputs, queries, and keys bounds Jacobian norms on noisy pixels,
+followed by a residual per-pixel SwiGLU block yielding refined sub-pixel states un ∈Rp2×dpix. Factored
+compaction then merges sub-pixel detail into the base patch token through the noise-aware gate,
+hI,n = h(0)
+I,n + (1 −tI,n)2 Wup SiLU
+(︁
+Wdown vec(un)
+)︁
+,
+(15)
+where Wdown ∈Rdcomp×p2dpix and Wup ∈Rd×dcomp is zero-initialized. The gate stays fully open on clean
+inputs and vanishes on pure noise, preventing high-noise amplification during generation.
+Top-down pixel decoder. From final backbone visual tokens sI,n ∈Rd, the decoder initializes sub-pixel states
+purely from semantic features without noisy-input skip connections,
+y(0)
+n
+= reshape
+(︂
+Vup SiLU
+(︁
+Vdown sI,n
+)︁)︂
++ Qsub ∈Rp2×dpix,
+(16)
+24
+and refines them through stacked pixel Transformer blocks. In each block, a low-rank pixel-wise AdaLN
+projection maps sI,n through rank rada to modulation tensors γn,1, βn,1, αn,1, γn,2, βn,2, αn,2 ∈Rp2×dpix. To
+exchange pixel information across patch borders without convolutions, modulated sub-pixel features ˜yn =
+RMSNorm(yn) ⊙(1 + γn,1) + βn,1 are compressed per patch into cn = RMSNorm(Wc vec(˜yn)) ∈Rdcomp,
+processed by global self-attention across all N patches with normalized 2D RoPE [79] and QK-RMSNorm,
+and expanded back to sub-pixel space,
+y′
+n = yn + αn,1 ⊙reshape
+(︂
+We Wo Attn2D-RoPE(c)n
+)︂
+,
+yout
+n
+= y′
+n + αn,2 ⊙SwiGLU
+(︂
+RMSNorm(y′
+n) ⊙(1 + γn,2) + βn,2
+)︂
+.
+(17)
+After the final block, RMSNorm and a zero-initialized linear readout map the refined sub-pixel states directly
+to clean RGB patch predictions ˆxI,n ∈Rp2×3.
+C.2
+Unified Training Objective, Time Shifting, and Dual Bi-REPA
+Input scaling and training regimes. Following Section 2.1, each RGB image is partitioned into non-overlapping
+patches xI ∈[−1, 1]N×dI, and frozen text encoder hidden states are rescaled by a fixed empirical scale factor
+of 0.2 to form continuous states xT ∈RL×dT . Under the linear interpolants in Equation (3), training mixes
+three regimes, namely text-to-image generation with clean text, visual understanding with clean images and
+question prefixes, and joint generation with noise on both modalities.
+Clamped x-prediction and text noise scaling.
+Consider any single token with clean state x, noise level
+t ∈(0, 1], and scaled Gaussian noise ˜ϵ, denoting ϵI,n for image patch n or σT ϵT,ℓfor text token ℓ. Along the
+linear path, eliminating ˜ϵ from the conditional velocity target gives
+z = (1 −t)x + t˜ϵ,
+v⋆= ˜ϵ −x = z −x
+t
+.
+(18)
+For any floor tmin ∈(0, 1) and t ≥tmin, the induced velocity ˆv from clean prediction ˆx in Equation (4)
+satisfies [41]
+∥ˆv −v⋆∥2
+2 = 1
+t2 ∥ˆx −x∥2
+2,
+ˆv⋆= z −E[x | z, t]
+t
+= E[v⋆| z, t],
+(19)
+so over the unclamped regime t ≥tmin, velocity matching equals exact t−2-weighted clean-data regression and
+the Bayes-optimal x-predictor recovers the exact marginal velocity field ˆv⋆. On the low-probability near-zero
+tail 0 < t < tmin, clamping only the denominator of ˆv at tmin bounds the gradient scale with respect to ˆx at
+t−2
+min to avoid t−2 divergence, trading exact clean-manifold optimality on this tail for numerical stability. On
+the text branch, raising σT suppresses text-only shortcuts, as shown in Figure 8b. Let cT = d−1
+T E[∥xT,ℓ∥2
+2]
+denote the corpus-level per-coordinate second moment of the rescaled text states. Under independent zero-
+mean Gaussian noise, the expected squared velocity norm is
+E
+[︁
+∥v⋆
+T,ℓ∥2
+2
+]︁
+= E
+[︁
+∥xT,ℓ∥2
+2
+]︁
++ dT σ2
+T = dT (cT + σ2
+T ),
+(20)
+which reduces to dT (1 + σ2
+T ) when cT = 1 and motivates setting λT ∝(1 + σ2
+T )−1 to keep text velocity
+gradients bounded as σT increases.
+All concrete dimensions and hyperparameter values are summarized
+in Appendix D.
+Theorem C.1 (Visual grounding transition under high-noise text flows). Consider an equiprobable binary
+answer pair {x+, x−} ⊂RdT separated by Euclidean distance ∆= ∥x+ −x−∥2 > 0, corrupted by the forward
+text flow zT = (1−t)x0 +σT tϵ with ϵ ∼N(0, IdT ) and σT > 0. When the ground-truth answer is determined
+by the image, the normalized Bayes-optimal visual information gain, defined as the fraction of prior answer
+variance unresolved by an image-blind text denoiser ˆxblind(zT , t) = E[x0 | zT , t], equals
+g(t, σT ; ∆) = E
+[︁
+∥x0 −ˆxblind(zT , t)∥2
+2
+]︁
+∆2/4
+= 1 −EZ∼N (0,1)
+[︁
+tanh(u2 + uZ)
+]︁
+≤exp
+(︃
+−∆2
+8σ2
+T
+(1 −t)2
+t2
+)︃
+,
+(21)
+for every t ∈(0, 1), where u = 1−t
+t
+∆
+2σT
+. Consequently, for any fixed ∆> 0 and time distribution p(t) on
+[0, 1] with Pt∼p(t)(t ∈(0, 1)) > 0, the expected visual grounding fraction ¯g(σT ) = Et∼p(t)[g(t, σT ; ∆)] increases
+25
+strictly with σT from P(t = 1) as σT →0+ to 1 −P(t = 0) as σT →∞, while setting λT ∝(1 + σ2
+T )−1 keeps
+the velocity gradient scale bounded via Equation (20).
+Proof. Shift coordinates so that x± = ±d with ∥d∥2 = ∆/2 > 0 and unit direction ˆd = d/∥d∥2. For any
+t ∈(0, 1), the scalar projection y = ˆd⊤zT is a sufficient statistic for x0, with half log-likelihood ratio L =
+(1−t)∆
+2σ2
+T t2 y. Conditioned on x0 = +d, y = (1 −t)∆/2 + σT tZ yields L = u2 + uZ and ˆxblind(zT , t) = d tanh(L).
+By orthogonality of the conditional expectation, E[∥x0 −ˆxblind∥2
+2] = ∥d∥2
+2 −E[x⊤
+0 ˆxblind] = (∆2/4)
+(︁
+1 −
+EZ[tanh(u2 + uZ)]
+)︁
+. Writing the normalized conditional variance as 4p(+ | y)p(−| y) ≤2
+√︁
+p(+ | y)p(−| y)
+and integrating against the mixture density yields the Bhattacharyya upper bound
+∫︁√︁
+p+(y)p−(y) dy =
+exp(−u2/2). For strict monotonicity, differentiating under the expectation for u > 0 and applying Stein’s
+lemma EZ[Z sech2(u2 + uZ)] = −2u EZ[tanh(u2 + uZ) sech2(u2 + uZ)] gives
+∂g
+∂u = −EZ
+[︁
+(2u + Z) sech2(L)
+]︁
+= −2u EZ
+[︁
+(1 −tanh L) sech2(L)
+]︁
+< 0,
+since 1−tanh L > 0 and sech2(L) > 0 everywhere. Because u decreases strictly with σT on t ∈(0, 1) whenever
+∆> 0, taking the expectation over t ∼p(t) with P(t ∈(0, 1)) > 0 proves that ¯g(σT ) increases strictly with
+σT . Finally, g(0, σT ; ∆) = 0 and g(1, σT ; ∆) = 1 directly from the definition. On t ∈(0, 1), the upper bound
+exp(−u2/2) implies g(t, σT ; ∆) →0 as σT →0+, whereas tanh(u2 + uZ) →0 pointwise as σT →∞gives
+g(t, σT ; ∆) →1 by dominated convergence. Applying dominated convergence over t ∼p(t) yields the stated
+limits of ¯g(σT ).
+Table 9 Empirical verification of Theorem C.1 on rescaled Flan-T5-Small embeddings. Evaluated under our
+logit-normal training schedule on (0, 1) with mean 1.5 and std 0.8, where visual grounding exceeds 80% near σT ≈∆/3.
+Strongest visual grounding per row is in bold.
+Quantity
+σT = 0.5
+σT = 1.0
+σT = 3.0
+Theory ¯g(σT ), POPE binary ∆= 9.59 ↑
+18.9%
+42.6%
+80.2%
+Theory ¯g(σT ), VQA top-100 ∆= 9.31 ↑
+19.7%
+43.7%
+80.9%
+Exact blind 100-way MAP retrieval ↓
+72.1%
+42.8%
+10.7%
+Empirical visual attention mass ↑
+13.2%
+15.4%
+31.6%
+Resolution-aware time shifting. Following Li et al. [40], Li and He [41], scaling image resolution from R0 ×R0
+to R × R by α = R/R0 increases the pixel count of any fixed semantic region by a factor of α2, raising its
+regional SNR by the same factor under independent per-pixel noise. Matching regional SNR across resolutions
+yields the strictly increasing bijection
+tI = ϕα(u) =
+α u
+1 + (α −1)u,
+u ∈[0, 1],
+(22)
+which satisfies ϕα(u) > u on (0, 1) for all α > 1 and shifts sampling density toward higher noise levels. We
+apply Equation (22) to logit-normal base timesteps during training and to uniform grids at inference, scaling
+α with resolution for zero-shot higher-resolution extrapolation in Appendix D.5.
+Single-pass in-network CFG. We condition PITA on the guidance scale ω ≥1 via a scalar sinusoidal embed-
+ding. On text-to-image batches, we drop the text condition to the null prompt ∅with probability pdrop at
+ω = 1. On the remaining text-to-image batches, with probability pcfg we sample ω ∼U[ωmin, ωmax], evaluate
+the detached EMA model fθ−at ω = 1 under both xT and ∅, and regress against the EMA-guided target
+vcfg
+I (ω) in Equation (6). Define the exact conditional and unconditional marginal velocity fields as
+¯vI(zI, xT ) = E
+[︁
+v⋆
+I | zI, tI, xT
+]︁
+,
+¯vI(zI, ∅) = E
+[︁
+v⋆
+I | zI, tI
+]︁
+.
+(23)
+Lemma C.2 (Conditional equivalence of single-pass EMA guidance). Given fixed EMA parameters θ−and
+guidance scale ω ≥1, the single-pass target vcfg
+I (ω) in Equation (6) satisfies
+E
+[︂
+vcfg
+I (ω)⃓⃓⃓
+zI, tI, xT
+]︂
+= ¯vI(zI, xT ) + (ω −1)
+(︂
+ˆvθ−(zI, xT ) −ˆvθ−(zI, ∅)
+)︂
+,
+(24)
+26
+which reduces identically to ¯vI(zI, xT ) when ω = 1.
+Under the exact-teacher assumption that the EMA
+velocity estimates match the marginal fields in Equation (23), the unique Bayes-optimal velocity predictor ˆv⋆
+I
+under squared error recovers standard two-pass CFG in a single forward pass,
+ˆv⋆
+I = E
+[︂
+vcfg
+I (ω)⃓⃓⃓
+zI, tI, xT
+]︂
+= ¯vI(zI, ∅) + ω
+(︂
+¯vI(zI, xT ) −¯vI(zI, ∅)
+)︂
+.
+(25)
+Proof. Because θ−is fixed, both ˆvθ−(zI, xT ) and ˆvθ−(zI, ∅) are deterministic functions of (zI, tI, xT ). Taking
+conditional expectations of Equation (6) by linearity yields Equation (24), which reduces to ¯vI(zI, xT ) when
+ω = 1. Under the exact-teacher assumption, substituting ˆvθ−= ¯vI gives E[vcfg
+I (ω) | zI, tI, xT ] = ¯vI(zI, ∅) +
+ω(¯vI(zI, xT ) −¯vI(zI, ∅)). Because squared-error risk is uniquely minimized by the conditional expectation,
+the Bayes-optimal predictor ˆv⋆
+I equals this guided field, proving Equation (25).
+Pixel-manifold stability at high guidance scales. Although Lemma C.2 holds in expectation under exact
+marginal fields, explicit two-pass CFG linearly extrapolates clean pixel estimates at each step and pushes
+predictions outside [−1, 1] at large ω, whereas single-pass guidance produces guided clean estimates directly
+inside the network rather than linearly extrapolating two outputs at inference. Table 10 compares both
+modes on the same unified PITA 2.1B checkpoint across 160 balanced GenEval prompts with 640 images
+per setting. From ω = 5.2 to ω = 10.0, two-pass 50-NFE CFG exhibits severe pixel overshoot and sharp
+prompt-following degradation, while single-pass 25-NFE guidance keeps out-of-bounds pixels below 2% and
+continues to improve compositional accuracy.
+Table 10
+Single-pass versus two-pass CFG stability on PITA 2.1B across 160 GenEval prompts with 640
+images per setting. All rows evaluate the same unified checkpoint, with better values per column in bold.
+Mode and Budget
+ω = 1.5
+ω = 3.0
+ω = 4.5
+ω = 5.2
+ω = 6.0
+ω = 8.0
+ω = 10.0
+Unclamped pixel overshoot |x| > 1 in percent, lower is better
+Two-pass CFG, 50 NFE
+0.69
+1.06
+1.73
+2.08
+2.47
+4.29
+8.18
+Single-pass CFG, 25 NFE
+0.85
+1.27
+1.33
+1.38
+1.48
+1.83
+1.91
+Maximum absolute pixel value max |x|, lower is closer to [−1, 1]
+Two-pass CFG, 50 NFE
+1.33
+1.58
+2.07
+2.70
+4.13
+5.90
+9.41
+Single-pass CFG, 25 NFE
+1.32
+1.49
+1.42
+1.45
+1.52
+1.63
+1.59
+GenEval score on 160 prompts, higher is better
+Two-pass CFG, 50 NFE
+0.897
+0.891
+0.896
+0.886
+0.875
+0.812
+0.750
+Single-pass CFG, 25 NFE
+0.903
+0.907
+0.908
+0.904
+0.915
+0.924
+0.929
+Bidirectional dual-teacher alignment and detached readout. Given a student grid of G × G patches and
+frozen vision teachers with patch size pt, we bicubically resize each training image to ptG × ptG. Therefore,
+teacher and student grids align 1-to-1 without feature-map resampling. At middle layer Lalign, a training-
+only MLP projector gϕ maps visual states smid
+I,n to unit-normalized predictions ˆfn targeting fn as defined
+in Equation (7). By the Cauchy–Schwarz inequality [78], the pointwise target optimum ˆfn = fn, which is
+attainable on the clean pathway tI = 0, allocates exactly half of the unit squared norm to each teacher
+regardless of their differing feature dimensions. On the noisy generation pathway tI > 0, the conditional
+Bayes optimum is E[fn | zI]/∥E[fn | zI]∥2, allocating norm across the two teachers in proportion to their
+conditional predictability at noise level tI. Let Mgen and Mclean denote the batch-patch index sets with
+tI,b,n > 0 and tI,b,n = 0. The empirical alignment loss corresponding to Equation (8) is
+LBi-REPA = λgen
+⎛
+⎝1 −
+1
+|Mgen|
+∑︂
+(b,n)∈Mgen
+⟨ˆfb,n, fb,n⟩
+⎞
+⎠+ λclean
+⎛
+⎝1 −
+1
+|Mclean|
+∑︂
+(b,n)∈Mclean
+⟨ˆfb,n, fb,n⟩
+⎞
+⎠.
+(26)
+For cross-architecture transfer in Section 3.3, we attach the same projector and loss at Lalign of each frozen-
+codec baseline; both vision teachers and gϕ are discarded after training.
+27
+The cross-modal text readout head HT is trained under stop-gradient isolation from the flow trunk on
+perturbed target text states while keeping question prefixes clean,
+˜zT,ℓ= ρℓxT,ℓ+ (1 −ρℓ) ηℓ,
+ρℓ= sigmoid(ξℓ),
+(27)
+where ξℓ∼N(µρ, σ2
+ρ) and ηℓ∼N(0, IdT ) are sampled independently per slot.
+Combining LFM, Equa-
+tion (26), and LCE yields the total objective in Equation (9), with all layer indices and loss weights listed
+in Appendix D.
+C.3
+Inference and Sampling Algorithms
+Stochastic text stepping and Manifold-Snap decoding. Let 1 = t0 > t1 > · · · > tK = 0 be a K-step text
+schedule with step size ∆ts = ts −ts+1 > 0 for s ∈{0, . . . , K −1}, and let z(s)
+T
+∈RL×dT denote the text state
+at step s. With mixing rate γ ≥0 and fresh independent noise ˜ϵs ∼N(0, σ2
+T I), unlocked text slots undergo
+ELF-SDE stochastic re-noising via
+˜z(s)
+T
+= βs z(s)
+T
++ (1 −βs) ˜ϵs,
+βs =
+{︄
+1,
+s = 0,
+clip(1 −γ ∆ts, 0, 1),
+s > 0.
+(28)
+Let ˆxT,c and ˆxT,u denote the conditional and unconditional text predictions evaluated on clean pixels at
+tI = 0 and pure noise at tI = 1. Under effective noise level teff = 1 −βs(1 −ts) and image guidance scale
+ωI ≥1, unlocked slots advance by guided Euler stepping,
+vT,c =
+˜z(s)
+T
+−ˆxT,c
+max(teff, tmin),
+vT,u =
+˜z(s)
+T
+−ˆxT,u
+max(teff, tmin),
+vT = vT,u + ωI(vT,c −vT,u),
+z(s+1)
+T
+= ˜z(s)
+T
+−(teff −ts+1)vT .
+(29)
+Proposition C.3 (Single-step noise variance and convex endpoint form on unlocked text slots). Assume
+that at step s, an unlocked text slot satisfies z(s)
+T
+= (1−ts)xT +ts˜ϵprev with ˜ϵprev ∼N(0, σ2
+T I) independent of
+˜ϵs. Then two single-step properties hold on unlocked slots for every s ∈{0, . . . , K −1}. First, Equation (28)
+decomposes as ˜z(s)
+T
+= (1 −teff)xT + ns with teff ∈[ts, 1], and each scalar entry ns,j satisfies
+Var(ns,j) =
+(︁
+t2
+eff −2βs(1 −βs)ts
+)︁
+σ2
+T ≤t2
+effσ2
+T .
+(30)
+Thus re-noising is conservatively sub-marginal whenever βs ∈(0, 1) and ts > 0, preventing variance inflation
+with a discrepancy that vanishes as ts →0 or βs ∈{0, 1}. Second, whenever teff ≥tmin, Equation (29)
+reduces to the convex combination
+z(s+1)
+T
+= ts+1
+teff
+˜z(s)
+T
++
+(︃
+1 −ts+1
+teff
+)︃
+ˆxT,cfg,
+ˆxT,cfg = (1 −ωI)ˆxT,u + ωI ˆxT,c,
+(31)
+with weight ts+1/teff ∈[0, 1), reaching ˆxT,cfg at ts+1 = 0. Both properties apply per step to unlocked slots
+rather than characterizing full trajectories under discrete locking.
+Proof. Substituting z(s)
+T
+= (1 −ts)xT + ts˜ϵprev into Equation (28) gives
+˜z(s)
+T
+= βs(1 −ts)xT + βsts˜ϵprev + (1 −βs)˜ϵs
+⏞
+⏟⏟
+⏞
+ns
+.
+Matching 1−teff = βs(1−ts) yields teff = (1−βs)+βsts. Because βs, ts ∈[0, 1], both teff−ts = (1−βs)(1−ts) ≥
+0 and 1 −teff = βs(1 −ts) ≥0 hold, so teff ∈[ts, 1]. By independence of ˜ϵprev and ˜ϵs, expanding t2
+eff yields
+t2
+eff =
+(︁
+(1 −βs) + βsts
+)︁2
+= (1 −βs)2 + β2
+st2
+s + 2βs(1 −βs)ts,
+Var(ns,j) =
+(︁
+β2
+st2
+s + (1 −βs)2)︁
+σ2
+T =
+(︁
+t2
+eff −2βs(1 −βs)ts
+)︁
+σ2
+T ≤t2
+effσ2
+T ,
+28
+where the inequality holds because βs(1 −βs) ≥0 and ts ≥0, proving Equation (30).
+For the second part, when teff ≥tmin, expanding vT in Equation (29) cancels ˜z(s)
+T
+inside vT,c −vT,u,
+vT = ˜z(s)
+T
+−ˆxT,u
+teff
++ ωI
+(︄
+˜z(s)
+T
+−ˆxT,c
+teff
+−˜z(s)
+T
+−ˆxT,u
+teff
+)︄
+= ˜z(s)
+T
+−ˆxT,u −ωI(ˆxT,c −ˆxT,u)
+teff
+= ˜z(s)
+T
+−ˆxT,cfg
+teff
+.
+Substituting vT into the Euler update gives
+z(s+1)
+T
+= ˜z(s)
+T
+−teff −ts+1
+teff
+(︁˜z(s)
+T
+−ˆxT,cfg
+)︁
+=
+(︃
+1 −teff −ts+1
+teff
+)︃
+˜z(s)
+T
++ teff −ts+1
+teff
+ˆxT,cfg = ts+1
+teff
+˜z(s)
+T
++
+(︃
+1 −ts+1
+teff
+)︃
+ˆxT,cfg.
+Since teff ≥ts > ts+1 ≥0, we have ts+1/teff ∈[0, 1), and setting ts+1 = 0 at the final step gives z(K)
+T
+= ˆxT,cfg,
+completing the proof.
+Proposition C.3 directly motivates Manifold-Snap. While Equation (30) shows that continuous ELF-SDE
+stepping avoids variance inflation on unlocked slots, Equation (31) shows that affine extrapolation ˆxT,cfg can
+overshoot the clean text manifold when ωI > 1, whereas ˆxT,c remains on-manifold. Manifold-Snap therefore
+combines four rules over K steps, summarized in Algorithm 1. First, locking begins only at a delayed start
+step s0 so global syntax stabilizes under continuous ELF-SDE evolution. Second, for s ∈{s0, . . . , K −2}, the
+detached readout head HT scores the unguided prediction ˆxT,c and selects unlocked slots whose top softmax
+probability exceeds a linearly annealed threshold decreasing from τstart to τend,
+τs = τstart +
+s −s0
+max(K −2 −s0, 1)(τend −τstart).
+(32)
+Third, adjacent duplicate suppression rejects any non-special candidate duplicating an already-locked neigh-
+bor and keeps only the higher-confidence slot on simultaneous adjacent ties. Fourth, accepted slots lock
+directly onto ˆxT,c,ℓat tT,ℓ= 0 without external re-encoding; once an EOS token locks at slot ℓeos, all trailing
+positions ℓ> ℓeos lock as PAD and decoding exits early once every slot is locked.
+Algorithm 1 Manifold-Snap parallel text decoding.
+Require: Clean image xI, prefix states on P, answer slots A, schedule 1 = t0 > · · · > tK = 0, start step s0,
+thresholds τstart, τend.
+1: Lock prefix slots at t = 0; initialize answer slots A with noise N(0, σ2
+T I).
+2: for s = 0 to K −1 do
+3:
+if all slots in A are locked then break
+4:
+Re-noise unlocked slots to ˜z(s)
+T
+at teff via Equation (28); keep locked slots at t = 0.
+5:
+Predict conditional ˆxT,c and unconditional ˆxT,u with fθ.
+6:
+Advance unlocked slots to z(s+1)
+T
+via guided Euler step Equation (29).
+7:
+if s0 ≤s ≤K −2 then
+8:
+Score unguided ˆxT,c with HT to obtain tokens ˆyℓand confidences cℓ.
+9:
+Select unlocked slots with cℓ≥τs via Equation (32) and suppress adjacent duplicates.
+10:
+Lock selected slots onto ˆxT,c,ℓat tT,ℓ= 0.
+11:
+if EOS locks at ℓeos then lock all trailing slots ℓ> ℓeos as PAD.
+12:
+end if
+13: end for
+14: return Decoded tokens from HT on A up to the first EOS.
+Patch-exact local pixel editing and coupled planning. Given a binary pixel edit mask Mpix ∈{0, 1}H×W ,
+where 1 marks pixels to regenerate and 0 marks pixels to preserve, partition the N image patches into unedited
+29
+patches K, on which Mpix vanishes identically, and edited or boundary patches E = {1, . . . , N}\K. Initialize
+z(0)
+I,n = xI,n on K and z(0)
+I,n = ϵ0,n ∼N(0, IdI) on E. Along a shifted K-step schedule 1 = t0 > · · · > tK = 0
+with single-pass guidance, we set tI,n = 0 on K and tI,n = ts on E at each step s ∈{0, . . . , K −1}. Unedited
+patches remain fixed at z(s+1)
+I,n
+= z(s)
+I,n for all n ∈K. On each patch n ∈E, given the network endpoint
+prediction ˆx(s)
+I,n, intermediate steps with ts+1 > 0 combine an Euler update with sub-patch trajectory pinning,
+z(s)
+next,n = z(s)
+I,n −ts −ts+1
+ts
+(︁
+z(s)
+I,n −ˆx(s)
+I,n
+)︁
+,
+z(s+1)
+I,n
+= Mn ⊙z(s)
+next,n + (1 −Mn) ⊙
+(︁
+(1 −ts+1)xI,n + ts+1ϵ0,n
+)︁
+,
+(33)
+where Mn ∈{0, 1}dI is the flattened binary mask inside patch n replicated across RGB channels and ⊙
+denotes the elementwise product. At the final step tK = 0, patches in E retain the direct neural output
+z(K)
+I,n = ˆx(K−1)
+I,n
+without post-processing pixel replacement.
+Remark C.4 (Scope of exact preservation and codec reconstruction ceiling). Let K denote the set of 16×16
+patches completely disjoint from the binary edit mask. Because Algorithm 2 pins every patch in K to its
+clean RGB source at tI = 0 and restricts velocity updates to its complement, pixels inside K remain bit-exact
+with zero MSE and zero masked LPIPS over K by construction, where masked LPIPS zeros out E before
+feature extraction so convolutional receptive fields do not cross into edited patches. Patches straddling the
+mask boundary are denoised jointly under sub-patch guidance to blend lighting and color seamlessly, which
+accounts for the finite whole-background PSNR of 29.17 dB alongside 100.0% out-of-patch exactness. By
+contrast, frozen-codec latent flows reconstruct the entire canvas through DI(EI(xI)) even when background
+latents stay fixed: on the same 161 PIE-Bench++ images under an identity round-trip with no editing,
+JUICE-2B-SigLIP2 is capped at 23.13 dB full-image and 24.40 dB background PSNR, and JUICE-2B-DINO
+at 23.89 dB full-image and 25.38 dB background PSNR, incurring lossy error that compounds across editing
+rounds.
+Algorithm 2 Patch-exact sub-patch local pixel editing.
+Require: Source image xI, edit prompt xT , pixel mask Mpix, shifted schedule 1 = t0 > · · · > tK = 0.
+1: Partition patches into unedited set K and edited set E from Mpix.
+2: Set z(0)
+I,n ←xI,n on K and sample z(0)
+I,n = ϵ0,n ∼N(0, I) on E.
+3: for s = 0 to K −1 do
+4:
+Set tI,n ←0 on K and tI,n ←ts on E; predict ˆx(s)
+I
+via single-pass fθ.
+5:
+Keep unedited patches fixed as z(s+1)
+I,n
+←z(s)
+I,n on K.
+6:
+if ts+1 > 0 then
+7:
+Update patches on E via Euler step and sub-patch pinning Equation (33).
+8:
+else
+9:
+Set z(K)
+I,n ←ˆx(K−1)
+I,n
+on E without post-processing replacement.
+10:
+end if
+11: end for
+12: return Edited RGB image from ˆxI = z(K)
+I
+.
+Order-free coupled spatial planning. For coupled planning in Table 5, observed grid patches belong to K,
+unknown path patches belong to E, and the prompt prefix stays fixed at tT = 0. Under a shared budget of
+K backbone evaluations, independent and single-order baselines split the budget into K/2 image steps and
+K/2 text steps, whereas coupled sampling executes all K evaluations jointly. At step s ∈{0, . . . , K −1},
+unknown image patches and answer text tokens advance synchronously along
+tI
+s = ϕα
+(︂
+1 −s
+K
+)︂
+,
+tT
+s = 1 −s
+K .
+(34)
+On the text branch, we use pure ELF-SDE stepping without token locking or adjacent duplicate suppression,
+preserving legitimate consecutive identical moves while visual paths and action sequences refine each other
+without fixing a modality order. We list all sampling hyperparameters in Appendix D.
+30
+D
+Implementation and Evaluation Details
+D.1
+Model Specifications and Training Setup
+Model specifications. Table 11 summarizes the architecture dimensions and deployed parameter counts across
+the 199M, 665M, and 2.1B PITA models, corresponding to 0.20B, 0.66B, and 2.18B trainable parameters
+and 0.23B, 0.70B, and 2.22B total deployed parameters including the frozen 35.3M text encoder. All three
+scales use patch size 16, SwiGLU [76] feed-forward layers, a two-block bidirectional pixel interface, and a 512-
+dimensional text space obtained by dividing frozen Flan-T5-Small hidden states by a fixed empirical scale
+factor of 0.2. During training, Dual Bi-REPA supervises layer Lalign with patch-14 frozen DINOv2-Base
+of dimension 768 and frozen SigLIP2-SO400M of dimension 1152 through a two-layer SiLU MLP projector;
+both teachers and the projector are removed at inference, leaving zero external visual encoder or decoder
+parameters.
+Table 11 Model specifications and deployed parameter breakdown across PITA scales.
+Specification
+199M
+665M
+2.1B
+Joint Multimodal Blocks
+10
+15
+24
+Text Preamble Blocks
+2
+4
+4
+Hidden Size
+768
+1216
+1792
+Attention Heads
+12
+19
+28
+Alignment Layer Lalign
+6
+8
+10
+Text Readout Blocks
+1
+1
+3
+Shared Trunk Parameters
+160.4M
+614.3M
+2025.8M
+Bidirectional Pixel Interface
+14.4M
+15.1M
+20.2M
+Text Readout Head
+24.4M
+35.5M
+133.9M
+Frozen Visual Encoder and Decoder
+0
+0
+0
+Frozen Text Encoder
+35.3M
+35.3M
+35.3M
+Total Deployed Parameters
+0.23B
+0.70B
+2.22B
+Two-stage training setup. Table 12 lists the training hyperparameters for the 2.1B PITA model. Stage 1
+pretrains from scratch at 256×256 resolution, and Stage 2 fine-tunes at 384×384 resolution with a longer text
+canvas while keeping normalized 2D RoPE coordinates anchored to the base grid. During Stage 2, we reduce
+the Dual Bi-REPA weights from 0.50 to 0.06 once the middle-layer representation has converged, retaining
+semantic regularization while prioritizing high-resolution pixel fidelity and downstream task adaptation. The
+199M and 665M scaling runs in Figure 10 follow the same Stage-1 optimization setup so training token budgets
+align across scales. In both stages, we apply Muon [30] to two-dimensional trunk weights and AdamW [55]
+to embeddings, norms, and readout heads.
+Leak-free bidirectional text encoding for VQA. Because Flan-T5-Small is a bidirectional encoder, encoding
+a concatenated question-answer sequence once would leak answer information into the clean question prefix
+states. Following the separation protocol of Li et al. [40], every VQA training pair with question prefix length
+m is encoded twice. First, the full sequence is passed through Flan-T5-Small and divided by 0.2 to produce
+target states xfull
+T
+∈RL×dT . Second, all positions ℓ≥m are zeroed out and the encoder attention mask is
+restricted strictly to ℓ< m + 1, yielding answer-free prefix states xpref
+T
+∈RL×dT that never attend to answer
+tokens. The effective training canvas xeff
+T overwrites all question prefix and padding positions with xpref
+T
+while
+retaining xfull
+T
+only on valid answer slots,
+xeff
+T,ℓ=
+{︄
+xpref
+T,ℓ,
+ℓ< m or slot ℓis PAD,
+xfull
+T,ℓ,
+otherwise.
+(35)
+During both flow matching and detached readout head training, question prefix slots ℓ< m stay pinned to
+xpref
+T,ℓat tT,ℓ= 0, slots beyond the answer window ℓ≥m + W are masked from attention, and answer slots
+31
+receive forward noise. At inference, only the question prefix is encoded with the identical mask ℓ< m + 1,
+matching training prefix states exactly with zero answer leakage.
+Table 12 Two-stage training hyperparameters for the 2.1B PITA model.
+Hyperparameter
+Stage 1 Pretraining
+Stage 2 Fine-Tuning
+Image Resolution and Visual Tokens
+256×256, 256 tokens
+384×384, 576 tokens
+Text Canvas Length
+128
+256
+Optimizer
+Muon trunk + AdamW heads
+Muon trunk + AdamW heads
+Peak Learning Rate
+1×10-3
+4.5×10-5 to 8×10-5
+Global Batch Size
+3,072
+1,152
+Time Shift α
+2.2
+5.8
+Image Base Time Distribution
+LogitNormal, mean −0.2, std 0.9
+LogitNormal, mean −0.2, std 0.9
+Text Base Time Distribution
+LogitNormal, mean 1.5, std 0.8
+LogitNormal, mean 1.5, std 0.8
+Text Noise Scale σT and Weight λT
+2.5 / 0.20
+2.5 / 0.25
+Single-Pass CFG Prob. pcfg and Range ω
+0.50 / 1.5-5.0
+0.70 / 1.5-7.0
+Text Conditioning Drop Prob. pdrop
+0.10
+0.10
+Dual Bi-REPA Weights λgen / λclean
+0.50 / 0.50
+0.06 / 0.06
+Readout Cross-Entropy Weight λCE
+0.20
+0.20
+Readout Perturbation µρ / σρ
+0.60 / 0.80
+0.80 / 0.80
+Velocity Clamping Floor tmin
+0.05
+0.05
+D.2
+Controlled Comparison Protocol
+Shared controls and parameter counts. Table 13 details the setup for all controlled experiments in Sec-
+tions 3.3 and 3.4. Every run trains from scratch on identical multimodal data with global batch size 512,
+256 visual tokens per image, identical step budgets, and the same evaluation harness. Controlled PITA runs
+set σT = 2.0, λT = 0.25, λgen = λclean = 0.50, µρ = 0.80, and σρ = 0.80. All three paradigms share the
+same frozen 35.3M Flan-T5-Small text encoder; even before adding frozen visual codecs, the RAE flow trunks
+contain slightly more trainable parameters than PITA at both scales.
+Matched experimental settings and 60k schedules.
+We use matched experimental settings across all
+paradigms, as detailed in Table 13.
+Under matched 25-step T2I and 16-step VQA budgets, RAE base-
+lines receive twice the T2I NFE at 50 versus 25 due to two-pass CFG, and swapping ODE and ELF-SDE on
+VQA leaves cross-paradigm rankings unchanged, with 665M PITA reaching 1001.6 MME-P and 81.3 POPE
+under pure ODE at 60k steps. For 60k-step runs, PITA resumes from its constant-learning-rate checkpoint
+before cosine decay starts, and RAE baselines resume from constant-learning-rate step 30k, so every 60k
+curve matches continuous from-scratch training.
+Exact training and inference FLOPs. Table 14 reports exact 665M training and inference FLOPs measured
+via PyTorch FlopCounterMode, accounting for all backbone, readout, EMA CFG, text-encoder, and vision-
+teacher passes. Per training sample, Raw-Pixel + Dual Bi-REPA uses 1.11× the FLOPs of SigLIP2 + RAE
+and 1.18× that of DINOv2 + RAE, while cutting single-query inference FLOPs by 2.1× on T2I and over 8×
+on VQA under default deployment budgets.
+D.3
+Training Data, Curriculum, and Decontamination
+All training corpora come exclusively from public datasets with no proprietary data, spanning image-text
+captioning and generation datasets [3, 6, 7, 10, 47, 48, 67, 80, 87] alongside visual understanding, spatial
+reasoning, diagram, and OCR datasets [1, 4, 21, 28, 29, 33, 34, 37, 50, 57, 58, 62–64, 75, 83, 99], as summarized
+in Table 15.
+Stage 1 pretraining. The 199M, 665M, and 2.1B scaling models are trained from scratch at 256×256 for
+80,000 steps with a batch size of 3,072, covering 245.8M sample visits and 94.4B tokens. The 45M-sample
+pool allocates 77.5% sampling weight to image-text captions and 22.5% to English visual understanding.
+32
+Table 13 Controlled paradigm comparison settings and parameter counts. All paradigms share the same data
+pool, task mixture, batch size, visual token count, and matched training and evaluation protocols in the 665M aligned
+comparison.
+Specification
+Raw-Pixel + Dual Bi-REPA
+SigLIP2 + RAE
+DINOv2 + RAE
+665M Flow Backbone
+664.8M
+685.3M
+685.0M
+Frozen Visual Codec
+0
+0.89B
+0.77B
+Total Auxiliary Parameters
+0.04B
+0.93B
+0.81B
+665M Total Deployed
+0.70B
+1.62B
+1.50B
+199M Flow Backbone
+199.1M
+224.6M
+224.4M
+199M Total Deployed
+0.23B
+1.15B
+1.03B
+Data Pool
+15 shared manifests, 1.37M samples
+Task Mixture
+0.15 joint, 0.50 T2I, 0.35 VQA
+Batch Size & Schedule
+512, 2k warmup, cosine tail
+Visual Tokens per Image
+256
+256
+256
+Native Input Resolution
+256×256 raw RGB
+224×224 codec
+224×224 codec
+Optimizer & Peak LR
+Muon, 1.5e-3
+Muon, 1.5e-3
+Muon, 1.5e-3
+Time Shift α
+2.2
+8.485
+8.0
+T2I Sampling, 25 Steps
+25 NFE, 1-pass CFG 4.5
+50 NFE, 2-pass CFG 5.0
+50 NFE, 2-pass CFG 5.0
+VQA Sampling, 16 Steps
+32 NFE, CFG 3.0
+32 NFE, CFG 3.0
+32 NFE, CFG 3.0
+Table 14 Exact per-sample training FLOPs and single-query inference FLOPs at the 665M scale. Training
+values are in GFLOPs per sample and inference values are in TFLOPs per query under default deployment budgets
+with lowest totals in bold.
+Paradigm
+Frozen Enc. / Teachers
+Train Total ↓
+Infer T2I ↓
+Infer VQA ↓
+Raw-Pixel + Dual Bi-REPA
+261.1
+1075.2
+6.04
+0.98
+Raw-Pixel w/o REPA
+5.0
+813.4
+6.04
+0.98
+Frozen SigLIP2 + RAE
+217.2
+967.3
+12.72
+8.22
+Frozen DINOv2 + RAE
+160.8
+910.3
+12.71
+8.16
+Recaptioned image-text pairs from the BLIP3o-Pretrain account for 65.5% of Stage 1 weight, while synthetic
+compositional instruction sets are strictly held out for Stage 2. Task routing uses 0.35 joint, 0.45 T2I, and
+0.20 I2T, with all QA samples routed to I2T.
+Stage 2 fine-tuning and compute. Starting from the 2.1B Stage 1 checkpoint, Stage 2 trains at 384×384 on
+6.36M deduplicated public samples for 44.2k cumulative steps across multimodal SFT at batch size 1,152 and
+final refinement at batch size 288, totaling 49.1M sample visits and 40.9B tokens with EMA and checkpoint
+weight averaging.
+Pretraining scaling versus controlled comparisons. Figure 10 evaluates raw Stage 1 checkpoints trained
+on the broad 45M pretraining pool without synthetic compositional T2I instruction data, reaching 0.446
+GenEval at 2.1B. In contrast, Figures 5 and 6 and Table 4 and all ablations share a curated 1.37M pool
+across 15 identical manifests with 0.50 T2I, 0.35 VQA, and 0.15 joint routing so that paradigm differences
+separate clearly within 30k to 60k steps. Tables 1 and 2 report system-level comparisons across published
+models, whereas Section 3.3 isolates visual paradigms under identical data and training budgets.
+Benchmark decontamination. Before sharding, training corpora pass an automated decontamination filter
+against 13 evaluation benchmarks: VQAv2, OK-VQA, POPE, GQA, MME, MMBench, AI2D, ScienceQA-
+IMG, RealWorldQA, MMMU [105], SEED-Bench [38], GenEval, and DPG-Bench. Stage 1 excludes COCO
+validation IDs, Visual Genome bridge IDs, and exact or perceptual image duplicates. Stage 2 applies the full
+four-part blacklist covering 41,452 image SHA-1 and 12,569 perceptual dHash64 signatures, 77,311 COCO
+33
+validation and test IDs with 17,471 Visual Genome bridge IDs, 2,682 normalized GenEval and DPG-Bench
+prompts, and 7,524 normalized evaluation question stems of at least 40 characters.
+Table 15 Public training data composition across stages and controlled experiments.
+Category
+Share
+Public Dataset Sources
+Stage 1: Pretraining, 256×256
+Image-Text Captions
+77.5%
+BLIP3o-Pretrain Long/Short, COCO train2014, UniWorld-1024,
+TextAtlas
+VQA, OCR, MCQ
+22.5%
+VQAv2-train, GQA, VG, TallyQA, CLEVR, ChartQA, DocVQA,
+ST-VQA, AI2D-train, Cambrian-7M
+Stage 2: High-Resolution SFT, 384×384
+Compositional & Dense T2I
+8.5%
+BLIP3o-60k, ShareGPT-4o, OpenGPT-4o, DALL-E 3, JourneyDB,
+DOCCI, UniWorld-1024, COCO-bbox
+General, Spatial, Binary VQA
+73.4%
+VQAv2-train, GQA-train, Vision-Flan, TallyQA, VSR, COCO-train
+paired QA, dense captions
+Diagram, OCR, Knowledge
+18.1%
+AI2D-train, ScienceQA-train, ChartQA, DocVQA, ST-VQA, IconQA,
+TQA, A-OKVQA, OK-VQA-train
+Controlled Comparison Pool, 256×256
+Curated Image-Text
+75.9%
+BLIP3o-Pretrain subset, BLIP3o-60k, ShareGPT-4o, OpenGPT-4o,
+DALL-E 3, DOCCI, COCO-train, TextAtlas
+Curated VQA
+24.1%
+VQAv2-train, ScienceQA-train, general short and long VQA across 15
+shared manifests
+D.4
+Evaluation Benchmarks and Latency Protocol
+Generation and understanding benchmarks. We evaluate image generation on GenEval using the official
+Mask2Former [11] and CLIP [72] pipeline across all six subtasks, on DPG-Bench using the official mPLUG-
+Large [39] evaluator across all five categories, and on COCO Karpathy 5k perceptual fidelity via FID [23],
+CLIPScore [22], PickScore [35], and HPSv2.1 [95]. For visual understanding, all local checkpoints and con-
+trolled baselines are scored with the same harness across VQAv2, GQA test-dev, POPE, MME-Perception,
+MMBench-dev, AI2D, OK-VQA, and ScienceQA-IMG. For the main 2.1B model, VQAv2 in Table 2 reports
+the official EvalAI test-dev2015 score, while controlled runs, ablations, step scaling, and resolution extrapo-
+lation report the 1,000-question val2014 split matching Li et al. [40].
+Editing, planning, and captioning. Local editing is evaluated on the 161 local-mask instances of PIE-Bench++
+without post-processing pixel replacement using K = 40 steps, time shift α = 3.5, and single-pass guidance
+ω = 3.4 for ts ≥0.20 and ω = 1.0 otherwise, reporting background PSNR, LPIPS [108], SSIM [90], and exact
+out-of-patch pixel match. Spatial planning follows Li et al. [40] on multi-route JMaze and VSP FrozenLake
+up to unseen Level 8 grids under a 16-call budget, splitting 8 image and 8 text steps for sequential baselines
+and running 16 joint steps with α = 4.0, σT = 2.5, and γ = 1.0 for coupled sampling. Parallel text decoding
+is evaluated on all 5,000 images of the COCO Karpathy test split under a 16-step budget at equal image
+guidance ωI = 3.0, with γ = 1.0, delayed start step s0 = 8, and threshold annealing from τstart = 0.90 to
+τend = 0.75, measuring 5-reference CIDEr-D [86] and generative perplexity from a frozen causal language
+model.
+Single-GPU latency measurement. All wall-clock latencies are measured on a single NVIDIA H200 GPU in
+bfloat16 precision at batch size 1 after warmup with CUDA stream synchronization. Timings include every
+module required at inference, including external visual encoders and decoders for latent baselines and the
+bidirectional pixel interface, frozen text encoder, and text readout head for PITA.
+D.5
+Step Scaling, Resolution Extrapolation, and Decoding Details
+VQA inference step scaling. Table 17 evaluates the 2.1B PITA model from 4 to 32 NFE on visual understand-
+ing at 384×384 resolution. Causal decoupling experiments in Table 24 confirm that this fast convergence
+comes from the continuous text flow trunk rather than the readout head HT bypassing denoising. With de-
+layed locking starting at s0 = max(1, ⌊K/2⌋) over s0 ≤s ≤K −2, the 2-step 4-NFE VQA schedule satisfies
+34
+Table 16 Matched-NFE single-GPU component latency on an NVIDIA H200 GPU. All models run at batch size 1
+in bfloat16 under a matched 128-token text canvas (ms), with lowest totals in bold and flagship PITA 2.1B shaded. In
+(a), 25-NFE JUICE-2B runs 1-pass without CFG and 50-NFE runs its default 25-step 2-pass CFG; in (b), all models
+run 2-pass VQA decoding.
+(a) Text-to-image generation (ms)
+Model
+Res.
+Vis. Tok.
+CFG Mode
+NFE
+Text Enc.
+Backbone
+ms / NFE
+Codec Dec.
+Total ↓
+PITA 665M
+2562
+256
+1-pass
+25
+6.2
+1071.7
+42.9
+0.0
+1077.9
+PITA 665M
+3842
+576
+1-pass
+25
+6.3
+1069.9
+42.8
+0.0
+1076.2
+PITA 665M
+3842
+576
+2-pass
+50
+6.3
+2121.0
+42.4
+0.0
+2127.2
+PITA 2.1B
+2562
+256
+1-pass
+25
+6.3
+1545.9
+61.8
+0.0
+1552.2
+PITA 2.1B
+2562
+256
+2-pass
+50
+6.3
+3080.1
+61.6
+0.0
+3086.4
+PITA 2.1B
+3842
+576
+1-pass
+25
+6.3
+1598.9
+64.0
+0.0
+1605.2
+PITA 2.1B
+3842
+576
+2-pass
+50
+6.3
+3114.4
+62.3
+0.0
+3120.7
+JUICE-2B-DINO
+2242
+256
+None
+25
+5.4
+1377.5
+55.1
+8.2
+1391.1
+JUICE-2B-DINO
+2242
+256
+2-pass
+50
+5.4
+2730.7
+54.6
+8.2
+2744.3
+JUICE-2B-SigLIP2
+2242
+256
+None
+25
+5.4
+1376.7
+55.1
+8.0
+1390.1
+JUICE-2B-SigLIP2
+2242
+256
+2-pass
+50
+5.4
+2742.6
+54.9
+8.0
+2756.0
+(b) Visual question answering across matched NFE budgets (ms, canvas length 128)
+Model
+Res.
+Vis. Tok.
+Vis. Enc.
+Text Enc.
+4 NFE ↓
+8 NFE ↓
+16 NFE ↓
+32 NFE ↓
+PITA 665M
+2562
+256
+0.0
+6.2
+224.3
+442.6
+787.5
+1468.7
+PITA 665M
+3842
+576
+0.0
+6.2
+226.2
+445.5
+790.5
+1476.9
+PITA 2.1B
+2562
+256
+0.0
+6.3
+327.0
+642.1
+1140.3
+2135.8
+PITA 2.1B
+3842
+576
+0.0
+6.1
+326.6
+718.2
+1215.3
+2210.6
+JUICE-2B-DINO
+2242
+256
+8.9
+5.5
+355.4
+683.3
+1342.2
+2659.7
+JUICE-2B-SigLIP2
+2242
+256
+17.6
+5.5
+364.5
+693.1
+1347.5
+2661.0
+K −2 = 0 < s0 = 1 and triggers zero locking events, yielding identical accuracy and latency with or without
+Manifold-Snap; Manifold-Snap activates only on multi-step open-ended generation such as 16-step captioning
+at s0 = 8.
+Matched-NFE latency breakdown. Table 16 breaks down single-GPU component latency on an NVIDIA H200
+GPU under a matched 128-token text canvas across all models. On T2I, removing the RAE decoder saves 8.0
+to 8.2 ms per image, while PITA’s 28-layer raw-pixel trunk runs slightly slower per NFE than JUICE-2B’s
+26-layer latent trunk at 64.0 versus 54.6 to 54.9 ms per NFE despite processing 2.94× more pixels. Thus
+PITA’s end-to-end T2I speedup over JUICE-2B comes primarily from halving NFE via single-pass CFG from
+50 to 25 NFE, reaching 1605.2 ms versus 2744.3 to 2756.0 ms. On VQA, removing the visual encoder saves 8.9
+to 17.6 ms per query, and PITA outperforms JUICE-2B even at matched 4-NFE and 32-NFE budgets at 326.6
+versus 355.4 to 364.5 ms and 2210.6 versus 2659.7 to 2661.0 ms. Under the Stage-2 default 256-token VQA
+canvas used in Table 3, PITA 2.1B takes 379.5 ms at 4 NFE, matching Table 3 within standard single-GPU
+run-to-run variation.
+Table 17 VQA accuracy of the 2.1B PITA model across inference NFE budgets at 384×384 resolution. Best
+results are in bold.
+VQA Decoding Budget
+VQAv2-val ↑
+POPE ↑
+GQA ↑
+MME-P ↑
+AI2D ↑
+SQA ↑
+4 NFE, 2 steps, CFG 2.5
+70.7
+87.6
+59.3
+1169.1
+46.5
+81.9
+8 NFE, 4 steps, CFG 3.0
+70.8
+87.5
+59.2
+1147.6
+46.3
+82.2
+32 NFE, 16 steps, CFG 3.0
+70.8
+87.5
+59.3
+1144.2
+46.3
+82.4
+Zero-shot resolution scaling and arbitrary aspect ratios.
+Without a fixed-resolution visual codec, the 2.1B
+model trained exclusively on square images up to 384×384 generalizes zero-shot to lower token counts, higher
+resolution, and unseen non-square aspect ratios through two mechanisms.
+First, for spatial coordinates
+on a patch grid of size GH × GW , isotropic 2D RoPE scaling by Gbase/√GHGW preserves square pixel
+geometry and keeps coordinate spans close to the training range. On non-square prompts, it outperforms
+per-axis anisotropic normalization at 34.43 versus 33.78 CLIPScore.
+Second, regional SNR conservation
+35
+Table 18 Zero-shot resolution scaling on the 2.1B PITA model.
+Inference Resolution
+Visual Tokens
+GenEval ↑
+VQAv2-val ↑
+POPE ↑
+MME-P ↑
+SQA ↑
+Zero-Shot 256×256
+256
+0.858
+69.0
+86.3
+1146.5
+80.6
+Native 384×384
+576
+0.886
+70.7
+87.6
+1169.1
+81.9
+Zero-Shot 512×512
+1,024
+0.869
+71.0
+87.8
+1131.0
+82.0
+in Equation (22) predicts α ∝
+√︁
+H′W ′/HW. Accordingly, across area-matched unseen aspect ratios at 576
+to 588 visual tokens, the predicted time shift stays fixed at the native α = 5.5 with zero hyperparameter tuning.
+When increasing area from 384×384 to 512×512, strict linear SNR scaling yields an upper bound of α = 7.33,
+which over-concentrates a fixed 25-step Euler grid near t = 1 beyond αtrain = 5.8. Applying a conservative
+increment to α = 6.0 varies by only 0.002 in GenEval across α ∈[5.5, 6.5], confirming smooth stability. As
+shown in Table 18, zero-shot downscaling to 256×256 at exact 256-token parity with JUICE retains 0.858
+GenEval alongside strong VQA scores, while zero-shot 512×512 retains over 98% of native GenEval and
+matches or improves VQAv2-val, POPE, and ScienceQA-IMG. Non-square generation in Table 19 reaches
+0.848 to 0.882 GenEval across four unseen aspect ratios without retraining.
+Table 19 Zero-shot non-square aspect-ratio generation on the square-trained 2.1B PITA model. All runs use
+isotropic 2D RoPE scaling at 25 NFE with unchanged shift α = 5.5. Best zero-shot scores are in bold, and “–” marks
+the native reference omitted from the non-square CLIPScore sweep.
+Aspect Ratio and Resolution
+Tokens
+Shift α
+GenEval ↑
+CLIPScore ↑
+Native 1:1, 384×384
+576
+5.5
+0.886
+–
+Zero-Shot 9:16, 288×512
+576
+5.5
+0.882
+33.89
+Zero-Shot 3:4, 336×448
+588
+5.5
+0.879
+34.28
+Zero-Shot 4:3, 448×336
+588
+5.5
+0.873
+34.29
+Zero-Shot 16:9, 512×288
+576
+5.5
+0.848
+33.87
+Extended COCO Karpathy 5k decoding metrics. Table 20 expands Table 8 on the pretrained 2.1B backbone
+under a 16-step budget at equal guidance ωI = 3.0 with effective step counts, 1,000-sample generative
+perplexity, out-of-vocabulary rate, and adjacent repetition rate across all 5,000 images. Full-Clamping at
+τ = 0 sharply increases adjacent repetition over ELF-SDE, which explains its higher perplexity, whereas
+Manifold-Snap achieves the best score on every metric. On the fine-tuned 384×384 model under prompted
+short captioning, Manifold-Snap similarly cuts effective steps from 16.00 to 9.72 and latency from 2388 ms
+to 1568 ms while reaching 83.2 CIDEr and lowering Full-Clamping adjacent repetition from 3.72% to 0.47%.
+Component and locking-target ablations for Manifold-Snap are reported in Appendix E.
+E
+Additional Ablations
+Early 2.1B verification of Dual Bi-REPA. While Table 7 isolates the clean-image alignment pathway at 665M
+with fixed dual teachers, Table 22 verifies the combined upgrade from standard single-teacher noisy REPA to
+bidirectional Dual Bi-REPA at the 2.1B scale after 10k Stage-1 pretraining steps. Because both the teacher
+set and the clean pathway change together in this 2.1B check, it serves as a large-scale sanity check rather
+than a single-factor pathway ablation. Under this early 10k general pretraining budget, gains on fine-grained
+grounding and compositional reasoning remain large, with GQA rising more than at 665M alongside great
+improvements on POPE and MME-Perception. The narrower VQAv2 margin relative to the 30k curated
+665M run reflects both the broader Stage-1 corpus and larger backbone capacity fitting basic VQA answer
+patterns faster even without clean-path supervision, whereas hallucination control and spatial grounding
+continue to benefit clearly from bidirectional alignment.
+Sub-patch trajectory pinning ablation. Table 23 expands Table 6 on the 161 local-mask instances of PIE-
+Bench++ by ablating sub-patch trajectory pinning in Equation (33) and reporting both whole-image and edit-
+region CLIP alignment. Even without sub-patch pinning, fixing unedited patches at t = 0 guarantees 100.0%
+36
+Table 20 Extended parallel text decoding metrics on COCO Karpathy 5k. Evaluated under a 16-step budget at
+equal guidance ωI = 3.0 on the pretrained 2.1B backbone, with best results in bold.
+Decoding Strategy
+Latency ↓
+Eff. Steps ↓
+CIDEr ↑
+Gen-PPL ↓
+OOV % ↓
+Adj. Rep. % ↓
+Standard ODE
+2131 ms
+16.00
+7.2
+54.4
+5.66
+0.33
+ELF-SDE
+2139 ms
+16.00
+59.0
+41.2
+4.08
+0.45
+Full-Clamping (τ = 0)
+2219 ms
+16.00
+63.3
+58.4
+4.28
+2.58
+Manifold-Snap (Ours)
+1534 ms
+10.08
+65.1
+36.9
+3.48
+0.32
+Table 21
+Fine-grained VSP FrozenLake error decomposition across 600 maps from Levels 3 to 8 under a
+matched 16-call budget. Best results per metric are in bold, and our coupled sampler is shaded.
+Per-level decomposition: Text Success / Visual Path Valid / Joint Consistent in percent
+Sampler
+Lv3-6, n = 400
+Lv7, n = 100
+Lv8, n = 100
+Overall, n = 600
+Independent
+99.5 / 99.8 / 99.2
+94.0 / 100.0 / 93.0
+88.0 / 97.0 / 88.0
+96.7 / 99.3 / 96.3
+Text→Img
+99.5 / 99.5 / 99.2
+94.0 / 100.0 / 93.0
+88.0 / 97.0 / 88.0
+96.7 / 99.2 / 96.3
+Img→Text
+100.0 / 99.8 / 99.5
+99.0 / 100.0 / 99.0
+97.0 / 97.0 / 96.0
+99.3 / 99.3 / 98.8
+Coupled
+99.8 / 99.8 / 99.2
+98.0 / 100.0 / 98.0
+97.0 / 97.0 / 96.0
+99.0 / 99.3 / 98.5
+Stratified by ground-truth maximum consecutive identical-move run length: Text Success / Joint Consistent in percent
+Sampler
+Run = 1, n = 187
+Run = 2, n = 206
+Run = 3, n = 109
+Run ≥4, n = 98
+Independent
+100.0 / 100.0
+99.0 / 98.5
+94.5 / 94.5
+87.8 / 86.7
+Text→Img
+100.0 / 100.0
+99.0 / 98.5
+94.5 / 94.5
+87.8 / 86.7
+Img→Text
+100.0 / 100.0
+100.0 / 99.0
+100.0 / 99.1
+95.9 / 95.9
+Coupled
+100.0 / 100.0
+99.5 / 98.5
+100.0 / 99.1
+94.9 / 94.9
+Table 22 Early 2.1B verification comparing single-teacher noisy REPA and bidirectional Dual Bi-REPA after
+10k Stage-1 steps. Better results are in bold.
+2.1B Alignment Configuration
+VQAv2-val ↑
+GQA ↑
+POPE ↑
+MME-P ↑
+DINOv2, noisy only
+47.4
+41.4
+71.1
+735.7
+Dual Bi-REPA, bidirectional
+49.4
+47.4
+79.4
+797.8
+Table 23 Sub-patch trajectory pinning ablation and CLIP alignment on PIE-Bench++ across 161 scenes. Best
+results are in bold.
+Method
+BG PSNR ↑
+BG LPIPS ↓
+Out-Patch Exact ↑
+CLIP Whole ↑
+CLIP Edit ↑
+JUICE-2B-SigLIP2
+21.23
+0.0875
+0.0%
+29.67
+26.25
+JUICE-2B-DINO
+22.05
+0.0732
+0.0%
+30.46
+26.92
+PITA 2.1B, Patch-Only
+22.04
+0.0904
+100.0%
+30.60
+26.57
+PITA 2.1B, Sub-Patch Guidance
+29.17
+0.0394
+100.0%
+30.60
+26.61
+exact out-of-patch pixels. Adding sub-patch trajectory pinning along boundary patches raises background
+PSNR by 7.13 dB and cuts background LPIPS by more than half, while achieving the highest whole-image
+CLIP score and staying close to JUICE-2B-DINO on edit-region CLIP without edit-specific fine-tuning.
+Decoupling continuous text flow from the readout head. To test whether low-NFE VQA accuracy comes from
+continuous flow convergence or from the 133.9M readout head HT bypassing flow denoising via visual features
+sI, Table 24 applies zero-training causal interventions on the 2.1B model across VQAv2-val, full POPE, and
+MME-Perception. Bypassing flow denoising at 0 steps collapses accuracy across all three benchmarks even
+with full HT and clean image access, whereas once continuous flow runs for 1 to 2 steps, masking all visual
+cross-attention keys sI inside HT leaves accuracy unchanged. At the same time, replacing HT with parameter-
+37
+Table 24
+Causal decoupling of continuous text flow and the readout head HT on PITA 2.1B at 384×384.
+Best results are in bold, and the default setting is shaded. All rows evaluate the same checkpoint under the protocol
+of Table 17 across VQAv2-val 1k, full POPE 9k, and MME-Perception.
+Flow Steps and Readout Intervention
+VQAv2-val ↑
+POPE ↑
+MME-P ↑
+0 steps, pure noise, full HT
+25.3
+39.9
+220.7
+0 steps, zero answer, full HT
+9.0
+4.9
+15.5
+1 step, 1 NFE, full HT
+71.2
+87.6
+1159.9
+1 step, 2 NFE, full HT
+70.4
+87.6
+1156.7
+2 steps, 4 NFE, full HT , default
+70.7
+87.6
+1169.1
+2 steps, 4 NFE, HT w/o visual cross-attn
+70.8
+87.5
+1168.5
+2 steps, 4 NFE, 0-param T5 cosine NN
+66.5
+87.6
+1162.1
+16 steps, 32 NFE, full HT
+70.8
+87.5
+1144.2
+16 steps, 32 NFE, HT w/o visual cross-attn
+70.8
+87.5
+1144.2
+16 steps, 32 NFE, 0-param T5 cosine NN
+67.1
+87.5
+1144.2
+free cosine nearest-neighbor lookup against the 32,128 frozen Flan-T5 embeddings still matches binary POPE
+and MME-Perception but drops open-vocabulary VQAv2 by 4.2 points. Together, these interventions show
+that the continuous flow trunk resolves visual reasoning in 1 to 2 x-prediction steps, while the learned
+readout head HT remains essential for open-vocabulary lexical decoding and calibrated Manifold-Snap token
+probabilities, with its visual cross-attention removable in future lightweight designs.
+Manifold-Snap component and locking-target ablation.
+Table 25 isolates each rule and locking target
+of Manifold-Snap on all 5,000 COCO Karpathy test images under the same 16-step budget at ωI = 3.0.
+Removing the delayed start collapses fluency and spikes adjacent repetition, removing early exit removes the
+latency gain, and duplicate suppression blocks 1.39% of candidate slots to cut adjacent repetition without
+hurting CIDEr. Locking onto the CFG-extrapolated endpoint degrades perplexity relative to the unguided
+on-manifold prediction ˆxT,c, consistent with Proposition C.3, while external T5 re-encoding adds latency and
+slightly increases repetition.
+Table 25 Component and locking-target ablation of Manifold-Snap on COCO Karpathy 5k. Evaluated under
+a 16-step budget at ωI = 3.0 in a dedicated ablation timing pass, with best values in bold.
+Manifold-Snap Variant
+Latency ↓
+Eff. Steps ↓
+CIDEr ↑
+Gen-PPL ↓
+Adj. Rep. % ↓
+Manifold-Snap, Full
+1513 ms
+10.08
+65.1
+36.9
+0.32
+w/o delay, s0 = 0
+1389 ms
+5.66
+61.8
+345.3
+2.37
+Shorter delay, s0 = 4
+1170 ms
+7.46
+65.8
+46.0
+0.86
+w/o threshold annealing
+1627 ms
+9.95
+65.2
+36.9
+0.32
+w/o duplicate suppression
+1388 ms
+9.68
+65.1
+37.0
+0.41
+w/o early exit
+2640 ms
+16.00
+65.0
+37.2
+0.33
+Lock CFG endpoint ˆxT,cfg
+1642 ms
+10.08
+64.9
+38.4
+0.34
+Lock external T5 re-encode
+1664 ms
+9.90
+65.3
+37.1
+0.39
+Perceptual preference, sharpness, and COCO FID. To complement prompt-following accuracy, Table 26
+evaluates human preference, high-frequency sharpness, and COCO distributional distance across all 4,260
+DPG-Bench generations and 5,000 COCO Karpathy test captions under an identical offline pipeline. On
+dense DPG-Bench prompts at half the NFE of JUICE-2B and over five times fewer steps than MF-1, PITA
+achieves the highest HPSv2.1 across all five unified models, outperforms both JUICE-2B baselines and Janus-
+Pro-1B on PickScore, and closely matches JUICE-2B-SigLIP2 on CLIPScore. Evaluating all outputs on a
+common 384×384 canvas also shows a clear advantage in fine spatial detail. PITA delivers 3.0× to 4.0× higher
+38
+Laplacian sharpness than frozen-RAE baselines and 1.5× higher sharpness than the native-384×384 Janus-
+Pro-1B model. On COCO Karpathy 5k, PITA outperforms JUICE-2B-DINO on HPSv2.1 and PickScore at
+half the NFE and achieves 2.3× to 3.3× higher sharpness than both JUICE-2B models, moving much closer
+to the 8.37 sharpness of real COCO photographs.
+Table 26 Perceptual preference, sharpness, and COCO FID. Sharpness is mean absolute Laplacian energy (×100)
+on a 384×384 canvas. Best generated scores per block are in bold, † marks autoregressive steps, and “–” indicates not
+applicable.
+Model
+NFE ↓
+HPSv2.1 ↑
+PickScore ↑
+CLIPScore ↑
+Sharpness ↑
+FID-5k ↓
+DPG-Bench (N = 4,260)
+Janus-Pro-1B, 3842
+576†
+25.91
+21.30
+34.61
+5.81
+–
+MF-1, 2242
+128
+27.78
+21.83
+34.87
+2.43
+–
+JUICE-2B-DINO, 2242
+50
+25.84
+21.60
+35.14
+2.23
+–
+JUICE-2B-SigLIP2, 2242
+50
+27.68
+21.63
+35.46
+2.95
+–
+PITA 2.1B, 3842
+25
+28.78
+21.71
+35.39
+8.86
+–
+COCO Karpathy 5k (N = 5,000)
+Real COCO reference
+–
+24.90
+21.17
+30.37
+8.37
+–
+JUICE-2B-DINO, 2242
+50
+27.94
+22.46
+32.69
+1.72
+33.15
+JUICE-2B-SigLIP2, 2242
+50
+29.74
+22.59
+33.00
+2.39
+33.18
+PITA 2.1B, 3842
+25
+29.51
+22.49
+32.46
+5.60
+37.04
+Sampling variance, checkpoint stability, and paired significance. Across five independent sampling seeds on
+the 2.1B model, PITA obtains 0.883±0.004 on GenEval and 85.4±0.1 on DPG-Bench; across three adjacent
+final checkpoints, scores vary by only 0.0014 on GenEval and 0.1 on DPG-Bench. Table 27 reports 10,000-
+resample paired bootstrap tests against locally evaluated JUICE-2B baselines under the identical harness,
+including matched local VQAv2-val scoring. At half the generation NFE and one-eighth the VQA NFE, PITA
+achieves statistical parity with JUICE-2B-DINO on GenEval and with JUICE-2B-SigLIP2 on DPG-Bench,
+VQAv2-val, and GQA, while delivering statistically significant gains on every remaining metric.
+Table 27 Paired bootstrap significance tests over 10,000 resamples of PITA 2.1B against locally evaluated
+JUICE-2B baselines under an identical harness. Differences ∆are in percentage points, and bold marks p < 0.05.
+PITA vs. JUICE-2B-DINO
+PITA vs. JUICE-2B-SigLIP2
+Benchmark
+∆(pp)
+p-value
+∆(pp)
+p-value
+GenEval, macro
++0.20
+0.840
++2.12
+0.047
+DPG-Bench
++1.03
+0.024
++0.19
+0.685
+VQAv2-val, local 1k
++4.52
+<0.001
+−0.46
+0.731
+GQA
++2.93
+<0.001
+−0.65
+0.120
+POPE
++5.09
+<0.001
++3.62
+<0.001
+AI2D
++13.78
+<0.001
++10.64
+<0.001
+OK-VQA
++10.45
+<0.001
++5.70
+<0.001
+ScienceQA-IMG
++9.51
+<0.001
++2.80
+0.009
+F
+Additional Mechanistic Analysis
+Middle-layer semantic peaking and late-layer pixel recovery. Probing all 24 joint multimodal blocks L1 to
+L24 of the 2.1B PITA backbone reveals a clear functional division across depth. On clean raw-pixel inputs,
+linear CKA [36] to both DINOv2 and SigLIP2 rises monotonically from early blocks to peak at the alignment
+layer L10 before declining smoothly toward L24. High-frequency pixel reconstructability measured by linear
+probe R2 follows the inverse trajectory on both clean and noisy inputs, dropping from early layers to a sharp
+minimum at L10 and rebounding strongly toward L24. Early blocks therefore abstract raw RGB pixels into
+39
+a compact semantic representation at L10, while deeper blocks restore fine-grained spatial detail for pixel
+generation.
+Exact random-subspace overlap baseline. To quantify how geometric and semantic information coexist at
+Lalign inside hidden space Rd, we fit held-out ridge linear readouts WDINO ∈Rd×dDINO and WSigLIP2 ∈
+Rd×dSigLIP2 mapping middle-layer features to DINOv2 and SigLIP2 targets. Let U, V ∈Rd×k denote or-
+thonormal bases of their top-k left singular subspaces satisfying U⊤U = V⊤V = Ik, and let {θi}k
+i=1 be the
+principal angles between the two subspaces. We define their mean squared cosine overlap as
+Overlap(U, V) = 1
+k
+k
+∑︂
+i=1
+cos2 θi,
+(36)
+while its complement 1 −Overlap(U, V) measures teacher-specific orthogonal energy.
+By orthogonal invariance of the Frobenius norm, this overlap equals 1
+ktr(UU⊤VV⊤). As a standard random
+baseline, two independent isotropic k-dimensional subspaces in Rd satisfy E[VV⊤] = (k/d)Id by rotational
+invariance, yielding expected overlap k/d. For k = 64, this exact isotropic null baseline is 0.083 at d = 768
+and 0.036 at d = 1792.
+Shared visual core plus teacher-specific directions. Table 28 compares the top-64 geometric and semantic
+readout subspaces across unaligned, single-teacher, and dual-teacher controls at both 199M and 2.1B scales.
+In randomly initialized or unaligned raw-pixel models, both linear readouts collapse onto shared low-level
+patch statistics, producing high overlap alongside weak teacher alignment. Single-teacher supervision raises
+alignment to the supervised teacher while leaving the complementary teacher weaker and orthogonal energy
+lower. Under Dual Bi-REPA, both 199M and 2.1B backbones retain a strong shared visual core far above
+the isotropic random baseline k/d while markedly expanding teacher-specific orthogonal energy relative to
+unaligned and single-teacher controls. This internalized dual organization persists through final 384×384
+fine-tuning even after reducing the alignment weight in Stage 2, supporting simultaneous held-out linear
+readout of both DINOv2 and SigLIP2 from a single middle layer.
+Table 28 Controlled middle-layer alignment and top-64 readout subspace analysis across 199M and 2.1B
+scales. Read. denotes held-out ridge linear readout cosine similarity, best alignment scores per scale are in bold, and
+analytical random overlap k/d is 0.083 at 199M and 0.036 at 2.1B.
+Model and Alignment Control
+Layer
+CKA DINO ↑
+CKA SigLIP2 ↑
+Read. DINO ↑
+Read. SigLIP2 ↑
+Shared Overlap
+Orth. Energy %
+199M, Random Init
+L6
+0.283
+0.102
+0.326
+0.480
+0.823
+17.7
+199M, No REPA, 30k
+L6
+0.229
+0.109
+0.323
+0.488
+0.793
+20.7
+199M, DINOv2, t > 0, 30k
+L6
+0.540
+0.246
+0.473
+0.517
+0.729
+27.1
+199M, SigLIP2, bi., 30k
+L6
+0.409
+0.500
+0.418
+0.602
+0.680
+32.0
+199M, Dual Bi-REPA, 30k
+L6
+0.637
+0.386
+0.545
+0.567
+0.635
+36.6
+2.1B, DINOv2, t > 0, 10k
+L10
+0.632
+0.285
+0.492
+0.522
+0.738
+26.2
+2.1B, Dual Bi-REPA, 10k
+L10
+0.689
+0.409
+0.547
+0.565
+0.644
+35.6
+2.1B, Dual Bi-REPA, final
+L10
+0.689
+0.379
+0.546
+0.554
+0.657
+34.3
+G
+Additional Qualitative Results
+We present qualitative results complementing Section 3 and Appendix D.5. Specifically, Figures 11-13 show
+native 384×384 generation across diverse domains, Figure 14 illustrates zero-shot resolution extrapolation
+up to 512×512, and Figure 15 compares prompt-matched DPG-Bench outputs against unified baselines.
+Figures 16 and 17 demonstrate visual question answering across all eight benchmarks, followed by multi-
+round local editing in Figure 18, order-free coupled spatial planning in Figure 19, and layerwise representation
+visualizations in Figure 20.
+40
+Native Raw-Pixel Generation  
+Figure 11 Native 384×384 raw-pixel generation by PITA across portraits and wildlife.
+41
+Native Raw-Pixel Generation  
+Figure 12 Native 384×384 raw-pixel generation by PITA across landscapes and architecture.
+42
+Native Raw-Pixel Generation
+Figure 13 Native 384×384 raw-pixel generation by PITA across still life, design, and fine art.
+43
+Zero-Shot 448×448 Extrapolation
+Zero-Shot 512×512 Extrapolation
+512 × 512
+Figure 14 Zero-shot resolution extrapolation from 384×384 to 448×448 and 512×512 without retraining.
+44
+Prompt-Matched Text-to-Image Comparison  ·  DPG-Bench
+DPG-Bench Prompt
+PITA (Ours)
+JUICE-2B (SigLIP2)
+JUICE-2B (DINOv2)
+Janus-Pro-1B
+MF-1
+Multi-Object Stacking
+A precarious stack of 
+three pickup trucks: 
+bottom red, middle 
+faded blue, and top 
+dusty white, under a 
+clear sky on a gravel lot.
+Wildlife & Fine Detail
+In orange sunset 
+grasslands, a tall giraffe 
+bends its long neck 
+toward a tranquil pond 
+while a bright red crab 
+scuttles beside stones 
+and reeds.
+Motion & Fine Detail
+At amber dusk, a sleek 
+Formula 1 car with 
+vibrant livery and 
+headlights races around 
+an asphalt circuit lined 
+with curbstones and 
+grandstands.
+Lighting & Subject
+In a quiet room, a 
+musician plays a 
+recorder beside a single 
+ornate hexagonal 
+lantern casting a warm 
+glow across muted 
+cream walls.
+Hoverboard & Scene
+An eye-catching red 
+hoverboard floats above 
+steel-gray asphalt on a 
+bustling urban street 
+bathed in golden sunset 
+light.
+Spatial Layout & 
+Texture
+A fluffy white pillow 
+rests against a large cool 
+window beside sleek 
+black binoculars and a 
+small green potted plant 
+on the morning 
+windowsill.
+Figure 15 Prompt-matched text-to-image comparison between PITA and unified baselines on DPG-Bench.
+45
+Multimodal Understanding  
+VQAv2
+User:
+Which giraffe is the youngest?
+PITA:
+middle
+JUICE-SigLIP2: second one in the middle  
+JUICE-DINO: two of slender middle
+VQAv2
+User:
+Where is the train?
+PITA:
+tracks
+JUICE-SigLIP2: museum  
+JUICE-DINO: track
+GQA
+User:
+The elephant is in front of what?
+PITA:
+fence
+JUICE-SigLIP2: fence bushes  
+JUICE-DINO: bush
+GQA
+User:
+Is the fence made of cement or aluminum?
+PITA:
+aluminum
+JUICE-SigLIP2: metal    
+JUICE-DINO: hydrooxide
+OK-VQA
+User:
+How is this food typically cooked?
+PITA:
+fried
+JUICE-SigLIP2: glazed  
+JUICE-DINO: baked or cooked
+OK-VQA
+User:
+What species of bear is this?
+PITA:
+brown bear
+JUICE-SigLIP2: fox   
+JUICE-DINO: kiubby
+POPE
+User:
+Is there a person in the image?
+PITA:
+yes
+JUICE-SigLIP2: no  
+JUICE-DINO: no
+POPE
+User:
+Is there a dining table in the image?
+PITA:
+no
+JUICE-SigLIP2: yes  
+JUICE-DINO: yes
+Figure 16 Qualitative multimodal understanding examples on VQAv2, GQA, OK-VQA, and POPE.
+46
+Multimodal Understanding
+AI2D
+User:
+If there were fewer leaves in this 
+ecosystem, which organism would 
+decrease first?
+A. Frogs   B. Crickets
+C. Snakes   D. Hawks
+PITA:
+B. Crickets
+JUICE-SigLIP2: A. Frogs   
+JUICE-DINO: C. Snakes
+AI2D
+User:
+What direction is the sunlight moving?
+A. Both above   B. To the earth
+C. Away from earth   D. None
+PITA:
+B. To the earth
+JUICE-SigLIP2: C. Away from earth    
+JUICE-DINO: A. Both above
+ScienceQA
+User:
+Which of these states is farthest west?
+A. Georgia   B. Iowa
+C. New York   D. North Dakota
+PITA:
+D. North Dakota
+JUICE-SigLIP2: A. Georgia    
+JUICE-DINO: A. Georgia
+ScienceQA
+User:
+Which trait of Megaloceros can be 
+directly observed on this fossil?
+A. Four legs   B. Long-haired tail
+C. Mane on its neck
+PITA:
+A. Four legs
+JUICE-SigLIP2: C. Mane on neck    
+JUICE-DINO: C. Mane on neck
+MMBench
+User:
+In nature, what is the relationship 
+between these two creatures?
+A. Parasitic   B. Symbiotic
+C. Predatory   D. Competitive
+PITA:
+C. Predatory
+JUICE-SigLIP2: B. Symbiotic  
+JUICE-DINO: D. Competitive
+MMBench
+User:
+Where is the bicycle located?
+A. bottom-left   B. bottom-right
+C. top-right   D. top-left
+PITA:
+C. top-right
+JUICE-SigLIP2: A. bottom-left   
+JUICE-DINO: D. top-left
+MME-P
+User:
+Is this a photo of the City Duma building 
+in Saint Petersburg?
+PITA:
+yes
+JUICE-SigLIP2: no   
+JUICE-DINO: both
+MME-P
+User:
+Is the car on the left side of the fire 
+hydrant in the picture?
+PITA:
+no
+JUICE-SigLIP2: yes   
+JUICE-DINO: yes
+Figure 17
+Qualitative multimodal understanding examples on AI2D, ScienceQA, MMBench, and MME-
+Perception.
+47
+Multi-Round Patch-Exact Local Editing    PITA vs. JUICE-RAE
+Original Input
+PITA Round 1
+Local Patch Edit 1
+PITA Round 2
+Local Patch Edit 2
+PITA Round 3
+JUICE-RAE Round 3
+2.4× Unedited Zoom
+Top: PITA  ·  Bot: RAE
+Nordic Kitchen
+R1: + red espresso machine   →   R2: + bowl of oranges   →   R3: + hanging fern
+Out-of-Patch PSNR: ∞ dB
+MSE: 0.00
+Out-of-Patch PSNR: 21.45 dB
+MSE: 466
+Cozy Library
+R1: + sleeping golden retriever   →   R2: + table lamp   →   R3: + snowy pine view
+Out-of-Patch PSNR: ∞dB
+  MSE: 0.00
+Out-of-Patch PSNR: 19.96 dB
+MSE: 656
+Ceramic Vase
+R1: replace magnolia with sunflowers   →   R2: + linen books   →   R3: + red apple
+Out-of-Patch PSNR: ∞dB
+  MSE: 0.00
+Out-of-Patch PSNR: 21.44 dB
+MSE: 466
+Moroccan Courtyard
+R1: + ginger tabby cat   →   R2: + hanging brass lantern   →   R3: + cobalt ceramic vase
+Out-of-Patch PSNR: ∞dB
+  MSE: 0.00
+Out-of-Patch  PSNR: 19.25 dB
+MSE: 773
+Figure 18
+Multi-round patch-exact local editing comparison between PITA and JUICE-RAE across four
+unseen scenes.
+48
+Coupled Spatial Planning (OOD 7×7 and 8×8)
+OOD Level 7
+Plan: U,U,U,U,U,L,L,L,D,D,D,R
+Plan: L,L,D,L,L,L,U,U,U,U,R
+Plan: U,U,U,R,R,U,U,U,R,R
+Plan: D,R,R,R,R,D,R,D,D,R
+OOD Level 8
+Plan: D,D,R,R,R,R,R,R,D,D,D,D,D
+Plan: L,D,D,D,D,L,D,L,L,L,L
+Plan: U,L,U,U,L,U,U,U,R,R
+Plan: R,R,U,U,U,U,U,R,R,R
+Multi-Route Joint Maze
+5×5 (2 routes)
+Plan: U U U R R D
+7×7 (2 routes)
+Plan: L U U U R R U R
+7×7 (2 routes)
+Plan: R R U U U L U R U U L D L 
+U
+6×6 (2 routes)
+Plan: U R D R D
+7×7 (2 routes)
+Plan: L U U U L L U R
+Figure 19 Order-free coupled spatial planning on unseen 7×7 and 8×8 VSP grids and two-route Joint Maze
+environments.
+49
+Layerwise Semantic and 3D Feature Manifolds
+Input
+Early Layer
+Middle Layer
+Deep Layer
+3D Manifold
+Text Noise Scale Grounding Transition
+Blind Shortcut Collapse vs. Visual Grounding
+Input VQA
+σT = 0.5
+σT = 1.0
+σT = 2.0
+σT = 3.0
+Q: What kind of animal is swimming?
+Q: What color is the rider's helmet?
+Q: What color is the surfboard?
+Figure 20 Layerwise PCA progression, 3D feature manifolds, and text noise scale grounding transition of
+PITA.
+50

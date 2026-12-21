@@ -1,0 +1,957 @@
+Published as a conference paper at ICLR 2027
+DIFFUSIONART: EFFICIENT, STABLE AND SCALABLE
+REINFORCEMENT OF DIFFUSION MODELS
+Zhenglin Wan1,2
+Jiayu Chen2,†
+Zhengfeiyang Zhang1
+Pengfei Zhou1
+Wangbo Zhao3
+Fangyuan Kong2
+Pengfei Wan2
+Kun Gai2
+Yang You1
+1HPC-AI Lab, National University of Singapore
+2Kling AI
+3HKUST
+# Email: vanzl@u.nus.edu, jia768167535@gmail.com
+§ GitHub: https://github.com/vanzll/DiffusionART
+\ Project Page: https://vanzll.github.io/diffusionart-project/
+ABSTRACT
+Online reinforcement learning (RL) fine-tunes diffusion models1 with black-box
+rewards, but reverse-process methods such as Flow-GRPO are limited in efficiency
+by poor credit assignment, while forward-process methods such as DiffusionNFT
+are efficient yet unstable without carefully tuned exponential-moving-average
+(EMA) off-policy training. We show that NFT-style objectives contain a hidden
+forward–reverse consistency force that joint positive–negative training cancels
+only partially, and that EMA stabilizes training through restoration rather than
+off-policy rollouts. We introduce DiffusionART (Diffusion Reinforcement with
+Aggregation-First Reward Tilting), which aggregates each prompt’s rewards into a
+shared reward-improving direction for reverse-process states, removing the con-
+sistency force by construction, and adds a trust-region-masked second update for
+drift-adaptive restoration without EMA tuning. It requires no differentiable reward
+model, remains effective with fewer samples per prompt, and supports pairwise
+reward models (DiffusionART-Pairwise). Across image and video generation,
+DiffusionART trains efficiently and stably without per-task tuning. In particular,
+on HunyuanVideo-13B with equally weighted visual and motion quality rewards,
+DiffusionART reaches the late-stage mean reward levels of DiffusionNFT and
+Flow-GRPO-Fast with 12.02× and 11.72× fewer GPU hours, respectively, while
+achieving 28.8% and 53.0% higher mean training rewards.
+0
+500
+1000
+Training steps
+0
+4
+8
+12
+Mean raw reward
+22.1×
+5.2×
+0
+500
+1000
+1500
+GPU hours
+0
+4
+8
+12
+Mean raw reward
+DiffusionART
+Flow-GRPO-Fast
+DiffusionNFT
+11.72×
+12.02×
+Text to Image
+A photo of
+three suitcases
+Teddy bears looking at
+a Rover car in
+the jungle...
+A photo of
+scissors
+A photo of
+a wine glass
+DiffusionART
+Text to Video
+DiffusionART
+Base model
+Base model
+A waterfall pours into a turquoise rainforest pool.
+Figure 1: Efficient learning and improved generations. Left: Mean of raw VQ and MQ (equal
+weights). Right: Selected same-prompt images and video frames before and after DiffusionART.
+†Corresponding author.
+1We use “diffusion” as a general term. Our paper targets rectified-flow with linear data–noise interpola-
+tion (Lipman et al., 2022), which shares the core principles of diffusion.
+1
+arXiv:2610.12572v2  [cs.LG]  18 Dec 2026
+Published as a conference paper at ICLR 2027
+1
+INTRODUCTION
+Visual diffusion and flow-matching models are typically trained to fit the data distribution by
+regressing noise or velocity targets rather than to optimize downstream criteria such as visual
+quality, motion quality, or human preference, making reward-guided fine-tuning central to recent
+image and video generation tasks (Xu et al., 2026a; Gao et al., 2025). We focus on online diffusion
+Reinforcement Learning (RL), which, unlike differentiable reward-model optimization such as
+ReFL (Xu et al., 2023) or offline preference learning such as Diffusion-DPO (Wallace et al., 2023),
+evaluates clean samples from the evolving generator and can use black-box rewards. Because these
+rewards arrive only after a complete output is generated, online diffusion RL faces a credit-assignment
+problem: costly output-level feedback must be translated into effective updates across many denoising
+states (Liu et al., 2025a; Zheng et al., 2025).
+Within this paradigm, reverse-process RL (Black et al., 2023), such as Flow-GRPO and its vari-
+ants (Liu et al., 2025a; Xue et al., 2025; He et al., 2025; Wang et al., 2026), optimizes sampled
+denoising transitions via group-based endpoint reward feedback. It trains on states actually visited by
+the generator but requires ODE-to-SDE conversion for tractable likelihoods, and its policy gradient
+updates each selected transition along its own transition-level sampling noise, weighted by a trajectory-
+level advantage that this transition only partly determines, resulting in poor credit assignment and
+limiting training efficiency. Forward-process RL, such as DiffusionNFT (Zheng et al., 2025), instead
+applies forward noising to the generated clean samples and regresses velocities with reward-weighted
+positive and negative objectives. It needs no transition likelihoods and is highly efficient, but it is
+unstable without two stabilizers: joint positive–negative training and an exponential moving average
+(EMA) rollout policy whose lag must be tuned for each task (Zheng et al., 2025). Neither family is
+thus both efficient and stable without per-task tuning. In this paper, we focus on studying the instability
+of forward-process RL and developing a scalable algorithm which is both stable and efficient.
+We first examine NFT-style training, starting from a puzzle: its positive and negative branches share
+the same ideal reward-improving direction, so either alone should suffice, yet each alone collapses
+(Figure 2(a)). We find that NFT’s targets, built from forward-noised endpoints, implicitly assume that
+the model’s sampling velocity equals the ideal forward velocity induced by its own endpoints. The two
+differ in practice, and the gap introduces a hidden non-reward-improving forward–reverse consistency
+force: the positive branch pulls each state’s velocity toward the ideal forward velocity and the negative
+branch pushes it away. Joint training can cancel this force but only partially, since reward centering
+balances rewards across samples rather than at each state. The residual can destabilize training and
+slow the reward optimization. We further show that EMA stabilizes NFT through the restoration force
+of its lagged reference, not through off-policy rollouts, but the EMA trick must be tuned per task.
+Driven by these insights, we introduce DiffusionART (Diffusion Reinforcement with Aggregation-
+First Reward Tilting). It borrows supervised velocity regression from forward-process training but
+applies updates to states and actions during reverse-process rollouts. It first aggregates each prompt’s
+samples and rewards into a shared reward-improving direction G(c), then regresses each visited
+state’s action toward its guided target (Section 4.1). As this target never involves the forward velocity,
+the consistency force is removed by construction rather than by cross-sample cancellation, and
+each state receives an explicit reward-improving direction instead of a scalar advantage passed
+through likelihood ratios. A second update with a trust-region mask mechanism on each rollout
+adds a restoration force proportional to each state’s drift, replacing EMA with no schedule to tune
+(Section 4.2). We summarize our main contributions as follows:
+Main Contributions
+1. Diagnosing the instability of NFT-style training. The NFT objective implicitly contains a harmful
+forward–reverse consistency force that joint training cancels only partially (Section 3.1).
+2. Identifying restoration as the key stabilizer. EMA stabilizes NFT through restoration rather than
+off-policy data, but requires per-task tuning (Section 3.2).
+3. Aggregation-first reward tilting with adaptive restoration. DiffusionART removes the consistency
+force by construction, eliminating the need for EMA with drift-adaptive restoration (Section 4).
+4. Efficient and stable training. DiffusionART matches the strongest baseline’s efficiency on SD3.5-M
+without EMA or per-task tuning. Under VQ:MQ = 1:1 weights on HunyuanVideo-13B, it reaches the
+late-stage mean VQ and MQ rewards of DiffusionNFT and Flow-GRPO-Fast with 12.02× and 11.72×
+fewer GPU hours, while achieving 28.8% and 53.0% higher mean training rewards, respectively. For
+image-to-video generation, it reaches MQ 6 with 4.8× fewer GPU hours than Flow-GRPO-Fast (Section 5).
+2
+Published as a conference paper at ICLR 2027
+2
+PRELIMINARIES
+Diffusion RL (Xu et al., 2026b) includes reverse-process policy optimization, such as Flow-
+GRPO (Liu et al., 2025a), and forward-process optimization, such as DiffusionNFT (Zheng
+et al., 2025; Zhu et al., 2026; Xue et al., 2026). We focus on DiffusionNFT and defer Flow-
+GRPO to Appendix C.1. At each iteration, for each prompt c, DiffusionNFT samples K clean
+images or videos x0 from a frozen rollout policy pold(x0 | c); we call these generated sam-
+ples endpoints. DiffusionNFT maps each raw reward Ri := R(x(i)
+0 , c) to a goodness weight
+ri := r(x(i)
+0 , c) = 1
+2[1+clip((Ri−¯Rc)/Zc, −1, 1)] ∈[0, 1], where ¯Rc = K−1 ∑︁
+i Ri is the prompt’s
+mean reward and Zc > 0 controls the scale; without clipping, ∑︁
+i(2ri −1) = 0. Weighting pold by r
+and 1 −r induces the positive and negative endpoint distributions p+(x0 | c) ∝r(x0, c)pold(x0 | c)
+and p−(x0 | c) ∝[1 −r(x0, c)]pold(x0 | c). DiffusionNFT is motivated by the result that the ideal
+velocities induced by forward noising the positive, original, and negative endpoint distributions are
+collinear. Moving toward the positive field and away from the negative field therefore follows the
+same ideal improvement direction.
+We parameterize generation from t = 1 (noise) to t = 0 (clean samples), so velocity points along
+the denoising direction. For a forward state xt = αtx0 + σtϵ, let ut = −˙αtx0 −˙σtϵ denote
+its sample velocity target, where dots denote derivatives with respect to t; standard rectified-flow
+interpolation (Lipman et al., 2022; Liu et al., 2022) gives ut = x0 −ϵ. Let vold := vθold(xt, t, c)
+and vθ(xt, t, c) be the velocities predicted by the rollout policy pold (frozen within an iteration)
+and the trainable policy, respectively, and let Dold be the training distribution of (c, x0, r, t, ϵ) with
+x0 ∼pold(· | c) and ϵ ∼N(0, I). For β > 0, DiffusionNFT constructs vθ,± = vold ± β(vθ −vold)
+and minimizes LNFT = EDold[r∥vθ,+−ut∥2
+2+(1−r)∥vθ,−−ut∥2
+2]. Equivalently, let a = (2r−1)/β
+and define the frozen target vtgt = aut + (1 −a)vold. Then
+LNFT = β2EDold
+[︁
+∥vθ −vtgt∥2
+2
+]︁
++ const,
+(1)
+where const is independent of θ. Notably, NFT retains a vold anchor in vtgt. At the on-policy
+initialization vθ = vold, each sample’s output-space descent direction is proportional to (2r −1)(ut −
+vold), so high- and low-reward samples drive the same regression residual in opposite directions (see
+Appendix B.2.1 for both derivations). After optimizing the rollout batch, DiffusionNFT updates the
+rollout policy by exponential moving average (EMA): θold ←ηθold + (1 −η)θ.
+3
+UNDERSTANDING NFT-STYLE FORWARD-PROCESS DIFFUSION
+REINFORCEMENT LEARNING
+DiffusionNFT is highly efficient, but its stability relies on joint positive–negative training and an
+off-policy EMA rollout policy (Zheng et al., 2025). We examine why both are needed and where
+they fall short: joint training only partially cancels a hidden forward–reverse consistency force, while
+EMA provides restoration whose strength requires task-specific tuning. These limitations motivate
+the two components of DiffusionART in Section 4.
+3.1
+JOINT POSITIVE–NEGATIVE TRAINING: PARTIAL CANCELLATION OF A HIDDEN
+CONSISTENCY FORCE
+0
+25
+50
+75
+100
+Training Steps
+0.0
+0.5
+1.0
+GenEval Score
+Positive only
+Negative only
+Positive + Negative
+Ideal guidance direction Δ
+partially cancelled
+v+
+fwd
+vold
+fwd
+v−
+fwd
+vθ ( = vold
+rvs)
+Pull force (+)
+Push force (-)
+(a)
+(b)
+Force
+Force component
+0
+100
+200
+Rollout
+0.0
+0.5
+1.0
+Training OCR reward
+0.49
+0.50
+0.51
+(c)
+Figure 2: (a) Ablation results for positive and negative objectives. (b) The positive and negative
+objectives partially cancel the consistency force. (c) Goodness-centering ablation on SD3.5-M OCR:
+raw training rewards with EMA and all other settings fixed (Appendix A.8).
+We first remove EMA to isolate joint training, so vθ = vold at every on-policy update. Consistent
+with Zheng et al. (2025), either branch alone collapses, whereas joint training learns effectively
+3
+Published as a conference paper at ICLR 2027
+(Figure 2(a)). This is puzzling: the ideal positive and negative guidance directions are collinear,
+suggesting that either branch alone should suffice.
+To make this precise, for b ∈{+, old, −}, let Pb denote the endpoint distribution pb(x0 | c), and
+let Qb denote the joint forward distribution of (x0, ϵ, xt, ut) obtained by drawing x0 ∼Pb and
+ϵ ∼N(0, I) independently and forming xt and ut = x0 −ϵ by forward noising. With st = (xt, t, c),
+the ideal forward velocity induced by Pb is vb
+fwd(st) := EQb[ut | st]. We write vold
+fwd for b = old, and
+vold
+rvs := vold for the field that the reverse sampler actually uses to generate the endpoint distribution.
+Lemma 1 (Ideal NFT guidance is conditional reward covariance). At a fixed state st, let Qold denote
+Qb with b = old, and let q := EQold[r(x0, c) | st] and g := CovQold[r(x0, c), ut | st]. If the tilted
+distributions and moments exist and 0 < q < 1, then
+q
+(︁
+v+
+fwd −vold
+fwd
+)︁
+= (1 −q)
+(︁
+vold
+fwd −v−
+fwd
+)︁
+= g,
+(2)
+where all velocities are evaluated at st. Hence the positive and negative branches point along the
+same reward-tilt direction g.
+Appendix B.1 provides the proof. The ideal guidance of the two branches thus differs only in step
+size: under forward–reverse compatibility, i.e., if the reverse sampler satisfied vold
+rvs = vold
+fwd, either
+branch alone would suffice. In practice, however, the reverse sampling field generally differs from
+the ideal forward velocity induced by its own endpoints. We denote this forward–reverse gap by
+e := vold
+fwd(st) −vold
+rvs(st). Proposition 1 shows how it enters the NFT update.
+Proposition 1 (Practical forward-process RL contains a forward–reverse consistency force). Let
+LNFT(st) denote Equation 1 conditioned on st, q and g follow the definitions of Lemma 1. At the
+pure on-policy update point vθ = vold
+rvs and for β > 0, its normalized output-space force is
+FNFT(st) := −1
+2β ∇vθ(st)LNFT(st)⃓⃓vθ=vold
+rvs
+=
+2g
+⏞⏟⏟⏞
+ideal reward-tilt guidance
++
+(2q −1)e
+⏞
+⏟⏟
+⏞
+residual forward–reverse
+consistency force
+.
+(3)
+Why both branches are needed. Proposition 1 decomposes the NFT force into reward-improving
+guidance and a self-consistency force weighted by the statewise reward imbalance 2q −1. The
+individual branch forces are F+ = g + qe and F−= g −(1 −q)e, which sum to FNFT (proof
+in Appendix B.2). Each branch alone thus carries an uncancelled consistency force: the positive
+branch pulls the velocity toward vold
+fwd with weight q, whereas the negative branch pushes it away with
+weight 1 −q. Joint training therefore does more than double the guidance: the branches reinforce
+each other along g but oppose each other along e, leaving (2q −1)e. Without clipping, prompt-level
+reward centering makes q average to 1/2 across states, allowing partial cancellation after gradient
+aggregation (Figure 2(b)). Changing only the goodness center from 1/2 to 0.49 or 0.51 severely
+degrades OCR training even with EMA (Figure 2(c), Appendix A.8). Appendix A.9 strictly justified
+the danger of the consistency force via a self-reflow experiment.
+Why joint training is not enough. For nonzero consistency gaps, cancellation is exact only if
+q = 1/2 at every state, which prompt-level reward centering does not guarantee: ∑︁
+i(2ri −1) ≈0
+neither balances each state nor implies ∑︁
+i(2ri −1)ei ≈0, where ei denotes the one-sample estimate
+of e. States with q > 1/2 are systematically pulled toward vold
+fwd, while those with q < 1/2 are pushed
+away. At t = 1, the state contains no endpoint information, so without clipping q = 1/2 and the
+residual vanishes. As noise decreases, states reveal more endpoint quality, making q more extreme
+and increasing the weight |2q −1| on the gap. The residual dilutes reward-improving guidance in the
+aggregate gradient and requires an additional stabilizer (Section 3.2).
+Insight 1: Joint training cancels the consistency force only partially
+In NFT-style forward-process training, either branch alone carries an uncancelled forward–
+reverse consistency force that can destabilize training; joint training only partially cancels it across
+samples, not at each state. The uncancelled residual dilutes the share of the reward-improving
+gradient to the overall update, reducing training efficiency and causing training instability. A
+better design should remove this force statewise rather than rely on cross-sample cancellation
+(Section 4.1).
+4
+Published as a conference paper at ICLR 2027
+0
+250
+500
+Training steps
+0.0
+0.5
+1.0
+OCR score
+21
+320
+OCR score = 0.9
+15.2x slower
+1 update
+2 updates
+Gradient
+Output
+force
+Param.
+gradient
+0.1
+1
+10
+Relative scale
+9.4x
+smaller
+4.9x
+larger
+Guidance
+Restoration
+10−2
+10−1
+100
+Grad. norm
+(a)
+(c)
+GenEval score
+0
+100
+200
+0.0
+0.5
+1.0
+NFT (EMA)
+EMA rollout
+(no anchor)
+(b)
+Training steps
+vtgt
+vθ
+(0)
+  (= vrvs
+old
+)
+vθ
+(1)
+First­update 
+MSE gradient
+Second­update 
+MSE gradient
+Gradient 
+components
+Guidance
+Gradient
+Restoration
+Gradient
+(d)
+Figure 3: (a) On-policy DiffusionNFT without EMA (β = 1): increasing number of micro-batches
+per rollout from 1 to 2 results in 15.2× slower training. The dashed curve is the one-update run’s
+gradient norm, spiking as the reward collapses. (b) EMA-policy rollouts without the old-policy anchor
+still collapse. (c) At the second update, averaged over rollouts 0–17, restoration has a 9.4× smaller
+output-force RMS but a 4.9× larger parameter-gradient norm than guidance. (d) The second MSE
+update decomposes into guidance and restoration.
+3.2
+OFF-POLICY EMA: STABILITY THROUGH RESTORATION, AT THE COST OF
+TASK-SPECIFIC TUNING
+Even with joint training, pure on-policy NFT collapses after a sharp rise in its pre-clipping parameter-
+gradient norm (Figure 3(a)). EMA may stabilize training through (1) a slower-moving rollout
+distribution or (2) the lagged reference vold retained in the loss (in Eq. 1, the vtgt contains vold, rather
+than vθ). We show that the latter, namely restoration toward this reference, is the key stabilizing
+mechanism. Let d = vθ −vold denote the current policy’s drift from the rollout old policy and
+h = ut −vold the sample training residual.
+Proposition 2 (EMA brings an explicit restoring term to DiffusionNFT).
+LNFT = EDold
+⎡
+⎢⎣−2β(2r −1)⟨d, h⟩
+⏞
+⏟⏟
+⏞
+NFT guidance term
++
+β2∥d∥2
+2
+⏞⏟⏟⏞
+off-policy restoration term
+⎤
+⎥⎦+ const,
+(4)
+where const is independent of the trainable parameters.
+Why EMA stabilizes. Proposition 2 separates the NFT loss into a linear term carrying both reward
+guidance and the consistency force, and a quadratic term restoring vθ toward vold (proof in Ap-
+pendix B.2). At d = 0, the restoration gradient vanishes. Pure on-policy NFT therefore receives no
+restoration, leaving the residual consistency force unopposed. EMA maintains a nonzero drift from
+the lagged reference, allowing restoration to counteract this residual.
+We test these explanations with two ablations. First, retaining EMA-policy rollouts but removing the
+old-policy anchor from the gradient (i.e. replacing vold by vθ in vtgt of Eq 1) still causes collapse
+(Figure 3(b)): off-policy data alone does not stabilize NFT. Second, without EMA, we split each
+rollout batch into two disjoint minibatches and update once on each, using the original objective with
+β = 1. The first update starts at v(0)
+θ
+= vold, where restoration is zero. After the model moves to v(1)
+θ ,
+the second update combines guidance with restoration toward v(0)
+θ
+(Figure 3(d)). We surprisingly
+found that this two-update run avoids collapse over the observed training window without EMA,
+but significantly slows training by 15.2x (Figure 3(a)), supporting restoration as the key stabilizing
+mechanism at the cost of efficiency in NFT-style forward-process training.
+Why EMA is not enough. EMA controls restoration indirectly through the reference policy’s lag:
+too little restoration risks collapse, while too much slows reward improvement. Its schedule therefore
+requires task-specific tuning. DiffusionNFT’s results illustrate this sensitivity (Zheng et al., 2025):
+fully on-policy updates collapse, nearly offline updates converge impractically slowly, and the default
+schedule η = min(0.001i, 0.5), where i is the iteration, is unstable on OCR, which requires a
+maximum retention of 0.999. In our FLUX experiments, transferring NFT’s GenEval-tuned EMA
+and β settings also leads to unstable training and can cause collapse (Figure 6(a)). Such tuning
+requirement limits scalability.
+5
+Published as a conference paper at ICLR 2027
+Two NFT updates per rollout provide restoration without EMA (Figure 3(d)), but significantly
+slow training (Figure 3(a)). Counterintuitively, averaged over rollouts 0–17, restoration has a 9.4×
+smaller output-force RMS than guidance, yet its aggregated parameter-gradient norm is 4.9× larger
+(Figure 3(c)). Our follow-up report (Wan et al., 2026) and blog (Wan, 2026) explain how parameter
+sensitivity and gradient aggregation can turn a weaker output force into a larger parameter gradient,
+and provides more detailed insights about various diffusion RL paradigms.
+Insight 2: Restoration is crucial for stabilizing NFT-style forward-process training
+Restoration stabilizes NFT-style training, but EMA requires task-specific tuning, while two
+updates per rollout avoid EMA tuning at the cost of slower reward improvement. A better design
+should adapt restoration to each state’s drift without task-specific tuning or overwhelming reward
+guidance (Section 4.2).
+Ideal guidance direction (idealized)
+v
++
+fwd
+v
+old
+fwd
+v
+−
+fwd
+vθ ( =v
+old
+rvs)
+NFT-style guidance
+Our guidance
+Force result
+Force component
+Our guidance
+ODE denoising
+Mean
+Reward
+High
+Low
+N(0, I)
+Intermediate states
+pold(x0 | c)
+G = Covi(Ri, x0
+i)
+(reward-improving guidance)
+t = 1
+t = 0
+Denoising time
+normalize
+Figure 4: Aggregation-first guidance. Left: NFT’s positive and negative branches introduce opposing
+consistency forces that may not fully cancel (Section 3.1). DiffusionART avoids these forces by
+applying G(c) directly at the reverse velocity. Right: We aggregate each prompt’s endpoints and
+rewards into normalized guidance G(c) (Equation 5) and apply it to states visited along this rollout.
+4
+DIFFUSIONART: AGGREGATION-FIRST REWARD TILTING WITH ADAPTIVE
+RESTORATION
+DiffusionART (Algorithm 1) combines the advantages of forward- and reverse-process RL, while
+avoiding their limitations. It applies aggregation-first reward guidance to reverse-rollout states (section
+4.1) and uses a second MSE update for drift-adaptive restoration (section 4.2), addressing the two
+failure modes identified in Section 3. A trust-region mechanism for an ODE solver further avoids
+excessive policy updates (section 4.3). Appendix E provides some important implementation details
+and discussion.
+4.1
+AGGREGATION-FIRST GUIDANCE
+The consistency force enters NFT because its regression target is built from the forward velocity vold
+fwd,
+which differs from the reverse field by e (Proposition 1). We instead aggregate each prompt’s endpoints
+and rewards alone into guidance for reverse-rollout states. At each iteration, we exponentially tilt
+the current rollout distribution, rather than a fixed pretrained distribution (Potaptchik et al., 2025;
+Zhu et al., 2026): pτ(x0 | c) ∝pold(x0 | c) exp
+(︁
+τR(x0, c)
+)︁
+. Here τ ≥0 controls the preference for
+higher-reward endpoints, and τ = 0 recovers pold. The first-order change in the endpoint mean is a
+covariance:
+Lemma 2 (Reward tilting moves the endpoint mean along the reward–endpoint covariance). Under
+standard integrability conditions, the derivative of the tilted endpoint mean at τ = 0 equals the
+reward–endpoint covariance:
+∂
+∂τ Epτ [x0 | c]⃓⃓τ=0 = Covpold(R, x0 | c).
+Lemma 2, proved in Appendix B.3, shows that up-weighting higher-reward endpoints shifts their
+mean along Covpold(R, x0 | c). Under rectified flow, ut = x0 −ϵ with ϵ independent of x0, so
+CovQold(R, ut | c) = Covpold(R, x0 | c) at every noise level. This direction is the prompt-level
+counterpart of ideal NFT guidance g (Lemma 1): without clipping, r is affine in R, and at t = 1, when
+the forward state reveals no endpoint information, g equals this covariance up to a positive factor. We
+estimate the covariance from each prompt’s K rollout endpoints and rewards, then normalize it to
+obtain G(c):
+6
+Published as a conference paper at ICLR 2027
+Cov(R, x0 | c) = 1
+K
+K
+∑︂
+i=1
+(Ri −¯Rc)(x(i)
+0
+−¯x0,c),
+G(c) =
+Cov
+RMS(Cov) .
+(5)
+Here ¯Rc and ¯x0,c are the group means. RMS normalization fixes the guidance magnitude across
+prompts and reward models, removing differences in reward scale and spread without a guidance-
+strength coefficient. We apply G(c) to every rollout state st of prompt c and freeze the target
+vART
+tgt (st) = v(0)
+θ (st)+G(c), where v(0)
+θ
+= vold is the prediction cached during rollout. At vθ = v(0)
+θ ,
+every state receives an output-space force proportional to G(c), with no NFT consistency term
+(Equations 6 and 3; Insight 1). Figure 4 summarizes the construction.
+4.2
+TWO-UPDATE RESTORATION: ADAPTIVE STABILITY WITHOUT EMA TUNING
+Instead of tuning an EMA restoration schedule (Section 3.2), we simply split each rollout batch into
+two disjoint minibatches and apply one MSE update to each. Let v(0)
+θ
+and v(1)
+θ
+denote the velocity
+fields before and after the first update. Both updates use the frozen target vART
+tgt
+= v(0)
+θ +G(c). For each
+state st, the loss is Lθ(st) = w(st) MSE(vθ(st), vART
+tgt (st)), where MSE(a, b) = D−1∥a −b∥2
+2,
+D is the number of output coordinates, and w combines timestep weighting and masking. Let
+d(st) = vθ(st) −v(0)
+θ (st) denote the current displacement. The loss and output gradient before each
+update are:
+L(0) = w MSE(v(0)
+θ , vART
+tgt ) = w
+D ∥G(c)∥2
+2
+L(1) = w MSE(v(1)
+θ , vART
+tgt ) = w
+D ∥G(c) −d(st)∥2
+2
+−∇vθLθ|vθ=v(0)
+θ
+= 2w
+D G(c)
+−∇vθLθ|vθ=v(1)
+θ
+= 2w
+D
+(︁
+G(c) −d(st)
+)︁
+.
+(6)
+The second update combines shared guidance G(c) with restoration −d(st). Restoration is adaptive
+at two levels. In output space, its force grows with each state’s displacement. In parameter space,
+our OCR probe shows that restoration’s gradient per unit force rises alongside that of guidance
+(Appendix A.10). In NFT, the residual consistency force enters the guidance gradient, so suppressing
+its destabilizing contribution can also dampen the reward-improving update. ART removes the
+residual consistency force from its guidance, making adaptive restoration easier: the guidance no
+longer contains this source of gradient spikes.
+4.3
+TRUST-REGION MASKING FOR ODE ROLLOUTS
+Despite restoration, applying guidance gradient in both updates can produce an excessive pol-
+icy change within a single rollout batch, potentially destabilizing training. Inspired by PPO clip-
+ping (Schulman et al., 2017), we constrain it with a trust-region mask as a stabilizing trick. However,
+ODE transitions are deterministic, providing no usable finite KL to measure policy change. We ad-
+dress this by following Flow-GRPO’s ODE-to-SDE formulation (Liu et al., 2025a) to define reference
+Gaussian transitions for the current and old policies: qθ(· | st) = N(µ(st, vθ(st)), σ2
+ref(t)I) and
+qold(· | st) = N(µ(st, v(0)
+θ (st)), σ2
+ref(t)I). Based on this, we propose a KL proxy to measure the
+drift:
+m(st) = 1
+DDKL(qθ(· | st) ∥qold(· | st)) = ∥µ(st, vθ(st)) −µ(st, v(0)
+θ (st))∥2
+2
+2Dσ2
+ref(t)
+.
+(7)
+The proxy uses velocity predictions and rollouts remain ODE trajectories. Here µ(st, v) is the mean
+of the next latent after one reference SDE step with velocity v, and σref(t) is the policy-independent
+noise scale of that step (formulas in Appendix C.2).
+Inspired by Flow-DPPO (Ping et al., 2026), we mask excessive outward drift while retaining inward
+corrections. We identify outward updates by a positive inner product between the displacement d(st)
+and the second update’s output-space descent direction G(c) −d(st):
+w(st) = t [1 −1{m(st) ≥δ} 1{⟨d(st), G(c) −d(st)⟩> 0}] .
+(8)
+The two conditions detect excessive drift and outward updates, respectively. We fix the drift threshold
+δ to 10−5 throughout and use the factor t to emphasize high-noise states.
+7
+Published as a conference paper at ICLR 2027
+Algorithm 1 DiffusionART: one training iteration
+1: Sample with an ODE solver using v(0)
+θ
+= vθ.
+Rollout Stage
+For each prompt c, collect K endpoints with rewards R, states st, and predictions v(0)
+θ (st).
+2: Compute G(c) = Cov(c)/ RMS(Cov(c)) for each prompt c, where
+Cov(c) = 1
+K
+K
+∑︂
+i=1
+(Ri −¯Rc)(x(i)
+0
+−¯x0,c).
+3: Freeze vART
+tgt (st) = v(0)
+θ (st) + G(c) for each state st of prompt c.
+4: Split the samples into two equal-sized disjoint minibatches B1, B2.
+Training Stage
+5: For each B ∈{B1, B2}, recompute w(st) and update θ with one step on
+L(B; θ) =
+1
+|B|
+∑︁
+st∈B w(st) MSE(vθ(st), vART
+tgt (st)).
+4.4
+EXTENSION TO PAIRWISE REWARD MODELS
+Unlike math or code, visual outputs often lack objectively verifiable correctness criteria, making
+pairwise preferences a natural alternative to scalar scores for reward modeling (Kirstain et al., 2023).
+DiffusionART-Pairwise is a variant of DiffusionART which naturally supports online pairwise
+preference feedback (Kirstain et al., 2023). For each prompt, we divide K endpoints into K/2 disjoint
+pairs and assign winner/loser labels (1, 0), or (1/2, 1/2) for ties. These labels replace scalar rewards
+in the otherwise unchanged covariance and training pipeline. Appendix C.3 provides the covariance
+formulation and pseudocode.
+5
+EXPERIMENTS
+We study the efficiency, stability, and scalability of DiffusionART, progressing from text-to-image
+(T2I) generation to larger models and higher-dimensional text-to-video (T2V) and image-to-video
+(I2V) generation.
+5.1
+TEXT-TO-IMAGE GENERATION
+Setup. We compare DiffusionART with Flow-GRPO, Flow-GRPO-Fast (CPS) (Liu et al., 2025a;
+Wang & Yu, 2025), DanceGRPO (Xue et al., 2025), Flow-DPPO (Ping et al., 2026), and Diffusion-
+NFT (Zheng et al., 2025) with and without EMA, denoted DiffusionNFT (EMA) and DiffusionNFT
+(on-policy). All methods train LoRA adapters (Hu et al., 2021) with rank r = 32 and scaling factor
+α = 64 at 512 × 512 resolution, without CFG or reference-policy KL regularization. On SD3.5-M,
+we use a learning rate of 3 × 10−4 and 10-step rollouts. DiffusionNFT uses the original per-task
+hyperparameters (Zheng et al., 2025) to maximize its baseline performance.
+Single- and multi-reward optimization. We evaluate SD3.5-M (Stability AI, 2024) on
+GenEval (Ghosh et al., 2023), OCR, and PickScore (Kirstain et al., 2023), and further jointly
+optimize GenEval, PickScore, CLIPScore (Hessel et al., 2021), and HPSv2.1 (Wu et al., 2023).
+Figure 5(a–d) shows that DiffusionART behaves similarly under single- and multi-reward training.
+Figure 5(d) plots the total reward, with components in Appendix A.4. Without per-task EMA
+tuning, DiffusionART avoids the severe collapse of DiffusionNFT (on-policy) and achieves training
+efficiency comparable to DiffusionNFT (EMA). It is also much faster than Flow-GRPO, reaching
+Flow-GRPO’s step-500 reward with 10.0×, 5.2×, and 9.6× fewer training steps on GenEval, OCR,
+and PickScore, respectively.
+Scaling to larger models. We extend the same recipe to FLUX.1-dev (12B) (Black Forest Labs, 2024)
+on GenEval, using six-step rollouts and its built-in guidance embedding at scale 3.5, without additional
+CFG. For DiffusionNFT, we retain β = 1 and rollout-policy EMA decay min(0.001n, 0.5) from the
+SD3.5-M GenEval baseline, where n counts successful training updates. As shown in Figure 6(a),
+DiffusionART learns fastest among all methods, while DiffusionNFT exhibits pronounced training-
+reward fluctuations because these hyperparameters are not retuned for FLUX. Table 2 in Appendix A.1
+reports the GenEval evaluation scores of different methods at step 500.
+Ablation of guidance and restoration. Figure 6(b) compares ART: 1 update and ART: 2 updates, two
+DiffusionART variants with the same covariance guidance, against NFT: 2 updates with a carefully
+tuned β = 0.1. As explained in Appendix B.3, ART: 1 update learns quickly but gradually deteriorates.
+8
+Published as a conference paper at ICLR 2027
+0
+250
+500
+Training steps
+0.0
+0.4
+0.8
+GenEval score
+0
+250
+500
+Training steps
+0.0
+0.3
+0.6
+0.9
+OCR score
+0
+250
+500
+Training steps
+17.5
+20.0
+22.5
+PickScore
+0
+250
+500
+Training steps
+1.2
+1.8
+2.4
+3.0
+Total reward
+(a) GenEval
+(b) OCR
+(c) PickScore
+(d) Multi-reward
+DiffusionART
+Flow-GRPO
+Flow-GRPO-Fast
+DanceGRPO
+Flow-DPPO
+DiffusionNFT (EMA)
+DiffusionNFT (on-policy)
+Figure 5: Training rewards: (a–c) single- and (d) multi-reward SD3.5-M.
+0
+250
+500
+Training steps
+0.4
+0.6
+0.8
+1.0
+GenEval score
+DiffusionART
+Flow­GRPO­Fast
+Flow­DPPO
+DiffusionNFT (EMA)
+(a) FLUX GenEval
+0
+400
+800
+Training steps
+0.0
+0.5
+1.0
+OCR score
+ART: 2 updates
+ART: 1 update
+NFT: 2 updates
+(b) Guidance and restoration
+Figure 6: (a) FLUX.1-dev on GenEval. (b) Guidance and restoration ablation on OCR.
+The second update in ART: 2 updates introduces restoration and provides long-term stability. In
+contrast, NFT: 2 updates briefly collapses to near zero before recovering. These results highlight the
+importance of both guidance type and restoration.
+5.2
+TEXT-TO-VIDEO GENERATION
+Setup. We fine-tune all parameters of the CFG-distilled HunyuanVideo-13B model (Kong et al.,
+2024) with a learning rate of 10−5 and no KL regularization. Each group-based rollout uses 32
+prompts and 8 videos per prompt. We generate 53-frame videos at 480 × 480 and 8 FPS with 16
+sampling steps. VideoReward (Liu et al., 2025b) scores videos at 4 FPS for training and evaluation.
+All methods use matched TA:VQ:MQ weights of 7:2:1 to improve output quality while preserving
+prompt following. Figure 7(a–c) compares all three rewards over 400 training steps; Appendix A.5
+reports an additional VQ:MQ = 1:1 comparison.
+Performance. As shown in Figure 7, DiffusionART surpasses all baselines in both VQ and MQ
+while keeping TA comparable with the strongest baseline. DiffusionART reaches training VQ of 6
+and MQ of 3 after 29 and 46 steps, respectively; Flow-GRPO-Fast, DanceGRPO, and DiffusionNFT
+(EMA) do not reach these levels within their recorded trajectories. For VQ of 5.5, DiffusionART
+needs 24 steps and 63.4 GPU hours, versus 273 steps and 1,401.4 GPU hours for DiffusionNFT
+(EMA): 11.4× fewer training steps and 22.1× fewer GPU hours. It retains its gains through 400
+steps and achieves evaluation VQ and MQ of 8.970 and 4.224, as reported in Table 3. DiffusionART
+improves evaluation VQ and MQ by 31.4% and 57.4%, respectively, over the strongest baseline.
+Ablation of trust-region masking. We remove only the trust-region mask described in Section 4.3,
+retaining normalized covariance guidance, timestep weighting, and two disjoint MSE updates. With
+VQ:MQ = 1:1 weights, Figure 8 shows that the no-mask run drops around step 200 before recovering,
+whereas the masked run improves steadily. Masking helps limit excessive updates, serving as an
+additional stability safeguard; Appendix A.7 provides further diagnostics of gradients and velocity
+drift, and Appendix A.6 reports the trust-region ablation on T2I tasks.
+Pairwise feedback and ablation of group size. The performance of DiffusionART with pairwise
+train reward is close to that obtained with scalar feedback, using scalar reward as the ground truth
+evaluation metric. Meanwhile, DiffusionART is insensitive to the group size K, and a smaller K
+substantially reduces GPU hours. Table 1 shows that, under the same 400-step budget with pairwise
+feedback, K = 2 reaches a final VQ of 12.235, no lower than 12.092 for K = 8. Because K = 2
+uses only a quarter of the rollout videos and training samples, it consumes only 260.8 GPU hours over
+9
+Published as a conference paper at ICLR 2027
+0
+200
+400
+Training steps
+−3
+0
+3
+TA Reward
+(a) T2V: TA
+0
+200
+400
+Training steps
+3
+6
+9
+VQ Reward
+(b) T2V: VQ
+0
+200
+400
+Training steps
+2
+4
+MQ Reward
+(c) T2V: MQ
+0
+200
+400
+Training steps
+6
+9
+12
+VQ Reward
+(d) I2V: VQ
+0
+200
+400
+Training steps
+3
+6
+9
+12
+MQ Reward
+(e) I2V: MQ
+DiffusionART
+Flow-GRPO-Fast
+DanceGRPO
+DiffusionNFT (EMA)
+DiffusionNFT (on-policy)
+Figure 7: Efficient reward improvement across video generation. (a–c) T2V: DiffusionART
+improves VQ and MQ fastest while maintaining TA comparable to the strongest baseline. (d–e) I2V:
+DiffusionART rapidly improves both rewards, whereas the baselines improve slowly or plateau.
+0
+200
+400
+Training steps
+5.0
+7.5
+10.0
+12.5
+15.0
+VQ score
+(a) VQ
+0
+200
+400
+Training steps
+2.5
+5.0
+7.5
+10.0
+MQ score
+(b) MQ
+With mask
+Without mask
+Figure 8: T2V with and without trust-region masking.
+Table 1: VQ-only evaluation and
+GPU hours at step 400.
+Method
+GPU Hours ↓
+VQ ↑
+Scalar, K = 8
+891.1 13.637
+Pairwise, K = 2
+260.8 12.235
+Pairwise, K = 4
+465.6 10.883
+Pairwise, K = 8
+883.3 12.092
+the 400 steps, 3.4× fewer than the 883.3 GPU hours of K = 8. One pair per prompt thus suffices for
+stable and compute-efficient optimization in this setting.
+5.3
+IMAGE-TO-VIDEO GENERATION
+Setup. We fine-tune all parameters of the CFG- and step-distilled Wan2.1-I2V-14B model (Wan
+Team, 2025) released by LightX2V (LightX2V, 2025). Each rollout uses 32 prompts, FLUX.1-dev
+reference images, and 8 videos per prompt. We generate 53-frame videos at 400 × 640 and 8 FPS
+with four sampling steps. All methods use VQ:MQ = 1:1 weights, a learning rate of 10−5, and no
+KL regularization. Reward-model settings follow Section 5.2.
+Performance. DiffusionART improves both VQ and MQ efficiently, whereas the baselines improve
+slowly or plateau (Figure 7(d–e)). It reaches MQ of 6 in 45.8 GPU hours versus 220.3 for Flow-
+GRPO-Fast, a 4.8× reduction. DiffusionNFT plateaus early and remains near that plateau through
+400 updates, which we attribute to the residual self-consistency force diluting reward-improving
+guidance after gradient aggregation. Evaluation results are in Table 4.
+6
+CONCLUSION
+We studied why forward-process diffusion post-training can be unstable and found that its objective
+can introduce an implicit forward–reverse self-consistency force that is not reliably canceled across
+states, while stronger restoration can improve stability at the cost of slower reward optimization.
+DiffusionART presents a simple but effective way to systematically cancel the unstable force by
+aggregating endpoint reward guidance before assigning it to reverse-rollout states, and then using a
+second update with a trust-region mechanism to provide drift-adaptive restoration for stabilization.
+Experiments on image and video generation show efficient, stable reward improvement, including
+with pairwise feedback and small rollout groups. Beyond the algorithm, our work provides insights
+into forward-process training, offering a clearer understanding of diffusion reinforcement learning
+and a path toward scalable diffusion post-training for visual generation.
+10
+Published as a conference paper at ICLR 2027
+7
+ACKNOWLEDGEMENT
+We thank Kaiwen Zheng and Huayu Chen for the insightful discussion about the intuition behind
+DiffusionNFT and the valuable suggestion for the experiment design.
