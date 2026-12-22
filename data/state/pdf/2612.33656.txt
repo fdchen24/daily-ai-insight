@@ -1,0 +1,1069 @@
+Hidden Positives: Why Code Retrieval Benchmarks
+Underestimate Model Quality
+Maria Ivanova ∗
+YSDA, Applied AI Institute
+Vitaly Kadulin
+GigaCode Research Center
+Dmitrii Babaev
+GigaCode Research Center
+Abstract
+Text-code embeddings underpin modern code intelligence systems, but progress in
+this area is held back by a systemic problem: code retrieval benchmarks routinely
+treat valid alternative implementations as negatives, making cross-model compari-
+son unstable and depressing measured performance. In a six-benchmark audit of
+11,861 sampled query-code pairs, between 58.9% and 92.6% of candidates marked
+as relevant by GPT-5.4 are absent from the original positive labels. To address this
+evaluation inconsistency, we adopt a unified protocol in which a single LLM judge
+re-annotates the top-10 retrieved candidates for every model under a fixed prompt,
+replacing heterogeneous annotation protocols with a consistent semantic standard.
+Applying a related idea at training time, we use a smaller LLM-supervised reranker
+to construct MegaCode, the largest semantically curated dataset for code search
+to date, with 193M positive (text, code) pairs, roughly an order of magnitude
+larger than prior curated corpora, and train a family of embedding models on it at
+four scales (0.5B-7B) with contrastive learning. Under the unified LLM-judged
+protocol, our fine-tuned 0.5B model achieves a higher average MRR@10 than the
+evaluated prior open code-retrieval embeddings with up to 8B parameters, while
+the fine-tuned 7B model outperforms the strongest baseline by 4.6 points.
+1
+Introduction
+Aligning natural language with source code is a central problem in machine learning for software
+engineering. High-quality text-code embeddings [Zhang et al., 2024, Günther et al., 2025, Yang et al.,
+2025, Suresh et al., 2025] support semantic code search, repository navigation, code question answer-
+ing, and retrieval-augmented generation by enabling fast similarity-based retrieval in a shared vector
+space. Over the past several years, progress has been driven by pretrained dual-encoder architectures
+and contrastive objectives, from early models such as CodeBERT [Feng et al., 2020], GraphCode-
+BERT [Guo et al., 2021], and UniXCoder [Guo et al., 2022] to recent large-scale embedding models
+that underpin modern code retrieval-augmented generation systems, including CodeSAGE [Zhang
+et al., 2024], Jina Embeddings [Günther et al., 2025], and Qwen3-Embedding [Zhang et al., 2025].
+Nevertheless, performance improvements from scaling models and training data have become in-
+creasingly incremental, suggesting that key bottlenecks lie outside model capacity alone. We argue
+that two issues dominate in practice: semantic noise in large-scale training pairs and inconsistent
+evaluation protocols.
+First, evaluation for code retrieval remains fragmented, and benchmark annotations are systematically
+incomplete: many retrieved snippets that satisfy a query are unlabeled positives. We expand on this
+evaluation problem with concrete examples in Section 2. Second, most existing models construct
+pre-training corpora using heuristic alignment rules, typically by extracting function docstrings as
+text [Zhang et al., 2024, Suresh et al., 2025, Jina AI, 2025] and filtering out code that cannot be
+parsed into an abstract syntax tree to ensure syntactic correctness [Suresh et al., 2025, Guo et al.,
+∗Correspondence to: Maria Ivanova <ivanova.m.pe@gmail.com>
+40th Conference on Neural Information Processing Systems (NeurIPS 2026). Track on Evaluations and Datasets.
+arXiv:2612.33656v1  [cs.AI]  20 Dec 2026
+2021]. While scalable, these procedures admit substantial noise: docstrings may be outdated, overly
+generic, or describe different functionality. In our analysis, a large fraction of heuristic (comment,
+function) candidates fail basic semantic relevance. To the best of our knowledge, no prior work
+explicitly curates large-scale contrastive code-retrieval data using semantic filtering, underscoring the
+need to move beyond heuristic pairing.
+To address these challenges, we introduce MegaCode, a framework for training a family of high-
+performing text-code embedding models with an emphasis on semantic alignment and a unified
+evaluation protocol based on an LLM-as-a-judge approach that re-annotates all benchmarks with an
+instruction-tuned model.
+Our main contributions are:
+1. We introduce a unified LLM-judged protocol for consistent evaluation across code retrieval
+benchmarks.
+2. We construct the largest semantically curated text-code dataset to date, consisting of 192.9M
+positive pairs for pre-training and a focused fine-tuning set of 680k queries, each with at
+least one positive and at least one challenging hard negative.
+3. We present a family of high-performing embedding models across four scales (0.5B to 7B
+parameters). The dataset corpus and model checkpoints are publicly available at https:
+//huggingface.co/collections/GigaCode/megacode.
+4. We evaluate six code-search benchmarks and show that under our training recipe and evalua-
+tion protocols, semantic filtering and hard-negative construction contribute gains comparable
+to or larger than parameter scaling from 0.5B to 7B. The training and evaluation code is
+publicly available at https://github.com/GigaCode-AI/MegaCode-Embeddings.
+2
+Motivation: Missing Positives in Code Retrieval Benchmarks
+The standard data construction recipe in code retrieval pairs each natural language query with a single
+ground-truth snippet. This produces benchmarks whose relevance annotations can be systematically
+incomplete: candidate pools often contain multiple implementations that satisfy the same query,
+but only one is annotated as positive and the others are treated as irrelevant. Such hidden positives
+penalize models that retrieve valid alternatives and depress measured performance, since a model that
+retrieves a different correct implementation receives no credit for it.
+Table 1: Original benchmark labels versus GPT-5.4 judgments on 11 861 pairs. The shaded column
+shows candidate hidden positives. The final column reports their share among GPT-positive pairs.
+Original label: 0
+Original label: 1
+Hidden positives
+Benchmark
+Pairs
+GPT: 0
+GPT: 1
+GPT: 0
+GPT: 1
+among GPT:1 (%)
+CoSQA
+1 954
+1 536
+374
+14
+30
+92.6
+CoSQA+
+2 000
+1 603
+343
+8
+46
+88.2
+CSN-Adv
+1 989
+1 651
+306
+1
+31
+90.8
+CSN-Orig
+1 999
+1 859
+108
+2
+30
+78.3
+CSN-Query
+1 977
+1 677
+152
+42
+106
+58.9
+RepoQA
+1 942
+1 644
+260
+0
+38
+87.2
+All
+11 861
+9 970
+1 543
+67
+281
+84.6
+To quantify the prevalence of hidden positives, we release and analyze a random sample of 11,861
+query-code pairs from six benchmarks. The sample contains approximately 2,000 pairs per benchmark
+and includes the original labels together with binary judgments from Qwen3-32B and GPT-5.4. For
+CSN-Query, we binarize the original 0-3 human judgments at the query-code pair level: label 1
+requires all available annotations to be non-zero, while pairs with any zero annotation or no human
+annotation receive label 0.
+Table 1 compares the original benchmark labels with GPT-5.4 judgments. GPT-5.4 marks 1,824
+candidates as relevant, of which 1,543 (84.6%) have an original negative label. The corresponding
+2
+proportion ranges from 58.9% on CSN-Query to 92.6% on CoSQA. These results indicate that a
+large fraction of candidates satisfying the judge’s relevance criterion are treated as negative by the
+original annotations. An analogous original-label comparison for Qwen3-32B is reported in Table 7.
+Qwen3-32B and GPT-5.4 agree on 90.4% of all 11,861 pairs, with Cohen’s κ = 0.67.
+Table 2: Candidate hidden positives identified by GPT-5.4 and Qwen3-32B. Share is the percentage
+of pairs with original label 0 among all pairs assigned label 1 by that judge.
+GPT-5.4
+Qwen3-32B
+Benchmark
+Original 0
+and judge 1
+All
+judge 1
+Share (%)
+Original 0
+and judge 1
+All
+judge 1
+Share (%)
+CoSQA
+374
+404
+92.6
+422
+451
+93.6
+CoSQA+
+343
+389
+88.2
+349
+400
+87.2
+CSN-Adv
+306
+337
+90.8
+545
+573
+95.1
+CSN-Orig
+108
+138
+78.3
+237
+268
+88.4
+CSN-Query
+152
+258
+58.9
+166
+271
+61.3
+RepoQA
+260
+298
+87.2
+432
+467
+92.5
+All
+1 543
+1 824
+84.6
+2 151
+2 430
+88.5
+Table 2 compares the frequency of hidden positives among candidates that each judge marks as
+relevant. The pattern holds for both judges across the six benchmarks, with CSN-Query giving the
+lowest proportion in both cases. Under positive consensus between the two judges, 1,291 of 1,556
+judged-relevant pairs (83.0%) are absent from the original positive labels. Agreement between LLM
+judges measures consistency rather than correctness and therefore motivates direct human inspection.
+Table 3: Audit of all 1 543 pairs with original label 0 and GPT-5.4 label 1. Judge columns report
+relevance judgments, manual review reports pairs confirmed as relevant.
+Benchmark
+Audited
+Qwen3-32B
+Claude-Opus-4.6
+Manual review
+Relevant
+(%)
+Relevant
+(%)
+Confirmed
+(%)
+CoSQA
+374
+305
+81.6
+357
+95.5
+360
+96.3
+CoSQA+
+343
+267
+77.8
+249
+72.6
+259
+75.5
+CSN-Adv
+306
+263
+85.9
+301
+98.4
+301
+98.4
+CSN-Orig
+108
+92
+85.2
+106
+98.1
+107
+99.1
+CSN-Query
+152
+131
+86.2
+152
+100.0
+152
+100.0
+RepoQA
+260
+233
+89.6
+259
+99.6
+258
+99.2
+All
+1 543
+1 291
+83.7
+1 424
+92.3
+1 437
+93.1
+We manually reviewed the complete disagreement category in which the original label is negative
+and GPT-5.4 predicts relevance. This category contains exactly 1,543 pairs in the released sample.
+Table 3 reports the results by benchmark, and the released artifacts include every reviewed pair, the
+model judgments, and the manual verdict. We confirmed 1,437 of these pairs (93.1%) as relevant.
+Claude-Opus-4.6 marks 1,424 of the 1,543 pairs as relevant (92.3%). Manual confirmation is 95.6%
+for the 1,291 pairs jointly accepted by Qwen3-32B and GPT-5.4: 1,234 of these pairs are confirmed
+as relevant. These results provide direct evidence for hidden positives within the audited category
+and show that positive consensus identifies a particularly reliable subset. They do not estimate judge
+accuracy over the full evaluation distribution or independently validate the resulting model rankings.
+To illustrate the same failure mode qualitatively, Table 4 shows cases from our manual inspection.
+Each example has an original negative label, although the code provides a plausible alternative
+implementation of the query. The examples span all retrieval benchmarks. They show how original
+annotations can fail to cover multiple valid implementations.
+The comparison also reveals disagreements in the opposite direction. Overall, GPT-5.4 retains the
+positive label for 281 of the 348 original positive pairs (80.7%) and assigns a negative label to the
+3
+Table 4: Unlabeled positives examples (false negative) across benchmarks.
+Bench
+Labeled positive
+Unlabeled positive
+Query: python how to create date from string
+CoSQA
+def get_from_gnucash26_date(date_str: str) ->
+date:
+↪→
+""" Creates a datetime from GnuCash 2.6 date
+string """
+↪→
+date_format = "%Y%m%d"
+result = datetime.strptime(date_str,
+date_format).date()
+↪→
+return result
+def parse(self, s):
+"""
+Parses a date string formatted
+like ``YYYY-MM-DD``.
+"""
+↪→
+return datetime.datetime.strptime(s,
+self.date_format).date()
+↪→
+Query: deleting an element from a dictionary python
+CoSQA+
+def dict_minus(d, *keys):
+"""Delete key(s) from dict if exists,
+returning resulting dict"""
+↪→
+d = dict(d)
+for key in keys:
+try: del d[key]
+except: pass
+return d
+def getAndRemoveKey(cls, dictionary, key):
+val = None
+if key in dictionary:
+val = dictionary[key]
+del dictionary[key]
+return val
+Query: format date
+CSN-Query
+public static String format(Date date, String
+format) {
+↪→
+Parameters.checkNotNull(date);
+return new SimpleDateFormat(format)
+.format(date);
+}
+public static String dateToStr(Date dateDate) {
+String dateString = FORMATTER_SHORT
+.format(dateDate);
+return dateString;
+}
+Query: The function is designed to randomly select a subset of existing edges from a graph,
+which can be used to train models that require a sample of positive interactions.
+RepoQA
+def positive_sampling(self, edge_index: Tensor) ->
+Tensor:
+↪→
+pos_edge_index, _ = dropout_edge(edge_index,
+p=1. - self.edge_sample_ratio,
+training=self.training)
+↪→
+↪→
+return pos_edge_index
+def sample_from_edges(self, inputs,
+neg_sampling):
+↪→
+out = edge_sample(inputs, neg_sampling)
+if self.subgraph_type ==
+SubgraphType.bidirectional:
+↪→
+out = out.to_bidirectional()
+return out
+Query: Convert data to json string representation .
+CSN-Adv
+def Func(arg_0): arg_1 = dict(vars(arg_0),
+sort_keys = True) arg_1['type'] =
+arg_0.__class__.__name__ return
+json.dumps(arg_1)
+↪→
+↪→
+↪→
+def Func(arg_0, arg_1 = False ): if arg_1: return
+json. dumps(arg_0, sort_keys = True, arg_1 =
+2, separators = ( ',' , ': ')) else: return
+json.dumps(arg_0, sort_keys = True)
+↪→
+↪→
+↪→
+Query: Call to get a resource.
+CSN-Orig
+def _call(self, resource, params):
+url = self.URL
+if self.api_token:
+r = self.fetch(url, payload = params,
+verify = False)
+↪→
+return r.text
+def get(self, url, params, **kwargs):
+kwargs [ 'params' ] = params
+return self.request('GET' , url, **kwargs)
+remaining 67. These decisions should not automatically be interpreted as errors in either annotation
+source: natural-language queries can be ambiguous, and original benchmark protocols differ in how
+they treat partially useful code. Nevertheless, the disagreement shows that the original labels and
+LLM judgments encode non-identical relevance criteria.
+Table 5 illustrates this reverse direction of disagreement using originally positive pairs that GPT-5.4
+judges irrelevant. For example, in CoSQA the q20353 query “how to make letters uppercase in python
+skipping spaces” is paired with the d20353 function, which returns only the uppercase characters
+already present in the input instead of converting the input to uppercase. This example makes the
+disagreement concrete without implying that every such disagreement is necessarily an error in the
+original annotations.
+Toward a Unified Evaluation Protocol
+Beyond annotation incompleteness, code-retrieval bench-
+marks adopt fundamentally different relevance definitions, which makes cross-benchmark comparison
+unstable. CSN-Orig (CodeSearchNet) [Husain et al., 2019], its adversarial variant CSN-Adv [Lu
+et al., 2021], and CoSQA [Huang et al., 2021] adopt a strict one-to-one assumption: each query is
+paired with a single ground-truth snippet and all others are treated as irrelevant. CoSQA+ [Gong
+et al., 2024] follows a different strategy. Candidate pools are generated by retrieval and generation,
+and each (query, code) pair is labeled as relevant or not by DeepSeek-V3 [Liu et al., 2024a], with
+selective human review. While multiple positives are allowed, judgments are strictly binary, requiring
+4
+Table 5: False positive examples across benchmarks.
+Bench
+Query
+False Positive
+CoSQA
+how to make letters uppercase
+in python skipping spaces
+↪→
+def uppercase_chars(string: any) -> str:
+"""Return all (and only) the uppercase chars in the given
+string."""
+↪→
+return ''.join([c if c.isupper() else '' for c in str(string)])
+CoSQA+
+read in csv as numpy array
+python
+↪→
+def fetch_csv_dataframe(download_url, filename=None, subdir=None,
+**pandas_kwargs):
+↪→
+path = fetch_file(download_url=download_url, filename=filename,
+decompress=True, subdir=subdir)
+↪→
+return pd.read_csv(path, **pandas_kwargs)
+CSN-Query
+convert json to csv
+def convert_to_json(data)
+json_array = data.map do |row|
+Locabulary::Item.build(row).to_h
+end
+@json_data = JSON.pretty_generate("predicate_name" =>
+predicate_name, "values" => json_array)
+↪→
+end
+RepoQA
+To convert a 128-bit integer
+into a format suitable for
+storage or transmission.
+↪→
+↪→
+fn serialize_i128(self, v: i128) -> Result<Self::Ok, Self::Error> {
+let _ = v;
+Err(Error::custom("i128 is not supported"))}
+CSN-Orig
+r \ =
+def t_EQUAL ( self , t ) : t . endlexpos = t . lexpos + len ( t .
+value ) return t
+↪→
+full functional equivalence. CSN-Query (also known as CSN99) [Husain et al., 2019] introduces
+a graded protocol. For 99 real-world developer queries, the top-10 retrieved snippets are manually
+annotated on a 0-3 relevance scale, allowing partial credit. Each query has on average 4.5 relevant
+snippets, with some exceeding 20. However, annotator agreement remains moderate (Cohen’s kappa
+κ ≈0.47), highlighting the intrinsic difficulty of semantic human judgment. Identical (query, code)
+pairs can therefore receive contradictory labels across datasets: a partially useful snippet may receive
+a score of 1 or 2 in CSN-Query but be rejected in CoSQA+.
+In the absence of a stable human ground truth for text-code relevance, we treat a single fixed
+LLM judge as an explicit modeling choice that defines the evaluation task, enabling well-posed and
+reproducible comparative analysis.
+A unified LLM-judged evaluation.
+The combination of incomplete labels in both directions and
+incompatible relevance definitions across benchmarks motivates the design choice we adopt for the
+rest of the paper: rather than relying on the original labels, we re-annotate the top-10 retrieved candi-
+dates for every model under a single fixed instruction and a single LLM judge Claude-Opus-4.6,
+applied uniformly across all benchmarks. This replaces heterogeneous annotation protocols with a
+consistent semantic standard, recovers the unlabeled positives whose absence depresses measured
+performance, and removes the cross-dataset variation in what “relevance” means.
+Why not human relabeling?
+Exhaustive human relabeling is costly because code-search relevance
+is many-to-many: a single query can have many valid implementations spread across a large candidate
+pool. We therefore use a fixed LLM judge to define a consistent comparative protocol, not to claim a
+perfect replacement for human ground truth. Our audit quantifies missing labels in the sampled pairs:
+among candidates marked relevant by GPT-5.4, the fraction absent from the original positive labels
+ranges from 58.9% to 92.6% across the six audited benchmarks.
+3
+The MegaCode Framework
+MegaCode pre-training dataset is constructed from the smol-ids subset [BigCode, 2024] of the Stack
+v2 [Lozhkov et al., 2024], a large-scale open-source corpus curated by the BigCode Project to support
+code language model pretraining. To ensure legal compliance, we retain only repositories with OSI-
+approved licenses (MIT and Apache-2.0), excluding fewer than 1% of projects. From the remaining
+data, we select source files in 14 programming languages: C, C#, C++, Go, Java, JS, TS, Kotlin, Lua,
+PHP, Python, R, Ruby, and Rust. We parse all filtered source files using Tree-sitter [GitHub, 2018] to
+obtain language-specific syntax trees and identify function boundaries and associated comments. To
+construct an initial pool of candidate (text, code) pairs, we merge consecutive single-line comments
+and contiguous docstring blocks into unified spans. We further remove structured annotations such as
+parameter lists and return tags to prevent trivial lexical cues from variable names and to avoid data
+leakage arising from overlap between the query and the executable code. Using the syntactic structure,
+we associate each comment with the nearest function definition based on positional proximity, under
+5
+(A) Reranker training
+300M
+pairs
+temporary
+embedder
+qwen2.5-coder-0.5B
+train
+100k comments w/
+top-20 functions
+sample 100k comments, 1.1M functions
+top20
+100k unlabeled
+augmented pairs
+sample,
+augment
+LLM-as-a-judge
+instruction
+qwen3-32B
+100k labeled
+augmented pairs
+annotate
+reranker
+qwen2.5-coder-1.5B
+train
+(B) Pre-training
+reranker
+score
+193M filtered
+positive pairs
+filter
+193M augmented
+positive pairs
+augment
+embedder
+0.5B
+qwen2.5-coder-0.5B
+train
+sample
+(C) Fine-tuning
+1M pairs,
+10M functions
+embedder
+0.5B
+1M comments w/ 1 positive and
+top-10 among 10M functions
+top10
+reranker
+680k queries w/ any positive
+and negative for each
+score
+embedder FT
+0.5B
+embedder 0.5B
+train
+Comment (text)
+Unlabeled (code)
+Positive (code)
+Negative (code)
+Trainable modules
+Frozen modules
+Figure 1: Overview of the MegaCode training pipeline. (A) Reranker training. A pre-trained
+temporary embedder retrieves top-20 functions for sampled comments. These are augmented and
+then annotated by an LLM-as-a-judge (qwen3-32B) to produce 100k labeled examples. A reranker
+(qwen2.5-coder-1.5B) is trained on this data. (B) Pre-training. The reranker scores 300M heuris-
+tic (comment, code) pairs, filtering out low-quality matches. The remaining 193M positives are
+augmented and used to train a base embedder (qwen2.5-coder-0.5B). (C) Fine-tuning. The base
+embedder retrieves top-10 candidates from 10M functions for 1M queries. The reranker re-scores and
+selects positives and hard negatives, yielding 680k queries with at least one of each. The embedder is
+fine-tuned using contrastive learning on this hard negative dataset.
+the heuristic assumption that adjacent comments describe the function. After pairing, we perform
+lexical deduplication by hashing comment and code text and removing identical pairs. This rule-based
+procedure yields an initial pool of approximately 300M candidate (comment, code) pairs, which we
+refine in subsequent stages using learned semantic filtering.
+(A) Semantic Filtering via Reranking
+To improve the precision of heuristic (comment, function)
+pairs, we introduce a learned reranker that performs semantic filtering. The reranker is trained
+to distinguish true comment-function alignment from semantically mismatched or irrelevant pairs,
+eliminating noise that would otherwise degrade downstream retrieval performance. Figure 1(A)
+outlines the reranker training pipeline.
+We start from an initial pool of 300M heuristic pairs and train a temporary embedder based on
+qwen2.5-coder-0.5B to serve as a weak retriever. We randomly sample 100k representative
+comments and construct a candidate pool of 1.1M functions (100k paired with the representative
+comments and an additional 1M randomly sampled). For each representative comment, we retrieve
+its top-20 nearest functions, yielding 2M (comment, function) pairs that are highly similar under the
+temporary embedder but may be either relevant or irrelevant. From these 2M pairs, we randomly sam-
+ple a supervision set of 100k examples. We apply data augmentation by randomly removing function
+signatures with probability 0.5, following prior work (e.g., CodeSAGE [Zhang et al., 2024]), to reduce
+reliance on surface lexical cues. We then use a high-capacity LLM annotator to label each pair as
+relevant or irrelevant. Specifically, each pair is evaluated by an instruction-tuned Qwen3-32B [Qwen
+Team, 2025] model under a detailed prompt that asks whether the code addresses the comment
+query (Figure 2, Appendix A). This yields 100k labeled pairs with binary relevance labels. Using
+this labeled data, we fine-tune a cross-encoder reranker based on qwen2.5-coder-1.5B [Hui et al.,
+2024] to approximate the LLM’s relevance judgments. Given a (comment, function) pair, the reranker
+outputs a scalar relevance score and is trained with a standard binary classification objective.
+(B) Pre-training on filtered positive pairs.
+We apply the reranker to filter the full 300M heuristic
+pairs, discarding all examples below a high-confidence threshold tuned for high precision. This
+yields a curated MegaCode corpus containing 192.9M positive pairs. A representative sample is
+provided in Appendix B.1. Qualitative inspection suggests that a substantial fraction of retained
+(comment, snippet) pairs are easy positives (representative examples are provided in Appendix B.3).
+To reduce reliance on surface lexical cues, we apply data augmentation by randomly removing
+6
+function signatures with probability 0.5, forcing the model to rely on the function body rather than
+the name alone. This encourages the learning of deeper code semantics and improves generaliza-
+tion in downstream retrieval tasks. We encode each comment and code sequence with a shared
+qwen2.5-coder-0.5B [Hui et al., 2024] backbone and obtain a vector representation by taking the
+hidden state at the end-of-sequence (EOS) token. Let qi ∈Rd denote the embedding of the i-th
+comment (query) and pi ∈Rd the embedding of its corresponding code function (positive). We adopt
+a normalized dot-product similarity scaled by a fixed temperature parameter τ = 0.02, following
+the CLIP formulation [Radford et al., 2021]. The loss is computed symmetrically in both directions:
+each comment serves as a query over code candidates, and each code snippet serves as a query over
+comment candidates, encouraging one-to-one alignment within each batch. The training objective is
+L = 1
+2
+[︂
+CE
+(︂
+QP ⊤
+τ
+, I
+)︂
++ CE
+(︂
+P Q⊤
+τ
+, I
+)︂]︂
+, where Q, P ∈Rn×d are the matrices of comment and
+code embeddings in a batch of size n, I is the identity matrix indicating one-to-one alignment, and
+CE denotes the cross-entropy loss. We optimize this objective on the filtered corpus to obtain the
+pretrained model, referred to as MegaCode-emb-0.5b-pt. Figure 1(B) outlines the embedding
+model pretraining pipeline.
+(C) Hard Negative Mining and Fine-Tuning.
+To improve retrieval robustness, we perform hard-
+negative contrastive fine-tuning. Using the same reranker, described in paragraph (A) Semantic
+Filtering via Reranking, we first mine a challenging set of near-miss candidates. For each of 1M
+positive pairs randomly sampled from the augmented positive corpus, we retrieve the top-10 code
+candidates from a pool of 10M functions randomly sampled from the same corpus. We then re-score
+each candidate pair with the reranker: pairs with score s > 1 are labeled as positives, pairs with
+s < −1 as hard negatives, and neutral pairs (−1 < s < 1) are discarded. We retain only queries that
+admit at least one strong negative, resulting in a filtered set of approximately 680k text queries with
+both a positive and at least one hard negative, suitable for fine-tuning.
+We fine-tune the pretrained encoder on this dataset using a triplet-style formulation. We obtain a vector
+representation of each comment, positive, and negative code sequence by taking the hidden state at the
+end-of-sequence (EOS) token. For each query the model is trained to assign the highest similarity to
+its ground-truth positive while suppressing similarity to negatives. We adopt a normalized dot-product
+similarity scaled by a fixed temperature parameter τ = 0.02, following the CLIP formulation [Radford
+et al., 2021]. For a batch of n queries, we form a candidate pool of size 2n by concatenating the
+positive and negative code embeddings. Let Q ∈Rn×d denote the matrix of query embeddings,
+and let C = [P; N] ∈R2n×d denote the concatenation of positive and negative code embeddings.
+We compute the similarity matrix S =
+QC⊤
+τ
+∈Rn×2n. The primary training signal is a cross-
+entropy loss that encourages each query to select its aligned positive among the 2n candidates:
+Lq→c = CE(S, I), where I = (1, . . . , n) indexes the positions of the positive code examples in the
+concatenated candidate pool. In addition, we include a reverse-direction term over the positive block
+to stabilize training: Lc→q = CE(S⊤
+[:, 1:n], I), where S[:, 1:n] denotes the submatrix corresponding to
+positive code examples only. The final fine-tuning objective is the summed loss Lft = Lq→c + Lc→q.
+This fine-tuning stage sharpens retrieval performance on fine-grained distinctions among functionally
+similar code snippets. The resulting model is denoted MegaCode-emb-0.5b-ft. Figure 1(C) outlines
+the embedding model fine-tuning pipeline.
+Candidate-depth choices for data construction.
+We use top-20 retrieval for reranker supervision
+and top-10 retrieval for hard-negative mining because top-ranked candidates have the highest concen-
+tration of semantically related positives and difficult near-miss negatives. Candidates deeper in the
+ranking are increasingly dominated by easy negatives and therefore provide less useful training signal
+per reranker evaluation. These cutoffs are practical design choices rather than exhaustive positive
+coverage: relevant candidates below the respective cutoffs can be missed.
+Training Details.
+We train models at four scales: 0.5B, 1.5B, 3B, and 7B parameters, using
+consistent hyperparameters across scales where possible. For both stages, we use the following
+shared hyperparameters: 5,000 total training steps, an initial learning rate of 2 × 10−5 with a linear
+warmup over the first 500 steps, weight decay of 0.01, gradient clipping with a maximum norm of
+1.0, and mixed-precision training in bfloat16. The optimizer uses a linear learning rate scheduler
+with warmup and decay. During the pretraining stage, we use a global batch size of 8,192 to
+maximize positive sample diversity. For the fine-tuning stage with hard negatives, the batch size is
+7
+Table 6: Retrieval performance (MRR@10 (↑), in %) under the unified LLM-judged evaluation
+protocol with Claude-Opus-4.6. Best results within each size block are shown in bold.
+Model
+Params
+CoSQA
+CoSQA+
+CSN-Adv
+CSN-Orig
+CSN-Query
+RepoQA
+Avg
+Lexical baselines
+TF-IDF (naive)
+40.9
+46.2
+31.7
+51.3
+54.1
+39.2
+43.9
+TF-IDF (code-aware)
+44.2
+55.5
+44.0
+68.2
+60.8
+51.8
+54.1
+BM25 (code-aware)
+45.5
+56.5
+44.9
+69.5
+64.2
+51.5
+55.4
+SFR-Embedding-Code-400M_R
+0.4B
+72.4
+75.8
+67.9
+79.8
+74.6
+84.6
+75.9
+snowflake-arctic-embed-l-v2.0
+0.5B
+73.6
+76.0
+67.3
+80.1
+73.9
+83.6
+75.8
+CodeRankEmbed
+0.5B
+71.7
+82.7
+82.5
+90.5
+76.6
+92.7
+82.8
+jina-embeddings-v2-base-code
+0.5B
+73.4
+86.5
+76.9
+91.1
+77.9
+90.1
+82.7
+Qwen3-Embedding-0.6B
+0.6B
+76.9
+85.2
+83.9
+92.4
+76.8
+93.4
+84.8
+megacode-emb-0.5b-pt
+0.5B
+77.1
+82.6
+84.9
+92.8
+78.3
+95.9
+85.3
+megacode-emb-0.5b-ft
+0.5B
+79.2
+88.2
+90.1
+93.4
+81.3
+96.7
+88.2
+codesage-large-v2
+1.5B
+70.8
+79.4
+86.2
+91.7
+76.1
+92.8
+82.8
+SFR-Embedding-Code-2B_R
+2.0B
+75.9
+83.0
+85.7
+87.6
+76.4
+94.5
+83.9
+inf-retriever-v1-1.5b
+1.5B
+74.9
+82.0
+84.8
+92.7
+75.4
+93.6
+83.9
+megacode-emb-1.5b-pt
+1.5B
+79.6
+86.6
+90.2
+93.6
+77.2
+96.8
+87.3
+megacode-emb-1.5b-ft
+1.5B
+82.3
+88.7
+93.2
+94.1
+81.3
+97.8
+89.6
+jina-embeddings-v4-llm-code
+3B
+71.9
+80.7
+77.6
+82.6
+67.7
+86.0
+77.8
+Qwen3-Embedding-4B
+4B
+79.4
+82.5
+88.7
+93.4
+76.3
+96.4
+86.1
+megacode-emb-3b-pt
+3B
+80.9
+86.2
+90.8
+93.7
+79.7
+96.8
+88.0
+megacode-emb-3b-ft
+3B
+82.9
+89.7
+93.6
+94.3
+82.4
+97.5
+90.1
+inf-retriever-v1
+7B
+75.4
+83.3
+81.9
+91.8
+76.2
+93.7
+83.7
+nomic-embed-code
+7B
+75.2
+83.5
+89.5
+90.0
+76.8
+96.4
+85.2
+Qwen3-Embedding-8B
+8B
+78.7
+80.5
+89.4
+93.5
+77.1
+96.3
+85.9
+megacode-emb-7b-pt
+7B
+80.9
+86.5
+92.4
+94.0
+79.5
+97.0
+88.4
+megacode-emb-7b-ft
+7B
+83.3
+90.5
+94.5
+94.6
+82.0
+97.9
+90.5
+set to 1,024, where each query is paired with one positive and one negative candidate. We leverage
+GradCache [Gao et al., 2021] to accumulate gradients over large batches without exceeding memory
+constraints, and use ZeRO-2 [Rajbhandari et al., 2020] from DeepSpeed to support model parallelism
+during 7B-scale training. All experiments are conducted on a single node with 8 NVIDIA H100
+GPUs.
+4
+Experiments
+In our experiments, we consider the following six benchmarks: CoSQA, CoSQA+, CSN-Orig,
+CSN-Adv, CSN-Query, and RepoQA (detailed statistics provided in Appendix C). To address
+inconsistencies across existing benchmarks, we adopt a unified evaluation procedure based on a
+single instruction-tuned large language model, Claude-Opus-4.6, which serves as a strong semantic
+judge. This provides a consistent notion of relevance across all datasets and enables well-defined
+cross-benchmark comparison.
+For each query, we retrieve the top-10 candidate code snippets using normalized dot-product search in
+the embedding space of the evaluated model. These candidates are then passed to Claude-Opus-4.6,
+which assesses relevance under a fixed instruction prompt (Appendix A, Figure 2). Representative
+triplet examples illustrating how the judge distinguishes relevant from irrelevant cases are provided in
+Appendix C.1 (Table 11). Each (query, code) pair is re-annotated under the shared prompt, producing
+binary relevance labels applied uniformly across all datasets. This enables consistent computation of
+MRR@10 as our primary evaluation metric. We additionally report nDCG@10 results in Appendix D.
+Results under the original benchmark labels, including the original human 0-3 relevance grades for
+CSN-Query, are reported in Appendix F. MegaCode embedding models remain competitive under
+the original labels but are not uniformly the best-performing models.
+Our protocol is truncated at rank 10 rather than being an exhaustive annotation of each benchmark
+corpus. Judging every retrieved candidate through rank 10 is sufficient to compute MRR@10 and
+nDCG@10 exactly within this truncated protocol. For fixed retrieved rankings, extending annotation
+to top-100 would not change either metric at cutoff 10. Nevertheless, relevant documents may occur
+below rank 10 and are not covered by our judgments.
+8
+The models used for data construction and evaluation are deliberately separated. The training pipeline
+uses Qwen3-32B only to supervise the reranker on a limited set of comment-code pairs, and the
+resulting 1.5B reranker is then used for large-scale filtering and hard-negative mining. In contrast,
+all reported benchmark results are judged by Claude-Opus-4.6 under a fixed evaluation prompt.
+Thus, the evaluation judge is not the same model used to construct the training data, reducing the risk
+that MegaCode is optimized for a self-referential labeling function rather than for general semantic
+relevance.
+We
+evaluate
+our
+MegaCode
+Embedding
+models
+in
+both
+pre-trained
+form
+(MegaCode-emb-[size]-pt) and after fine-tuning (MegaCode-emb-[size]-ft) across four
+model scales ( 0.5B, 1.5B, 3B, and 7B parameters). We compare MegaCode against three lexical
+baselines (naive TF-IDF with a standard whitespace tokenizer, code-aware TF-IDF with a custom
+tokenizer to better handle code tokens, e.g., BaseModel” →Base”, “Model” and code-aware
+BM25) and against state-of-the-art text and code embedding models of various parameter sizes. For
+open-source text embedding models, we include Qwen3 Embeddings (0.6B, 4B and 8B parameters)
+[Zhang et al., 2025], InfRetriever (1.5B and 7B parameters) [Yang et al., 2025] and Jina-Embeddings
+v4 (3B) [Günther et al., 2025]. For open-source code embedding models, we consider Jina-Code v2
+(0.5B) [Günther et al., 2023], CodeRankEmbed (0.5B) [Suresh et al., 2025] and the large variant of
+CodeSage (1.5B) [Zhang et al., 2024]. We conduct ablation experiments to analyze the impact of
+data filtering strategies, backbone initialization, and loss function choices on retrieval performance.
+All results are reported in Appendix E Table 13.
+5
+Discussion
+Our results highlight several important points for code search research. First, large-scale semantic
+data curation is an important lever in our setup. Training on 192.9M reranker-filtered pairs yields
+strong performance across all model sizes, and our ablations (section E) show that unfiltered heuristic
+pairs underperform semantically filtered variants. These results suggest that simply increasing the
+amount of heuristic data is insufficient in our setting and that semantic curation is an important
+complement to data and model scaling.
+Second, hard-negative fine-tuning provides large and consistent gains at every scale. Even after
+pre-training on hundreds of millions of positives, fine-tuning with reranker-mined near-miss negatives
+improves MRR by several points across datasets, suggesting that pre-training alone does not induce
+sufficiently sharp decision boundaries for retrieval. In practice, constructing challenging negatives
+appears as important as increasing backbone size, and it remains a key driver of robustness.
+Third, our results highlight a clear gap between benchmark families. Datasets with natural, user-
+written queries (CoSQA, CoSQA+, CSN-Query) remain substantially harder than docstring-derived
+benchmarks (CSN-Orig, CSN-Adv) and repository-style synthetic queries (RepoQA). While per-
+formance on docstring-based benchmarks often exceeds 0.90 MRR, user-query benchmarks exhibit
+lower scores and larger headroom, reflecting ambiguity, paraphrasing, and underspecified intent. This
+suggests that progress measured solely on docstring-based evaluation may overestimate real-world
+readiness, and motivates future benchmarks centered on realistic developer queries.
+Fourth, under our training recipe and evaluation protocols, semantic filtering and hard-negative
+construction contribute gains comparable to or larger than parameter scaling from 0.5B to 7B. In the
+benchmark ablation, semantic filtering improves average MRR@10 by 1.7 points (83.78 to 85.51),
+and hard-negative fine-tuning improves it by 2.5 points (85.51 to 88.05). In the main evaluation,
+scaling the fine-tuned model from 0.5B to 7B improves average MRR@10 by 2.3 points (88.2 to
+90.5).
+Finally, our unified evaluation protocol helps mitigate inconsistencies and incompleteness in existing
+benchmarks by re-annotating all models under the same instruction and judge, enabling fair cross-
+model comparisons under a shared definition of relevance.
+6
+Related Work
+Code Representation Learning Early work on code representation learning adapted language
+modeling objectives to source code, including models such as CodeBERT [Feng et al., 2020]
+9
+and GraphCodeBERT [Guo et al., 2021] that incorporate code-specific pretraining signals and
+structural information. While effective on downstream understanding tasks, these approaches were
+not primarily designed for semantic code retrieval. More recent work explicitly targets text-code
+alignment using dual-encoder architectures trained with contrastive objectives (UniXCoder [Guo
+et al., 2022]), enabling efficient similarity search in a shared embedding space. This paradigm
+has since been scaled with larger backbones and substantially larger corpora, leading to modern
+retrieval-oriented embedding models used in code intelligence systems. In particular, CodeSAGE
+trains specialized code encoders at scale using a multi-stage scheme with contrastive learning and
+hard example construction, producing strong off-the-shelf code representations for retrieval and
+related tasks [Zhang et al., 2024]. In parallel, general-purpose embedding families such as Jina
+embeddings v4 and Qwen3-Embedding provide strong multilingual retrieval backbones that can be
+adapted to code search [Günther et al., 2025, Zhang et al., 2025], while retrieval-focused models
+such as InfRetriever target dense retrieval performance via supervised fine-tuning [Yang et al., 2025].
+Despite this progress, embedding quality is fundamentally limited by the semantic noise and coverage
+of the underlying training pairs. In practice, heuristic alignment (docstring-function pairing) often
+introduces mismatches and underspecified descriptions, motivating improved dataset construction
+and filtering strategies.
+Dataset Construction for Code Search Dataset quality is a key bottleneck for code retrieval.
+CodeSearchNet pairs docstrings with functions extracted via static analysis and remains a standard
+benchmark and training source, but it is relatively small and contains substantial semantic noise [Hu-
+sain et al., 2019]. Subsequent benchmarks such as CoSQA introduce more realistic user queries but
+still inherit incomplete relevance labels and one-to-one assumptions in many settings [Huang et al.,
+2021]. Recent work has begun to emphasize higher-quality contrastive corpora for code retrieval.
+CoRNStack constructs a large-scale contrastive dataset via heuristic filtering and improved curation,
+and shows strong retrieval and reranking performance when training on curated pairs [Suresh et al.,
+2025]. Compared to prior efforts, MegaCode pushes semantic curation further by training an LLM-
+supervised reranker and using it to filter hundreds of millions of candidate pairs, enabling much larger
+high-precision pretraining data and systematic hard-negative mining.
+LLM-as-a-judge evaluation LLM-as-a-judge evaluation has emerged as a practical alternative
+to brittle heuristics when relevance is inherently semantic and multi-answer. Prior studies show
+that strong instruction-tuned LLMs can approximate human judgments under carefully controlled
+prompts [Sottana et al., 2023, Zheng et al., 2023]. MegaCode follows this direction by re-annotating
+multiple benchmarks under a single shared instruction, enabling consistent cross-dataset comparisons
+and mitigating incompleteness in existing labels.
+7
+Conclusion
+We presented an end-to-end study of the code search problem, introducing the MegaCode dataset
+and a family of embedding models, together with a unified LLM-based evaluation methodology.
+Under this evaluation protocol, our approach achieves state-of-the-art performance across multiple
+benchmarks, highlighting the importance of semantic data curation and consistent semantic relevance
+judgments in our setting. We hope that the released dataset, models, and evaluation framework will
+serve as a valuable resource for the research community.
+Limitations
+Our LLM judge is not perfect ground truth, and existing benchmark labels are systematically
+incomplete. In our audit, 58.9%-92.6% of candidates marked relevant by GPT-5.4 are absent from
+the original positive labels. Our manual review covers only the 1,543 pairs with original label 0
+and GPT-5.4 label 1. We use Claude-Opus-4.6 with a fixed prompt as a consistent comparative
+protocol, not as validated human ground truth, and prompt-paraphrase sensitivity is left for future
+work. Evaluation is truncated at rank 10 over model-specific retrieved pools rather than a fixed,
+exhaustively annotated candidate set. We therefore scope our conclusions to this protocol and report
+original label nDCG@10 results in Appendix F.
