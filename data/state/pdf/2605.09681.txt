@@ -1,0 +1,931 @@
+Forcing-KV: Hybrid KV Cache Compression
+for Efficient Autoregressive Video Diffusion
+Yicheng Ji1,2
+Zhizhou Zhong2,3
+Jun Zhang1
+Qin Yang2
+Xitai Jin2
+Ying Qin4
+Wenhan Luo3
+Shuiyang Mao2
+Wei Liu2
+Huan Li1,†
+1ZJU
+2Video Rebirth
+3HKUST
+4BJTU
+† Corresponding Author
+Abstract
+Autoregressive (AR) video diffusion models adopt a streaming generation framework, enabling
+long-horizon video generation with real-time responsiveness, as exemplified by the Self Forcing
+training paradigm. However, existing autoregressive video diffusion models still incur sub-
+stantial attention and memory overhead because they retain largely redundant key–value (KV)
+caches for historical frames, limiting their scalability. In this paper, we tackle this challenge
+by introducing KV cache compression into autoregressive video diffusion. We observe that
+attention heads in mainstream AR diffusion models exhibit markedly distinct attention patterns
+and functional roles that remain stable across samples and denoising steps. Building on our
+empirical study of head-wise functional specialization, we divide the attention heads into
+two categories: static heads, which focus on transitions across autoregressive chunks and
+intra-frame fidelity, and dynamic heads, which govern inter-frame motion and consistency. We
+then propose FORCING-KV, a hybrid KV cache compression strategy that performs structural
+static pruning for static heads and dynamic pruning for dynamic heads based on segment-wise
+similarity. While maintaining output quality, FORCING-KV compresses 53%-73% of the
+KV cache, achieves 29 FPS on a single NVIDIA H200 GPU with a 30% peak cache memory
+reduction, and delivers speedups of up to 1.35× and 1.50× on LongLive and Self Forcing at
+480P resolution. The efficiency gains further scale with resolution, sliding window size, and
+serving batch size, achieving up to 2.82× at 1080P.
+Project Page
+Email
+Figure 1: Overview of FORCING-KV. We apply static structural pruning and dynamic similarity
+pruning to different heads, accelerating inference, reducing cache memory while preserving quality.
+arXiv:2605.09681v2  [cs.CV]  21 Dec 2026
+1
+Introduction
+Autoregressive (AR) video diffusion (Huang et al., 2025a; Yin et al., 2025b; Teng et al., 2025;
+Chen et al., 2025; Zhang et al., 2025b; Yang et al., 2026; Gao et al., 2026) has recently emerged
+as a compelling paradigm for efficient, streaming text-to-video generation. Unlike conventional
+bidirectional video diffusion models that denoise all frames simultaneously (Peebles & Xie, 2023; Lin
+et al., 2024; Kong et al., 2025; Wan et al., 2025), AR video diffusion models synthesis video chunk by
+chunk, with each denoising chunk conditioned on previously generated video content via a key-value
+(KV) cache. This paradigm enables long-horizon, variable-length video generation with interactive
+inputs, while reducing both attention complexity and the latency to the first generated content.
+Mainstream approaches build upon the Self Forcing (Huang et al., 2025a; Cui et al., 2026a) training
+paradigm, performing self-rollout during training to mitigate error accumulation, as exemplified by
+the broader family of “forcing” methods (Huang et al., 2025a; Yi et al., 2025; Yesiltepe et al., 2025;
+Xiao et al., 2025; Huang et al., 2025b; Li et al., 2026; Cui et al., 2026b; Yang et al., 2026; Cui et al.,
+2026a; Lu et al., 2026c; Liu et al., 2026) that have shown strong long-horizon visual quality.
+However, existing mainstream AR video diffusion models still suffer from substantial attention
+complexity and memory overhead due to the largely redundant KV cache (Yang et al., 2026; Chen
+et al., 2026a). The denoising chunk underutilizes the video cache across historical frames, causing
+unnecessary computation and memory footprint especially for long-horizon and high-resolution video
+generation. For instance, generating a 30-second video with Self Forcing at 1080P resolution takes
+over 2 minutes on a NVIDIA H200 GPU, corresponding to a generation speed of 1.71 FPS in the
+diffusion transformer (DiT), with over 60 GB GPU memory occupied by the KV cache. This poses a
+major obstacle to real-time deployment and to memory-constrained scenarios.
+To achieve real-time inference, studies have explored sparse attention (Lv et al., 2026; Agarwal et al.,
+2026) and feature caching (Ma et al., 2026; Samuel et al., 2026) for AR video diffusion models.
+Although effective, such methods neither reduce memory consumption nor compress the KV cache,
+which is a distinctive component of AR video models. Recently, Dummy Forcing (Guo et al., 2026)
+observes that certain heads in AR diffusion models concentrate primarily on the local chunk, and
+accordingly discards the historical context for compression. However, it lacks a detailed analysis
+of the functional heterogeneity across attention heads, and its aggressive compression results in
+degraded temporal dynamics and discontinuity across chunks (i.e., flickering and broken transitions
+at chunk boundaries), as shown in Section 4 1. We posit that for AR video diffusion models, effective
+context utilization is a key problem to both quality and efficiency. This raises a pivotal question:
+How do video diffusion models leverage their KV cache for autoregressive generation?
+Our findings reveal a heterogeneous behavior. We observe markedly distinct attention patterns and
+functional roles across the attention heads of AR diffusion models. Through a series of empirical
+ablation studies in Section 2, we categorize them into two categories. Static heads densely attend
+to the current chunk and the most recent frame, which we denote as the transition anchor frame, to
+preserve intra-frame fidelity and visual continuity across AR chunks. Dynamic heads sparsely capture
+the inter-frame correspondences across the same spatial regions, governing subject consistency and
+motion dynamics. Moreover, we find that this head division remains stable across samples and
+denoising steps, and generalizes broadly across multiple AR diffusion models. Based on these
+observations, we propose FORCING-KV, a hybrid KV cache compression method for AR video
+diffusion models that decouples static structural attention from dynamic context utilization.
+FORCING-KV first introduces a one-shot, model-level offline head profiling procedure (see Sec-
+tion 3.1) that identifies static and dynamic heads based on frame-wise attention mass. Subsequently,
+we apply a hybrid KV cache compression strategy. For static heads, we adopt static structural prun-
+ing (see Section 3.2) to consistently preserve the transition anchor frame and prune distant frames.
+For dynamic heads, we employ dynamic similarity pruning (see Section 3.3), which computes
+segment-wise similarity between adjacent frames in the KV cache to retain temporally evolving
+content while pruning redundant and unchanged content. To summarize, our main contributions are:
+(1) Novel Pattern Discovery: We uncover a universal head specialization pattern shared by main-
+stream autoregressive video diffusion models: transitions across autoregressive chunks are
+1We provide a detailed related work discussion in Appendix A.
+2
+Figure 2: Attention head patterns in AR video diffusion models. Static heads densely focus
+on the intra-frame dependencies and local transition, whereas dynamic heads sparsely capture the
+inter-frame evolution of corresponding regions.
+mediated by static heads that concentrate on the transition anchor, whereas long-horizon consis-
+tency and dynamics are sustained by dynamic heads through sparse inter-frame attention.
+(2) Hybrid KV cache Compression: Building upon this, we propose FORCING-KV, a compression
+strategy that preserves structurally critical content for static heads while applying dynamic simi-
+larity pruning for dynamic heads, decoupling static attention from dynamic context utilization.
+(3) Extensive Experiments: Evaluations across models, benchmarks and video durations show that
+FORCING-KV is both high-fidelity and efficient: It compresses 53%-73% of the KV cache and
+achieves 1.35× and 1.50× speedups with 30% peak cache memory reduction on LongLive and
+Self Forcing at 480P resolution. The efficiency gain further scales to 2.82× at 1080P.
+2
+Observation
+In this section, we investigate the underlying principles of KV cache utilization in AR video diffusion
+models to motivate the compression strategy. We begin with intuitive observations of attention head
+patterns in Section 2.1, followed by empirical evidence that verifies the functional roles of different
+heads in Section 2.2, and finally investigate their stability and generalizability in Section 2.3.
+2.1
+Attention Head Pattern of Autoregressive Video Diffusion Models
+Video diffusion models typically exhibit a spatial-temporal functional specialization (Xi et al., 2025;
+Yang et al., 2025). In AR video diffusion models, the introduction of KV cache allows this property
+to manifest over the evolving context of autoregressive generation.. This naturally raises the question:
+Question 1: How do AR video diffusion models organize attention over spatiotemporal content
+during chunk-wise long generation?
+To address this, we employ models including Wan2.1 (Wan et al., 2025), SkyReels-V2 (Chen et al.,
+2025), Self Forcing (Huang et al., 2025a), and Longlive (Yang et al., 2026) to generate videos using
+VBench (Huang et al., 2024) prompts 2. Through comparison across bidirectional, autoregressive,
+multi-step and few-step video diffusion models, we categorize the attention heads into static head
+and dynamic head, and summarize the patterns in Figure 2:
+Observation 1 (Static and Dynamic Head Pattern): Static heads consistently attend to the current
+chunk and the most recent frame densely, preserving intra-frame fidelity and visual continuity
+across local autoregressive chunks. Dynamic heads sparsely capture the inter-frame evolution of
+corresponding regions to exploit long-range temporal context.
+As illustrated in Figure 2, the static head primarily attends to local spatial frames. Consequently,
+its attention map exhibits a chunk-wise pattern, with consistent attention placed on the currently
+generated chunk. Concurrently, static heads also place particular attention on the most recent frame in
+the historical cache, which we refer to as the transition anchor frame. We regard this as a distinctive
+2We provide the detailed attention map visualization (Figure 9) in Appendix C.
+3
+Figure 3: Ablations on head functional properties. Left: (a-c) Gradually masking contextual
+information for dynamic heads leads to a progressive decline in dynamic degree and consistency, while
+masking the transition frame for static heads causes a sharp rise in chunk discontinuity, revealing
+different functional emphases. (d) The cosine similarity of key states of adjacent frames across
+different autoregressive steps and different frame segments. Right: (e) Principal component analysis
+(PCA) of attention features from a subset of attention heads, evaluated across one hundred prompt
+samples and four denoising steps. The observed head functioning is highly stable.
+characteristic of autoregressive video diffusion models, where transitions across autoregressive
+chunks are primarily mediated through local, static attention to the transition anchor frame, rather
+than to the full set of historical frames. Through this attention pattern, the static head provides a
+structural scaffold for the video. We regard it as an invariant and static behavior in autoregressive
+video generation, independent of the prompts and the specific generated content.
+In contrast, the dynamic head exhibits a diagonal stripe pattern with a constant interval in the KV
+cache. This phenomenon is highly interpretable: since both the number of frames per chunk and the
+number of tokens per frame are fixed, the same spatial region across different frames appears with a
+fixed stride along the key dimension. As a result, the dynamic head associates each generated region
+with information from the corresponding regions in historical frames (motion, object evolution),
+enabling the model to exploit long-range temporal context. Because different spatial regions evolve
+dynamically over the course of the video, we refer to this head pattern as dynamic.
+2.2
+Functional Properties of Static and Dynamic Heads
+Having established an intuitive interpretation of the head patterns, we proceed to further examine the
+functional roles of the two types of heads.
+Question 2: What are the specific functional roles of the two types of heads in aotoregressive
+generation, and what context in the KV cache is genuinely essential for them?
+We investigate this by conducting separate ablation studies that progressively mask the context acces-
+sible to each head until all historical frames are removed. Videos are generated using LongLive (Yang
+et al., 2026), a high-performing model for long-horizon video generation. For evaluation, we adopt
+128 prompts from MovieGen (Polyak et al., 2024) and use VBench-Long (Huang et al., 2025c)
+as benchmark. Since existing metrics do not adequately capture flickering and broken transitions
+at chunk boundaries, we introduce a metric based on optical flow, termed chunk discontinuity 3.
+It measures abrupt changes through the difference in optical flow between adjacent video frames.
+Through the above evaluation, we summarize our empirical finding as:
+Observation 2 (Functional Properties): Static heads are crucial for visual continuity across autore-
+gressive chunks while being insensitive to distant context. Dynamic heads govern subject consistency
+and motion dynamics, drawing on global context that is informative yet partially redundant.
+As shown in Figure 3 (a-c), as the visible historical frames is progressively masked, both dynamic
+degree and consistency gradually decline for dynamic heads, while remaining nearly stable for static
+heads. By contrast, masking the most recent frame (i.e., transition anchor frame) causes a sharp
+3The detailed formulation and metric effectiveness are provided in Appendix B.
+4
+Dynamic Head
+Static Head
+Key
+Query
+Key
+Query
+Transition Anchor Frame
+Segment-wise 
+Similarity 
+Head 
+Profile
+Query
+×
+Key
+Query
+Head 𝒾
+Key / Value
+> 𝛼
+≤𝛼
+Static 
+Head
+Dynamic 
+Head
+×
+Transition 
+Frame
+Current
+Frame
+History 
+Frame
+Sink 
+Frame
+（𝒜!"#$%&'&($ + 𝒜*+"",$'）（𝒜!('#- −𝒜/&$0）
+/
+0.6
+0.7
+0.8
+…
+retain
+prune
+Context From
+Context From
+Figure 4: Overview of FORCING-KV. We perform offline head profiling to classify attention heads
+into Static and Dynamic. During inference, static heads are pruned leveraging the structural pattern,
+while dynamic heads are pruned adaptively based on segment-wise similarity of adjacent frames. For
+simplicity, we use one frame per chunk as an example.
+increase in chunk discontinuity for static heads, indicating significantly more abrupt transitions
+at chunk boundaries. Meanwhile, the result also verify that transitions across adjacent chunks
+are primarily mediated through dense attention to the transition anchor frame, rather than being
+distributed in the historical context. In other words, local continuity and the utilization of historical
+context can be seen as focused head-level behaviors that were overlooked in previous studies.
+Moreover, we observe that adjacent frames in autoregressive generation exhibit substantial regional
+similarity and redundancy, and part of the frame segments have greater similarity throughout the
+generation, as shown in Figure 3 (d). These insights provide empirical support for our hybrid
+compression scheme, that static heads are pruned statically while dynamic heads are pruned based on
+similarity, decoupling static local continuation from dynamic long context utilization.
+2.3
+Stability of Head Properties
+Furthermore, we conduct a statistical analysis of the above head properties to address the question:
+Question 3: Do the above head properties remain stable, or do they exhibit substantial variation?
+To provide a comprehensive study, we experiment on LongLive with 100 standard VBench prompts
+across all four denoising steps. For a random subset of heads, we extract the key states of each latent
+frame in the cache and compute frame-wise attention scores as features. Based on the features, we
+visualize the distribution using principal component analysis (PCA) as shown in Figure 3 (e).
+Observation 3 (Stability of Head Properties): Head functional specialization remains stable across
+different samples and denoising steps in its attention distribution.
+As shown in Figure 3 (e), the features of each head form tightly clustered distributions at both sample
+level and denoising steps level, with average intra-head divergence (0.16) substantially smaller than
+average inter-head divergence(0.83). This provides a basis for effective head classification.
+3
+FORCING-KV
+Motivated by these observations, we propose FORCING-KV, a hybrid compression scheme for autore-
+gressive diffusion models, as depicted in Figure 4. We conduct a model-level offline head profiling
+5
+in Section 3.1 that identifies static and dynamic heads. We then apply static structural pruning for
+static heads in Section 3.2 and dynamic similarity pruning for dynamic heads in Section 3.3.
+3.1
+Offline Head Profiling
+Given the consistent functional behaviors of static and dynamic heads in Observation 3, we propose
+an offline head profiling strategy to categorize them before actual inference. According to the head
+pattern, the attention mass of static heads along the key dimension is concentrated on the currently
+generated chunk and the transition anchor frame, whereas the attention mass of dynamic heads is
+distributed more evenly across the entire attention window. This provides an intuitive criterion for
+head classification: utilizing the proportion of total attention mass assigned to the local static frames.
+Since some models apply special treatment to sink frames in their training recipes (Yesiltepe et al.,
+2025; Yang et al., 2026; Lu et al., 2026c), we exclude the sink frames from this computation. Finally,
+given the per-head attention mass assigned to the entire attention window AT otal, the current chunk
+ACurr, the transition frame AT ransition, and the sink frame ASink, the head profiling metric is
+defined as:
+HeadType =
+⎧
+⎨
+⎩
+Static,
+if ACurr + ATransition
+ATotal −ASink
+> α,
+Dynamic,
+otherwise.
+(1)
+Here, α is a model-specific hyperparameter, and the classification can be completed within a single
+prompt. Notably, the metric aligns naturally with our subsequent compression strategy, where frames
+with lower accumulated attention mass are better eviction candidates, consistent with KV eviction
+methods such as H2O (Zhang et al., 2023). In Section 4.4, we show that this simple criterion is
+sufficient to distinguish the majority of heads and is not sensitive to α, which promotes scalability.
+3.2
+Static Structural Pruning for Static Heads
+In Observation 1, we show that static heads are highly sensitive to the transition anchor frame while
+underutilizing distant context. Therefore, we adopt a structured compression strategy for static heads
+by retaining the key and value states of the transition anchor frame and the current chunk to preserve
+intra-frame spatial structure and local chunk transitions. Given that each chunk contains C frames
+and each frame consists of F tokens, for the i-th AR step, the self-attention is formulated as:
+Ostatic
+i
+= Attention
+(︂
+QCurr, [KSink, KT ransition, KCurr] , [VSink, VT ransition, VCurr]
+)︂
+.
+(2)
+Here, KSink, KTransition, and KCurr denote the key states corresponding to the sink frame, the
+transition frame range [(iC −1)F, iCF], and the current chunk range [iCF, (i+1)CF], respectively.
+Static compression structurally preserves the sink frames and the transition anchor frame, and can be
+readily extended to frame-wise generation as well.
+3.3
+Dynamic Similarity Pruning for Dynamic Heads
+Dynamic heads assign high attention mass to regions separated by fixed intervals, corresponding to
+the same spatial locations across different frames. However, these segments differ substantially in
+their temporal evolution as shown in Figure 3 (d): some remain highly similar across frames with
+only limited variation (potentially background regions or static objects), whereas others undergo
+continuous changes due to motion, actions, or object evolution. Accordingly, we assess the redundancy
+of different segments during generation for dynamic compression.
+Specifically, we first partition each latent frame into n segments and compute the segment-wise
+cosine similarity between corresponding segments in each frame and its next adjacent frame. Given a
+compression ratio r, we evict the top-k segments from selected historical frames with the highest
+similarity values, preserving (1 −r)% of all frame segments. Similar to Equation (2), let Kt,j and
+Vt,j denote the key and value state of the j-th segment in the t-th history frame, and we formulate the
+compression:
+s(j)
+t
+= Cosine
+(︁
+Kt,j, Kt+1,j
+)︁
+,
+Ikeep
+t
+= BottomK
+(︂
+{s(j)
+t }n
+j=1, ⌊(1 −r)n⌋
+)︂
+.
+(3)
+Here, s(j)
+t
+are the cosine similarity values, and Ikeep
+t
+are the indices of the selected low-similarity
+segment to keep. For similarity computation, we use only the key states over attention heads in the
+6
+Table 1: Quantitative results on efficiency and quality on long video generation with VBenchLong.
+Setting
+Method
+Efficiency Metrics
+Specific Metrics
+General Metrics
+FPS↑
+Speedup↑
+Chunk
+Disc.↓
+Dynamic
+Degree↑
+Total
+Score↑
+Imaging
+Quality↑
+Subject
+Cons.↑
+Background
+Cons.↑
+Motion
+Smooth.↑
+Aesthetic
+Quality↑
+LongLive
+60-second
+Vanilla
+20.48
+1.00×
+2.6
+42.40
+80.23
+68.84
+97.82
+96.82
+98.77
+61.47
+StreamingLLM
+22.50
+1.10×
+2.5
+40.89
+80.28▲
+69.40
+97.91
+96.88
+98.75
+61.78
+Dummy Forcing (L = 1)
+28.06
+1.37×
+3.6
+26.02
+79.35
+71.25
+97.95
+96.94
+98.79
+62.01
+Dummy Forcing (L = 2)
+26.36
+1.29×
+2.9
+34.10
+79.44
+70.71
+97.38
+96.52
+98.45
+61.40
+FORCING-KV (Ours)
+26.71
+1.30×
+2.5▲
+43.56▲
+80.43▲
+70.24
+97.79
+96.66
+98.57
+61.50
+LongLive
+30-second
+Vanilla
+21.10
+1.00×
+2.4
+42.54
+80.38
+68.91
+97.99
+96.93
+98.80
+61.67
+StreamingLLM
+22.34
+1.06×
+2.4
+40.93
+80.38
+69.35
+96.06
+96.98
+98.78
+61.92
+Dummy Forcing (L = 1)
+27.45
+1.30×
+3.0
+26.56
+79.37
+70.73
+98.07
+96.99
+98.82
+62.06
+Dummy Forcing (L = 2)
+26.21
+1.24×
+2.3
+33.90
+79.61
+70.65
+97.64
+96.64
+98.54
+61.73
+FORCING-KV (Ours)
+26.77
+1.27×
+2.4
+43.65▲
+80.65▲
+70.29
+98.00
+96.81
+98.66
+61.98
+Self Forcing
+30-second
+Vanilla
+17.76
+1.00×
+3.4
+46.86
+79.72
+67.63
+97.20
+96.38
+98.14
+61.14
+StreamingLLM
+21.86
+1.23×
+2.8▲
+54.50▲
+80.06▲
+67.90
+96.93
+96.16
+98.10
+59.67
+Dummy Forcing (L = 1)
+27.75
+1.56×
+3.5
+46.55
+79.95▲
+69.05
+97.20
+96.38
+98.14
+61.13
+Dummy Forcing (L = 6)
+22.11
+1.24×
+3.4
+50.47▲
+79.78▲
+68.83
+96.62
+96.03
+98.03
+59.97
+FORCING-KV (Ours)
+26.65
+1.50×
+2.7▲
+52.23▲
+80.07▲
+68.67
+97.00
+96.08
+98.08
+60.16
+↑indicates higher is better, ↓indicates lower is better. ▲highlights improved performance over vanilla.
+first DiT block as a proxy to avoid the substantial computation of all blocks. This design choice is
+justified in Appendix O. Given the compressed key and value states ˜︁KH = ⋃︁
+t∈H{Kt,j | j ∈Ikeep
+t
+}
+and ˜︁VH = ⋃︁
+t∈H{Vt,j | j ∈Ikeep
+t
+}, the self-attention computation for dynamic head is denoted as:
+Odynamic
+i
+= Attention
+(︂
+QCurr,
+[︂
+KSink, ˜︁KH, KCurr
+]︂
+,
+[︂
+VSink, ˜︁VH, VCurr
+]︂)︂
+.
+(4)
+The underlying observation is that adjacent video frames contain similar visual cues, resulting in
+redundancy within short temporal windows. (Gao et al., 2025). As a result, removing highly similar
+segments introduces minimal information loss. In Section 4.4, we empirically show that this scheme
+offers an advantage over random and uniform token reduction in temporal dynamics.
+4
+Experiments
+Models and Baselines.
+We conduct the experiments using mainstream AR video generation models
+including Self Forcing (Huang et al., 2025a), Longlive (Yang et al., 2026), Causal Forcing (Zhu
+et al., 2026), and Krea-Realtime-14B (Millon, 2025) 4. We compare our method against both the
+vanilla sliding window cache setting and representative training-free KV cache compression baselines.
+StreamingLLM (Xiao et al., 2023) serves as a naive baseline that uniformly retains sink and shorter
+sliding window tokens for all heads. Dummy Forcing (Guo et al., 2026) employs a speed-oriented
+local pruning strategy. Method implementation details are in Appendix K.
+Benchmarks and Evaluation Metrics.
+For the performance metric, we evaluate both short and
+long video generation on VBench (Huang et al., 2024) and VBenchLong (Huang et al., 2025c), and
+conduct a user study 5. Specifically, we generate 5-second videos using 946 official VBench prompts
+and evaluate all 16 dimensions. For 30-second and 60-second videos, we adopt 128 prompts from
+MovieGen (Polyak et al., 2024), weighting the total score using the standard VBench coefficients,
+consistent with previous work (Yin et al., 2025b; Lu et al., 2026c). All prompts are sampled with 5
+different seeds. We use chunk discontinuity metric defined in Appendix B to quantify chunk jittering.
+For the efficiency metric, we calculate the frames generated per second (FPS) within the diffusion
+transformer (DiT) and the corresponding speedups on a single NVIDIA H200 GPU, consistent with
+previous studies (Huang et al., 2025a; Yang et al., 2026) 6. End-to-end time is in Appendix J.
+4.1
+Main Results
+Comparison with Vanilla Base Model.
+As shown in Tables 1 and 2 and Figure 5, we evaluate our
+method on LongLive and Self Forcing across generation length of 5, 30, and 60 seconds. Our method
+achieves 1.30× and 1.50× speedups on LongLive and Self Forcing for long video generation, and
+4Results on Causal Forcing, Krea-14B and interactive generation on Longlive are in Appendices E and F.
+5Setup, protocol, and screenshots of the user study are in Appendix D.
+6The overhead of FORCING-KV is included throughout the section, with a detailed breakdown Appendix J.
+7
+Table 2: Quantitative results on short video generation with VBench.
+Setting
+Method
+Efficiency Metrics
+Specific Metrics
+General Metrics
+FPS↑
+Speedup↑
+Chunk
+Disc.↓
+Dynamic
+Degree↑
+Total
+Score↑
+Quality
+Score↑
+Semantic
+Score↑
+LongLive
+5-second
+Vanilla
+21.85
+1.00×
+2.1
+40.28
+83.19
+83.63
+81.41
+StreamingLLM
+24.56
+1.12×
+2.1
+43.33▲
+82.85
+83.29
+81.09
+Dummy Forcing (L = 1)
+29.69
+1.36×
+2.4
+37.22
+82.83
+83.33
+80.86
+Dummy Forcing (L = 2)
+28.36
+1.30×
+2.1
+36.67
+83.15
+83.73
+80.85
+FORCING-KV (Ours)
+29.58
+1.35×
+2.1
+45.56▲
+83.23▲
+83.84
+80.80
+Self Forcing
+5-second
+Vanilla
+19.56
+1.00×
+2.1
+66.39
+83.91
+84.71
+80.70
+StreamingLLM
+23.36
+1.19×
+2.4
+65.00
+83.80
+84.52
+80.89
+Dummy Forcing (L = 1)
+28.31
+1.45×
+2.6
+64.44
+83.87
+84.64
+80.81
+Dummy Forcing (L = 6)
+25.41
+1.30×
+2.4
+63.33
+83.79
+84.50
+80.96
+FORCING-KV (Ours)
+28.18
+1.44×
+2.1
+69.17▲
+83.98▲
+84.82
+80.61
+Figure 5: User study.
+Figure 6: Scaling FORCING-KV on Self Forcing with attention window size and resolution.
+1.35× and 1.44× speedups for short video generation. After our head-wise compression, over 73%
+and 53% of the KV cache is evicted for Self Forcing and Longlive, which provides the efficiency
+gains. Moreover, FORCING-KV maintains comparable performance on VBench (80.43 vs. 80.23),
+visual quality in the user study (45.0% vs. 50.0%), and stronger temporal dynamics (52.8% vs.
+42.2%). We assume that existing models treat all heads uniformly during training, forcing certain
+heads (i.e., static heads) to attend to distant context, but such capability may not be sufficiently
+learned. As a result, compressing these heads can even lead to a positive effect since noise is removed.
+This also explains why StreamingLLM can also maintain performance after evicting distant tokens.
+The comparable performance of FORCING-KV across multiple metrics also empirically reflects the
+redundancy in the KV cache, answering our central question in Section 1.
+Comparison with Other Compression Strategies.
+①Vs. StreamingLLM: With its sliding window
+design closely aligned with the training regime of the base model, StreamingLLM serves as a
+competitive baseline. However, FORCING-KV achieves head-level decomposition, which leads to
+substantially higher compression ratios and resulting speedups (1.50× vs. 1.23×). ②Vs. Dummy
+Forcing: While achieving comparable speedups, FORCING-KV consistently achieves substantially
+higher quality. Specifically, our compression is grounded in the observations from Section 2 and
+accurately preserves the anchor for transition, while Dummy Forcing does not apply in its profiling
+and compression design. This results in markedly lower chunk discontinuity (2.5 vs. 3.6 and 2.7
+vs. 3.5). Moreover, FORCING-KV leverages similarity to compress historical cache and achieves
+a much higher dynamic degree (43.56 vs. 26.02). Dummy Forcing achieves higher image quality
+in some cases, but this may reflect the benchmark’s preference for static content. Notably, chunk
+continuity and motion dynamics have a substantial impact on perceptual quality, which explains why
+our method shows a clear advantage over Dummy Forcing in the user study (45.0% vs. 5.0%) 7.
+4.2
+Scaling With Attention Window Size and Resolution
+In this section, we empirically show that the efficiency gains of FORCING-KV become increasingly
+pronounced as the attention window and resolution scale. As shown in Figure 6, the KV cache grows
+linearly, causing the attention computation to scale quadratically and the memory consumption to
+scale linearly. Therefore, for the same compression ratio, FORCING-KV delivers increasing gains,
+rising from 1.40× to 2.82× with constant ∼30% peak cache memory reduction. Theoretically,
+resolution affects the token numbers in each frame, while the adaptation mechanism of FORCING-KV
+7The difference can be observed in the qualitative examples provided in Appendix S and video demos.
+8
+Table 3: Ablation study of head profiling
+strategy and hybrid KV cache compression on
+LongLive (30-second video generation).
+Method
+Chunk
+Disc.↓
+Dynamic
+Degree↑
+Total
+Score↑
+Head Profiling
+FORCING-KV (α = 0.8)
+2.4
+43.65
+80.65
+FORCING-KV (α = 0.5)
+2.4
+42.87
+80.63
+Random Profiling
+2.5
+40.72
+80.44
+Human Profiling
+2.3
+44.44
+80.71
+KV Cache Compression
+FORCING-KV
+2.4
+43.65
+80.65
+w/o static-head cache
+4.1
+42.58
+79.57
+w/o dynamic-head cache
+2.6
+40.78
+80.25
+Figure 7: Comparison of random, uniform token
+pruning, and our proposed similarity-based prun-
+ing under different token retention budgets.
+Table 4: DiT throughput (FPS) across batch sizes
+on a single NVIDIA H200 for 30-second videos.
+Batch Size
+Self Forcing
++Ours
+Speedup ↑
+1
+17.82
+25.28
+1.42×
+2
+19.79
+33.22
+1.68×
+4
+20.39
+36.80
+1.80×
+8
+21.01
+38.56
+1.84×
+Table 5: DiT response latency on a single
+NVIDIA H200 after prompt switches.
+Method
+Prompt-Switch Chunk
+Response (ms) ↓
+Self Forcing
+706
++Ours
+476 (−32.6%)
+remains unchanged 8. We believe that high-resolution video generation and longer context memory
+horizon (Cai et al., 2026b) are promising future directions, highlighting the potential of our method.
+4.3
+Practical Deployment
+We evaluate practical serving efficiency under two protocols: (i) Prompt-switch response latency:
+During ongoing generation, we introduce a new prompt and measure the DiT latency to generate the
+first responding chunk with the existing historical KV cache. As shown in Table 5, FORCING-KV
+reduces this latency from 706 to 476 ms, a 32.6% reduction, improving interactive responsiveness. (ii)
+Batched serving: Table 4 reports aggregate DiT throughput. Thanks to a reduced compute bottleneck,
+FORCING-KV provides increasing speedups, from 1.42× at batch size 1 to 1.84× at batch size 8,
+demonstrating greater efficiency gains under higher concurrency.
+4.4
+Ablation Study
+In Table 3, we conduct separate ablation studies on the effectiveness of the head profiling strategy, the
+hybrid compression design, and the dynamic similarity pruning strategy. Unless otherwise specified,
+all experiments are performed on 30-second video generation with LongLive 9.
+Effectiveness of Head Profiling.
+Owing to the clear distinction among head types and their stability,
+the simple profiling strategy of FORCING-KV is sufficient to identify the majority of heads and
+achieves performance close to that of a strong manual profiling baseline (80.65 vs. 80.71). We also
+include a random profiling baseline. Because the cache retained for dynamic heads also subsumes
+the static portion, the degradation under random profiling mainly arises when dynamic heads are
+misclassified as static, causing dynamic degree to drop (40.72 vs. 43.65). This indicates the necessity
+of meaningful head classification. In addition, we find that head profiling of FORCING-KV is
+insensitive to the hyperparameter α. Decreasing α from 0.8 to 0.5 classifies more heads as static
+heads, which leads to only a slight drop in dynamic degree.
+Effectiveness of Hybrid Compression.
+FORCING-KV retains the transition anchor frame for static
+heads and preserves the cache segments for dynamic heads. We separately prune the corresponding
+8We provide theoretical demonstration of this property in Appendix P.
+9Full ablation results for 5-second generation on LongLive and Self Forcing are reported in Appendix I.
+9
+cache of each head type to study the effect of hybrid head modeling, denoted as w/o static-head
+cache and w/o dynamic-head cache. As shown in Table 3, pruning the cache of static head leads to a
+substantial increase in chunk discontinuity (4.1 vs. 2.4), which in turn degrades the overall score. In
+contrast, pruning all cache of dynamic head mainly reduces the dynamic degree (40.78 vs. 43.65),
+consistent with our finding in Section 2.2. This indicates that the two components retained by our
+compression strategy are indeed effective, and that they correspond to their function roles.
+Effectiveness of Dynamic Similarity Pruning.
+To validate the effectiveness of the dynamic
+similarity pruning strategy in FORCING-KV, we conduct comparisons against other pruning criteria
+including random token pruning and uniform token pruning, as shown in Figure 7. Our method
+consistently achieves higher dynamic degree, and improves temporal dynamics as the token budget
+increases. We attribute this advantage to two factors. First, adjacent frames in autoregressive
+generation often exhibit substantial similarity as visualized in Figure 3 (d), making them suited for
+cross-frame pruning. Second, our method operates in a segment-wise manner, which is better aligned
+with the continuity of video content than discrete token-wise strategies. This design is also consistent
+with our observation in Figure 2 that the stripe patterns of dynamic heads exhibit a certain width.
+5
+Related Work
+We provide a detailed related work discussion in Appendix A.
+Autoregressive Video Diffusion Models.
+Video diffusion models have evolved from bidirectional,
+one-shot generation (Lin et al., 2024; Kong et al., 2025; Wan et al., 2025) to autoregressive, streaming
+generation (Zhang et al., 2025b; Chen et al., 2025; Teng et al., 2025). CausVid (Yin et al., 2025a)
+reformulates bidirectional diffusion into causal generation through distribution matching distillation.
+Self Forcing (Huang et al., 2025a) mitigates train-test discrepancy by performing self-rollout during
+the training stage, and LongLive (Yang et al., 2026) further extends this framework through KV
+recaching and long-horizon fine-tuning. Krea-Realtime-14B (Millon, 2025) scales video generation
+to 14B parameters. Causal Forcing (Zhu et al., 2026) alleviates the student–teacher mismatch in the
+distillation process. More recently, a growing body of work (Team et al., 2025; Yesiltepe et al., 2025;
+Xiao et al., 2025; Huang et al., 2025b; Lu et al., 2026c; Liu et al., 2026; Cui et al., 2026a; Li et al.,
+2026; Cui et al., 2026b; Xiang et al., 2026; Cai et al., 2026a; Yuan et al., 2026; Cai et al., 2026a) has
+focused on long-horizon video generation. Representative methods include Rolling Forcing (Liu
+et al., 2026), Reward Forcing (Lu et al., 2026c), Infinite-Rope (Yesiltepe et al., 2025), and Self
+Forcing++ (Cui et al., 2026a), most of which build upon the Self Forcing training paradigm. The
+growing interest in memory mechanisms (Zhang et al., 2025b; Wang et al., 2025; Ji et al., 2025; Chen
+et al., 2026c; Zhao et al., 2026b) further reflect a broader trend toward long-horizon video generation
+and long-context utilization, highlighting efficient KV cache design.
+Efficient Video Generation.
+Video diffusion models are computationally expensive due to heavy
+attention computation and multi-step denoising. For bidirectional models, inference is typically
+accelerated through sparse attention (Xi et al., 2025; Yang et al., 2025; Xu et al., 2026), linear
+attention (Chen et al., 2026b), quantization (Zhang et al., 2025a), and feature caching (Liu et al.,
+2025) techniques. Recently, several studies (Gao et al., 2025; Agarwal et al., 2026; Lv et al., 2026;
+Samuel et al., 2026; Ma et al., 2026; Xu et al., 2026; Ranganath et al., 2026) have attempted to
+tailor these acceleration techniques to the characteristics of AR video diffusion models. However,
+AR video diffusion models natively rely on KV cache for streaming inference. Although KV cache
+compression has been widely studied in LLMs (Xiao et al., 2023; Zhang et al., 2023; Xiao et al.,
+2024; Zeng et al., 2026) and has been explored in autoregressive image generation (Li et al., 2025;
+Qin et al., 2025), it remains largely unexplored in AR video diffusion models. ISPA (Fu et al., 2026),
+Relax Forcing (Zhao et al., 2026a), and Dummy Forcing (Guo et al., 2026) explores differences
+in video context and attention heads for compression. Our approach empirically characterizes the
+attention patterns and functional roles, and performs hybrid compression tailored to the decoupled
+redundancy.
+10
+6
+Conclusion
+We presented FORCING-KV, a hybrid KV cache compression framework for autoregressive video dif-
+fusion models. We begin by uncovering a universal head specialization pattern shared by mainstream
+autoregressive video models, which naturally motivates our compression strategy. While maintaining
+output quality, FORCING-KV achieves up to 1.35× and 1.50× speedups together with 30% cache
+memory reduction. The efficiency gain potentially scales with attention window size and resolution,
+highlighting its potential. Our work seeks to answer an important question that how autoregressive
+video models achieve smooth video continuation, long-range consistency, and dynamics through
+head-wise causal attention mechanisms, which distinguish them from bidirectional models. And it
+paves the way toward efficient and scalable cache design in long video generation.
+7
+Limitation and Future Works
+While our hybrid compression framework yields substantial gains in efficiency and performance
+for AR video diffusion models, it can be further improved in the following aspects. First, since
+mainstream open-source autoregressive video diffusion models are currently trained under the Self
+Forcing paradigm, our observations are primarily based on existing model families including Self
+Forcing (Huang et al., 2025a), Longlive (Yang et al., 2026), Causal Forcing (Zhu et al., 2026),
+SkyReels-V2 (Chen et al., 2025), Krea-Realtime-14B (Millon, 2025) and the broader family of
+“forcing” methods (Lu et al., 2026c; Cui et al., 2026a; Yesiltepe et al., 2025; Cui et al., 2026b; Liu
+et al., 2026; Xiao et al., 2025). Nevertheless, we posit that our core observations are closely tied
+to the fundamental properties of autoregressive generation, and further evaluation on future native
+autoregressive models and foundations like Minimax-H3 would be an interesting direction. Second,
+as a training-free method, investigating KV cache design during the training phase of autoregressive
+video models is also left for future work, which could potentially support a compact context window
+and enlarged memory horizon through fine-tuning. Third, exploring the KV cache design for steaming
+renderding (Lu et al., 2026a; Wang et al., 2026) is also a promising direction.
+11
+AI Use Statement
+Large Language Models (LLMs) were used to aid in the code writing and manuscript polishing.
+Specifically, the usage includes refining the language, improving readability, and ensuring clarity in
+the paper. It is important to note that LLMs were not involved in the ideation, research methodology,
+or experimental design.
+Reproducibility Statement
+To facilitate reproducibility, we provide the complete implementation of FORCING-KV together
+with runnable demos in the supplementary submission. The provided README contains detailed
+instructions for environment setup, dependency installation, and execution. Users can directly run the
+provided inference scripts to reproduce the demo results included in the submission. We additionally
+document the experimental settings, implementation details, and hyperparameter configurations in
+the main paper and Appendix K to support faithful reproduction of our results.
