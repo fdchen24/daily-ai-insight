@@ -1,0 +1,885 @@
+Recursive Task Evolution: Learner-Guided Task Construction for
+Terminal Agents
+Derek Li1,∗
+Shaopeng Guo1,∗
+Chen Zhong2,∗
+Zhenhang Weng2
+Siyu Qi2
+Qianyi Sun1
+Kaiyang Guo2
+Longfei Li2,†
+Yingxue Zhang1,†
+Feng Wen2
+1Huawei Noah’s Ark Lab
+2Department of Foundation Model, 2012 Labs
+Abstract
+Environment scaling expands the set of executable tasks available for training terminal agents. We
+introduce Recursive Task Evolution (RTE), which uses a model’s attempts on existing tasks to decide
+what to build next. A terminal agent’s attempts can reveal operations it misses and intermediate states
+where it could use more practice. Recursive Task Evolution uses these signals to decide what new training
+tasks should require and where they should begin. Skill grafting adapts an existing task to require a
+skill the model struggles to apply, while state grafting builds a new task from an intermediate state the
+model reached. Tasks constructed in one round can seed the next. An Environment Builder implements
+each change, and a separate Verifier Author writes tests from the public instructions and the resulting
+environment. We perform two rounds of evolution and use in total 5.8k reviewed trajectories for supervised
+fine-tuning. On Terminal-Bench 2.1, Qwen3.5-27B’s pass@1 rises from 42.70% to 62.64% and its pass@4
+from 61.80% to 76.40%.
+10B
+30B
+100B
+300B
+500B
+1T
+3T
+Total parameters · logarithmic scale
+20
+40
+60
+80
+100
+Terminal-Bench 2.1 pass@1 (%)
+Below 100B
+100–500B
+500B–1T
+1T+ parameters
+RTE-27B (ours)
+62.64%
+27B parameters · pass@1
+Qwen3.5-27B (base)
+27B  ·  42.70%
+FACET-27B
+27B  ·  47.57%
+RST-27B
+27B  ·  48.31%
+Tmax-27B
+27B  ·  44.9%
+Nemotron-Terminal-32B
+32B  ·  27.9%
+OpenThinker-Agent-32B
+32B  ·  30.7%
+TermiGen-32B
+32B  ·  21.3%
+TerminalTraj-32B
+32B  ·  28.5%
+Qwen3.6-27B
+27B  ·  53.93%
+Nemotron 3.5 Super
+120B / A12B  ·  60.67%
+Qwen3.5-122B-A10B
+122B / A10B  ·  49.06%
+MiniMax-M2.7
+230B / A10B  ·  55.5%
+Intern-S2-Preview
+397B / A17B  ·  67.42%
+Qwen3.5-397B-A17B
+397B / A17B  ·  49.06%
+MiniMax-M3
+428B / A23B  ·  66.0%
+Nemotron 3 Ultra
+550B / A55B  ·  56.4%
+GLM-5.3
+744B / A40B  ·  88.2%
+DeepSeek-V4.1-Flash
+748B / A16B  ·  90.6%
+Kimi-K2.6
+1T / A32B  ·  59.93%
+MiMo-V2.6-Pro
+1.02T / A42B  ·  89.9%
+LongCat-2.5
+1.6T / A48B  ·  88.4%
+Kimi-K3
+2.8T  ·  88.3%
+Figure 1:
+RTE-27B achieves 62.64% pass@1 on Terminal-Bench 2.1, up from 42.70% for its Qwen3.5-27B
+base model. Models are plotted by total parameter count on a logarithmic scale. Evaluation settings vary
+across sources.
+∗Equal contribution.
+†Correspondence to: lilongfei52@huawei.com, yingxue.zhang@huawei.com.
+1
+arXiv:2612.10994v2  [cs.LG]  16 Dec 2026
+(a) Skill grafting
+Successful attempt
+task.md
+inputs/
+# Compute MAC
+B64
+Decode Base64
+Read inputs
+Correct MAC
+Failed attempt
+task.md
+inputs/
+# Compute MAC
+B64
+Decode Base64
+Read inputs
+Wrong MAC
+Skill gap
+New training task
+task.md
+inputs/
+# Compute MAC
+B64
+Decode Base64
+Read inputs
+Correct MAC
+Graft skill
+(b) State grafting
+task.md
+inputs/
+task.md
+inputs/
+script.sh
+Successful attempts
+Verifier check passed
+Failed attempts
+Verifier check failed
+New training task
+Verifier check passed
+Run script
+Set permission
+Inspect
+script.sh
+Run script
+Permission denied
+Write script
+Retry
+Fix permission
+Run script
+Permission denied
+Shared initial state
+Root = initial state
+Leaf = skill
+Fruit = verified success
+Wilted leaf = errored state
+Figure 2:
+Learner-guided task construction.
+(a) Skill grafting turns a learner’s skill gap into a
+requirement of a new task, illustrated by Base64 decoding before MAC computation. (b) State grafting starts
+a new task from a selected state in a learner’s trajectory. Here, the new task begins just after the learner
+tries to run script.sh and gets a Permission denied error. RTE restores the environment at that point
+and gives the agent a summary of the interaction so far. The continuation fixes the script’s permissions
+and reruns it successfully. Soil represents each task’s starting environment, roots reprebranches show task
+workflows, leaves represent skills, and fruit marks verified task completion.
+1
+Introduction
+Methods for environment scaling can extend a terminal task into a longer workflow or build new tasks in
+a workspace recovered from an agent trajectory [Li et al., 2026, Wu et al., 2026a]. Which tasks provide
+useful practice depends in part on the agent being trained. For example, fine-tuning on the same TMax
+demonstrations raised Qwen3-8B’s mean score on Terminal-Bench Lite and lowered Qwen3.5-9B’s [Ivison
+et al., 2026]. Terminal-Lego likewise finds that the better training set for Qwen3-8B is not necessarily the
+better one for Qwen3-32B [Yang et al., 2026]. These findings motivate choosing tasks for the current learner,
+the model being trained. Useful practice may also change as the learner improves. Adaptive curricula use the
+learner’s performance to select which tasks to revisit [Jiang et al., 2021] or which environments to edit next
+[Parker-Holder et al., 2022].
+We introduce Recursive Task Evolution (RTE), which uses learner attempts to guide successive rounds of
+task construction. Through skill grafting, RTE turns identified skill gaps into requirements for new tasks.
+In addition, successful demonstrations of these tasks may omit the situations created by the learner’s own
+mistakes. The learner may therefore lack examples of how to continue or recover from the states it actually
+reaches. State grafting creates this practice by using intermediate states from learner attempts as the starting
+points of new tasks. A fixed solver produces demonstrations on the constructed tasks. At the end of each
+generation, we fine-tune the learner on all demonstrations accepted so far, using the same training recipe
+each time. The updated learner’s attempts guide task construction in the next generation (Figure 3).
+To guide skill grafting, a Reviewer first uses pass rate to select seed tasks that the learner does not
+yet solve reliably. It then examines these attempts for recurring errors and records skills to practice in a
+shared library. The library allows a difficulty found in one task to guide the construction of another. For
+example, a learner may repeatedly use a Base64-encoded key without decoding it when computing a message
+authentication code. The Reviewer selects Base64 decoding for practice. RTE then adds encoded input to
+another task, making decoding necessary to complete it.
+To construct a state-grafted task, RTE replays a learner attempt up to a decision point flagged by
+the Reviewer. The solver inherits the environment and visible history at that point, and its continuation
+2
+Figure 3: Recursive Task Evolution. (a) The Reviewer selects seeds using learner and solver runs, then
+examines learner attempts for skills to practice and states worth revisiting. (b) In the web-service task
+example, the Task Architect can add health checks and rollback to the deployment task (skill grafting), or
+start a recovery task from the state where the service stopped (state grafting). (c) The Environment Builder
+implements the change, and the Verifier Author writes tests from the public requirements and the resulting
+environment. Accepted children can seed the next round. At the end of each generation, we fine-tune the
+next learner on the reviewed demonstrations collected so far.
+demonstrates how to complete or repair the work already begun. For example, in the file-processing task
+shown in Figure 9, the learner joined two deduplicated temporary files and produced the correct output, but
+left duplicates in both original files. The solver resumed with the join already complete and repaired the
+originals, demonstrating the missing steps from a state the learner itself had reached.
+Both grafting operators use the same multi-agent workflow (§3.3). A Task Architect drafts the public
+instruction for the new task and specifies how the environment should change. An Environment Builder
+inspects the parent task’s files and implements those changes. A separate Verifier Author inspects the
+resulting environment and writes tests for the outcomes required by the public instruction. It has no access
+to the target skill, the Architect’s private rationale, or any solution. The Builder and Verifier Author work as
+terminal agents, using terminal commands and test results to decide what to inspect or revise next. A child
+task that passes the construction checks can enter the next round as a candidate parent. Running the same
+learner on the child can reveal a difficulty that did not surface on the parent task (§3.6).
+Our contributions are summarized below.
+• Learner-guided task evolution. We propose Recursive Task Evolution (RTE), which uses a learner’s
+own attempts to decide what its next training tasks should require and where they should begin. Skill
+grafting turns a skill missed on one task into a requirement in another. State grafting makes an intermediate
+state reached by the learner the starting point for a new task. Tasks constructed by either operator can
+seed the next round.
+• Multi-agent task construction. We formulate task construction itself as a terminal task. An Environment
+Builder uses terminal commands and test results to implement and revise a proposed change. A separate
+Verifier Author derives its checks from the public instruction and the resulting environment, without access
+to the target skill or a reference solution. We demonstrate whether the instructions require the intended
+operation, the environment supports it, and the verifier checks its outcome (Appendix F).
+• Terminal-agent performance. After supervised fine-tuning on 5.8k reviewed trajectories collected by
+RTE, Qwen3.5-27B reaches 62.64% pass@1 and 76.40% pass@4 on Terminal-Bench 2.1 [Terminal-Bench
+Team, 2026] (Table 2). In a separate task-level comparison, RTE-27B succeeds within four attempts on 13
+tasks for which all four base-model attempts failed (§5.1).
+3
+Task guidance
+Task derivation
+Task construction
+Method
+Adaptive task
+difficulty
+Learner-guided
+skill targeting
+State reuse
+Task evolution
+Multi-agent task
+authoring
+Independent
+verifier
+authoring
+TMax-15K
+[Ivison et al., 2026]
+×
+×
+×
+×
+×
+×
+FACET
+[Shi et al., 2026]
+×
+×
+×
+×
+×
+×
+Terminal-Universe
+[Wu et al., 2026a]
+×
+×
+✓
+×
+✓
+✓
+RST
+[Li et al., 2026]
+✓
+×
+×
+✓
+×
+×
+CalibForge
+[Meng et al., 2026]
+✓
+×
+×
+×
+×
+×
+Envs-FORGE
+[Wu et al., 2026c]
+✓
+×
+×
+×
+×
+×
+AutoEnvScaling
+[Yu et al., 2026]
+✓
+✓
+×
+✓
+×
+×
+RTE (ours)
+✓
+✓
+✓
+✓
+✓
+✓
+Table 1: How terminal-agent training tasks are constructed. Checkmarks indicate documented features.
+The two task-guidance columns indicate whether a method uses an agent’s observed task performance to
+select or adjust tasks by difficulty and whether it uses learner errors to guide which skills to practice in new
+tasks. State reuse starts a new task from an environment recovered from a prior interaction. Task evolution
+lets generated tasks become parents in later rounds. The last two columns indicate whether tool-using agents
+build different task components and whether a separate test author writes checks without seeing a reference
+solution.
+2
+Related Work
+Nemotron-Terminal adapts existing problems into terminal tasks and also generates tasks by combining
+predefined skills [Pi et al., 2026]. TMax builds on Nemotron-Terminal’s domain and skill categories, varying
+user roles and the complexity of the required workflows and commands to generate new terminal tasks [Ivison
+et al., 2026]. SkillSynth samples paths through a graph of command-line skills and turns each sampled
+workflow into an executable task [Fan et al., 2026]. CLI-Universe samples tasks from a taxonomy of capabilities
+and grounds them in real-world technical sources [Hua et al., 2026]. RST recursively rewrites verified tasks.
+Rollout statistics can inform its choice of parents, while the parent’s files, tools, and dependencies guide the
+choice of rewrite operator [Li et al., 2026].
+Solver feedback can guide how difficult a new task should be and which skills it should exercise. CalibForge
+uses differences in which solvers succeed to calibrate candidate tasks [Meng et al., 2026], while Envs-FORGE
+uses each seed’s pass rate to choose how to transform it [Wu et al., 2026c]. AutoEnvScaling’s proposer uses
+solver attempts to design an easier or harder variant of a parent task and writes both the reference solution
+and the tests. Fresh solver attempts then determine whether the new task falls within the target difficulty
+range [Yu et al., 2026]. Skill Self-Play uses a skill library to guide task generation, favoring skills that yield
+valid tasks of intermediate difficulty for its solver [Huang et al., 2026]. RTE uses its library to track operations
+the learner repeatedly misses or misapplies. Through skill grafting, a step missed in one task can become a
+requirement for completing another.
+Terminal-Universe reconstructs workspaces from recorded agent interactions and generates new tasks
+grounded in those workspaces [Wu et al., 2026a]. TermiGen injects errors during trajectory collection so
+that its demonstrations show how to correct them [Zhu et al., 2026]. In RTE, the learner’s own attempt
+determines where a new task can begin. For example, if the learner reaches a useful intermediate state
+but overlooks the next step, RTE can restore that state and its interaction history so the next solver can
+practice the missed continuation. Meta-Task lets an agent construct and validate new terminal tasks inside a
+container [Pan et al., 2026]. FACET separates test generation into its own stage, but that stage receives
+the generated solution [Shi et al., 2026]. Terminal-Universe uses a separate verifier author for its single- and
+cross-workspace tasks [Wu et al., 2026a]. In RTE, the verifier author sees the public instruction and the
+constructed environment (Table 1). The target skill, the private design rationale, and reference solutions are
+withheld, so the author must derive its checks from what the task asks the solver to do.
+4
+3
+Recursive Task Evolution
+RTE uses learner trajectories to select frontier seeds, update the skill library, and identify states for further
+practice. Skill grafting and state grafting construct new tasks from these sources. Within each generation,
+tasks evolve over successive rounds while the learner stays fixed. At the end of each generation, we train the
+next learner on the reviewed demonstrations collected so far. We first define tasks, learners, and mutations
+(§3.1), then describe the learner signals (§3.2), construction workflow (§3.3), two operators (§3.4, §3.5), and
+recursive loop (§3.6).
+3.1
+Tasks, Learners, and Mutations
+A terminal task T = (E0, g, c0, V ) specifies an initial environment E0, a public goal g, the solver’s starting
+context c0, and an executable verifier V . For a task resumed mid-trajectory, c0 includes the history visible to
+the solver at that point. The verifier normally checks the final state and can also inspect earlier events when
+the public goal requires it (Appendix B).
+In generation r, the learner is πr−1, with π0 denoting the base model. We use a fixed solver µ and the
+same SFT recipe across generations. The mutation T ′ = M(T; Et, ct, ω) constructs a child task from the
+parent’s environment and solver-visible context at step t. Skill grafting starts at t = 0 and introduces a target
+skill ω. State grafting starts at a selected step t > 0 in a learner trajectory and can also introduce a skill. A
+child selected as a parent can undergo another mutation in the next round.
+T (i)
+M( · ;Et,ct,ω)
+−−−−−−−−−→T (i+1)
+M
+−−−−−−→
+if selected
+T (i+2).
+(1)
+Within a generation, the learner stays fixed as i indexes successive construction rounds and t denotes a step
+in the current parent’s trajectory. Children that pass the construction checks form the next round’s candidate
+pool, from which the Reviewer selects the new parents.
+3.2
+Learner Signals
+At the start of each round, the current learner and the fixed solver attempt tasks from that round’s candidate
+pool. Within a generation, the child tasks that pass construction checks in one round form the candidate
+pool for the next. Pass rates or disagreement among solvers can guide task selection and revision [Meng et al.,
+2026, Wu et al., 2026c], much as regret guides environment selection in curriculum learning [Dennis et al.,
+2020, Jiang et al., 2021]. The Reviewer examines learner attempts to identify skills for practice and decision
+points from which new tasks can begin.
+Selecting parent tasks.
+We estimate the learner’s pass rate on each candidate task as the fraction of its
+attempts that pass the verifier. The Reviewer selects the task as a parent if this rate is below 0.5 and the
+fixed solver passes at least once. This rule adapts seed difficulty to the current learner by filtering out tasks
+it already solves reliably. The number of attempts per task can be chosen to fit the rollout budget, and the
+selection threshold can be adjusted to the learner’s performance. Any evaluated task can contribute an SFT
+demonstration, whether or not it is selected as a parent. We use a run from the fixed solver only if it passes
+the verifier and we confirm that the execution was valid and the solution met the task’s public requirements.
+Skill gaps update the library.
+The Reviewer examines learner attempts to identify operations the learner
+repeatedly misses or misapplies, such as skipping a recovery step or omitting a necessary check. It can
+diagnose these gaps directly from the learner’s actions and their outcomes, or consult a reference solution to
+understand a failed attempt. Recurring gaps guide additions and revisions to the shared skill library. A skill
+identified on one task can then be selected for practice on another.
+Reviewed states mark where to start.
+The Reviewer also flags decision points within learner trajectories
+on the selected seeds for one of three reasons: the learner found a promising lead but did not pursue it, left
+an error that must be corrected, or reached a state where a useful skill applies. Flags come from successful
+trajectories as well as failed ones, since a successful run can still contain a costly mistake or an unexplored
+alternative. These flagged states are the sources for state grafting (§3.5).
+5
+3.3
+Construction Workflow
+We formulate task construction itself as a terminal task. For either graft, the Task Architect specifies the
+child’s public instruction, the authorized environment changes, and the required checks. The Environment
+Builder implements the changes, and a separate Verifier Author writes the tests. Both work as OpenCode
+agents1 in a sandbox. Each decides what to inspect and how to proceed from command outputs and check
+results, with write access limited to its own output directory (Appendix A).
+The Builder receives the objective, authorized changes, runtime details, and target skill when one is
+specified. RTE generates no reference solution for the child. The Verifier Author writes its tests using only
+the public instruction, the resulting environment, and the parent task’s checks (Table 5). We withhold the
+target skill from the Verifier Author so that it judges solutions against the public task requirements. In the
+maze task (Appendix A), the target skill was probability, but the task asked the solver to write tests for the
+game. A test suite passed on the original game and detected all five faulty variants, earning credit for exactly
+what the task asked it to do. Its success without a probability calculation also showed the Reviewer what
+needed to change: to give the learner practice in probability, the task would have to require an outcome that
+depended on it.
+Before solver attempts, the host checks that the environment builds, the declared initial conditions hold,
+and the verifier rejects an unmodified submission. It also checks that the agents left their inputs intact and
+that the Builder made only authorized changes. After solver attempts, the Reviewer can return the task
+or verifier for repair. With both pipelines using GLM-5.2 and the same execution harness, RTE passed the
+construction checks on 174 of the 255 requested variants from the 85 seeds for which we found no working build
+in our Nemotron-Terminal reproduction (Appendix F). Only passing children can seed the next round. Giving
+the construction agents a chance to inspect and repair failures helps keep harder-to-build seeds represented in
+later rounds, reducing the risk that the task pool favors tasks simply because their environments are easy to
+build.
+3.4
+Skill Grafting: Bringing Needed Capabilities into Verified Tasks
+The Reviewer uses recurring learner errors to update the skill library (§3.2). A skill missed on one task can
+therefore be practiced on another whose workflow calls for it. For each seed task and mutation type, RTE
+combines BM25 lexical matches with additional skills suggested by an LLM from the same library. An LLM
+reranker selects a skill and identifies the step in the modified task that should require it.
+The Architect changes an input, intermediate step, or deliverable using one of six mutation types
+(Appendix A, Table 3). For example, a seed asks for a script that computes message authentication codes
+(MACs). To introduce Base64 decoding, the Builder adds a second key and message in encoded form. The
+public instruction requires the script to repeat the calculation with these inputs. The verifier decodes them
+independently and recomputes the expected MAC. Using the encoded strings directly gives the wrong digest.
+If a script can ignore the encoded inputs and still satisfy the public instruction, the Reviewer rejects the graft.
+3.5
+State Grafting: Starting New Tasks from Learner States
+Long-horizon tasks give a learner little practice at late decisions. Reaching a later decision may require a
+long prefix, which an early mistake can cut short. After a mistake, a learner may reach a state that does not
+appear in the demonstrations. Even a completed trajectory shows only one continuation from each visited
+state. As in DAgger [Ross et al., 2011], the learner’s own behavior determines which states are available for
+expert supervision. RTE replays the trajectory to restore a selected state and constructs a new task from it,
+following Go-Explore’s strategy of returning to a state before exploring from it [Ecoffet et al., 2021].
+State replay.
+At a flagged step t, the starting point for the child task comprises the environment Et (files,
+dependencies, and runtime conditions) and the history ct visible to the learner. The goal is to restore the
+runtime conditions that determine what the solver will observe when it resumes, including any services the
+task depends on [Xu et al., 2026]. On a disposable copy of the restored environment, we rerun the parent’s
+checks to identify outstanding requirements. To start a continuation, we replay the parent trajectory up to
+1https://opencode.ai
+6
+Algorithm 1: Recursive Task Evolution. Within a generation, the learner stays fixed while each
+round selects parents from the current candidate pool. Children that pass construction checks form
+the next round’s candidate pool. At the end of each generation, we fine-tune the next learner on all
+demonstrations accumulated in D.
+Input: initial candidate pool C0, skill library K, learner π0, fixed solver µ, training procedure L, rounds per
+generation K
+1 Let R(T) be the set of trajectories from µ on task T that meet the training criteria in §3.2.
+2 D ←∅
+3 for generation r = 1, 2, . . . do
+4
+C ←C0 if r = 1; otherwise a candidate pool drawn from available training tasks and any new external
+candidates
+5
+for round i = 1, . . . , K do
+6
+Run πr−1 and µ on C; D ←D ∪⋃︁
+T ∈C R(T)
+7
+Reviewer selects parent seeds B from C using the criterion in §3.2, including in the first round
+8
+Update K from skill gaps; flag states Z in learner trajectories on B
+9
+In parallel: GraftSkill(T, ω) for T ∈B and a skill ω ∈K matched to T; GraftState(T, Et, ct)
+for (T, Et, ct) ∈Z
+10
+Build environments and verifiers; keep tasks that pass construction gates
+11
+C ←only the children constructed in this round; retain D
+12
+Run πr−1 and µ on the final children C; D ←D ∪⋃︁
+T ∈C R(T)
+13
+πr ←L(D)
+the selected decision point to restore the terminal environment. The harness then compacts the learner-visible
+history ct and supplies the child task’s public instruction as the next prompt.
+Task mutation.
+The grafted task takes one of three forms. A continuation retains the parent goal g. The
+solver takes over the partial work and finishes the task. For requirements that depend on earlier events, the
+verifier evaluates the fixed trajectory prefix together with the new solver’s actions (Appendix B). A recovery
+task explicitly requires the solver to diagnose and repair a fault in the inherited state before completing the
+remaining work. A goal-extended task uses a valuable intermediate state as the basis for new obligations,
+such as adding atomic deployment and rollback to a partly configured deployment, and may bind a skill that
+applies at that state. For all three task types, the task statement describes the goal and what the solver
+can observe at the starting point, such as file contents or command output. For example, the Reviewer may
+trace a Permission denied error to a missing execute bit on a script. The task statement shows the failed
+command and its output, leaving the solver to determine why execution failed.
+Verification.
+The Verifier Author writes checks V ′ for the child’s public goal g′ using the restored
+environment and the parent’s checks. The learner’s actions after the selected step and the Reviewer’s private
+rationale are withheld. The shared construction gates (§3.3) require an unmodified submission from the
+grafted start to fail V ′.
+3.6
+Recursive Task Construction
+Within a generation, the learner’s weights stay fixed as tasks evolve, and its attempts on a new task may
+reveal a difficulty that was not apparent in the parent task. For example, in the parent task, the learner
+created a Django project and app with the correct names but placed them in the wrong directory. The child
+task asked the learner to write a reusable command for creating the project in a specified directory. It also
+introduced a new requirement: the command had to reject invalid arguments. In all four attempts, the same
+learner passed the command-execution check but failed the check for rejecting invalid arguments. Testing
+this new requirement exposed a gap in argument validation that the parent attempt had not revealed, giving
+the Reviewer a reason to consider it for further practice.
+At the end of each generation, the fixed SFT recipe trains the next learner on all accepted demonstrations
+(Appendix C). The updated learner is evaluated on a candidate pool that can include earlier parents and
+7
+children as well as new external tasks. Its performance and trajectories guide the next generation’s choice of
+parents, target skills, and starting states.
+4
+Experiments
+4.1
+Data Construction
+Seed tasks.
+The initial candidate pool provides executable contexts from which the Reviewer selects seeds
+using the current learner’s rollouts and the pass@k criterion in Appendix C (Eq. 2). Candidates come from
+three sources. (i) We draw existing verified tasks from the TerminalWorld benchmark [Chu et al., 2026] and
+Terminal-Lego [Yang et al., 2026]. (ii) We use procedural generation for task families in which inputs can vary
+while the rule for checking the result stays fixed. For example, in a multiprocess training task, we generate
+numerical inputs and independently compute the expected forward outputs and gradients for each input. (iii)
+For skill-based synthesis, we adapt Nemotron-Terminal’s approach [Pi et al., 2026] to generate seed candidates
+from domain-specific skill catalogs. Each task centers on one core operation and its supporting steps within a
+shared prebuilt environment. Candidates from all three sources are assembled outside the mutation loop
+and pass the same construction gates as constructed tasks (§3.3). Learner rollouts on this pool supply the
+review evidence for selecting the first round’s seeds. We built each generation of tasks in two rounds. After
+the first generation, we fine-tuned the learner on the reviewed demonstrations collected so far. We then used
+the updated learner’s rollouts to decide which tasks to construct in the second generation (Table 6).
+Skill library.
+We initialize the skill library from curated public agent-skill documentation, linking each skill
+to passage-level cards that describe the operation and when it applies. The Reviewer examines the learner’s
+attempts on candidate tasks to identify operations it repeatedly misses or misapplies. These observations
+guide additions and revisions to the skill library (§3.2). For skill grafting, RTE selects a skill that fits the
+seed’s workflow. The library used in our task synthesis contains 517 skills and 1,697 passage cards.
+4.2
+Experiment Setup
+We fine-tune Qwen3.5-27B on reviewed demonstrations from tasks constructed through skill or state grafting.
+Appendix D lists the training hyperparameters. We evaluate each model on all 89 tasks in Terminal-Bench 2.1
+[Terminal-Bench Team, 2026] using four paired seeds per task. The task-level comparison in Section 5.1 uses
+the Terminus-2 agent in the Harbor framework. For the RTE runs, we sample at a temperature of 1.0 and a
+top-p value of 0.9, with thinking and interleaved thinking enabled. Each attempt is limited to 300 assistant
+turns and 6 hours of agent execution. The context window is 262,144 tokens, and each actor response is
+capped at 16,384 tokens, including reasoning. The agent automatically summarizes its history when the
+context exceeds 80% of the window. We report pass@1 averaged across the four seeds and compute pass@4
+using the unbiased estimator of Chen et al. [2021].
+5
+Discussion
+We report the main benchmark results (§5.1), then examine changes in task performance after SFT (§5.2)
+and skill coverage in the training tasks (§5.3).
+5.1
+Main Results
+After supervised fine-tuning on 5.8k reviewed trajectories, RTE-27B reaches 62.64% pass@1 and 76.40%
+pass@4 on Terminal-Bench 2.1, compared with 42.70% and 61.80% for its Qwen3.5-27B base model (Table 2).
+In a separate task-level comparison, RTE-27B solved 13 tasks within four attempts for which the base
+model recorded no successful attempt. The CompCert traces illustrate a change in solver behavior. All
+four RTE-27B runs tested whether the compiler they built could link a program, a check the base model
+performed in only one run (Figure 8, Appendix G).
+8
+Model
+Base model
+Data size
+Scaffold
+Terminal-Bench 2.1
+pass@1
+pass@4
+Base model
+Qwen3.5-27B
+–
+–
+Terminus-2
+42.70†
+61.80†
+Terminal task synthesis methods
+TerminalTraj-32B
+[Wu et al., 2026b]
+Qwen2.5-Coder-32B
+50.7k
+Terminus-2
+28.5∗
+–
+TermiGen-32B
+[Zhu et al., 2026]
+Qwen2.5-Coder-32B
+3.3k
+BashAgent
+21.3∗
+–
+Nemotron-Terminal-32B
+[Pi et al., 2026]
+Qwen3-32B
+490k
+Terminus-2
+27.9∗
+–
+OpenThinkerAgent-32B
+[OpenThoughts-Agent
+Team, 2026]
+Qwen3-32B
+100k
+Terminus-2
+30.7∗
+–
+Tmax-27B
+[Ivison et al., 2026]
+Qwen3.6-27B
+14.6k
+Vanillux2Agent
+44.9
+–
+FACET-Terminal-27B
+[Shi et al., 2026]
+Qwen3.5-27B
+1.2k
+Terminus-2
+47.6
+–
+RST-27B
+[Li et al., 2026]
+Qwen3.5-27B
+10.8k SFT examples
+Terminus-2
+48.31†
+59.55†
+RTE-27B (ours)
+Qwen3.5-27B
+5.8k
+Terminus-2
+62.64
+76.40
+Table 2: Terminal-Bench 2.1 results (%). Baseline scores come from our evaluations (†), Wu et al. [2026a,
+Table 3] (∗), or the cited model reports. Data size counts training trajectories for RTE. The RST entry refers
+to the combined-data SFT run reported by Li et al. [2026, Appendix F]. Other entries use the units reported
+by their sources. Appendix D describes the runs used for the task-level comparison in §5.1.
+RST provides a baseline for recursive task generation without learner-guided skill targeting. It uses the
+parent task’s files, tools, and dependencies to choose how to extend the task. Li et al. [2026, Appendix F]
+report using 10,778 trajectory examples in their combined-data SFT run. With Qwen3.5-27B as the common
+base model, RST-27B reaches 48.31% pass@1 and 59.55% pass@4, and RTE-27B scores higher on both
+measures. Across the 89 tasks, RTE-27B’s estimated pass@4 was higher than the base model’s on 23 tasks
+and lower on one. For RST-27B, the corresponding counts were eight and seven.
+5.2
+Identifying Skill Gaps from Learner Attempts
+RTE aims to generate tasks that address the current learner’s skill gaps. To understand how learner attempts
+can reveal these gaps, we revisit Qwen3.5-9B fine-tuning experiments using TMax [Ivison et al., 2026],
+SWE-Smith [Yang et al., 2025], Terminal-Lego [Yang et al., 2026], and RST [Li et al., 2026]. TMax and
+SWE-Smith score lower overall than the base (12.7% versus 15.0%; Figure 4(a)), yet each solves tasks that
+the base did not solve in any of its three recorded attempts.
+We examine 19 model–task pairs spanning 13 distinct tasks. In each case, the fine-tuned checkpoint solved
+the task at least once, and the base model had no recorded success. We compare the available trajectories to
+find required steps that the base skips or performs incorrectly, but the fine-tuned model completes correctly.
+These differences point to specific skill gaps that may explain why the base fails and the fine-tuned model
+succeeds. The right heatmap in Figure 4(b) shows related practice in the training sources: ✓denotes many
+tasks demonstrating the operation, ◦a few, and – no clear match. For example, TMax, SWE-Smith, and
+RST contain date-formatting demonstrations and improve on the certificate task, whereas Terminal-Lego
+shows neither a clear match nor an improvement. Across these selected cases, the results are consistent with
+the hypothesis that practice of a shared skill supports transfer between tasks with different goals.
+9
+tmax
+swe-
+smith
+terminal-
+lego
+RST
+Date formatting
+Checkpoint key matching
+Async cancellation / cleanup
+NumPy API migration
+File ownership
+Git conflict resolution
+Stan model / prior setup
+Source build workflow
+Security input tests
+ELF segment inspection
+Cosine similarity
+Text-classifier serving
+QEMU serial startup
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+-
+tmax
+swe-
+smith
+terminal-
+lego
+RST
+✓
+✓
+-
+✓
+✓
+-
+-
+-
+-
+-
+✓
+-
+-
+-
+✓
+-
+-
+✓
+-
+-
+-
+✓
+-
+-
+-
+-
+✓
+-
+-
+-
+✓
+-
+-
+-
+✓
+-
+-
+-
+✓
+-
+-
+-
+-
+-
+-
+0
+50
+100
+10%
+15%
+20%
+Base model
+TMax
+SWE-Smith
+Terminal-Lego
+RST
+15.0
+12.7
+12.7
+15.4
+17.6
+(a) Mean reward
+across all tasks (%)
+(b) Task improvements and training practice
+Required skill / operation
+Task improvement rate
+Practice found in source
+Improvement (percentage points)
+✓Many matches ○Few matches
+- None found
+Figure 4: Overall task outcomes and related training practice. (a) Mean reward across all tasks;
+whiskers show one sample standard deviation across recorded runs. We used inference settings chosen to
+suit each model variant. RST was evaluated with thinking off and the base model (15.0%) with thinking
+on. The Terminal-Lego and RST checkpoints also differ from those in panel (b). (b) Each row names a skill
+associated with one selected benchmark task. The left heatmap shows the change in success rate on that
+task, in percentage points; the right shows related practice for the same skill in the training sources.
+In eight of the 19 selected model–task comparisons, we could identify the step the base model got wrong
+and find that same operation in both the skill library and a source demonstration. On openssl-selfsigned-
+cert, all three base-model attempts created a valid certificate and passed five of six checks. Each failed
+the date-format check because it printed the expiration date in OpenSSL’s native format. A passing TMax
+attempt used Python’s strftime with the format string %Y-%m-%d to produce the required YYYY-MM-DD date.
+Tracing the failure to that conversion revealed why a log-processing task offered relevant practice. A TMax
+demonstration used the same format string when exporting dates from translation logs to CSV (Appendix
+Figure 10). On pytorch-model-recovery, one base attempt saves pos_encoder instead of pos_encoder.pe,
+while a passing TMax attempt preserves the nested key. A related TMax source example reconstructs a
+matching model before loading its saved weights. Appendix Figure 11 shows this connection, including the
+exact library entry and native verifier results.
+5.3
+Skill coverage at a fixed task budget
+We randomly sampled about 200 tasks from each available dataset generated by methods under comparison,
+the samples covered 147 distinct skills on average for RTE, compared with 84 for TMax, 76 for RST, and
+47 for FACET (Figure 5a). The full set of 790 assessed RTE tasks covers 273 skills. To illustrate how we
+count skill coverage, consider three variants of a task that asks the learner to join three text files in order
+(Appendix A). In the variant intended to exercise text editing, the generator changes the contents of the
+first file before the learner receives it. The original script still joins the three files correctly, so the learner
+can complete this variant without editing any text. The second targets file discovery, yet the learner can
+produce the required byte count by naming the three input files directly. The third makes compression
+necessary by requiring both the joined file and a compressed copy that the verifier decompresses and checks
+against the original. We count a skill as covered if solving at least one sampled task as instructed requires
+the corresponding operation.
+For Figure 5b, we randomly sampled 200 tasks from each method’s training set. For each skill, we counted
+how many tasks in each reference sample (RST, TMax, and FACET) were confirmed to require it. We
+classified the skill as rare if all three counts were two or less. The RTE sample covers 150 distinct skills
+meeting this criterion, compared with 25 for RST, 26 for TMax, and 14 for FACET. The same RTE sample
+10
+0
+50
+100
+150
+198
+Number of tasks
+0
+50
+100
+150
+Skills covered
+(a) Agentic skill coverage
+RTE
+RST Quality-1K
+TMax-15K
+FACET
+0
+50
+100
+150
+Rare skills covered
+RTE
+RST
+TMax
+FACET
+150
+25
+26
+14
+(b) Rare skills by method
+Figure 5: Skill coverage at a fixed task count. (a) At about 200 randomly sampled tasks per method,
+average coverage is 147 distinct skills for RTE, 84 for TMax, 76 for RST, and 47 for FACET. A skill counts
+as covered once a task requires it. We shuffle the tasks 1,000 times and count the skills covered as each task
+is added. At each sample size, the line shows the average count and the shaded band spans the middle 95%
+of counts. (b) Each bar shows the number of distinct rare skills covered by 200 randomly sampled tasks from
+that method’s training set. A skill is rare here if at most two tasks in each of the RST, TMax, and FACET
+samples require it.
+also spans 24 primary domains, compared with 18, 19, and 8 in the reference samples (Appendix E).
+6
+Conclusion
+We studied task evolution as a design dimension of environment scaling for terminal agents. Recursive
+Task Evolution uses a learner’s own attempts to decide what its next training tasks should require and
+where they should begin. In particular, skill grafting makes an operation the learner missed on one task a
+requirement in another. State grafting starts a new task from a decision point the learner reached. The
+Builder implements each change, and a separate Verifier Author writes tests from the public instruction and
+the resulting environment. After fine-tuning on 5.8k reviewed trajectories, Qwen3.5-27B reached 62.64%
+pass@1 and 76.40% pass@4 on Terminal-Bench 2.1. Treating task construction as part of the learning loop,
+rather than as a preprocessing step, RTE points toward a form of recursive self-improvement in which each
+generation of a terminal agent learns to diagnose its own skill gaps and turn that diagnosis into training tasks
+for the next generation.
+Limitations
+We chose the initial seed pool from a limited selection of terminal tasks (§4.1). These tasks shape which
+errors the Reviewer can observe in the first construction round. How strongly the choice of seeds continues to
+influence the skills practiced in later generations remains an open question.
+Acknowledgments
+We thank Hongjian Gu, Yu Luo, Quan He, Jingyu Du, and Devansh Artwani for helpful discussions.

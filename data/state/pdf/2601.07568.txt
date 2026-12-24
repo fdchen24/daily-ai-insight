@@ -1,0 +1,1326 @@
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+Yu-Yang Qian 1 2 Junda Su 1 Lanxiang Hu 1 Peiyuan Zhang 1 Zhijie Deng 4 Peng Zhao† 2 3 Hao Zhang† 1
+Abstract
+Diffusion large language models (dLLMs) offer
+capabilities beyond those of autoregressive (AR)
+LLMs, such as parallel decoding and random-
+order generation. However, realizing these bene-
+fits in practice is non-trivial, as dLLMs inherently
+face an accuracy-parallelism trade-off. Despite
+increasing interest, existing methods typically fo-
+cus on only one-side of the coin, targeting either
+efficiency or accuracy. To address this limita-
+tion, we propose d3LLM (Pseudo-Distilled Dif-
+fusion Large Language Model), striking a bal-
+ance between accuracy and parallelism: (i) during
+training, we introduce pseudo-trajectory distil-
+lation to teach the model which tokens can be
+decoded confidently at early steps, thereby im-
+proving parallelism; (ii) during inference, we em-
+ploy entropy-based multi-block decoding with a
+KV-cache refresh mechanism to achieve high par-
+allelism while maintaining accuracy. To better
+evaluate dLLMs, we also introduce AUP (Ac-
+curacy Under Parallelism), a new metric that
+jointly measures accuracy and parallelism. Ex-
+periments demonstrate that our d3LLM achieves
+up to 10× speedup over vanilla LLaDA/Dream,
+and 5× speedup over AR models without much
+accuracy drop. Our code is available at https:
+//github.com/hao-ai-lab/d3LLM.
+1. Introduction
+Diffusion large language models (dLLMs) have emerged as
+a promising alternative to autoregressive (AR) LLMs. A key
+advantage of dLLMs is their use of bidirectional attention,
+which enables capabilities such as parallel decoding, er-
+ror correction, and random-order generation—features that
+1University of California, San Diego 2School of Artificial Intel-
+ligence, Nanjing University 3State Key Laboratory for Novel Soft-
+ware Technology, Nanjing University 4Shanghai Jiao Tong Univer-
+sity. Correspondence to: Peng Zhao <zhaop@lamda.nju.edu.cn>,
+Hao Zhang <haozhang@ucsd.edu>.
+Proceedings of the 43 rd International Conference on Machine
+Learning, Seoul, South Korea. PMLR 306, 2026. Copyright 2026
+by the author(s).
+are not feasible with AR models. Recently, several closed-
+source diffusion models, including Mercury (Khanna et al.,
+2025), Gemini Diffusion (Google DeepMind, 2025), and
+Seed Diffusion (Song et al., 2025), have demonstrated im-
+pressive efficiency and performance, achieving extremely
+high throughput and sometimes exceeding 1000 tokens per
+second in certain settings. In contrast, open-source dLLMs
+have exhibited significantly lower throughput, sometimes
+even slower than AR baselines. For example, LLaDA (Nie
+et al., 2025) and Dream (Ye et al., 2025) achieve only around
+20 tokens per second. Moreover, they often lag behind
+similarly-sized AR models in terms of accuracy.
+With growing interest from the research community, an
+increasing number of methods have been proposed to accel-
+erate dLLMs (Wu et al., 2025b; Wang et al., 2025a; Ma et al.,
+2025a; Chen et al., 2025; Wu et al., 2025a; Ma et al., 2025b).
+The most state-of-the-art algorithms are Fast-dLLM-v2 (Wu
+et al., 2025a), which converts AR models into dLLMs by
+fine-tuning them with a block diffusion mechanism and
+complementary attention mask, and dParallel (Chen et al.,
+2025), which introduces a certainty-forcing distillation algo-
+rithm to enable the dLLM to decode more tokens at a time.
+They achieve nearly twice the throughput compared with
+AR baselines. Another line of work focuses on improving
+the performance of dLLMs (Yang et al., 2025b; Bie et al.,
+2025; Cheng et al., 2025), typically by employing more
+advanced training strategies, extending context length and
+multimodal capabilities, incorporating reasoning abilities,
+and collecting larger or higher-quality datasets.
+However, previous works typically focus on only one-side
+of the coin, targeting either efficiency or performance. For
+example, in our empirical evaluation in Section 4, methods
+such as D2F (Wang et al., 2025a) prioritize parallelism but
+incur a notable accuracy loss compared to similarly sized
+AR models, whereas methods like Fast-dLLM-v2 (Wu et al.,
+2025a) preserve accuracy at the cost of reduced parallelism.
+In other words, most improvements to dLLMs implicitly
+slide along a trade-off frontier: greater parallelism typically
+causes lower accuracy, and vice versa. We argue that this
+trade-off is fundamental, as dLLMs by nature live on an
+accuracy–parallelism curve.
+Consequently, this observation raises a natural question:
+how can we push the accuracy–parallelism frontier further?
+1
+arXiv:2601.07568v4  [cs.LG]  23 Dec 2026
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+To answer this, we first identify two limitations of existing
+dLLMs that underlie this trade-off: (i) regarding training,
+standard dLLM training employs random masking, which
+provides no guidance on which tokens can be safely decoded
+earlier with high confidence. As a result, when attempting
+to decode more tokens in parallel, the model inevitably un-
+masks uncertain tokens prematurely, degrading accuracy;
+(ii) regarding inference, traditional decoding methods focus
+on generation within a single block, inherently limiting par-
+allelism. While recent work (Wang et al., 2025a) extends
+this to multi-block decoding to improve parallelism, it tends
+to degrade generation quality because predictions in later
+blocks rely on incomplete or erroneous context from pre-
+ceding blocks. In short, existing methods face a dilemma:
+pushing for higher parallelism compromises accuracy; while
+preserving accuracy constrains parallelism.
+To address these limitations, we propose d3LLM (pseuDo-
+Distilled-Diffusion LLM), striking a balance between ac-
+curacy and parallelism. (i) At training time, we introduce
+pseudo-trajectory distillation: rather than relying solely on
+ground-truth outputs, we incorporate the teacher dLLM’s
+own decoding trajectory. This provides intermediate super-
+vision, indicating which tokens can be safely decoded earlier.
+We further incorporate a curriculum learning strategy that
+progressively increases the difficulty. (ii) At inference time,
+we introduce entropy-based multi-block decoding that si-
+multaneously decodes across multiple blocks by prioritizing
+low-entropy (high-confidence) tokens. To mitigate quality
+degradation, we employ a KV-cache refresh mechanism that
+periodically recomputes all previously cached states.
+We validate the effectiveness of d3LLM on three represen-
+tative open-source foundation dLLMs: LLaDA (Nie et al.,
+2025), Dream (Ye et al., 2025), and Dream-Coder (Xie et al.,
+2025), using our proposed new metric AUP (Accuracy Un-
+der Parallelism), which jointly captures both generation
+quality and parallelism. Experimental results show that
+d3LLM achieves the highest AUP score on 9 out of 10
+tasks, delivers 3.6×–5× speedup over AR models (Qwen-
+2.5-7B-it) depending on the GPU platform, and attains 10×
+speedup compared to vanilla LLaDA/Dream, with negligible
+accuracy degradation. Moreover, for the more challenging
+coding generation scenario, we are the first to develop an
+efficient dLLM-coder with performance comparable to AR
+coders, achieving 8× speedup over vanilla Dream-Coder.
+Organization.
+Section 2 introduces problem formulation.
+Section 3 presents our d3LLM framework. Section 4 reports
+experimental results, and Section 5 concludes the paper.
+2. Problem Formulation
+In this section, we introduce our evaluation metric for
+dLLMs. Our observation is that the literature tends to re-
+0
+1
+2
+3
+4
+5
+6
+Parallelism  (TPF)
+0
+20
+40
+60
+80
+Accuracy (%)
+Figure 1. Illustration of the AUP metric, where we calculate the
+weighted area under the accuracy-parallelism curve.
+port diffusion progress using single, isolated metrics, such
+as efficiency-only metrics like tokens per second (TPS) /
+tokens per forward (TPF), or performance-only metrics like
+accuracy (solve rate / pass@1 accuracy). However, a key
+insight is that, unlike AR models, dLLMs naturally live on
+an accuracy–parallelism curve. Consequently, single met-
+rics become misleading, as they overlook the fundamental
+trade-off between efficiency and performance and fail to
+answer the real question: How well does a method maintain
+accuracy as we push parallelism higher? These insights
+motivate us to design a new unified metric.
+In fact, most dLLM methods already expose certain knobs
+that trade off speed and quality.
+For example, Fast-
+dLLM (Wu et al., 2025b) employs a logit threshold, where
+tokens with logits above threshold can be decoded in parallel.
+By sweeping this threshold, we can adjust the quality–speed
+trade-off and obtain multiple parallelism–accuracy pairs,
+which can then be used to plot a curve of accuracy vs. par-
+allelism. We refer to this as accuracy–parallelism curve
+(see Figure 1 for an illustration), which characterizes the
+trade-off frontier that dLLMs navigate.
+A natural first attempt is to summarize the curve by the area
+under the curve (AUC). However, plain AUC has a serious
+failure mode: it can reward models that achieve high speed
+by allowing accuracy to collapse. The right side of the curve
+can contribute a substantial area even if the model is no
+longer useful in practice. We therefore require a metric that
+strongly favors remaining in a high-accuracy regime and
+only then rewards higher parallelism.
+To this end, we propose AUP (Accuracy Under Parallelism)
+as a weighted area under the accuracy–parallelism curve,
+where the weight penalizes accuracy drops relative to the
+best achievable accuracy on that task. Formally, let S =
+{(ρi, yi)}m
+i=1 be a set of parallelism-accuracy pairs, where
+ρ1 < ρ2 < . . . < ρm, ρi ∈R+ denotes the parallelism
+(measured by TPF), and yi ∈[0, 100] represents accuracy
+in percentage. We define a minimum accuracy threshold
+ymin = y1 −5 to avoid measuring in regimes of significant
+accuracy degradation. Only points satisfying yi ≥ymin are
+included. AUP is then defined as:
+AUP ≜ρ1y1+
+m
+∑︂
+i=2
+(ρi−ρi−1)
+(︃yiW(yi) + yi−1W(yi−1)
+2
+)︃
+,
+2
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+Student dLLM
+Dis$lla$on
+Diﬀ
+usion
+L
+LM
+is
+good
+What do you think of dLLM?
+Ground-truth:
+I
+think
+mask
+usion
+mask
+mask
+mask
+mask
+I
+think
+current block, t=0.66
+Teacher dLLM’s Pseudo-Traj
+2nd
+1st
+3rd
+Prompt:
+add noise
+Noisy Sequence:
+Figure 2. Illustration of the trajectory-based distillation recipe in d3LLM, where we combine the pseudo-trajectory of the teacher dLLM
+model and the ground-truth prompt-response pair to construct a noisy sequence for training the student dLLM.
+where the weighting function is defined as W(y)
+=
+min(e−α(1−y/ymax), 1), with a penalty factor α and ymax
+denotes the highest accuracy achieved on that task. This
+weight penalizes lower-accuracy regions to emphasize both
+high parallelism and stable performance, as illustrated in
+the shaded area in Figure 1.
+The intuition behind AUP is simple: (i) If parallelism is
+increased without losing accuracy, AUP increases a lot. (ii)
+Instead, if parallelism is increased by sacrificing accuracy,
+AUP increases only a little, as the penalty suppresses low-
+accuracy regimes. AUP thus provides a unified measure of
+quality under increasing parallelism, encouraging to achieve
+a fair balance between accuracy and parallelism.
+Remark 1 (Choice of α). The hyperparameter α controls
+the penalty for accuracy degradation. A larger α increases
+sensitivity to performance drops, causing the contribution
+of parallelism gains to decay exponentially with increas-
+ing error rate. In the ideal case where a method improves
+parallelism without compromising accuracy, AUP reduces
+to the standard area under the parallelism-accuracy curve
+(AUC). We set α = 3 as the default, as it provides a reason-
+able balance between parallelism and accuracy. We validate
+different choices of α in Appendix A.4.
+Remark 2 (Why Not Optimize AUP Directly?). Although
+AUP effectively captures the accuracy–parallelism trade-off,
+it cannot serve as a training objective because it is non-
+differentiable. Specifically, the parallelism ρi measured by
+TPF is a runtime statistic from the decoding process rather
+than an explicit function of model parameters θ. More-
+over, AUP is defined over a set of parallelism-accuracy pairs
+{(ρi, yi)}m
+i=1, each corresponding to a discrete hard con-
+fidence threshold selected for decoding, which precludes
+gradient computation. We therefore treat AUP as an evalua-
+tion metric. Instead, inspired by this accuracy–parallelism
+trade-off, we propose d3LLM as described in Section 3.
+3. d3LLM: Balance Accuracy and Parallelism
+This section introduces our approach, d3LLM framework.
+Motivation.
+As demonstrated in the previous section,
+dLLMs inherently face an accuracy–parallelism trade-off.
+While AUP cannot be directly optimized as a training objec-
+tive (see Appendix A.4), it provides a guiding principle: bal-
+ancing accuracy and parallelism is essential. Based on this
+insight, we propose d3LLM (pseuDo-Distilled-Diffusion
+Large Language Model), a framework that improves both
+training and inference recipes:
+(i) Pseudo-trajectory distillation (training): We incorporate
+the teacher dLLM’s own decoding trajectory into the dis-
+tillation process to provide intermediate supervision indi-
+cating which tokens can be safely decoded earlier, thereby
+improving parallelism. We further employ a curriculum
+learning strategy that progressively increases difficulty,
+enabling stable training and preserving accuracy.
+(ii) Multi-block decoding with KV-refresh (inference): We
+introduce entropy-based multi-block decoding that simul-
+taneously decodes multiple blocks by prioritizing high-
+confidence tokens, thereby improving parallelism. To mit-
+igate quality degradation, we employ a KV-cache refresh
+mechanism that periodically recomputes all previously
+cached states, thereby preserving accuracy.
+3.1. Pseudo-Trajectory-Based Distillation Recipe
+We propose a novel pseudo-trajectory-based distillation
+recipe. Specifically, it incorporates following key technique:
+Utilizing the Teacher dLLM’s Pseudo-Trajectory. A key
+challenge in distillation is that dLLM’s intermediate supervi-
+sion is unavailable: we usually only have prompt–response
+pairs, without teacher’s intermediate states. Ideally, when
+the teacher’s output matches the ground truth, its decoding
+trajectory provides an ideal real-trajectory for teaching the
+student the correct generation order, but such cases are rare.
+To overcome this, we instead use the teacher’s own decoding
+trajectory as a pseudo-trajectory, even when its final answer
+differs from the ground truth.
+Specifically, given a prompt x and a predefined maximum
+output length n, we first use the teacher dLLM to gener-
+ate and record its own decoding trajectory {T1, . . . , Tn},
+where Ti ∈Rn, ∀i ∈{1, . . . , n}. Here, we constrain the
+3
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+mask
+LM
+mask
+good
+mask
+mask
+I
+think
+that
+✅Completed block
+d3LLM
+Parallel decoding
+mulK blocks
+" Fully-AcKvated block
+the
+Diﬀ
+usion
+✅
+❄
+Completed block
+SKll Stabilizing
+(KV-Cache not stored)
+(KV-Cache stored)
+⚠AcKvated block
+… …
+(Aggressive Decoding)
+(ConservaKve Decoding)
+Refresh all previous KV-cache
+Figure 3. Illustration of the multi-block decoding strategy in d3LLM, where we decode multiple blocks in parallel based on token entropy,
+and we introduce a KV-cache together with a KV-refresh mechanism to mitigate quality degradation.
+teacher model to unmask exactly one token at each decoding
+step, and we continue generation beyond the EOS token so
+that the output length is exactly n. Rather than relying on
+the content of the teacher’s response, we extract only the
+order in which tokens are decoded, which we refer to as the
+pseudo-trajectory of the teacher. We combine it with the
+ground-truth prompt–response pair (x, y) and construct a
+noisy sequence ˜︁y ∈Rn that simulates teacher’s intermedi-
+ate state during the decoding. Formally, let t ∈[0, 1] denote
+the mask ratio, and w = {s, . . . , s + k} be a decoding
+window of length k, the noisy sequence ˜︁y ∈Rn is
+[˜︁y]i =
+{︄
+[y]i
+if i ≤s or
+[︁
+Ts+⌈kt⌉
+]︁
+i̸ = mask,
+mask
+if i > s + k or
+[︁
+Ts+⌈kt⌉
+]︁
+i = mask,
+where mask is the special mask token ID, and [·]i denotes
+the i-th token in the trajectory sequence. By training the
+student dLLM on this noisy input by requiring it to predict
+the ground-truth labels of the masked tokens (using the
+cross-entropy loss function), the model learns to unmask
+tokens in an order aligned with the teacher’s decoding order.
+This leads to smoother and more efficient token generation,
+yielding an 18% improvement in TPF compared to strategies
+that use random masking.
+Curriculum Noise Level.
+To preserve accuracy during
+distillation, we introduce a progressive noise schedule by
+gradually increasing the mask ratio t from 0.0 to 0.8 during
+the training process. This curriculum learning approach en-
+courages the model to learn from easier to harder decoding
+scenarios, thereby enhancing its robustness and decoding
+efficiency while maintaining generation quality. Empiri-
+cally, this strategy further improves the model’s tokens-per-
+forward (TPF) by approximately 12% compared to using
+a fixed mask ratio. Without this curriculum strategy, we
+observe that the distillation process becomes unstable and
+the model is more likely to suffer accuracy degradation.
+Curriculum Window Size.
+Inspired by Hu et al. (2025),
+we also employ a progressive window size during training.
+Instead of fixing the decoding window length k, we grad-
+ually increase it from 16 to 32 during the training process.
+This allows the model to adapt to increasingly larger context
+spans, facilitating a smoother distillation process and stable
+token generation. This approach leads to an additional 8%
+improvement in TPF compared to a constant window size.
+3.2. Multi-Block Decoding Strategy
+In addition to the novel distillation recipe, we also introduce
+a parallel decoding strategy, designed to maximize paral-
+lelism across multiple blocks, and preserving the accuracy.
+Entropy-Based Multi-Block Parallel Decoding. Inspired
+by D2F (Wang et al., 2025a), we propose an entropy-based
+multi-block decoding method. Unlike conventional block
+diffusion methods, which operate strictly within a single
+block, our method enables decoding of both the current and
+future blocks in parallel. We select tokens to decode based
+on the entropy threshold, in which lower-entropy (more
+confident) predictions are first to be unmasked.
+Each block can be in one of the five states: Inactive,
+Activated, Fully-Activated, Completed but
+Stabilizing, and Completed. Transition rules are
+as follows: we create a new Activated block when its
+preceding block reaches 10% completion and employ a con-
+servative decoding strategy for this block, generating tokens
+only when they meet the entropy threshold. When the pre-
+ceding block reaches 95% completion, the Activated
+block transitions to a Fully-Activated state, where a
+more aggressive strategy is used by decoding at least one
+token per forward pass, regardless of the threshold. Once
+all tokens in a block are unmasked, the block enters the
+Completed but Stabilizing state, during which
+we perform forward passes without using the KV cache
+and refresh previous caches. After 1 or 2 rounds, the block
+becomes Completed, and we store its KV cache. In addi-
+tion, we apply a periodic-refresh strategy that updates the
+KV cache every few rounds. This multi-block decoding
+strategy increases TPF by 30%, and the KV-cache refresh
+mechanism helps maintain the accuracy.
+KV-Cache and KV-Refresh Mechanism.
+To further
+improve decoding throughput while maintaining generation
+quality, particularly in long-context settings, we incorporate
+4
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+a KV-cache mechanism alongside a periodic KV-refresh.
+Specifically, after completing each block, we introduce a
+short delay before caching its key–value states to ensure that
+the cache remains reliable and does not lead to performance
+degradation, and we perform full forward passes to refresh
+KV-caches before the stabilizing block. This hybrid strategy
+maintains decoding accuracy while significantly improving
+TPS by approximately 35% in long-context scenarios.
+Early Stopping on EOS Token.
+We implement an early
+stopping mechanism that halts decoding once the end-of-
+sequence (EOS) token is generated. In standard dLLM de-
+coding, the model continues to perform forward passes until
+a predetermined number of steps is completed, regardless
+of whether meaningful content is still being generated. This
+leads to unnecessary computation, particularly for shorter
+outputs where the model has already finished generating.
+Our early stopping mechanism monitors the generated to-
+kens at each decoding step and terminates the process im-
+mediately upon detecting the EOS token. This simple yet
+effective optimization eliminates redundant forward passes
+and yields a 5% improvement in TPF.
+By combining our distillation recipe with the decoding
+strategy, our d3LLM framework surpasses previous SOTA
+dLLM methods in efficiency without sacrificing accuracy,
+thus striking a balance between accuracy and parallelism.
+4. Experiments
+In this section, we present the empirical evaluations. We
+aim to answer the following research questions:
+Q1. Is the metric AUP reasonable?
+Q2. How effective is d3LLM in terms of AUP score?
+Q3. Is each module in d3LLM effective?
+4.1. Experimental Setup
+We first introduce the experimental setup as follows, includ-
+ing the contenders, implementation details, and datasets.
+Contenders. To validate the effectiveness of our approach,
+we compare d3LLM framework with state-of-the-art dLLM
+methods, including vanilla LLaDA (Nie et al., 2025) and
+Dream (Ye et al., 2025), training-free inference accelera-
+tion method Fast-dLLM (Wu et al., 2025b), causal block-
+diffusion methods Fast-dLLM-v2 (Wu et al., 2025a), dPar-
+allel (Chen et al., 2025), and D2F (Wang et al., 2025a).
+Implementation Details.
+Our experiments are conducted
+on three foundational diffusion models: LLaDA (Nie et al.,
+2025), Dream (Ye et al., 2025), and Dream-Coder (Xie et al.,
+2025). From these, we derive three models, d3LLM-LLaDA,
+d3LLM-Dream, and d3LLM-Coder, each trained using the
+same trajectory-based distillation recipe and multi-block
+decoding strategy outlined previously. When inference, we
+use a single GPU and fix the batch size to 1 for all models.
+Benchmark Datasets.
+We present benchmark results
+across five representative tasks: GSM8K-CoT (chain-of-
+thought reasoning) (Cobbe et al., 2021), MATH (mathemati-
+cal problem solving) (Lewkowycz et al., 2022), HumanEval
+(code generation) (Chen et al., 2021), MBPP (Python pro-
+gramming) (Austin et al., 2021b), and a long-context math
+reasoning task (5-shot GSM8K (Cobbe et al., 2021), with
+a prompt length ≈1000). These datasets span diverse do-
+mains and problem types and are widely used in the research
+community. In addition, their relatively long output lengths
+allow us to effectively evaluate the models’ parallel decod-
+ing capabilities together with their accuracy. We assess the
+performance of different dLLM methods using three key
+metrics: parallelism, measured by the tokens per forward
+pass (TPF); accuracy (the solve rate / pass@1 accuracy
+depending on the benchmark); and our proposed AUP (Ac-
+curacy Under Parallelism) score.
+4.2. Evaluation of d3LLM Framework
+In this part, we present the evaluation results of d3LLM.
+Results on LLaDA-based Models.
+As shown in Ta-
+ble 1, our d3LLM-LLaDA consistently achieves the highest
+AUP scores across all five benchmark tasks, demonstrat-
+ing the effectiveness of our proposed framework. Specifi-
+cally, d3LLM-LLaDA achieves an AUP score of 637.7 on
+GSM8K-CoT, significantly outperforming the second-best
+method dParallel (358.1).
+On MATH dataset, d3LLM-
+LLaDA achieves 107.6 AUP, which is higher than dPar-
+allel (64.5). Similar improvements are observed on Hu-
+manEval and Long-GSM8K. This superior performance
+can be attributed to d3LLM’s pseudo-trajectory distillation,
+which enables the model to learn the teacher’s token un-
+masking order, and the multi-block decoding strategy, which
+maximizes parallelism while maintaining accuracy through
+the KV-cache refresh mechanism.
+These results also validate the reliability of our AUP metric
+(Q1). For example, on the MBPP dataset with the LLaDA-
+based model, although many methods achieve parallelism
+(TPF) greater than 1, their accuracy degradation compared
+with the best-performing model (Qwen-2.5-7B-it) is sub-
+stantial, leading to low overall utility. This demonstrates
+that AUP metric faithfully captures the accuracy–parallelism
+trade-off: methods that sacrifice accuracy for parallelism
+are penalized, while those that maintain accuracy while
+improving parallelism are rewarded.
+Figure 4(a) visualizes the accuracy–parallelism curve on
+MATH, where our d3LLM-LLaDA (red curve) dominates
+the upper-right region, achieving both higher parallelism
+and competitive accuracy. The radar chart in Figure 4(b)
+5
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+Table 1. Comparison of d3LLM-LLaDA with other LLaDA-based models. We report the TPF (tokens per forward), Accuracy, and AUP
+(Accuracy Under Parallelism) score together with standard errors over five runs. The best results are highlighted in bold.
+Benchmark
+Method
+TPF ↑
+Acc (%) ↑
+AUP Score ↑
+GSM8K-CoT
+(0-shot)
+LLaDA
+1.00 ± 0.0
+72.6 ± 0.2
+72.6 ± 0.2
+Fast-dLLM-LLaDA
+2.77 ± 0.1
+74.7 ± 0.2
+205.8 ± 6.4
+D2F-LLaDA
+2.88 ± 0.1
+73.2 ± 0.3
+213.8 ± 6.1
+dParallel-LLaDA
+5.14 ± 0.1
+72.6 ± 0.2
+358.1 ± 6.2
+d3LLM-LLaDA
+9.11 ± 0.1
+73.1 ± 0.3
+637.7 ± 6.8
+MATH
+(4-shot)
+LLaDA
+1.00 ± 0.0
+32.2 ± 0.4
+32.2 ± 0.4
+Fast-dLLM-LLaDA
+1.97 ± 0.1
+30.8 ± 0.3
+47.2 ± 2.9
+D2F-LLaDA
+2.38 ± 0.1
+28.7 ± 0.2
+45.5 ± 2.8
+dParallel-LLaDA
+3.17 ± 0.1
+30.2 ± 0.2
+64.5 ± 3.1
+d3LLM-LLaDA
+5.74 ± 0.1
+30.4 ± 0.3
+107.6 ± 3.2
+MBPP
+(3-shot)
+LLaDA
+1.00 ± 0.0
+41.7 ± 0.3
+41.7 ± 0.3
+Fast-dLLM-LLaDA
+2.13 ± 0.1
+38.6 ± 0.3
+56.6 ± 3.7
+D2F-LLaDA
+1.94 ± 0.1
+38.0 ± 0.2
+50.0 ± 3.6
+dParallel-LLaDA
+2.35 ± 0.1
+40.0 ± 0.3
+60.5 ± 3.9
+d3LLM-LLaDA
+4.21 ± 0.1
+40.6 ± 0.2
+88.4 ± 4.0
+HumanEval
+(0-shot)
+LLaDA
+1.00 ± 0.0
+38.3 ± 0.5
+38.3 ± 0.5
+Fast-dLLM-LLaDA
+2.56 ± 0.1
+37.8 ± 0.4
+54.0 ± 2.9
+D2F-LLaDA
+2.69 ± 0.1
+36.6 ± 0.5
+62.0 ± 2.7
+dParallel-LLaDA
+4.93 ± 0.2
+39.0 ± 0.4
+83.7 ± 4.8
+d3LLM-LLaDA
+5.95 ± 0.1
+39.6 ± 0.6
+96.6 ± 3.2
+Long-GSM8K
+(5-shot)
+LLaDA
+1.00 ± 0.0
+78.6 ± 0.2
+78.6 ± 0.2
+Fast-dLLM-LLaDA
+2.45 ± 0.1
+78.0 ± 0.3
+175.4 ± 6.4
+D2F-LLaDA
+2.70 ± 0.1
+73.7 ± 0.2
+168.5 ± 6.0
+dParallel-LLaDA
+4.49 ± 0.1
+76.7 ± 0.3
+309.1 ± 6.2
+d3LLM-LLaDA
+6.95 ± 0.1
+74.2 ± 0.3
+441.1 ± 6.5
+41
+42
+Qwen-2.5-7B-it
+0
+1
+2
+3
+4
+5
+6
+7
+8
+Parallelism  (TPF, tokens/forward)
+28
+29
+30
+31
+32
+Accuracy (%)
+LLaDA
+Fast-dLLM-LLaDA
+D2F-LLaDA
+dParallel-LLaDA
+d3LLM-LLaDA
+MATH
+(a)
+GSM8K-CoT
+MATH
+MBPP
+HumanEval
+Long-GSM8K
+128
+256
+384
+512
+640
+22
+44
+66
+88
+110
+18
+36
+54
+72
+90
+20
+40
+60
+80
+100
+89
+178
+267
+356
+445
+Qwen-2.5-7B-it
+LLaDA
+Fast-dLLM-LLaDA
+D2F-LLaDA
+dParallel-LLaDA
+d3LLM-LLaDA
+(b)
+GSM8K-CoT
+MATH
+MBPP-Instruct
+HumanEval-Instruct
+Long-GSM8K
+79
+158
+237
+316
+395
+26
+52
+78
+104
+130
+29
+58
+87
+116
+145
+26
+52
+78
+104
+130
+70
+140
+210
+280
+350
+Qwen-2.5-7B-it
+Dream
+Fast-dLLM-Dream
+Fast-dLLM-v2
+dParallel-Dream
+d3LLM-Dream
+(c)
+Figure 4. (a): Accuracy–parallelism curves of LLaDA-based models on MATH dataset. (b) & (c): Radar charts of AUP score.
+further illustrates that d3LLM-LLaDA achieves the largest
+coverage area across all five tasks, indicating its consistent
+superiority in balancing accuracy and parallelism.
+Results on Dream-based Models.
+As shown in Table 2,
+d3LLM-Dream achieves the highest AUP scores on 4 out
+of 5 tasks, further validating the generalizability of our
+framework. For example, on GSM8K-CoT, d3LLM-Dream
+achieves an AUP of 391.3, outperforming dParallel and Fast-
+dLLM-v2. On MBPP-Instruct, d3LLM-Dream achieves an
+AUP score of 141.4, which is higher than dParallel (108.0).
+Similar improvements are observed on other datasets, and
+the radar chart in Figure 4(c) further demonstrates that
+d3LLM-Dream achieves the largest overall coverage area
+among Dream-based methods, indicating its balanced su-
+periority across diverse benchmarks. These results affirma-
+tively answer Q2: our d3LLM framework is effective across
+different base models and tasks.
+Notably, on the MATH dataset, Fast-dLLM-v2 achieves the
+highest AUP score (126.7), which attributes to its notably
+higher accuracy (48.7%) compared to other Dream-based
+methods. We suspect that this stems from the fact that
+Fast-dLLM-v2 is finetuned directly from Qwen-2.5-7B with
+an additional 1B tokens (i.e., the LLaMA–Nemotron post-
+training dataset (Bercovich et al., 2025)). In contrast, our
+d3LLM-Dream is distilled based on the vanilla Dream and
+uses only 65M additional tokens. Despite this data disadvan-
+tage, d3LLM-Dream still achieves competitive performance
+and the best results on the majority of tasks.
+Wall-Clock Speed Comparison.
+In addition to the AUP
+6
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+Table 2. Comparison of d3LLM-Dream with other Dream-based models. We report the TPF (tokens per forward), Accuracy, and AUP
+(Accuracy Under Parallelism) score together with standard errors over five runs. The best results are highlighted in bold.
+Benchmark
+Method
+TPF ↑
+Acc (%) ↑
+AUP Score ↑
+GSM8K-CoT
+(0-shot)
+Dream
+1.00 ± 0.0
+83.9 ± 0.2
+83.9 ± 0.2
+Fast-dLLM-Dream
+1.44 ± 0.1
+79.0 ± 0.3
+116.5 ± 6.3
+Fast-dLLM-v2
+2.21 ± 0.2
+77.5 ± 0.2
+176.1 ± 9.2
+dParallel-Dream
+3.02 ± 0.1
+82.1 ± 0.3
+245.7 ± 8.3
+d3LLM-Dream
+4.94 ± 0.1
+81.4 ± 0.3
+391.3 ± 7.9
+MATH
+(4-shot)
+Dream
+1.00 ± 0.0
+39.6 ± 0.2
+39.6 ± 0.2
+Fast-dLLM-Dream
+1.78 ± 0.1
+38.3 ± 0.2
+55.2 ± 3.4
+Fast-dLLM-v2
+2.61 ± 0.1
+48.7 ± 0.2
+126.7 ± 4.2
+dParallel-Dream
+2.94 ± 0.1
+38.7 ± 0.3
+77.9 ± 3.5
+d3LLM-Dream
+3.92 ± 0.1
+38.2 ± 0.3
+97.5 ± 3.8
+MBPP-Instruct
+(0-shot)
+Dream
+1.00 ± 0.0
+57.2 ± 0.2
+57.2 ± 0.2
+Fast-dLLM-Dream
+1.20 ± 0.1
+53.2 ± 0.3
+63.6 ± 5.8
+Fast-dLLM-v2
+2.04 ± 0.1
+50.1 ± 0.3
+81.9 ± 5.3
+dParallel-Dream
+2.24 ± 0.1
+55.4 ± 0.4
+108.0 ± 5.9
+d3LLM-Dream
+2.96 ± 0.2
+55.6 ± 0.2
+141.4 ± 8.7
+HumanEval-Instruct
+(0-shot)
+Dream
+1.00 ± 0.0
+55.2 ± 0.1
+55.2 ± 0.1
+Fast-dLLM-Dream
+1.33 ± 0.0
+54.3 ± 0.3
+63.5 ± 0.4
+Fast-dLLM-v2
+2.58 ± 0.1
+61.7 ± 0.2
+128.9 ± 5.9
+dParallel-Dream
+2.57 ± 0.2
+54.3 ± 0.3
+98.8 ± 9.2
+d3LLM-Dream
+3.20 ± 0.1
+57.1 ± 0.4
+129.5 ± 6.3
+Long-GSM8K
+(5-shot)
+Dream
+1.00 ± 0.0
+79.0 ± 0.3
+79.0 ± 0.3
+Fast-dLLM-Dream
+1.79 ± 0.1
+76.6 ± 0.2
+130.4 ± 6.1
+Fast-dLLM-v2
+2.58 ± 0.1
+81.0 ± 0.2
+207.2 ± 8.5
+dParallel-Dream
+3.49 ± 0.1
+78.6 ± 0.3
+262.4 ± 7.3
+d3LLM-Dream
+4.80 ± 0.1
+77.2 ± 0.3
+348.6 ± 7.9
+Table 3. Throughput comparison of d3LLM-LLaDA with con-
+tenders on GSM8K-CoT. We report tokens per second (TPS) on
+H100 and A100 GPUs, and accuracy. Speedup ratios relative to
+AR model (Qwen-2.5-7B-it) are shown in parentheses.
+Method
+H100 TPS ↑
+A100 TPS ↑
+Acc (%) ↑
+Qwen-2.5-7B-it
+57.3 (1.0×)
+50.4 (1.0×)
+74.1
+LLaDA
+27.9 (0.5×)
+19.2 (0.4×)
+72.6
+Fast-dLLM-LLaDA
+114.3 (2.0×)
+79.1 (1.6×)
+74.7
+D2F-LLaDA
+102.1 (1.8×)
+76.2 (1.5×)
+73.2
+dParallel-LLaDA
+172.2 (3.0×)
+105.9 (2.1×)
+72.6
+d3LLM-LLaDA
+288.9 (5.0×)
+183.3 (3.6×)
+73.1
+Table 4. Throughput comparison of d3LLM-Dream with con-
+tenders on GSM8K-CoT. We report tokens per second (TPS) on
+H100 and A100 GPUs, and accuracy. Speedup ratios relative to
+AR model (Qwen-2.5-7B-it) are shown in parentheses.
+Method
+H100 TPS ↑
+A100 TPS ↑
+Acc (%) ↑
+Qwen-2.5-7B-it
+57.3 (1.0×)
+50.4 (1.0×)
+74.1
+Dream
+27.6 (0.5×)
+8.3 (0.2×)
+83.9
+Fast-dLLM-Dream
+77.3 (1.3×)
+51.6 (1.0×)
+79.0
+Fast-dLLM-v2
+150.0 (2.6×)
+109.7 (2.2×)
+77.5
+dParallel-Dream
+168.4 (2.9×)
+80.2 (1.6×)
+82.1
+d3LLM-Dream
+235.3 (4.1×)
+128.2 (2.5×)
+81.4
+scores, we further evaluate different methods on multiple
+hardware platforms, including H100 and A100 GPUs, to
+measure their wall-clock throughput (measured by tokens
+per second, TPS). As shown in Table 3, for LLaDA-based
+models on GSM8K-CoT, our d3LLM-LLaDA achieves 288.9
+TPS on H100 (5.0× speedup over Qwen-2.5-7B-it) and
+183.3 TPS on A100 (3.6× speedup), while maintaining com-
+petitive accuracy. Compared to vanilla LLaDA (27.9 TPS
+on H100), d3LLM-LLaDA achieves a remarkable 10.4×
+speedup. Similarly, as shown in Table 4, our d3LLM-Dream
+achieves 235.3 TPS on H100 GPU (4.1× speedup) and
+128.2 TPS on A100 (2.5× speedup), representing an 8.5×
+improvement over the vanilla Dream (27.6 TPS on H100)
+while still preserving high accuracy.
+To summarize, d3LLM achieves the highest AUP scores
+with negligible performance degradation, successfully strik-
+ing a balance between accuracy and parallelism. It delivers
+up to 5× speedup over autoregressive decoding (Qwen-2.5-
+7B-it) on H100 GPUs and approximately 3.6× speedup on
+A100 GPUs. Due to page limit, we defer more experimental
+results about d3LLM-Coder to Appendix A.
+4.3. Ablation Study
+In this part, we present the ablation study of our d3LLM.
+Ablation Study on Distillation Recipe.
+To validate each
+component’s contribution in the distillation recipe, we con-
+duct ablation studies on d3LLM-LLaDA and evaluate it
+on the GSM8K-CoT dataset. As shown in Table 5 (up-
+per part), we compare our full method with three variants:
+7
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+Table 5. Ablation study on different distillation and decoding strategies of our method. We report the TPF, Accuracy, and AUP score of
+our d3LLM-LLaDA on GSM8K-CoT dataset (0-shot).
+Distillation Recipe
+Decoding Method
+GSM8K-CoT (0-shot)
+Pseudo-
+trajectory
+Curriculum
+Noise
+Curriculum
+Window
+Multi-block
+Decoding
+Early Stop
+TPF ↑
+Acc (%) ↑
+AUP Score ↑
+✓
+✓
+6.41 ± 0.1
+72.2 ± 0.3
+441.4 ± 3.2
+✓
+✓
+✓
+7.55 ± 0.1
+72.1 ± 0.2
+517.7 ± 3.9
+✓
+✓
+✓
+✓
+8.46 ± 0.2
+69.8 ± 0.4
+551.3 ± 7.8
+✓
+✓
+✓
+✓
+✓
+9.11 ± 0.1
+73.1 ± 0.3
+637.7 ± 6.8
+✓
+✓
+✓
+7.01 ± 0.1
+73.2 ± 0.1
+492.9 ± 4.3
+✓
+✓
+✓
+✓
+9.07 ± 0.1
+73.1 ± 0.3
+635.0 ± 6.7
+✓
+✓
+✓
+✓
+✓
+9.11 ± 0.1
+73.1 ± 0.3
+637.7 ± 6.8
+Table 6. Hyperparameter analysis of Curriculum Noise Level. We
+report the TPF, Accuracy, and AUP score on GSM8K-CoT dataset
+of d3LLM-LLaDA model.
+Noise
+TPF ↑
+Acc (%) ↑
+AUP Score ↑
+Fixed (t=0.5)
+7.49 ± 0.1
+72.8 ± 0.5
+521.7 ± 5.4
+Curriculum 0.2 →0.5
+8.03 ± 0.2
+72.7 ± 0.5
+557.7 ± 5.8
+Curriculum 0.0 →0.5
+8.85 ± 0.1
+72.9 ± 0.5
+616.9 ± 6.5
+Curriculum 0.0 →0.8
+9.11 ± 0.1
+73.1 ± 0.3
+637.7 ± 6.8
+Table 7. Hyperparameter analysis of Curriculum Window Size.
+We report the TPF, Accuracy, and AUP score on GSM8K-CoT
+dataset of d3LLM-LLaDA model.
+Size
+TPF ↑
+Acc (%) ↑
+AUP Score ↑
+Fixed (k=32)
+8.22 ± 0.2
+69.8 ± 0.5
+536.0 ± 7.8
+Curriculum 0 →32
+8.67 ± 0.2
+72.8 ± 0.3
+603.1 ± 9.1
+Curriculum 16 →32
+9.11 ± 0.1
+73.1 ± 0.3
+637.7 ± 6.8
+Curriculum 24 →32
+8.58 ± 0.2
+71.9 ± 0.4
+584.9 ± 8.9
+(i) a baseline model with only multi-block decoding and
+early stopping but without any distillation components, (ii) a
+model with pseudo-trajectory distillation only, and (iii) only
+without curriculum windows. The baseline without distilla-
+tion achieves a TPF of 6.41 with 72.2% accuracy. Adding
+pseudo-trajectory distillation improves TPF by 17.8% (from
+6.41 to 7.55) while maintaining similar accuracy, demon-
+strating that learning the teacher’s token unmasking order
+effectively improves parallelism. Incorporating curriculum
+noise further increases TPF to 8.46, though with an accu-
+racy drop to 69.8%, indicating that the curriculum learning
+strategy enables more aggressive parallel decoding. Finally,
+adding curriculum window size yields our full model with
+TPF of 9.11 and accuracy of 73.1%, achieving a TPF im-
+provement while recovering accuracy. This demonstrates
+that the curriculum window strategy not only improves par-
+allelism but also stabilizes the distillation process.
+Ablation Study on Decoding Strategy.
+As shown in Ta-
+ble 5 (lower part), we further ablate the decoding strategy
+components on d3LLM-LLaDA. Starting from our full distil-
+lation recipe, we compare: (i) vanilla block diffusion decod-
+ing without multi-block or early stopping, (ii) multi-block
+decoding without early stopping, and (iii) our complete de-
+coding strategy with both multi-block decoding and early
+stopping. The multi-block decoding strategy enables paral-
+lel decoding across multiple blocks based on token entropy,
+which significantly improves TPF by allowing confident
+tokens in future blocks to be decoded simultaneously with
+the current block. The early stopping mechanism further op-
+timizes efficiency by terminating decoding upon generating
+the EOS token, eliminating redundant forward passes. To-
+gether, these components achieve a TPF of 9.11 with 73.1%
+accuracy, yielding the highest AUP score.
+These ablation results affirmatively answer Q3: each com-
+ponent in d3LLM contributes meaningfully to the overall
+performance. The pseudo-trajectory distillation provides
+intermediate supervision for learning efficient token un-
+masking orders, the curriculum noise and window strategies
+enable stable curriculum learning, and the multi-block de-
+coding with early stopping maximizes inference-time paral-
+lelism. The synergy of these components enables d3LLM to
+achieve the best balance between accuracy and parallelism.
+Hyperparameter Analysis.
+We further investigate the
+impact of key hyperparameters in our curriculum learning
+strategy: the curriculum noise level and the curriculum
+window size strategy. As shown in Table 6, using a fixed
+noise level (t = 0.5) achieves a TPF of 7.49 and accuracy
+of 72.8%, while our curriculum noise strategy (0.0 →0.8)
+improves TPF to 9.11 with accuracy of 73.1%, yielding
+a 21.6% improvement in TPF and 22.2% improvement in
+AUP score. This validates that gradually increasing the
+noise level during training enables the model to first learn
+basic token dependencies before handling more challenging
+masking patterns. Similarly, Table 7 shows that a fixed
+window size (k=32) achieves a TPF of 8.22 with accuracy
+of 69.8%, while our curriculum window strategy (16 →32)
+improves TPF to 9.11 with accuracy of 73.1%, yielding a
+19.0% improvement in AUP score. Interestingly, starting
+from too small a window (0 →32) leads to lower accuracy
+and AUP score, suggesting that an appropriate window size
+is crucial for stable distillation. These results demonstrate
+that our curriculum learning strategy with properly tuned
+8
+d3LLM: Ultra-Fast Diffusion LLM using Pseudo-Trajectory Distillation
+Table 8. Analysis of weighting functions in AUP on GSM8K-CoT using LLaDA-based models. We evaluate exponential (Exp), power
+(Pow), and linear (Lin) penalty functions with varying α. Rankings are shown in parentheses.
+Method
+Exponential
+Power
+Linear
+α=1
+α=3
+α=5
+α=1
+α=3
+α=5
+α=1
+α=5
+α=10
+LLaDA
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+72.6 (#5)
+Fast-dLLM-LLaDA
+206.6 (#4)
+205.8 (#4)
+204.9 (#4)
+206.6 (#4)
+205.8 (#4)
+204.9 (#4)
+206.6 (#4)
+204.9 (#4)
+202.7 (#4)
+D2F-LLaDA
+214.8 (#3)
+213.8 (#3)
+212.7 (#3)
+210.8 (#3)
+209.8 (#3)
+208.7 (#3)
+210.8 (#3)
+208.7 (#3)
+205.4 (#3)
+dParallel-LLaDA
+370.9 (#2)
+358.1 (#2)
+346.0 (#2)
+370.8 (#2)
+357.9 (#2)
+345.6 (#2)
+370.8 (#2)
+344.0 (#2)
+310.4 (#2)
+d3LLM-LLaDA
+659.4 (#1)
+637.7 (#1)
+616.8 (#1)
+659.2 (#1)
+637.3 (#1)
+616.3 (#1)
+659.2 (#1)
+614.0 (#1)
+557.4 (#1)
+schedules effectively balances parallelism and accuracy.
+Analysis of Weighting Function in AUP.
+In previous
+experiments, we adopt an exponential weighting function
+W(y) = min
+(︁
+exp
+(︁
+−α · (1 −y/ymax)
+)︁
+, 1
+)︁
+in the AUP
+metric, as the exponential form naturally amplifies the
+penalty for accuracy degradation. To verify that the com-
+parative conclusions are not sensitive to this choice, we
+evaluate two additional penalty functions: a power form
+W(y) = (y/ymax)α and a linear form W(y) = max
+(︁
+1 −
+α · (1 −y/ymax), 0
+)︁
+, each with multiple α values. The
+results for LLaDA-based methods on GSM8K-CoT are re-
+ported in Table 8. Across all nine configurations spanning
+three functional families, the ranking of methods remains
+consistent, with d3LLM achieving the highest AUP in every
+case. This confirms that the AUP metric is robust to the
+choice of weighting function, and that our conclusions are
+not artifacts of a particular penalty design.
+5. Conclusion
+In this paper, we observe a fundamental accuracy–
+parallelism trade-off in dLLMs. Existing methods typically
+focus on only one side of the coin, targeting either efficiency
+or performance. Moreover, previous training approaches
+with random masking provide no guidance on which tokens
+can be safely decoded early, while previous multi-block
+decoding methods degrade quality due to incomplete or er-
+roneous context. To this end, we propose d3LLM (pseuDo-
+Distilled-Diffusion LLM) framework, striking a balance be-
+tween the accuracy and the parallelism: at training time,
+pseudo-trajectory distillation teaches the model which to-
+kens can be confidently decoded early by leveraging the
+teacher’s unmasking order; at inference time, entropy-based
+multi-block decoding with a KV-cache refresh mechanism
+enables high parallelism while maintaining accuracy. To
+better evaluate dLLMs, we also introduce AUP (Accuracy
+Under Parallelism), a new metric that jointly measures accu-
+racy and parallelism. Experiments on LLaDA, Dream, and
+Dream-Coder demonstrate that d3LLM achieves the highest
+AUP score on 9 out of 10 benchmark tasks, delivering up to
+3.6×–5× speedup over AR models depending on the GPU
+platform, and 10× speedup over vanilla LLaDA/Dream,
+with negligible accuracy degradation.
+Acknowledgements
+Yu-Yang Qian and Peng Zhao were supported by NSFC
+(62576164) and the “111 Center” (No. B26023), and the
+Fundamental Research Funds for the Central Universities
+(2026300331). Junda Su, Lanxiang Hu, Peiyuan Zhang, and
+Hao Zhang were supported by UCSD HDSI. The comput-
+ing resources were provided by MBZUAI IFM and Nvidia’s
+donation. Part of this work was conducted during Yu-Yang
+Qian’s visit to UCSD. The authors would like to thank
+Chongxuan Li for the insightful and helpful discussions,
+and thank Hao-Cong Wu for the assistance in experiments.
+Impact Statement
+This paper presents work aimed at advancing the field of
+diffusion LLMs by tackling the accuracy-parallelism trade-
+off. Our proposed method enables more efficient inference
+without much accuracy degradation, which may contribute
+to reduced computational costs. There are many potential
+societal consequences of our work, none of which we feel
+must be specifically highlighted here.

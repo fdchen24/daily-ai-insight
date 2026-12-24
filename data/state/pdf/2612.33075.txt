@@ -1,0 +1,1736 @@
+Understanding the “Recursive” in Recursive Self-Improvement:
+Lessons from Automated Kernel Optimization
+Chenxu Zhang1,2,*
+Jianchao Tan1,*
+Jiayu Qin1
+Pingwei Sun1
+Zixu Jiang1
+Yuxuan Sun1
+Haolin Chu1
+Jiacheng Li1
+Qunchao Lin1
+Tao Zhang1
+Shipeng Bai1
+Chao Zhang1
+Kefeng Zhang1
+Yuchen Xie1
+Xunliang Cai1
+1Meituan LongCat Team
+2Imperial College London
+Abstract
+Coding agents plateau in local optima during kernel optimization because successive edits tune around an unchanged
+hardware bottleneck. Recursive self-improvement asks whether execution experience can improve not only the target
+kernel, but also the optimizer guiding future searches—and help construct stronger successor optimizers. We introduce
+RSI-Kernel, a two-loop AI accelerator kernel optimization framework decoupling the accepted kernel, structured mech-
+anism evidence, and conditional search policy: its inner loop runs evidence-guided refinement, while its outer loop
+distills reusable rules and initializes successor updates from learned parent policies.
+Equal-budget effectiveness. Charging policy learning upfront (≈16M tokens), RSI-Kernel beats strong coding
+agents on QuantMatmul (+3.01 benchmark points over persistent Codex CLI, +4.07 over native /goal) and lifts a
+held-out fused add–norm–quant operator by +4.27 points over an unlearned policy.
+Long-horizon breakthroughs. Scaling search to 500 versions on blockwise 4-bit weight matmul uncovers 15 late
+promotions beyond v64 (+10.19 points; 2.42–2.60× geometric-mean speedup), while explicit rules cut plateau-
+escape cost by 6×.
+Recursive inheritance & real-workload kernels. In a fully measured DepthwiseConv2D run, inheriting a learned
+parent beats rewriting from scratch under identical feedback (+0.60 pts, 10% fewer tokens); on Kimi Delta At-
+tention (KDA) kernels under real serving workloads, segment-parallel recurrence, block-solve decomposition, and
+on-chip reuse accelerate the standalone operator by 1.53× and full-model KDA core by 1.41–1.51×.
+
+
+	
+
+
+
+ 
+&0-&,4&01).-
+
+ 
+
+ 
+ 
+-)2)#,4&01).-18	
+4&01).-/,#2&#3
+4 94
+&)%'%+"%(
+&31&/#-&,10.51
+4 
+ )&'&') %$
+ (#0&%5&)'(2/0.%3$&0
+4
+)''%$()'*) %$
+0.#%$#12)-2&0,&#4&
+494 
+"'%)&'%*)(
+,#-&0.5
+$.,0&%3$2).-
+4 
+'&"*$(%')()%'(
+31&.32/32120)/1
+4
+.$#,5&)'(20&1)%&-$6
+4
+%++ (%$)') %$(
+"&$2.0)7&-#00.5.32/321
+4 
+%'+ '' '(
+3&3&.32/32/#$+&21
+	 	 /218	9	:41	4
+!0#*&$2.06
+#,,.32,#6&0
+) $!'$"
+(*'$ )
+&)&'%#%) %$
+) $!'$"
+(*'$ )
+&)&'%#%) %$
+%",%*)
+%$)') %$
+( $,& &" $
+Benchmark score
+Short-K global mem. traffic
+Figure 1: Extended search discovers structural breakthroughs beyond the initial budget. Complete 500-
+version 4-bit weight matmul trajectory under learned policy P1. The step curve tracks the retained kernel’s score,
+faint dots mark measured candidates, and diamond markers highlight 20 accepted promotions (15 beyond v64).
+Color-coded callouts pair diagnosed bottlenecks with accepted structural edits across decoding/layout (green), con-
+traction/SIMD (blue), and residency/pipelining (red); late breakthroughs at v278, v388, and v481 yield a +10.19-
+point gain (2.42–2.60× speedup) over v64 ( Figure 6 ).
+*Corresponding authors: cz3625@ic.ac.uk, tanjianchao02@meituan.com
+1
+arXiv:2612.33075v1  [cs.LG]  20 Dec 2026
+1
+Introduction
+Automated kernel optimization is an open-ended
+systems discovery problem:
+functional correct-
+ness is only the starting point, whereas high perfor-
+mance requires navigating a hardware-dependent
+space of tiling, memory residency, synchroniza-
+tion, and scheduling.
+Although strong coding
+agents make rapid initial gains, they routinely
+plateau in local optima far below hardware poten-
+tial.
+A central cause is structural inertia: once
+an agent commits to a convenient skeleton, sub-
+sequent edits tune tile sizes or buffers while leav-
+ing the dominant bottleneck intact—reloading an
+operand, synchronizing too coarsely, or paying an
+expensive gather.
+Escaping such plateaus requires turning ex-
+ecution traces into actionable search decisions.
+Figure 1 illustrates this on blockwise 4-bit weight
+dequantization matmul (4-bit weight matmul) over
+500 versions under a learned policy: 20 structural
+changes pass verification, 15 beyond v64.
+Af-
+ter a 94-version plateau, v278 eliminates global-
+memory staging via on-chip weight residency
+across row groups; promotions at v388 and v481
+vectorize narrow outputs and pipeline adjacent
+packets, achieving a 2.42–2.60× speedup (+10.19
+benchmark points) over v64.
+RESEARCH QUESTION
+Can optimization experience not only produce
+faster kernels, but also improve the optimizer that
+selects future experiments—and in turn help that
+learned optimizer construct a stronger successor?
+To answer this question, we introduce RSI-
+Kernel, a two-loop AI accelerator kernel optimiza-
+tion framework that keeps evolving code, diag-
+nostic execution evidence, and reusable search
+strategy cleanly separated ( Section 2 ). Inside a
+search, the inner loop pairs hardware feedback
+with evidence-guided replanning to resolve diag-
+nosed bottlenecks.
+Across searches, the outer
+loop distills completed traces into reusable condi-
+tional rules; once frozen, a learned policy guides
+searches on unseen operators and initializes the
+next policy update—operationalizing the “recur-
+sive” in recursive self-improvement.
+We evaluate RSI-Kernel on a dedicated AI ac-
+celerator platform across equal-budget efficiency,
+extended-budget breakthroughs, recursive policy
+inheritance, and a real-world attention kernel case
+study. Under matched budgets charging full policy
+learning upfront, RSI-Kernel outperforms persis-
+tent Codex CLI and native /goal, with ablations
+confirming gains from both learned policies and
+structured state ( Section 3.2 ). Extending search
+horizons breaks long plateaus for a 2.42–2.60×
+speedup over v64 on 4-bit weight matmul while
+explicit rules cut plateau-escape discovery cost
+by 6× ( Section 3.3 ). On held-out DepthwiseC-
+onv2D, inheriting a learned parent beats rewrit-
+ing from scratch under identical feedback in both
+score and token spend ( Section 3.4 ). Applying
+the inner loop to Kimi Delta Attention (KDA) ker-
+nels under real serving workloads accelerates the
+standalone operator by 1.53× and the full-model
+KDA core by 1.41–1.51× via segment-parallel re-
+currence, block-solve decomposition, and on-chip
+reuse ( Section 4 ).
+Recent systems improve kernel agents via exe-
+cution feedback, meta-prompt refinement, and dy-
+namic team restructuring (Wiedemann et al., 2026;
+Cao et al., 2026); RSI-Kernel complements them
+by linking equal-budget search gains and long-
+horizon breakthroughs to a controlled test of cross-
+generation policy inheritance. Our contributions
+are threefold:
+• Decoupled two-loop architecture. RSI-Kernel
+separates kernel state, structured mechanism
+evidence, and frozen conditional policies so
+search experience transfers across iterations
+and unseen operators.
+• Operational recursive policy inheritance. A
+controlled successor protocol holds new feed-
+back and updater compute fixed to isolate cross-
+generation inheritance on held-out operators.
+• End-to-end accelerator benchmark and real-
+workload validation.
+Equal-budget compar-
+isons, 500-version breakthrough analyses, and
+a real-workload KDA kernel case study confirm
+practical impact.
+2
+Methodology
+2.1
+Problem Setup
+Open-ended AI accelerator kernel optimization
+specifies an operator’s computation, reference
+implementation, input shapes, FP64 numerical
+correctness checks, and hardware performance
+metric—the composite benchmark score mea-
+sured on the target AI accelerator. Starting from a
+verified seed kernel, an optimizer operates within
+a finite token budget B to produce an executable
+native accelerator C++ kernel that passes every nu-
+2
+merical check while maximizing measured hard-
+ware score. Reaching high utilization requires se-
+quential structural redesigns as the dominant bot-
+tleneck shifts from scalar decoding to on-chip res-
+idency, compute layout, and cross-unit pipelining;
+unstructured single-session agents stall because
+per-shape diagnostics fade from context while
+their search strategy stays fixed.
+2.2
+RSI-Kernel
+Figure 2 summarizes RSI-Kernel’s two coupled
+loops: an inner loop (our evidence-guided con-
+troller) that refines kernels within a task under a
+frozen policy, and an outer loop that distills com-
+pleted traces into conditional rules carried across
+tasks and generations.
+Decoupled persistent state (K, M, Pg).
+For-
+mally, RSI-Kernel replaces unstructured session
+transcripts with three explicit state objects:
+• Accepted kernel (K). The current verified in-
+cumbent, updated only when a candidate passes
+all FP64 checks and paired hardware promotion
+gates.
+• Mechanism evidence (M).
+A structured
+map linking each attempted source edit and
+targeted mechanism to its per-input hard-
+ware outcomes—updated by both accepted
+and rejected candidates so failed trials remain
+reusable diagnostics.
+• Frozen search policy (Pg).
+Compact con-
+ditional decision rules from generation g
+(P0, P1, P2), held fixed throughout deployment
+on unseen operators.
+Inner loop: evidence-guided kernel search.
+At
+each step, the inner-loop controller prompts the
+backbone with (K, M, Pg) and the operator con-
+tract to propose a sequentially indexed candidate
+(v1, v2, . . . ). The candidate is compiled on-device,
+verified in FP64 across all 20 benchmark shapes,
+and benchmarked head-to-head against incumbent
+K under a paired ABBA schedule (A →B →
+B →A, alternating baseline A and candidate B
+across both execution orders to cancel thermal
+drift and caching bias) on a dedicated AI acceler-
+ator ( Section 3.1 ). Only candidates clearing cor-
+rectness and the paired performance threshold re-
+place K; all others leave K unchanged, yet ev-
+ery attempt logs its edited mechanism and per-
+input speedups or regressions into M. On multi-
+candidate plateaus—where local tweaks preserve
+Table 1: Representative rules in learned policy P1.
+Each conditional rule maps an observable condition to
+a concrete search decision.
+Appendix A lists all 16
+rules.
+Category
+Condition →Action
+Proposal
+Contiguous rows share vector work →
+group rows and mask partial packets
+before output.
+Diagnosis
+A claimed fast path changes →verify
+host dispatch, device dispatch, and
+launch geometry agree.
+Switching
+A new layout needs preprocessing →
+price both scans and the extra launch
+before adopting it.
+Switching
+A bounded tile or transfer repair exists
+→weigh its cost against a full kernel
+rewrite.
+the same dominant hardware cost—the controller
+retrieves relevant evidence from M and replans
+around data residency, task ownership, compute
+layout, or pipeline handoff rather than making un-
+guided edits.
+Outer
+loop:
+rule
+distillation
+and
+recur-
+sive inheritance.
+Across completed develop-
+ment traces, the outer updater distills execution
+history and extracted mechanism evidence into
+compact conditional rules pairing an observable
+workload or failure condition with a concrete ac-
+tion and exception.
+For example, a compiler-
+rejected packed-key conversion on ArgMax yields
+a rule checking value bounds before narrowing bit
+width while keeping a full-width fallback; extra
+metadata scans on UnsortedSegmentSum yield a
+switching rule pricing preprocessing launches be-
+fore adopting a grouped layout. Updating from
+unlearned P0 across three development operators
+produces our first-generation policy P1 with 16
+rules—4 proposal, 6 diagnostic, and 6 switch-
+ing rules covering contiguous vector grouping,
+partial-tile masking, host–device dispatch consis-
+tency, and preprocessing cost ( Table 1 ; full cata-
+log in Appendix A )—which is frozen before de-
+ployment on unseen operators.
+For fair comparisons against external agents
+and unlearned baselines, every evaluation enforces
+equal-budget accounting under total token budget
+B: full policy-acquisition tokens (development
+searches plus rule synthesis) are charged upfront
+alongside all planning, generation, reflection, and
+failed-attempt tokens during search, scoring each
+system strictly on the latest accepted kernel K pro-
+3
+Figure 2: Overview of RSI-Kernel, operator landscape, and headline results. (a) Dual-loop recursive kernel
+optimization coupling evidence-guided inner-loop search with outer-loop rule distillation and parent-inherited pol-
+icy updates ( Section 2.2 ). (b) Benchmark landscape of 10 accelerator operators across five families partitioned
+into development (D), main evaluation (E), and supplementary (S) suites. (c) Headline experimental evidence
+across RQ1 (equal-budget effectiveness and ablations), RQ2 (long-horizon breakthroughs), and RQ3 (recursive
+policy inheritance) ( Section 3 ).
+duced within B.
+Because a learned policy both guides new expe-
+rience collection and serves as an editable artifact,
+RSI-Kernel updates policies recursively (P0 →
+P1 →P2). To isolate the value of carrying learned
+rules across generations, we hold a fixed feed-
+back package collected under P1 and invoke the
+outer updater twice under identical model, prompt
+schema, and update budget: parent inheritance
+(P2,inherit, initialized from P1) versus root rewrit-
+ing (P2,root, initialized from unlearned P0). Both
+frozen successors are deployed on held-out opera-
+tors under identical budget B; their paired bench-
+mark score difference ∆inherit (score of P2,inherit
+minus P2,root) directly isolates cross-generation
+rule inheritance under fixed experience and up-
+dater compute. Both successors obey identical se-
+rialization bounds (24 KB rule text, 26 KB serial-
+ized; Appendix H ) and stay frozen during held-
+out search, ensuring any gain reflects retained pri-
+4
+ors rather than larger prompt capacity.
+2.3
+RSI-Kernel in Action: 4-Bit Weight
+Matmul
+To illustrate RSI-Kernel in practice, we walk
+through
+a
+500-version
+4-bit
+weight
+matmul
+search—using standard matmul dimensions (M ×
+K) × (K × N) for rows, reduction, and output
+columns—showing how decoupled evidence and
+frozen rules drive structural breakthroughs.
+Evolution trajectory.
+Figure 1 plots the 500-
+version 4-bit weight matmul search under frozen
+P1,
+where
+20
+structural
+edits
+pass
+paired
+verification—15 beyond v64. Table 2 traces five
+decisive milestones across this trajectory, each
+linking an observed bottleneck to its diagnosis,
+structural change, and verified outcome. Early pro-
+motions (v0 →v4) replace scalar nibble expansion
+with shared vector decoding and reverse operand
+residency to keep eight activation rows on chip
+after profiling exposes large-M regressions. Af-
+ter 39 intervening candidates stall on v16’s shared
+producer, v56 eliminates indexed gathers via scale
+broadcast and strided plane interleaving, accelerat-
+ing all 7 routed inputs by 1.40–1.44×.
+Sustaining breakthroughs past deep plateaus.
+Once decoding overhead falls, the dominant cost
+shifts to contraction and data movement. Eight
+promotions across v56 →v100 lift the score from
+39.90 to 47.65 by reorganizing serialized dot
+products into 64-lane record-axis block reduc-
+tions. Even after 94 consecutive candidates fail
+to beat v183, mechanism evidence M isolates
+global-memory weight staging on short reduction-
+dimension (short-K) shapes:
+v278 keeps un-
+packed weights resident locally across row groups
+(1.31× and 1.24× on targeted short-K shapes).
+Finally, v388 and v481 vectorize narrow out-
+puts (1.37×) and replace decoder-wide barriers
+with queued two-packet strip pipelining, reaching
+50.02 (+10.19 points, 2.42–2.60× speedup over
+v64). Throughout, RSI-Kernel preserves proven
+compute paths and replaces whichever hardware
+mechanism bottlenecks next. Section 3 systemat-
+ically quantifies these equal-budget, long-horizon,
+and cross-generation gains across AI accelerator
+operators.
+3
+Experiments
+We evaluate RSI-Kernel on a dedicated AI acceler-
+ator across three research questions spanning pro-
+gressively deeper uses of search compute:
+• RQ1 (Equal-Budget Effectiveness).
+Does
+RSI-Kernel outperform coding-agent baselines
+under matched token budgets, even after charg-
+ing upfront policy learning?
+• RQ2
+(Extended-Budget
+Breakthroughs).
+Does
+scaling
+search
+budgets
+break
+long
+plateaus to uncover new structural optimiza-
+tions, and how do explicit rules accelerate
+escape?
+• RQ3 (Recursive Policy Inheritance). When
+updating a policy from new experience, does in-
+heriting a learned parent improve kernel qual-
+ity and token efficiency over rewriting from
+scratch?
+Table 3 summarizes the evaluation tasks, compar-
+isons, and budgets; Section 4 then applies inner-
+loop kernel refinement to Kimi Delta Attention
+(KDA) under real-world serving workloads.
+3.1
+Experimental Setup
+Tasks and hardware.
+All benchmark experi-
+ments optimize native C++ kernels on a single
+AI accelerator family using a standardized kernel
+benchmark suite. Each operator fixes its computa-
+tion, data type, and suite of 20 input shapes. Paired
+comparisons always start from the same verified
+seed kernel K0, input contract, and initial task
+memory M0, and every promoted kernel passes in-
+dependent FP64 numerical verification across all
+20 shapes.
+Models, baselines, and controllers.
+All main
+experiments use GPT-6.1 Sol (high reasoning ef-
+fort) with the same seed kernel K0 and hardware
+evaluator. We compare full RSI-Kernel (full inner-
+loop controller with learned policy P1) against two
+coding-agent baselines: Persistent CLI (a contin-
+uous Codex CLI session) and Native /goal (an
+autonomous goal-driven optimization loop). Inter-
+nal ablations hold the backbone fixed and vary ei-
+ther the search policy (P0 vs. P1 under the full
+controller) or the controller state under fixed P0:
+Restart (proposes each candidate fresh from K0),
+Best-only (retains only the incumbent kernel K),
+and Full controller (retains K, mechanism evi-
+dence M, and stagnation replanning).
+Policy learning and budget accounting.
+We
+learn P1 from four P0 attempts on each of three
+development operators—ArgMax, Softmax, and
+UnsortedSegmentSum—plus one outer-updater
+5
+%'%  & $!
+	'
+ 
+	
+"!%#
+"4&-*/&64&44$"-"3/*##-&&91"/4*0/,&&1*/(8&*()5445"5*0/"3:75)&/'03$&43&1&"5&%"$5*7"5*0/
+3&-0"%40/-"3(&*/1654
+""
+&7&34*/(3&4*%&/$:50,&&1"$5*7"5*0/30840/$)*18)*-&453&".*/(7&$503%&$0%&%1"$,&54#"-"/$&4
+.&.03:53"''*$
+
+!&$503*;&$0-6.//*##-&%&$0%*/(7
+<75)&/48*5$)50"/,".,"('+,,"('*1+!-%8*5)
+#"5$)&%3&%6$5*0/47
+$#
+*%1)*(&(,"('+. .. "'	 ),+"$$&-&3"5&4
+
+*/16540/76150	4
+%	'% & # 
+ '  !	 
+"!%#
+$3044 1-"5&"6$"/%*%"5&4"'5&37
+=4130%6$&34."--%&$0%*/(45*--1":4
+1&31"$,&5("5)&34'03
+$0%&4"/%4$"-&4
+""
+&(6-"326"/5*;"5*0/#-0$,"-*(/.&/5"--0841-"/"34$"-&#30"%$"454*/45&"%0'.&5"%"5"%3*7&/("5)&3
+5"#-&4
+
+3&4&37&'6--$0/53"$5*0/3&1-"$&("5)&348*5)+%*(+,'+,*")%'"',*%."' 
+$#
++)+'",)%,-)"* 	),+.+	. "--3065&%*/1654"$$&-&3"5& 	3 	4
+%'%	 &  " ! 
+'  
+"!%#
+/$&%&$0%*/(07&3)&"%'"--44&3*"-*;&%'6--%05130%6$54"/%1&3$0-6./4$"-"3&953"$5*0/%0.*/"5&
+$0.165&5*.&
+""
+0-%*/(3084"/%$0-6./4+0*/5-:"47&$503-"/&4&-*.*/"5&43&1&"5&%3&%6$5*0/53&&4"/%4$"-"3
+16#-*$"5*0/
+
+30(3&445)306()#-0$,46.13*.*5*7&47<7*/50%'*(*0"+(%"' 4)"3*/(%&$0%&%
+1"$,&54"$30443084
+$#
+)*(&(,"('+.3. *".	),+-* '30. 	50	6150	 40/7
+%	'%
+ & 
+	! !$
+ ' 	  ! 
+
+"!%#
+'5&3$0/4&$65*7&$"/%*%"5&4'"*-50#&"57
+ 4)0351"5)445*--."5&3*"-*;&&91"/%&%8&*()54*/(-0#"-
+.&.03:
+""
+/4)035803,-0"%4-0$"-1"$,&5."+033&4*%&/$:3&.07&4#05)5)&13&1"3"5*0/-"6/$)"/%
+
+)-')$/" !,+*+"',%(%%1*(++*(/ *(-)+8)*-&3&5"*/*/(5)&#30"%$"45$0/53"$5*0/
+"3*5).&5*$
+$#
+*$+.*+"(')%,-)"*	),+.+	. "$$&-&3"5&4#05)4)0355"3(&54 	 4 	4
+%
+'% 	 & "!%  
+ 	'
+ 
+"!%#
+"3308065165445*--36/4&1"3"5&3083&%6$5*0/47 8)*-&8*%&4."--1"5)445"--0/1"$,&58*%&
+#"33*&347
+
+""
+"330808/&34$"/"%015308$0/53"$5*0/&91-*$*526&6&%&1&/%&/$*&4$"/3&1-"$&$0"34&
+%&$0%&38*%&#"33*&34
+
+,(*"2'**(/(-,)-,+7 "/%)")%"',/(#',)$,+*/500/&
+$0-6./26&6&%453*1
+4503&7
+
+$#
+!+	 	 ),+	3	4 (&'+)-).+	."$3044"--	4)"1&4 
+'"45&3
+geomean on two devices).
+global-memory round-trip traffic.
+Table 2: Long-horizon structural evolution on 4-bit Weight Matmul (v0 →v481). Five decisive milestones
+from the 500-version search under frozen P1 (cf. Figure 1 ). Each card pairs an observed bottleneck, diagno-
+sis, structural redesign, and outcome; header badges report trajectory endpoints, with paired ABBA retest deltas
+(paired) labeled on single-step plateau transitions, culminating in +10.19 points (2.42–2.60× geomean) over v64.
+call (15.5M exact, rounded to 16M tokens). For
+RQ3 successor construction, we collect 16 Quant-
+Matmul attempts under P1 (32M tokens) and in-
+voke the outer updater under a 4M-token cap, to-
+taling 48M acquisition tokens per P2 successor.
+DepthwiseConv2D and fused quantized SwiGLU
+remain strictly held out from all development and
+feedback traces.
+Every token-budgeted comparison charges full
+upfront policy acquisition (0 for external baselines
+and P0; 16M for P1; 48M for P2) alongside all in-
+put, cached-input, and output tokens across plan-
+ning, generation, reflection, and failed attempts.
+Under a budget ceiling B, each system is eval-
+uated on its latest accepted kernel K produced
+within B. Main-text token budgets are rounded
+6
+Table 3: Overview of evaluation tasks, comparisons, and budgets. All benchmark tasks run on a dedicated AI
+accelerator (20 input shapes per operator) using GPT-6.1 Sol (high reasoning effort). Token budgets include full
+upfront policy acquisition.
+RQ
+Operator
+Comparison
+Budget / Horizon
+RQ1
+QuantMatmul
+RSI-Kernel vs. Persistent CLI & /goal
+Matched baseline ceilings
+RQ1
+Fused Add–Norm–Quant
+Policy ablation (P0 vs. P1)
+Matched ceiling (64 versions)
+RQ1
+QuantMatmul
+Policy ablation (P0 vs. P1)
+Short & long ceilings; repeats
+RQ1
+Fused Quantized SwiGLU
+Controller: Restart / Best-only / Full
+Fixed 16 versions
+RQ2
+4-bit Weight Matmul
+Extended search under frozen P1
+64 →500 versions
+RQ2
+DepthwiseConv2D
+Extended search & repeat run
+64 + 16 versions (2 runs)
+RQ2
+QuantMatmul
+Plateau fork: facts vs. explicit rules
+Matched checkpoints (≤7.5M)
+RQ3
+DepthwiseConv2D
+Successor: P0 →P2 vs. P1 →P2
+192M cap (64 versions)
+to the nearest million for readability; exact counts
+appear in Appendix C and Appendix H .
+Metrics and verification.
+Final kernels are re-
+built and timed head-to-head on a dedicated AI
+accelerator under a paired ABBA schedule (base-
+line A, candidate B, candidate B, baseline A; five
+post-warmup repeats per shape in each order to
+cancel thermal and order drift). We evaluate each
+kernel using the benchmark’s composite score: for
+candidates that compile and pass all FP64 checks,
+the correctness contribution is fixed and each of
+the 20 input shapes contributes equally to the nor-
+malized performance term ( Appendix B.1 ).
+A
+candidate is promoted only if it gains over 0.25
+points and wins at least 4 of 5 repeats in both
+ABBA orders. We report the mean paired score
+gain ∆S across both orders together with per-
+input latency speedups (baseline divided by can-
+didate latency) and their geometric mean.
+3.2
+RQ1: Equal-Budget Effectiveness
+We first test whether RSI-Kernel delivers faster
+kernels than strong coding-agent baselines under
+matched token budgets even when paying the full
+16M-token policy acquisition upfront, and then ab-
+late both the learned policy and the inner-loop con-
+troller ( Table 4 ).
+3.2.1
+Comparison with External Coding
+Agents
+On QuantMatmul, Persistent CLI and Native
+/goal consume 92M tokens (15 candidates) and
+95M tokens (13 candidates), respectively. Eval-
+uated strictly within each baseline’s own spend,
+RSI-Kernel uses 90M and 93M total tokens—
+already including the full 16M-token upfront pol-
+icy learning—yet outperforms Persistent CLI by
++3.01 points and Native /goal by +4.07 points in
+head-to-head hardware timing, winning 5/5 paired
+trials in both orders ( Table 4 ; Figure 3 ).
+Two causal drivers explain this equal-budget
+margin:
+• Higher candidate throughput via structured
+state. Keeping (K, M, P1) concise instead of
+replaying a growing transcript lets RSI-Kernel
+verify over 2× as many hardware candidates in-
+side the same budget (35 vs. 15 within 90M to-
+kens; 36 vs. 13 within 93M tokens).
+• High-impact structural targeting via learned
+rules. Frozen policy P1 steers search toward
+core hardware bottlenecks—including tile-level
+producer–consumer notification (v29) and con-
+tiguous
+256-column
+right-operand
+packing
+(v36)—lifting the most demanding shapes by
+up to 2.1× ( Figure 3 ).
+Because P1 is reused without retraining, amortiz-
+ing acquisition across two independent QuantMat-
+mul searches (8M tokens per run) lets RSI-Kernel
+surpass both baselines after just 12M–15M tokens
+and less verification wall time than either control
+( Appendix C ).
+3.2.2
+Policy Ablation: Value of Learned
+Rules
+To separate the contribution of learned rules
+from the inner-loop controller itself, we hold the
+seed kernel, full controller, and token ceiling
+fixed while swapping unlearned P0 for frozen P1
+( Table 4 ).
+Fused Add–Norm–Quant.
+Running P0 for 64
+candidates sets a 93M-token ceiling. Even after
+paying the 16M-token acquisition charge upfront
+(funding 57 candidates within 92M tokens), P1
+leads by +4.27 points with 5/5 wins in both orders.
+Figure 4(a) exposes the structural difference: P0
+7
+Table 4: RQ1 main results: side-by-side equal-budget comparisons and controlled ablations. Each row pairs
+a baseline (left) against our method (middle) and reports the head-to-head hardware gain (right). Token counts (in
+millions) for P1 already include the full 16M-token upfront policy learning cost; ∆S is the mean paired benchmark
+gain across both ABBA orders, and Wins lists positive repeats per order (Order I, Order II). All rows clear the
+promotion gate.
+Task
+Baseline (Control)
+Ours
+Head-to-Head
+Method
+Tok / Cand
+Method
+Tok / Cand
+∆S ↑
+Wins
+External Coding-Agent Baselines (QuantMatmul; each row capped at baseline’s own spend)
+QuantMatmul
+Persistent CLI
+92M / 15
+RSI-Kernel (P1)
+90M / 35
++3.01
+5/5, 5/5
+QuantMatmul
+Native /goal
+95M / 13
+RSI-Kernel (P1)
+93M / 36
++4.07
+5/5, 5/5
+Policy Ablation (Fixed full controller; each row capped at P0’s own spend)
+Fused Add–Norm–Quant
+Controller + P0
+93M / 64
+Controller + P1
+92M / 57
++4.27
+5/5, 5/5
+QuantMatmul (short)
+Controller + P0
+26M / 16
+Controller + P1
+25M / 6
++3.08
+5/5, 5/5
+QuantMatmul (long)
+Controller + P0
+66M / 32
+Controller + P1
+66M / 24
++0.54
+5/5, 4/5
+Controller Ablation (Fixed unlearned P0; 16 candidates per arm)
+Fused Quantized SwiGLU
+Restart
+16 cand.
+Full controller
+16 cand.
++2.26
+5/5, 5/5
+Fused Quantized SwiGLU
+Best-only
+16 cand.
+Full controller
+16 cand.
++2.45
+5/5, 5/5
+
+	
+
+	
+
+
+
+
+(,(0
+ 	
+(+*."&*/,(+'
+0
+,&++%,$-*)*"*+&+
+
+	
+
+	
+
+
+
+
+
+	(+*."&*/,(+'0
+,&++%,$-*+"- '$
+Input (paper-local order)
+Input (paper-local order)
+Figure 3: Per-input QuantMatmul speedups against external coding agents under matched token ceilings.
+Twenty-shape latency speedups of RSI-Kernel over (a) Persistent CLI and (b) Native /goal under matched upfront-
+charged budgets (exact totals and gains in Table 4 ). Bars start at 1× (rose indicates speedup; teal indicates
+slowdown) and whiskers span both ABBA timing orders.
+lands only two early promotions before stalling af-
+ter v13 for its remaining 51 candidates, whereas
+P1 surpasses P0’s entire 64-candidate peak on
+its first candidate and sustains nine promotions
+through v33, yielding broad 1.3–1.5× speedups
+across shapes ( Figure 4(b) ).
+QuantMatmul.
+Learned rules deliver consistent
+net gains across both short and longer budget
+regimes on QuantMatmul. Charging the full 16M-
+token acquisition upfront, P1 beats P0 by +3.08
+points under a tight 26M-token ceiling (6 can-
+didates, introducing explicit row ownership and
+metadata reuse) and preserves a +0.54-point lead
+at 66M tokens (24 candidates, adding padded out-
+put slots for group handoff). Across two indepen-
+dent 16-candidate runs, crossing both P1 kernels
+against both P0 kernels retains all four advantages
+(+3.17 to +3.85 points) and accelerates the same
+14 of 20 shapes by at least 5% ( Appendix E ).
+3.2.3
+Controller Ablation: Structured Search
+State
+Finally, we isolate the inner-loop controller by fix-
+ing unlearned policy P0 and comparing Restart,
+Best-only, and Full controller over 16 candi-
+dates on held-out fused dequantization, SwiGLU,
+and requantization (fused quantized SwiGLU;
+Table 5 ).
+Full controller outperforms Restart
+by +2.26 points and Best-only by +2.45 points
+( Table 4 ), showing that retaining the incumbent
+kernel K alone is insufficient to break search
+8
+
+	
+ 
+
+,1)1,("+0
+
+ 
+
+ 
+
+ -
+ 
+-10
+ 
+ 
+
+
+
+
+
+
+
+
+
+ 
+-""!2-7
+
+
+
+
+ 
+"/+")3"/0&,+
+
+
+
+	
+
+&+,3"/0""!-10
+3	/,4*5
+3	1 %#&+
+
+
+
+Input (paper-local order)
+Benchmark score
+(a) Policy: Add–Norm–Quant
+(b) Add–Norm: per-input speedup
+(c) Controller: Quant. SwiGLU
+Figure 4: Controlled ablations isolate gains from learned rules and structured controller state. (a) Equal-
+budget search trajectories of unlearned P0 vs. upfront-charged P1 on fused add–norm–quant (93M ceiling). (b) Cor-
+responding 20-shape per-input latency speedups of P1 over P0. (c) Controller-state ablation on fused quantized
+SwiGLU under fixed P0 (16 candidates), comparing Restart, Best-only, and Full controller.
+Table 5: Ablation matrix across controller and pol-
+icy components. Controller ablations compare the top
+three rows under P0; policy ablations compare the bot-
+tom two rows under Full controller.
+Configuration
+Best Evidence
++ replan
+Learned
+rules
+Policy
+Restart
+—
+—
+—
+P0
+Best-only
+✓
+—
+—
+P0
+Full controller
+✓
+✓
+—
+P0
+RSI-Kernel
+✓
+✓
+✓
+P1
+plateaus.
+Figure 4(c) shows how structured evidence M
+changes late search behavior.
+Whereas Restart
+and Best-only flatten early, Full controller uses
+prior per-input profiles to target two late row-level
+breakthroughs:
+• Row-maxima reduction (v15).
+Reducing
+short blocks directly to row maxima accelerates
+the targeted shape by 1.30×.
+• Batched row finalization (v16). Batching row
+finalization with scale computation accelerates
+its target shape by 2.27×, reproducing at 2.35×
+on a second accelerator.
+Notably, Best-only slightly trails even Restart
+(Full controller leads Best-only by +2.51/+2.39
+points across ABBA orders vs. +2.39/+2.12 over
+Restart; Appendix F.5 ).
+Retaining only incum-
+bent code K without per-input timing diagnostics
+or failure history M anchors edits near early lo-
+cal optima, whereas structured evidence redirects
+search toward residual high-latency shapes across
+the 20-input profile—driving late gains even under
+unlearned P0 ( Appendix F.6 ).
+RQ1 Key Finding
+External baselines:
+Even after charg-
+ing the full 16M-token policy learning
+upfront, RSI-Kernel beats Persistent CLI
+(+3.01 pts) and Native /goal (+4.07 pts)
+on QuantMatmul within each baseline’s
+own budget.
+Causal ablations: Both learned rules (P1
+over P0, up to +4.27 pts on fused add–
+norm–quant) and evidence-guided replan-
+ning (+2.26 to +2.45 pts on fused quan-
+tized SwiGLU) drive independent gains.
+3.3
+RQ2: Breakthroughs Under Additional
+Budget
+Even strong kernel optimizers hit multi-candidate
+plateaus before discovering an architectural shift.
+Freezing the policy within each trajectory, we ask
+two questions: whether extended search converts
+retained code and mechanism evidence into struc-
+tural breakthroughs ( Table 6 ), and how explicit
+conditional rules accelerate plateau escape.
+3.3.1
+Extended Search Uncovers Structural
+Redesigns
+Figure 5 plots complete inner-loop search trajec-
+tories across all four main benchmark operators,
+showing that evidence-guided plateau escape oc-
+curs both with frozen learned rules (P1) and even
+without them under unlearned P0. Across opera-
+tors, non-promoting trials accumulate diagnostic
+evidence in M so later proposals preserve proven
+9
+Table 6: Structural breakthroughs unlocked by extended search. Top rows compare each post-plateau child
+against its immediate parent; the bottom row reports cumulative 500-version scaling over v64.
+Transition
+Structural Redesign
+Affected Shapes
+Measured Gain
+4-bit Matmul: v16 →
+v56
+Scale broadcast & plane
+interleave
+7/7 routed (2 devices)
+1.40–1.44× geomean
+4-bit Matmul: v183 →
+v278
+Local row-group weight
+residency
+2 short-K shapes
++0.42 pts (1.31×, 1.24×)
+Depthwise: v14 →v39
+Shifted-window grouping
+(FP16)
+6/6 routed FP16
+All 6 shapes faster
+Depthwise: v3 →v13
+Row-aligned local output +
+DMA
+14/14 routed (2
+devices)
++1.92 pts (1.52–1.55×)
+4-bit Matmul: v64 →
+v500
+Row-vectorized reduce +
+pipeline
+19/20 shapes
++10.19 pts (2.42–2.60×)
+compute cores while replacing the next hardware
+bottleneck.
+4-bit weight matmul extended-search speedup
+distribution.
+Complementing the 500-version
+mechanism
+walkthrough
+in
+Section 2.3
+( Table 2 ),
+Figure 6
+breaks down the cumu-
+lative per-input speedup of the 15 late promotions
+beyond v64.
+Head-to-head evaluation of v500
+against v64 confirms a +10.19-point gain (5/5
+wins in both ABBA orders) and a 2.42–2.60×
+geometric-mean speedup, accelerating 19 of 20
+benchmark shapes by up to 4.6×.
+Cross-operator generalization on DepthwiseC-
+onv2D.
+Extended search discovers analogous
+data-movement redesigns on spatial convolution
+( Table 6 ):
+• 64-candidate trajectory.
+An early whole-
+plane transfer accelerates 12 inputs by 1.77×.
+After a 24-candidate plateau,
+v39 groups
+shifted windows for short FP16 planes (accel-
+erating all 6 routed shapes), and v58 assigns
+complete channels across batches for a 2.43×
+speedup on its target FP32 shape.
+• Independent 16-candidate repeat. After a 9-
+candidate plateau at v3, v13 replaces short-row
+output gathers with row-aligned local storage
+and multirow DMA, accelerating all 14 routed
+inputs by 1.52–1.55× across two accelerators
+(+1.92 points; Table 6 ).
+3.3.2
+Directing Search at a Shared Plateau
+To isolate why explicit rules accelerate plateau
+escape, we take a stalled QuantMatmul run (six
+consecutive candidates stuck at incumbent v10)
+and fork it from that exact checkpoint into two
+controlled continuation branches sharing the same
+starting kernel (v10), the same eight factual profil-
+Table 7:
+Shared-plateau intervention on Quant-
+Matmul.
+Both branches fork from stalled incum-
+bent v10 with the same 70K-token diagnosis. Shad-
+ing distinguishes the facts-only control (lavender)
+from rule-guided promotions (rose); ∆S reports mean
+paired benchmark gain over facts-only continuation at
+matched token checkpoints (5/5 wins in both ABBA or-
+ders).
+Branch / Promotion
+Tokens
+∆S ↑Wins
+Facts-only: v6 escape
+7.5M
+—
+—
+Rules v1: Per-tile notify
+1.2M (6×) +0.78
+5/5
+Rules v2: Resident scale
+2.3M
++1.72
+5/5
+Rules v5: Resident bias
+5.6M
++1.57
+5/5
+ing observations from M, and the same 70K-token
+diagnosis budget:
+• Facts-only
+branch
+(control):
+continues
+searching using only the eight factual bottle-
+neck observations, without conditional search
+rules.
+• Rule-guided branch (treatment):
+receives
+the exact same eight factual observations plus
+explicit conditional rules directing it to vary
+producer–consumer notification granularity and
+metadata lifetime while preserving the contrac-
+tion arithmetic.
+Comparing the two branches at matched token
+checkpoints, explicit rules cut discovery cost by
+6× ( Table 7 ; full trace in Appendix G ), convert-
+ing the shared diagnosis into three rapid promo-
+tions over the facts-only control:
+• v1 (1.2M tokens, 4.2 min; +0.78 pts): no-
+tifying the epilogue stage as each output tile
+completes, accelerating all 5 affected shapes
+(≥1.09× geomean).
+• v2 (2.3M tokens; +1.72 pts): channel-scale
+panel kept resident across row subtiles.
+10
+
+	
+
+
+
+
+	
+-
+),#)&)
+
+
+
+
+
+
+
+ 
+
+
+
+,%++$,#
+-'+!# %&
+
+	
+
+
+&+#+&"%*
+
+
+ 
+	
+'+ .!*&%-
+-
+  %%#&.%)* !'
+
+
+
+
+&+#+&"%*
+
+
+
+	
+
+
+
+-+ )&.&,+',+
+
+
+
+Benchmark score
+Benchmark score
+(a) 4-bit Weight Matmul
+(d) Fused Quantized SwiGLU
+Figure 5: Complete search trajectories link extended compute to structural kernel redesigns. Panels (a–c)
+run 64 candidates under frozen learned P1, whereas panel (d) shows the 16-candidate unlearned-P0 run from the
+RQ1 controller ablation, confirming that evidence-guided breakthroughs arise across operator families both with
+and without learned rules. Step curves track the retained incumbent, dots mark evaluated candidates, and diamonds
+mark accepted promotions; horizontal axes include policy acquisition for P1.
+
+	
+
+	
+
+
+
+
+
+	
+#'#,
+" ! +	,*
+	
+#&%
+	
+Input (paper-local order)
+Extended 4-bit Matmul search: v500 vs. v64
+Figure 6: Per-input 4-bit weight matmul speedups
+from extended 500-version search (v500 vs. v64).
+Shape-by-shape latency speedups across all 20 bench-
+mark inputs from the 15 late promotions beyond v64.
+Bars start at 1× and whiskers span both ABBA timing
+orders.
+• v5 (5.6M tokens; +1.57 pts): converted integer
+bias panel kept resident across row subtiles.
+By contrast, facts-only continuation requires 6 can-
+didates, 7.5M tokens, and 25 minutes to discover
+a related two-tile schedule. Factual profiling lo-
+calizes where time sits on v10 yet leaves edits un-
+constrained, whereas conditional rules bind stalls
+directly to notification granularity and metadata
+residency without disturbing contraction compute
+( Appendix G )—shifting structural fixes into early
+budgets and directly motivating policy inheritance
+in RQ3.
+RQ2 Key Finding
+Breaking deep plateaus: Scaling search
+under frozen policies uncovers late struc-
+tural breakthroughs (+10.19 pts and 2.42–
+2.60× over v64 on 4-bit weight matmul;
+1.52–1.55× across 14 DepthwiseConv2D
+shapes).
+Rule-accelerated escape:
+Conditional
+rules cut escape cost by 6× over factual
+history (1.2M vs. 7.5M tokens).
+3.4
+RQ3: Recursive Policy Inheritance
+RQ1 and RQ2 show that learned rules accelerate
+search within a single generation. We now test
+cross-generation recursion (P1 →P2 vs. P0 →
+P2):
+given identical new experience, does up-
+dating from a learned parent policy P1 yield a
+stronger successor than rewriting from unlearned
+P0?
+Controlled inheritance protocol.
+We freeze a
+shared feedback package of 16 QuantMatmul at-
+tempts generated under P1 (32M tokens) and in-
+11
+ 
+
+ 
+
+*.'(* '.*& )-
+
+
+
+
+
+
+
+)	
+)	 
+ '*/. +.#1$- *)0 .,% .*,2
+	   
+	   
+ /" .+
+ &.4
+	
++.-
+
+ 
+
+ 
+	
+*.'.*& )-!*,)$. -
+	 
+ 
+	 
+ 
+ 
+3
+
+
+
+ 
+
+3
+*& )*-., &*1))	
+
+	  
+	  
+Benchmark score
+Figure 7: Parent-policy inheritance improves successor score and token efficiency on held-out DepthwiseC-
+onv2D. (a) Retained-kernel score trajectories of root rewrite (P2,root) vs. parent inheritance (P2,inherit) under
+identical QuantMatmul feedback and a 192M-token ceiling; markers denote accepted promotions. (b) Upfront
+acquisition vs. deployment search token breakdown across 64 candidates (summary metrics in Table 8 ).
+Table 8:
+Parent-policy inheritance on held-out
+DepthwiseConv2D. Comparison of root rewriting
+(P2,root, from P0) and parent inheritance (P2,inherit,
+from P1) across 64 candidates within the 192M ceiling.
+Peak reports total tokens and promotions at the best in-
+cumbent; ∆S reports paired benchmark gain (5/5 wins
+in both ABBA orders).
+Metric
+Rewrite
+(P2,root)
+Inherit
+(P2,inherit)
+Candidates
+64
+64
+Acquisition (M)
+48
+48
+Search cost (M)
+124
+107 (−14%)
+Total cost (M)
+172
+155 (−10%)
+Peak (M, prom.)
+113M (10)
+79M (12)
+Score gain (∆S)
+—
++0.60 (5/5)
+voke the outer updater twice with identical feed-
+back, memory, prompt schema, and 4M-token bud-
+get cap, varying only the starting policy (P1 →
+P2,inherit vs. P0
+→P2,root).
+Accounting for
+original learning (16M), shared feedback (32M),
+and the updater call, each frozen successor car-
+ries 48M acquisition tokens before deployment on
+held-out DepthwiseConv2D—an operator absent
+from both initial development and QuantMatmul
+feedback—within a 192M-token ceiling.
+Higher kernel quality at lower search cost.
+Both successors complete 64 candidates well
+within budget ( Table 8 ). Inheriting P1 achieves
+a +0.60-point benchmark advantage over root
+rewriting (5/5 paired wins in both timing orders)
+while cutting deployment search tokens by 14%
+(107M vs. 124M) and total tokens by 10% (155M
+vs. 172M). As Figure 7(a) illustrates, P2,inherit
+also converges much faster:
+it completes 12
+promotions and peaks at 79M total tokens (just
+31M deployment tokens), whereas P2,root climbs
+through 10 promotions and requires 113M total to-
+kens to reach a lower plateau.
+Why parent inheritance transfers—and ob-
+served scope.
+Inspecting the two frozen P2 rule
+sets clarifies the mechanism behind cross-operator
+transfer:
+• Root rewrite (P2,root).
+Seeing only the
+new QuantMatmul traces, all six proposal
+rules over-specialize narrowly to INT8 matrix-
+multiplication shapes (such as ragged K/N
+padding and M = 1 decode).
+• Parent inheritance (P2,inherit).
+The updated
+policy integrates the QuantMatmul lessons
+while preserving general cross-operator struc-
+tural priors from P1—on-chip buffer bounds,
+contiguous vector grouping, hardware conver-
+sion constraints, and residency guards against
+repeating unprofitable layouts.
+At the per-input level, strong 1.2–1.55× speedups
+on compute-intensive shapes drive the +0.60
+benchmark gain, while lightweight shapes show
+slight trade-offs for an ≈1.00× unweighted geo-
+metric mean.
+Across the full four-cell matrix spanning two
+updater replicates on held-out DepthwiseConv2D
+and fused quantized SwiGLU, Replicate 2 favors
+inheritance on both operators (+0.60 with full 64-
+candidate logs and +1.19 points), whereas Repli-
+cate 1 shows negative variance (−4.26 and −5.28
+12
+points;
+Appendix H ).
+Inheriting broad cross-
+operator priors thus improves expected transfer
+quality, while stabilizing updater variance remains
+an open challenge.
+RQ3 Key Finding
+Higher quality at lower cost:
+Under
+identical feedback and update compute,
+inheriting parent P1 beats rewriting from
+P0 on held-out DepthwiseConv2D (+0.60
+pts, 14% fewer search / 10% fewer total
+tokens).
+Faster convergence:
+Retaining broad
+cross-operator
+priors
+prevents
+narrow
+overfitting and reaches a higher peak ear-
+lier (79M vs. 113M tokens).
+4
+Case Study: KDA Kernel Optimization
+on Real Workloads
+To test whether evidence-guided inner-loop refine-
+ment transfers beyond standalone benchmarks, we
+apply it to Kimi Delta Attention (KDA) (Kimi
+Team, 2025) kernels evaluated on our target AI
+accelerator across standalone prefix-resume inputs
+and captured multi-head serving workloads. Cap-
+tured inputs reuse a long cached prefix and process
+multi-thousand-token resume blocks across batch
+sizes 1–16. Across standalone development, per-
+layer refinement, and full-model core replay, opti-
+mization follows the shifting bottleneck: first ex-
+posing parallelism across recurrent chunks, next
+optimizing the solve path exercised by real inputs,
+and finally preserving on-chip reuse across trailing
+projections ( Figure 8 and Figure 9 ).
+4.1
+From Sequential Recurrence to
+Interleaved Summaries
+In the initial standalone operator study, splitting
+head–segment tasks naïvely forces each worker to
+replay its full prefix, introducing redundant work.
+Version R2 breaks this sequential dependency by
+summarizing each segment as an affine state up-
+date (a linear state transition plus a local offset).
+Workers can then compute segment summaries in
+parallel, scan entry states per head, and emit out-
+puts concurrently—cutting standalone operator la-
+tency by 24.2%.
+Once
+recurrence
+is
+parallelized,
+summary
+scheduling becomes the bottleneck. Subsequent
+kernel versions keep iterative matrix updates in
+FP32 accumulators while preparing coefficients
+11
+12
+13
+14
+16
+Kernel version (R#)
+0.96
+1.04
+1.12
+Kernel (ms)
+(a) Standalone dev.
+Diag.
+Tri.
+Rotate
+DOT
+Mask
+3.00
+3.25
+3.50
+Core / layer (ms)
+(b) Per-layer dev.
+Solve
+Reuse
+W/U
+Stage
+450
+500
+Full KDA core (ms)
+(c) Full-model core
+1
+2
+4
+8
+16
+Batch size
+0
+300
+600
+Full KDA core (ms)
+(d) Batch scaling
+Before
+After
+Figure 8: Progressive KDA kernel improvements
+and batch scaling. In (a)–(c), each left-to-right slope
+links an independently timed parent (Before, open) to
+its child kernel (After, filled) across (a) standalone op-
+erator kernel versions, (b) per-layer real-workload core
+kernel versions, and (c) full-model KDA core stages at
+batch 16; (d) compares the baseline (Before) vs. final
+full-model KDA core (After) across batch sizes 1–16.
+in parallel (R11), write summaries directly to
+their consumer (R12), and interleave coefficient
+preparation with matrix updates inside a single
+chunk loop so operands stay on chip (R14 →
+R16; Table 9 ). Summary latency drops from 261
+to 205 µs and standalone operator latency falls
+from 1.02 to 0.96 ms, delivering a 1.53× cumu-
+lative speedup over the original baseline (1.47 →
+0.96 ms).
+By contrast, sibling R15 kept two passes (260.5
+→262.1 µs) and was archived, while R16 also
+reached 1.54× on cold input.
+1
+2
+4
+8
+16
+Batch size
+1.0
+1.2
+1.4
+1.5
+Speedup (×)
+(a) KDA core speedup
+1.41–1.51×
+1
+2
+4
+8
+16
+Batch size
+0
+100
+200
+Saved (ms)
+15
+26
+53
+106
+212ms
+(−34%)
+(b) Core latency saved
+Figure 9: Full-model KDA core speedup and latency
+savings across batch sizes. Evaluated via full-model
+KDA core replay on captured prefix-resume workloads
+(batch sizes 1–16; Table 24 ): (a) speedup over base-
+line and (b) absolute KDA core latency saved.
+13
+Table 9: Key KDA kernel optimization decisions and paired latency gains. Standalone timing measures one
+prefix-resume operator; full-model core timing accumulates all KDA core layers at batch 16.
+Decision
+Scope
+Bottleneck
+Implementation Change
+Latency
+(ms)
+Joint summary
+Standalone
+Separate passes repeat
+setup
+Interleave coeff. prep & matrix
+updates in one loop (R14→R16)
+1.02 →0.96
+Live block solve
+Full core
+76.9% chunks hit solve
+path
+Split 64-row solve into two
+32 × 32 inverses + block-matrix
+corr.
+508 →429
+Merged W/U
+Full core
+Split projections reload
+solve output
+Fuse trailing key/value projections
+on chip
+422 →419.5
+4.2
+Real-Workload Refinement and Scaling
+Moving from standalone development to captured
+multi-head serving inputs exposes bottlenecks ab-
+sent on synthetic shapes: real inputs enter the sta-
+ble forward-substitution path on 76.9% of head–
+chunk instances versus 0% on same-shape syn-
+thetic inputs. Guided by stage profiling and re-
+play diagnostics, three targeted structural edits re-
+duce KDA core latency ( Figure 8(b–c) , Table 9 ):
+restricting reductions to strict lower-triangular in-
+dices and rotating head assignments balance per-
+layer work; splitting the 64-row triangular solve—
+isolated by replay as the dominant bottleneck
+(110 ms potential savings vs. 0.02 ms for first
+dot-product loading)—into two 32 × 32 diago-
+nal inverses plus a block-matrix correction cuts
+full-model KDA core latency by 15.5% (508 →
+429 ms); and reusing triangular operands on chip
+while fusing the trailing key/value (W/U) pro-
+jections removes solve-output reloads (429 →
+419.5 ms; full transition table in Appendix I ).
+Across batch sizes 1–16 on captured prefix-
+resume workloads, the optimized kernel sustains
+consistent full-model KDA core speedups over the
+baseline ( Figure 9 ): core replay latency drops
+from 52.0 to 36.8 ms (1.41×, −29.3%) at batch
+1 and from 632.1 to 419.8 ms (1.51×, −33.6%,
+saving 212.3 ms) at batch 16 ( Table 24 ). Across
+all accumulated optimizations, numerical vali-
+dation confirms a bitwise-identical convolution
+cache, 2.25 × 10−5 relative output L2 error, and
+1.11 × 10−6 FP32-state error; both the live block
+solver and final W/U fusion pass all FP64 and
+graph/eager verification checks, with merged W/U
+matching its immediate parent bitwise across all
+layers ( Appendix I ).
+Hardware-grounded profiling and accuracy gat-
+ing also filtered out plausible edits that failed end-
+to-end: R13 cut 91.8% of coefficient-preparation
+instructions yet raised stage latency (389.3 →
+393.5 µs) under memory-bound execution, while
+a sparse-state variant gained 1.16× at an unac-
+ceptable 25.6% L2 error.
+Likewise, standalone-
+tuned R2 gained 1.36× on development shapes yet
+dropped to 1.00× on real multi-head shapes and
+regressed 3.9% on cold single-request input, un-
+derscoring why real-workload replay is essential
+( Appendix I.3 ).
+Case Study Key Finding
+Standalone & core kernel speedup:
+Evidence-guided segment-parallel recur-
+rence, block-solve decomposition, and on-
+chip reuse accelerate the standalone KDA
+operator by 1.53× (1.47 →0.96 ms) and
+the full-model KDA core by 1.41–1.51×
+across batch sizes 1–16 (saving 212.3 ms,
+or 33.6%, at batch 16).
+Numerical fidelity: Retained structural
+edits preserve tight numerical precision
+(2.25 × 10−5 relative output L2 error,
+1.11 × 10−6 FP32-state error, bitwise-
+identical convolution cache) and pass
+full FP64 and graph/eager checks with
+bitwise-identical final W/U fusion.
+5
+Related Work
+Automated kernel generation and evaluation.
+KernelBench,
+MultiKernelBench,
+and Kernel-
+Craft benchmark LLM-generated kernels across
+GPU
+and
+specialized
+accelerator
+workloads
+(Ouyang et al., 2025; Wen et al., 2026; Nie et al.,
+2026). Prior optimization systems leverage com-
+piler interfaces, cross-platform synthesis, and hi-
+erarchical diagnostics (Ye et al., 2026; Du et al.,
+2025; Chen et al., 2026a), alongside hardware pro-
+filing feedback, expert guidance, reinforcement
+learning, and evolutionary search (Zhang et al.,
+14
+2025; Han et al., 2026; Poddar et al., 2026; Liao
+et al., 2026; Li et al., 2026; Dai et al., 2026). On
+specialized AI accelerators with tight on-chip stor-
+age and explicit cross-stage synchronization, un-
+costed tuning obscures true search efficiency; our
+evaluation complements prior work by charging
+full policy acquisition inside matched token bud-
+gets with paired ABBA hardware timing and per-
+input mechanism attribution.
+Experience reuse and adaptive search.
+Recent
+coding agents evolve algorithms and kernels itera-
+tively, restructure multi-agent teams at plateaus, or
+pursue goal-driven optimization loops (Novikov
+et al., 2025; Chen et al., 2026b; Cao et al., 2026;
+Chen et al., 2026c).
+Across broader agentic
+improvement methods, Self-Refine critiques and
+revises an output iteratively on the same task
+(Madaan et al., 2023), Reflexion retains verbal re-
+flections in episodic memory across trials (Shinn
+et al., 2023), GEPA evolves prompts from ex-
+ecution traces (Agrawal et al., 2026), and Ker-
+nelFoundry co-evolves kernels and meta-prompts
+(Wiedemann et al., 2026). RSI-Kernel explicitly
+separates accepted implementations, structured
+mechanism evidence, and frozen conditional poli-
+cies to enable controlled ablations of search state,
+cross-operator transfer, and policy inheritance.
+Recursive self-improvement.
+Automated De-
+sign of Agentic Systems, the Darwin Gödel Ma-
+chine, and HyperAgents explore self-modifying
+agent programs (Hu et al., 2025; Zhang et al.,
+2026a,b), while harness-evolution studies evalu-
+ate modified agents on held-out tasks under com-
+parable inference budgets (Wang et al., 2026).
+RSI-Kernel operationalizes recursion at the pol-
+icy level, testing whether inherited parent rules im-
+prove both the construction and search efficiency
+of next-generation optimizers under fixed feed-
+back.
+6
+Discussion and Conclusion
+RSI-Kernel demonstrates that decoupling exe-
+cutable kernels, structured mechanism evidence,
+and frozen conditional policies lets optimization
+compute improve both target kernels and future op-
+timizers. Across AI accelerator benchmarks and
+a real-workload attention case study, our experi-
+ments establish three takeaways:
+• Structured state and learned policies deliver
+equal-budget gains.
+Charging the full 16M-
+token learning cost upfront, RSI-Kernel outper-
+forms persistent Codex CLI (+3.01 pts) and
+native /goal (+4.07 pts) on QuantMatmul;
+controlled ablations confirm independent gains
+from learned policies (+4.27 pts on held-out
+fused add–norm–quant) and evidence-guided
+replanning.
+• Extended search and explicit rules break
+deep plateaus. Scaling search to 500 versions
+on 4-bit weight matmul uncovers 15 post-v64
+structural promotions (+10.19 pts, 2.42–2.60×),
+while explicit rules cut plateau-escape cost by
+6×. On real-workload KDA kernels, the same
+workflow accelerates the standalone operator
+by 1.53× and full-model core by 1.41–1.51×
+(−212.3 ms, or 33.6%, at batch 16).
+• Parent inheritance transfers cross-operator
+priors.
+On held-out DepthwiseConv2D un-
+der identical QuantMatmul feedback, initializ-
+ing P2 from learned P1 rather than P0 raises
+score by +0.60 pts while cutting total tokens
+by 10% (14% fewer search tokens), preserving
+broad structural priors against narrow overfit-
+ting.
+Limitations.
+High-budget kernel searches are
+computationally expensive, so our controlled eval-
+uations focus on a single AI accelerator family
+with one to two independent policy-construction
+replicates per held-out task. Because stochastic
+trajectories introduce run-to-run variance across
+successor constructions ( Appendix H ), reducing
+updater variance and validating deeper recursion
+(P1 →P2 →P3) across diverse accelerator archi-
+tectures remain important future work.
