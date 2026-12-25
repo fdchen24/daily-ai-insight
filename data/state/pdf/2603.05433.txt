@@ -1,0 +1,1373 @@
+CRISP: Compressed Reasoning via Iterative
+Self-Policy Distillation
+Hejian Sang∗†
+hejian@alumni.iastate.edu
+Yuanda Xu∗
+yuanda@math.princeton.edu
+Zhengze Zhou∗
+zz433@cornell.edu
+Ran He∗
+rh2528@columbia.edu
+Zhipeng Wang
+zhipeng.wang@alumni.rice.edu
+Jiachen Sun
+jiachens@umich.edu
+Abstract
+Reasoning models often spend thousands of tokens on problems that need only a
+fraction of that budget, raising inference cost and compounding intermediate errors.
+Existing compression methods force a difficult tradeoff: length-penalized reinforce-
+ment learning requires ground-truth answers and risks entropy collapse, supervised
+fine-tuning on short traces induces distribution shift, and inference-only prompting
+vanishes once removed. We introduce CRISP (Compressed Reasoning via Iterative
+Self-Policy Distillation), an on-policy self-distillation method that bakes concise
+reasoning into model weights. It requires no ground-truth answers, target token
+budgets, or difficulty estimators. CRISP conditions the same model on a concise-
+ness instruction to form a stop-gradient teacher, minimizes per-token reverse KL
+divergence on the student’s own rollouts, and refreshes the teacher periodically
+through colocated LoRA adapters that require no separate teacher server. Because
+the distillation loss vanishes whenever the student matches the concise teacher, com-
+pression acts selectively where the concise instruction changes token probabilities.
+Across seven evaluated models spanning dense, MoE, and hybrid architectures up
+to DeepSeek-V4.1, CRISP outperforms the identical inference-only concise prompt
+on pooled AIME 2024+2025 for all seven models (by +1.3 to +3.5 points, avg
++2.2) with zero compression-prompt overhead at inference. On DeepSeek-V4.1,
+CRISP cuts average output length by 36.4% within 0.3 points of base accuracy on
+the four-benchmark average and outperforms every prompt target on average accu-
+racy; on Qwen3.8-27B, it reaches 50% (2.0×) compression at 1.6 points average
+drop. Sweeping the requested reduction target in inference-only prompts across
+five models reveals that prompting saturates within a narrow length band rather than
+dialing compression continuously, whereas CRISP provides a prompt-free weight-
+space knob that beats all prompt targets in average accuracy on DeepSeek-V4.1,
+matches or beats them on GLM-5.3-Flash, pushes past every prompt in token re-
+duction on Qwen3.8-27B, and outperforms NoWait overall on Qwen3-8B. Code is
+available at https://github.com/HJSang/OPSD_Reasoning_Compression.
+∗Equal contribution.
+†Correspondence to hejian@alumni.iastate.edu
+Preprint. Under review.
+arXiv:2603.05433v8  [cs.LG]  23 Dec 2026
+0%
+10%
+20%
+30%
+40%
+50%
+(a) Average Token Reduction vs. Base
+∆Acc
+Qwen3.8-27B (2.0×)
+50.1% (2.0×)
+−1.6 pp
+DeepSeek-V4.1
+36.4%
+−0.3 pp
+Qwen3-14B
+32.6%
+−3.5 pp
+Qwen3.6-35B-A3B
+30.8%
+−1.5 pp
+GLM-5.3-Flash
+28.8%
+−3.9 pp
+Qwen3.8-27B
+27.4%
+−0.5 pp
+Qwen3-8B
+27.4%
+−1.0 pp
+Qwen3-30B-A3B
+24.0%
+−0.2 pp
+7-model avg 29.6%
+4-Set Avg Token Reduction (%)
+right is better →
++1
++2
++3
++4
+0
+avg +2.2 pp
++1.7
+8B
+n=60
++1.3
+14B
+n=60
++2.3
+30B-A3B
+n=60
++1.3
+27B
+n=60
++3.5
+35B-A3B
+n=60
++3.5*
+GLM-5.3F
+n=60
++1.7
+DSV4.1
+n=60
+∆Acc vs. Prompt (pp)
+(b) Pooled AIME-60 Gain vs. Prompt
+7/7 positive
+Figure 1: CRISP achieves 24–50% token reduction while outperforming the exact inference-only
+concise prompt on pooled AIME 2024+2025 on all 7/7 models. (a) 4-set average token reduction
+vs. base (mint pills highlight ≤1 pp average accuracy drop; dashed line = 7-model main-row mean
+29.6%). (b) Pooled AIME-60 (AIME 2024+2025, n=60) accuracy gain over the identical teacher
+prompt (+1.3 to +3.5 pp, avg +2.2 pp; ∗: 95% paired cluster bootstrap CI excludes 0; full CIs in
+Table 6). See Figure 3 and Appendix D for the 5-model prompt-budget sweep (30–70% targets).
+1
+Introduction
+Large reasoning models such as OpenAI o1 (Jaech et al., 2024), Gemini 2.5 (Comanici et al., 2025),
+DeepSeek-R1 (Guo et al., 2025), and Qwen3 (Yang et al., 2025) solve hard mathematical and scientific
+problems by generating long chains of deliberation. That deliberation improves accuracy on difficult
+inputs, yet the same models also spend thousands of tokens on straightforward questions (Snell et al.,
+2025; Muennighoff et al., 2025). For example, Qwen3.6-35B-A3B averages 31.5k output tokens on
+AIME 2025 and still spends 8.1k tokens per problem on MATH-500, where its accuracy is already
+98.9%. Excess tokens raise serving cost and latency, and they can degrade accuracy when redundant
+steps introduce compounding errors.
+Compressing these traces pulls two goals apart: cutting length substantially while preserving hard-
+problem accuracy without expensive supervision. Reinforcement learning methods add a length
+penalty to the outcome reward (Aggarwal and Welleck, 2025; Wan et al., 2026; Liu et al., 2025),
+which requires ground-truth answers for every training prompt and can collapse policy entropy.
+Supervised fine-tuning (SFT) on externally curated short traces removes the reward loop (Huang
+et al., 2025), but off-policy targets cause distribution shift and forgetting (Shenfeld et al., 2026).
+Inference-only prompting avoids training altogether (Xu et al., 2025), yet its effect vanishes once
+the prompt changes and it degrades accuracy on hard competition problems. The main reason is
+that existing methods either rely on external supervision or fail to internalize difficulty-dependent
+conciseness inside the model weights.
+We resolve this tension with self-distilled conciseness. Instead of adding a length penalty or curating
+short solutions, CRISP (Compressed Reasoning via Iterative Self-Policy Distillation) conditions
+the model πθ on a single conciseness instruction c to form a stop-gradient teacher π¯θ(· | x, c), then
+minimizes the per-token reverse KL divergence from the unconditioned student πθ(· | x) on the
+student’s own rollouts. Because both policies share weights through colocated LoRA adapters,
+training needs no separate teacher GPU server and produces compact adapters rather than full
+model copies. The objective requires no ground-truth answers, no explicit token budgets, and no
+difficulty classifiers, and empirically compresses easier math benchmarks more strongly than harder
+competition problems on most models (Section 5.2).
+Unlike prior on-policy self-distillation work, CRISP targets reasoning compression purely via self-
+generated conciseness without privileged answers or separate teacher replicas. While OPSD (Zhao
+et al., 2026) conditions the teacher on ground-truth solutions and OPCD (Ye et al., 2026) distills
+general experiential knowledge and system-prompt behaviors, CRISP applies reverse-KL context
+distillation specifically to reasoning compression using only problem statements and a uniform
+conciseness instruction, optionally refreshed every M steps. Table 1 summarizes these paradigms:
+CRISP uniquely combines on-policy training, no ground-truth labels, and weight persistence for
+reasoning compression.
+2
+Table 1: Comparison of reasoning compression methods. “—” denotes unmeasured properties.
+†DLER explicitly mitigates entropy collapse via batch-wise reward normalization, higher clipping,
+and dynamic sampling. ‡Observed as an empirical tendency across math benchmarks (with exceptions
+on Qwen3.6-35B-A3B and DeepSeek-V4.1 for CRISP; Table 2); Table 4 marks DD only for methods
+with an explicit difficulty-adaptive mechanism. §Measured on full-parameter Qwen3-8B/14B v2 runs
+(Appendix K); LoRA entropy tracking is left to future work.
+Method
+On-
+policy
+No GT
+needed
+Difficulty-
+adaptive
+Entropy-
+preserving
+Weight-
+persistent
+RL + length penalty (Aggarwal and Welleck, 2025; Li et al., 2025)
+✓
+✗
+✗
+✗
+✓
+SFT on compressed CoT (Huang et al., 2025)
+✗
+✗
+✗
+—
+✓
+OPCD (Ye et al., 2026)
+✓
+✓
+—
+—
+✓
+Difficulty-aware RL (Wan et al., 2026; Liu et al., 2025)
+✓
+✗
+✓
+✓†
+✓
+Prompting / pruning (Xu et al., 2025)
+—
+✓
+✓‡
+—
+✗
+CRISP (ours)
+✓
+✓
+✓‡
+✓§
+✓
+Across seven evaluated models spanning dense (Qwen3-8B, Qwen3-14B), standard MoE (Qwen3-
+30B-A3B), hybrid Gated-DeltaNet (Qwen3.8-27B, Qwen3.6-35B-A3B), KDA+DSA MoE (GLM-5.3-
+Flash), and MLA+CSA MoE architectures (DeepSeek-V4.1: 552B MoE backbone + 197B Engram
+n-gram memory + ∼6B scale/auxiliary parameters, 8B prefill / 16B decode active), CRISP achieves
+higher accuracy than the exact same inference-only concise prompt on pooled AIME 2024+2025
+on all seven models (by +1.3 to +3.5 pp, avg +2.2 pp; Figure 1) with zero compression-prompt
+overhead at inference. Stronger models compress especially cleanly: DeepSeek-V4.1 cuts average
+output length by 36.4% within 0.3 pp of base on 4-set average (outperforming the prompt across
+all four benchmarks), while Qwen3.8-27B reaches 50% (2.0×) compression at 1.6 pp average drop.
+Moreover, a 5-model prompt-budget sweep (30–70% targets; Figure 3) shows that prompting saturates
+within a narrow length band rather than dialing compression continuously, whereas CRISP beats every
+prompt target in 4-set average accuracy on DeepSeek-V4.1, matches or beats them on GLM-5.3-Flash,
+spans past every prompt in token reduction on Qwen3.8-27B, and outperforms NOWAIT on 4-set
+average and every math benchmark on Qwen3-8B. These results argue that strong reasoning models
+already contain an accurate concise mode that reverse-KL self-distillation can make the default
+without explicit length penalties or answer labels.
+Our contributions are as follows:
+• Label-free, weight-persistent compression (Section 3). We formulate CRISP with colocated
+LoRA adapters and periodic teacher refresh, requiring no ground-truth answers, no reward models,
+and no separate teacher server.
+• Theoretical analysis (Section 4, Appendix A). We establish the chain-rule identity for sequence-
+level KL (and explicitly characterize the stop-gradient, normalization, top-k, and truncation gaps of
+the practical algorithm), derive Window-1 and multi-window accuracy bounds, and formalize a
+difficulty-adaptive KL signal.
+• Multi-architecture evaluation and prompt-budget frontier (Section 5.2, Appendices C–D).
+Under a single uniform conciseness instruction, CRISP outperforms the matched inference-only
+prompt on pooled AIME 2024+2025 across all 7/7 evaluated models (up to DeepSeek-V4.1,
+−0.3 pp at 36.4% reduction), with paired problem-level cluster bootstrap 95% CIs (Table 6),
+reaches 2.0× compression on Qwen3.8-27B, beats a 5-model prompt-budget sweep in 4-set
+average accuracy on DeepSeek-V4.1, and outperforms NOWAIT overall on Qwen3-8B.
+• Optimization and mechanistic ablations (Section 5.3, Appendices E, I–K). We analyze learning-
+rate and horizon scaling for LoRA self-distillation, validate periodic teacher refresh against matched
+frozen-teacher frontier runs (plus optional Stage-2 RL recovery), and verify reverse KL, partial
+rollouts, and entropy preservation.
+2
+Related Work
+Reasoning compression via reinforcement learning.
+The most direct approach: penalize length in
+the reward function. L1 (Aggarwal and Welleck, 2025) trains models to hit a prompt-specified token
+3
+target during GRPO (via a deviation penalty in L1-Exact and a cap in L1-Max). DiPO (Wan et al.,
+2026) and DIET (Chen et al., 2025a) estimate difficulty from rollout pass rates and set per-problem
+length targets. Leash (Li et al., 2025) casts length control as constrained optimization with a primal-
+dual Lagrangian multiplier that adaptively tunes the penalty; DLER (Liu et al., 2025) combines
+batch-wise reward normalization, higher clipping, dynamic sampling, and truncation penalties (with
+Difficulty-Aware DLER tightening budgets on easier problems). ThinkPrune (Hou et al., 2025)
+continuously trains long-thinking LLMs using reinforcement learning (RL) with an additional token-
+budget constraint while preserving answer correctness. The catch: all of these require ground-truth
+answers. No correct answer, no reward and no way to know if compression went too far. Xu et al.
+(2026) further note that reinforcement learning can induce overconfidence errors, thereby narrowing
+the model’s reasoning boundary and reducing generation diversity.
+Reasoning compression via supervised fine-tuning.
+Another route: curate short reasoning traces,
+then train on them. SEER (Huang et al., 2025) samples many solutions and keeps the shortest correct
+ones. TokenSkip (Xia et al., 2025) learns which tokens to skip. DAP/LiteCoT (Wu et al., 2025) distills
+from stronger models; S3-CoT (Du et al., 2026) uses activation steering for self-sampling, filters by
+gold answers for SFT with progressive compression, and adds an optional gold-free self-evolution
+stage. The problem is distribution shift: the student trains on someone else’s reasoning and forgets its
+own (Shenfeld et al., 2026).
+Training-free compression.
+The lightweight option: change the prompt or the decoder, not the
+weights. Chain of Draft (Xu et al., 2025) asks for minimal drafts instead of full reasoning. TrimR (Lin
+et al., 2025) prunes after the fact. NoWait (Wang et al., 2025a) and FlowSteer (Li et al., 2026) steer
+decoding toward conciseness. These methods are easy to deploy but achieve limited compression,
+and the effect vanishes when you change the prompt.
+On-policy self-distillation.
+The closest relatives of our work use the model as its own teacher.
+OPSD (Zhao et al., 2026) gives the teacher the ground-truth answer, achieving 4–8× efficiency
+over GRPO. SDPO (Hübotter et al., 2026) conditions on rich feedback for dense credit assignment.
+SDFT (Shenfeld et al., 2026) shows that on-policy distillation dramatically reduces forgetting
+compared to standard SFT, interpreting it as inverse RL. OPCD (Ye et al., 2026) distills system-
+prompt behaviors into weights. We contribute a new application: using a conciseness instruction as
+the privileged context, achieving compression without any ground-truth supervision.
+3
+Method
+3.1
+Problem Formulation
+Consider a reasoning model πθ that, given input x, generates a reasoning trace r followed by an answer
+a, producing output y = (r, a). The reasoning trace typically appears within <think>. . .</think>
+delimiters. We aim to learn parameters θ∗such that the model produces shorter reasoning traces
+while maintaining accuracy.
+Let c denote a conciseness instruction (see Figure 2 for a concrete example). Modern reasoning
+models can follow such instructions via in-context learning, producing shorter reasoning traces when
+c is prepended to the input. We denote the conciseness-conditioned model as πθ(· | x, c) (teacher)
+and the unconditional model as πθ(· | x) (student). The teacher and student share parameters θ but
+receive different inputs.
+3.2
+Training Objective
+CRISP minimizes the per-token reverse KL divergence between the student and a stop-gradient
+teacher on student-generated rollouts:
+L(θ) = Ex∼D, y∼πθ(·|x)
+⎡
+⎣
+|y|
+∑︂
+t=1
+DKL
+(︂
+πθ(· | x, y<t)⃦⃦⃦
+π¯θ(· | x, c, y<t)
+)︂
+⎤
+⎦,
+(1)
+where ¯θ denotes the teacher weights, which are periodically synchronized with the student (Sec-
+tion 3.3), and no gradients flow through the teacher’s forward pass. The expectation over y ∼πθ(· | x)
+4
+Student Prompt
+πθ(· | x)
+Solve the following math problem step by step.
+The last line of your
+response should be of the form Answer:
+$Answer (without quotes) where
+$Answer is the answer to the problem.
+Find all real numbers x such that x3 −6x2 + 11x −6 = 0.
+Remember to put your answer on its own line after “Answer:”.
+Teacher Prompt
+π¯θ(· | x, c)
+Conciseness instruction c (default):
+Solve the following math problem
+correctly using 70% fewer tokens than you normally would.
+Be more
+concise - cut unnecessary elaboration, redundant steps, and verbose
+explanations while preserving correctness.
+Keep every calculation the
+answer depends on.
+The last line of your response should be of the form Answer:
+$Answer
+(without quotes) where $Answer is the answer to the problem.
+Find all real numbers x such that x3 −6x2 + 11x −6 = 0.
+Remember to put your answer on its own line after “Answer:”.
+Figure 2: Prompt example for student and teacher policies. Both policies share the same model
+parameters but differ in conditioning context. The teacher replaces the generic step-by-step opener
+with our single uniform conciseness instruction c (r3_pct70_keep); no ground-truth answers or
+reference solutions are provided. This distinguishes CRISP from prior self-distillation work (Zhao
+et al., 2026; Shenfeld et al., 2026) that conditions the teacher on privileged solutions.
+makes training on-policy: the student is evaluated on prefixes it actually generates, reducing exposure
+bias relative to off-policy SFT on external traces.
+Why reverse KL?
+We use reverse KL, DKL(πθ∥π¯θ), rather than the forward direction
+DKL(π¯θ∥πθ), and the choice is critical in our iterative setting.
+With softmax logits z, the
+per-token reverse KL gradient weights each vocabulary entry by the student’s own probability
+pS(v)
+(︁
+log(pS(v)/pT (v)) −DKL(pS∥pT )
+)︁
+, concentrating updates on tokens the student actively
+samples and remaining small when pS(v) ≈0 (mode-seeking). Forward KL instead has logit gra-
+dient pS(v) −pT (v), which pulls probability mass onto any teacher-favored token pT (v) > 0 even
+where the current student places near-zero mass (mode-covering). Since our teacher is a stop-gradient
+snapshot of the student rather than a fixed external oracle, forward KL destabilizes quickly in practice
+(Appendix J): on Qwen3-8B, forward KL degrades even before the first teacher refresh and collapses
+within the first ∼100 steps, with accuracy falling to near zero and response length diverging to the
+token budget, whereas reverse KL and Jensen–Shannon divergence (whose gradient is also purely
+student-weighted) train stably.
+3.3
+Teacher Parameterization
+A natural baseline is a fully frozen teacher (¯θ = θ0) as in Zhao et al. (2026). While simple and stable,
+the frozen teacher becomes an increasingly weak compression target as the student improves: once
+the student has internalized the initial conciseness signal, no further compression is possible because
+the reference distribution no longer leads the student.
+To address this, we adopt a periodic teacher update strategy. The teacher weights are synchronized
+with the current student weights every M training steps:
+¯θ ←θ
+every M steps.
+(2)
+Each refresh creates a new, stronger compression target: the updated teacher, when conditioned on
+the conciseness instruction c, produces traces that are more concise than the previous teacher’s (since
+5
+the student, now serving as the new teacher, has already learned to compress). This progressive
+compression effect pushes the student to continuously shorten its reasoning over the course of training,
+beyond what a single frozen reference can achieve.
+Difficulty-adaptive compression.
+Compression adapts naturally to problem difficulty: under our
+modeling assumptions, easy problems contain a larger share of student-favored tokens, creating
+a stronger length-normalized KL signal (corresponding directly to verl’s sequence-normalized
+objective ˜L; in miles’s batch token-mean weighting, each sequence carries weight proportional to
+|yi|S(x)), while hard problems contain a larger share of teacher-favored tokens, yielding a weaker
+per-token signal. We formalize this in Proposition 1 and discuss empirical patterns in Section 5.2.
+3.4
+Colocated LoRA Self-Distillation
+Updating full model weights during on-policy distillation becomes prohibitive for large MoE and
+hybrid models, which require storing full student and teacher weight copies plus optimizer states
+across many GPUs. We instead parameterize CRISP with low-rank adaptation (LoRA) on a single
+shared frozen base model θ0. The student applies trainable adapter weights ∆θ (πθ = πθ0+∆θ),
+while the teacher applies a periodically synchronized stop-gradient snapshot ∆¯θ (π¯θ = πθ0+∆¯θ).
+Because both policies share θ0, training runs without a separate teacher GPU server, and each refresh
+(Eq. 2) copies only the compact adapter weights. Serving multiple compression levels becomes a
+matter of swapping lightweight adapters rather than duplicating base weights. In our experiments
+(Section 5), this single plain-PEFT formulation scales across dense transformers, standard MoEs, and
+hybrid linear-attention architectures including Gated-DeltaNet (Qwen3.8-27B, Qwen3.6-35B-A3B),
+KDA+DSA (GLM-5.3-Flash), and MLA+CSA (DeepSeek-V4.1, 552B MoE backbone + 197B
+Engram memory).
+3.5
+Training Algorithm
+The complete CRISP training procedure is given in Algorithm 1.
+Computational cost and simplicity.
+The distillation loss needs no reward models, value functions,
+advantage estimation, or multi-rollout groups. Relative to standard RL, each step samples a single
+rollout per prompt and computes one student forward–backward pass plus one inference-only teacher
+forward pass (no teacher activations or gradients, though prompt prefill includes instruction c). The
+periodic teacher refresh (Eq. 2) is a lightweight adapter copy (or weight copy in full-parameter
+training) with negligible cost.
+The per-token KL objective also does not require complete rollouts, because it supplies a training
+signal at every position rather than only at the final answer. Truncated rollouts therefore suffice for
+compression: our ablation (Section 5.3.5) shows that even a 1K-token cap recovers 29.8% MATH-500
+compression with no MATH-500 accuracy loss, while the 8K default gives the best AIME 2024
+trade-off (−1.6 pp vs. −4.9 pp at 1K and −6.5 pp at 30K). Short rollouts cut generation cost, the
+dominant expense in on-policy training, without degrading the result. This is a further advantage over
+outcome-reward RL, which needs full-length completions to compute a terminal reward.
+4
+Theoretical Analysis
+We now summarize key theoretical properties of CRISP that illuminate why such a simple objective
+can produce strong compression without the failure modes of length-penalized RL. In particular, we
+connect the per-token loss to sequence-level KL, interpret the update as implicit reward maximization,
+and analyze when compression preserves accuracy and adapts to problem difficulty. Proof sketches
+are provided inline; full proofs are deferred to Appendix A.
+4.1
+Training Loss as Sequence-Level KL
+The first result connects the practical per-token training objective to a standard information-theoretic
+quantity, enabling all subsequent analysis.
+6
+Algorithm 1: CRISP: On-Policy Self-Distillation for Concise Reasoning
+Input: Frozen base weights θ0, dataset D = {xi}, conciseness instruction c, learning rate η,
+batch size B, total steps K, max rollout length Tmax, sampling temperature τ, teacher
+update interval M
+Output: Compressed policy πθK
+Initialize trainable parameters θ0 (LoRA adapter ∆θ ←0 in miles; full weights in verl) and
+teacher ¯θ ←θ0;
+for each training step k = 0, 1, . . . , K −1 do
+if k > 0 and k mod M = 0 then
+Update teacher: ¯θ ←θk ;
+// periodic refresh
+end
+Sample batch {x1, . . . , xB} ∼D;
+for each xi in batch do
+Generate detached rollout: yi ∼πθk(· | xi) at temperature τ, up to Tmax tokens;
+for each token position t = 1, . . . , |yi| do
+Compute student distribution: qi,t ←πθ(· | xi, yi,<t) evaluated at θ = θk;
+Compute teacher distribution: pi,t ←sg
+(︁
+π¯θ(· | xi, c, yi,<t)
+)︁
+;
+Compute ℓi,t ←DKL(qi,t∥pi,t) ;
+// top-128 + tail bucket in miles;
+full vocab in verl
+end
+end
+Form batch objective ˆ︁Lk(θ) ←
+∑︁B
+i=1
+∑︁|yi|
+t=1 ℓi,t
+∑︁B
+i=1 |yi|
+in miles, or 1
+B
+∑︁B
+i=1
+1
+|yi|
+∑︁|yi|
+t=1 ℓi,t in verl;
+Update θk+1 ←AdamW
+(︁
+θk, ∇θ ˆ︁Lk(θk), η
+)︁
+with gradient-norm clipping at 1.0;
+end
+return πθK;
+Lemma [Training loss equals sequence-level KL; Lemma 1].
+Under natural logarithms, a
+prefix-free EOS stopping condition with almost-sure termination, bounded length |y| ≤Tmax,
+and support containment πθ(· | x) ≪π¯θ(· | x, c), the unnormalized per-token CRISP loss (Eq. 1)
+equals the expected sequence-level reverse KL divergence: L(θ) = Ex∼D
+[︁
+DKL(πθ(· | x)∥π¯θ(· |
+x, c))
+]︁
+.
+Proof sketch. By the autoregressive factorization q(y | x) = ∏︁|y|
+t=1 q(yt | x, y<t) and p(y |
+x) = ∏︁|y|
+t=1 p(yt | x, y<t) with p = π¯θ(· | x, c), rewrite ∑︁|y|
+t=1 log q(yt|x,y<t)
+p(yt|x,y<t) = ∑︁Tmax
+t=1 1{|y| ≥
+t} log q(yt|x,y<t)
+p(yt|x,y<t). Because {|y| ≥t} is determined by y<t, linearity of expectation and the tower
+property replace each conditional expectation with DKL(q(· | x, y<t)∥p(· | x, y<t)).
+This identification underpins the qualitative decomposition results below by connecting the distillation
+objective to Pinsker’s inequality. We also note five practical gaps between the idealized objective (1)
+and Algorithm 1 (formalized in Remark 2): (i) stop-gradient sampling differentiates only the local per-
+token KL terms, dropping the future-KL REINFORCE term (Gu et al., 2024); (ii) length normalization
+uses 1/|yi| per sequence in verl (losing a factor of Tmax in sequence-level KL) and batch token-mean
+weighting in miles; (iii) top-k tail bucketing in miles minimizes a partition-KL lower bound on
+full-vocab KL, which does not upper-bound L(θ∗); (iv) rollout truncation at Tmax=8,192 bounds
+only prefix-marginal KL while evaluation runs up to 30K/64K tokens; and (v) train–eval shift uses
+τ=1.0 on DAPO-Math-17k during training versus τ=0.6, top-p=0.95, top-k=20 for Qwen models
+(and model-default sampling for GLM-5.3-Flash and DeepSeek-V4.1) on held-out and out-of-domain
+benchmarks.
+7
+4.2
+Max-Entropy RL Perspective
+Within a fixed-teacher window (¯θ held constant), expanding the unnormalized per-token reverse KL
+reveals an exact connection to maximum-entropy RL:
+−L(θ) = Ex∼D, y∼πθ(·|x)
+⎡
+⎣
+|y|
+∑︂
+t=1
+(︂
+log π¯θ(yt | x, c, y<t) + H
+(︁
+πθ(· | x, y<t)
+)︁)︂
+⎤
+⎦,
+(3)
+where H(·) is the Shannon entropy (in nats).
+Remark 1 (Relation to policy-gradient RL and detached prefixes). More substantively, Eq. (3) is
+literally a maximum-entropy RL objective with fixed per-token reward log π¯θ(yt | x, c, y<t) and unit
+entropy bonus; writing rθ(yt | x, y<t) := log π¯θ(yt | x, c, y<t) + H(πθ(· | x, y<t)) for the entropy-
+augmented per-token reward, its conditional expectation under yt ∼qt equals −DKL(qt∥pt) ≤0
+(vanishing iff qt = pt). The operational difference from full sequence-level RL (e.g., MiniLLM (Gu
+et al., 2024), which also uses teacher-mixed sampling and a fixed external teacher) is that Algorithm 1
+stops gradients through the sampled trajectory y ∼πθ, optimizing the analytical per-token divergence
+on detached on-policy prefixes rather than propagating future-KL returns. Within each M-step
+window, ¯θ acts as a fixed distillation target (rather than a trust region around the previous iterate
+θold), and Eq. (2) advances this target across windows.
+4.3
+Accuracy Preservation
+A natural concern is whether compression degrades accuracy. The following bound decomposes
+potential accuracy loss into two interpretable terms within each teacher window.
+Theorem [Window-1 accuracy preservation; Theorem 1]. In the first teacher window (¯θ = θ0),
+if the unnormalized loss satisfies L(θ∗) ≤ϵKL and the concise teacher satisfies Acc(πθ0(· |
+·, c)) ≥Acc(πθ0) −ϵT (for ϵT ∈R), then:
+Acc(πθ∗) ≥Acc(πθ0) −ϵT −min
+(︂
+1,
+√︁
+ϵKL/2
+)︂
+.
+(4)
+Proof sketch. Pinsker’s inequality and Jensen’s inequality convert the sequence-level KL bound ϵKL
+into an expected total variation bound min(1,
+√︁
+ϵKL/2) between πθ∗and πθ0(· | ·, c) (capped at 1
+since dTV ≤1). Bounding |Acc(πθ∗) −Acc(πθ0(· | ·, c))| by total variation and substituting the ϵT
+condition yields the result.
+Across W periodic refresh windows, the same inequality telescopes with error accumulating over W
+(Corollary 2). Empirically, the concise teacher quality gap ϵT = Acc(Base) −Acc(Concise prompt)
+spans two distinct regimes: on our seven strong main-table models (Table 5), ϵT is positive (+1.2
+to +5.9 pp on 4-set average), so the bound tracks worst-case degradation relative to the base model
+(and across the seven primary rows, CRISP’s ability to match or beat the prompt reflects incomplete
+distillation ϵKL > 0, truncation, or optimization dynamics rather than ϵT < 0). Conversely, on
+weaker models with substantial headroom such as DeepSeek-R1-Distill-Llama-8B (Appendix F),
+ϵT < 0, making −ϵT = +|ϵT | a stronger lower bound that guarantees net accuracy gains whenever
+|ϵT | > min(1,
+√︁
+ϵKL/2). Note that because Pinsker’s inequality requires very small sequence-level
+ϵKL to be numerically tight, we view Theorem 1 as a qualitative decomposition rather than a numerical
+certificate.
+4.4
+Difficulty-Adaptive Compression
+To study how per-token distillation pressure varies with problem difficulty, we decompose the length-
+normalized KL signal across teacher-favored and student-favored token positions (used as a proxy
+for essential vs. compressible steps; exact definitions and assumptions (A1)–(A3) in Appendix A.3).
+8
+Proposition [Difficulty-adaptive KL signal; Proposition 1]. Let d(x) = 1 −πθ0(A(x) | x) ∈
+[0, 1] denote problem difficulty. Given x, assume support containment qt ≪pt on reachable
+prefixes (with qt = πθ(· | x, y<t), pt = π¯θ(· | x, c, y<t)), draw T ∼Unif{1, . . . , |y|} given
+y ∼πθ(· | x) (with 1 ≤|y| ≤Tmax), let E(x, y) = {t : pt(yt) ≥qt(yt)} be teacher-favored
+positions, and let ρ(x) = Py,T (T ∈E(x, y)) = Ey[|E(x, y)|/|y|]. Under assumptions (A1) ρ(x)
+non-decreasing in d(x), (A2) constant conditional expectations DC ≥0 (for ρ(x) < 1) and
+DE ≥0 (for ρ(x) ∈(0, 1)) under the joint law (y, T), and (A3) DC > DE, the normalized signal
+S(x) = Ey,T [DKL(qT ∥pT )] is non-increasing in d(x).
+Proof sketch. By the law of total expectation under the joint law (y, T) (requiring no independence
+assumption between |E|/|y| and token KLs), S(x) = ρ(x)DE + (1 −ρ(x))DC = DC −ρ(x)(DC −
+DE). Since DC −DE > 0 and ρ(x) is non-decreasing in d(x), S(x) is non-increasing in d(x).
+As a qualitative model, this motivates why easier benchmarks often receive stronger compression
+than harder ones without an explicit difficulty estimator (e.g., on Qwen3.8-27B (2.0×), 64.2% on
+MATH-500 vs. 43.7% on AIME 2025; on Qwen3-14B, 41.1% vs. 24.4%). Note that S(x) measures
+per-token KL rather than percentage length reduction, and empirical exceptions occur (e.g., Qwen3.6-
+35B-A3B compresses AIME 2024 more than MATH-500, and cross-domain GPQA-Diamond mixes
+difficulty with a 4-way multiple-choice format; Section 5.2).
+5
+Experiments
+5.1
+Experimental Setting
+Models and training.
+Our main evaluation spans seven models across five distinct architectures,
+scaling from 8B dense transformers to a 552B MoE backbone (+197B Engram n-gram table and
+∼6B scale/auxiliary parameters; 755B total, 8B prefill / 16B decode active): dense Qwen3-8B and
+Qwen3-14B (Yang et al., 2025), standard MoE Qwen3-30B-A3B, hybrid Gated-DeltaNet dense
+Qwen3.8-27B, hybrid Gated-DeltaNet MoE Qwen3.6-35B-A3B, KDA+DSA MoE GLM-5.3-Flash,
+and MLA+CSA MoE DeepSeek-V4.1 (BF16). All seven models are trained with colocated LoRA
+adapters (Section 3.4): rank r=16, α=32, per-token reverse KL over the teacher’s top-128 tokens
+plus one tail bucket (a lower bound on full-vocab KL, weighted equally across response tokens;
+temperature 1.0, max response length 8,192 tokens), global batch size 32, refresh interval M=50
+steps, and up to 100 updates on DAPO-Math-17k (Yu et al., 2025) problem statements without
+ground-truth answers. Note that five of the seven primary rows select a pre-refresh checkpoint
+(frozen teacher, ¯θ = θ0), while Qwen3-14B, Qwen3-30B-A3B, and Qwen3.8-27B (2.0×) cross one
+teacher refresh (full per-model configurations in Appendix C and H). Training runs on NVIDIA B300,
+GB300, and RTX 5090 nodes using the miles framework with SGLang (Zheng et al., 2024) rollout
+generation. Because CRISP optimizes a per-token KL objective rather than an outcome reward,
+partial rollouts already supply a useful training signal (Chen et al., 2025b).
+Unified conciseness instruction.
+Every main-table model uses the same single conciseness instruc-
+tion c (r3_pct70_keep), selected from our prompt-variant search on Qwen3-8B (Section 5.3.2):
+Unified default conciseness instruction c (r3_pct70_keep)
+Solve the following math problem correctly using 70% fewer tokens than you normally would. Be more con-
+cise - cut unnecessary elaboration, redundant steps, and verbose explanations while preserving correctness.
+Keep every calculation the answer depends on.
+This instruction is prepended only to the teacher during training; the student and our evaluated CRISP
+models receive the plain problem prompt with zero compression instruction at inference. For the
+matched Concise prompt baseline, we prepend the exact same instruction at inference time without
+any training. Earlier prompt variants (v1, v2, and v3–v5) are examined in the prompt-variant ablation
+(Section 5.3.2).
+9
+22%
+26%
+30%
+34%
+-8
+-6
+-4
+-2
+0
+30%
+40%
+50%
+70%
+NoWait
+CRISP
+(a) Qwen3-8B
+4-Set Avg ∆Acc (pp)
+30%
+34%
+38%
+42%
+-6
+-4
+-2
+0
+30%
+40%
+50%
+70%
+CRISP
+(b) Qwen3-14B
+25%
+35%
+45%
+-3
+-2
+-1
+0
+30%
+40%
+50%
+70%
+CRISP
+CRISP 2.0×
+(c) Qwen3.8-27B
+4-Set Avg Token Reduction (%)
+26%
+30%
+34%
+38%
+-6
+-4
+-2
+0
+30%
+50%
+70%
+CRISP
+(d) GLM-5.3-Flash
+34%
+37%
+40%
+42%
+-2
+-1
+0
+30%
+50%
+70%
+CRISP
+(e) DeepSeek-V4.1
+Figure 3: 5-model prompt-budget sweep: inference-only prompting saturates in a narrow
+band (shaded), whereas CRISP offers a prompt-free weight-space knob. Each panel plots 4-set
+average ∆Acc vs. base (pp) against average token reduction (%) across requested prompt targets
+(r3_pct{30,40,50,70}_keep; 40% omitted on frontier MoEs). Upper-right is better; axes differ
+per panel to resolve each model’s cluster. On (a) Qwen3-8B, CRISP beats NOWAIT on 4-set average
+and every math benchmark (Table 10). On (c) Qwen3.8-27B, prompts lock near 43–45% while
+CRISP spans 27.4% to 50.1% (2.0×, two checkpoints). On (e) DeepSeek-V4.1, CRISP beats all
+three prompt targets in 4-set average accuracy (95% paired CIs above 0; Appendix D).
+Benchmarks, token budgets, and scoring.
+CRISP trains only on math prompts, so we evalu-
+ate both in-domain math reasoning and out-of-domain scientific reasoning. In-domain: MATH-
+500 (Hendrycks et al., 2021b) (500 problems, k=4 for Qwen models, k=2 for GLM-5.3-Flash and
+DeepSeek-V4.1), AIME 2024 (30 problems, k=8), and AIME 2025 (30 problems, k=8). Out-of-
+domain: GPQA-Diamond (Rein et al., 2024) (198 questions, k=4), plus MMLU (Hendrycks et al.,
+2021a) (fixed seeded sample of 1,000 questions from cais/mmlu all test split, seed 1234, k=1)
+on GLM-5.3-Flash and DeepSeek-V4.1 (reported in Appendix C). We evaluate under a 64K token
+budget for every model that natively supports it (Qwen3.8-27B, Qwen3.6-35B-A3B, GLM-5.3-Flash,
+DeepSeek-V4.1) and a 30K budget for models that do not (Qwen3-8B, Qwen3-14B, Qwen3-30B-
+A3B). Qwen models use sampling temperature 0.6, top-p=0.95, and top-k=20; GLM-5.3-Flash and
+DeepSeek-V4.1 use their default generation sampling settings. Math benchmarks use the dual-path
+scorer (accepting either an extracted “Answer: X” line or a literal “\boxed{·}” value verified by
+veRL’s math grader (Sheng et al., 2025), Appendix G); GPQA-Diamond and MMLU use exact letter
+match.
+5.2
+Main Results
+Table 2 reports our main results across seven models using a single uniform conciseness instruction
+(r3_pct70_keep) and the full native budget (64K where supported, 30K otherwise). Three findings
+stand out.
+CRISP outperforms the matched concise prompt by internalizing conciseness into weights.
+Rather than repeating numbers from Tables 2 and 6, we highlight the core pattern: on pooled
+AIME-60 (n=60), CRISP beats the identical inference-only prompt on all 7/7 models (mean
++2.2 pp; Figure 1b), and beats or ties it on 4-set average accuracy across all seven while elimi-
+nating compression-prompt tokens at inference. Why? An inference-only instruction competes for
+attention and instruction-following capacity during long-horizon deliberation, sometimes cutting
+verification loops on hard problems; distilling that instruction through reverse KL bakes the concise
+mode directly into the model’s prior. Because the aggressive default prompt still cuts more tokens
+than the primary CRISP rows on all seven models (Table 2; pushing Qwen3.8-27B to 2.0× reverses
+this order), we next test whether simply dialing down the prompt’s requested percentage closes the
+gap.
+Prompt-budget invariance and external baselines.
+Sweeping the requested target in
+r3_pctX_keep from 30% to 70% across five models (Figure 3; full scores and paired CIs in
+Appendix D) yields three lessons. First, prompting fails to act as a continuous length dial:
+across all five models, changing the requested percentage barely shifts actual output length (and
+behaves non-monotonically on GLM-5.3-Flash). Why? Reasoning models lack a calibrated internal
+token-budget controller, so distinct percentage instructions collapse onto a single discrete “terse
+mode” rather than smoothly interpolating along the accuracy–length frontier. Second, weight-space
+compression trades off more favorably on frontier models and exposes a wider operating range:
+10
+Table 2: CRISP compresses reasoning across diverse architectures while outperforming the exact
+matching concise prompt on pooled AIME 2024+2025. Single unified prompt (r3_pct70_keep)
+across all seven models. For each benchmark we report mean accuracy (Acc, %) and token reduction
+relative to the base model (Red., %; “—” marks the base reference). Concise prompt replaces the
+generic opener with the identical training instruction at inference only (no weight update); CRISP uses
+colocated LoRA adapters with zero runtime prompt. 4-Set Avg averages accuracy change (pp) and
+reduction (%) across MATH-500, AIME 2024, AIME 2025, and GPQA-D. Ties in bold are broken
+by unrounded Table 5 entries. Exact learning rates, checkpoint steps, paired problem-level bootstrap
+95% CIs, response lengths, length-capped fractions, and MMLU scores appear in Tables 5–6 and
+Appendix H.
+MATH-500
+AIME 2024
+AIME 2025
+GPQA-D
+4-Set Avg
+Method
+Acc
+Red.
+Acc
+Red.
+Acc
+Red.
+Acc
+Red.
+∆Acc
+Red.
+Qwen3-8B (Dense, 30K budget)
+Base Model
+96.9
+—
+74.2
+—
+68.8
+—
+58.7
+—
+0.0
+—
+Concise prompt 95.9 44.5%
+74.2
+23.0%
+63.3
+16.8%
+57.7 35.8%
+−1.9
+30.0%
+CRISP
+96.9
+29.5%
+75.4
+24.4% 65.4 21.3% 56.6
+34.4%
+−1.0
+27.4%
+Qwen3-14B (Dense, 30K budget)
+Base Model
+96.4
+—
+80.8
+—
+72.5
+—
+63.6
+—
+0.0
+—
+Concise prompt 96.3 54.3%
+73.8
+31.4% 67.1 28.2% 62.3 39.1%
+−3.5
+38.3%
+CRISP
+96.1
+41.1%
+76.3
+26.7%
+67.1
+24.4%
+60.0
+38.2%
+−3.5
+32.6%
+Qwen3-30B-A3B (Standard MoE, 30K budget)
+Base Model
+96.5
+—
+79.6
+—
+70.8
+—
+60.2
+—
+0.0
+—
+Concise prompt 96.2 45.9%
+77.9
+28.1% 66.7 23.4% 60.4 37.2%
+−1.5
+33.6%
+CRISP
+95.2
+27.0%
+77.5
+21.5%
+71.7
+17.8%
+62.1
+29.8%
+−0.2
+24.0%
+Qwen3.8-27B (Hybrid GDN Dense, 64K budget, paired GB300 eval)
+Base Model
+99.1
+—
+96.7
+—
+97.9
+—
+89.4
+—
+0.0
+—
+Concise prompt 98.7
+54.5%
+95.8
+50.8%
+94.2
+37.4%
+89.8
+33.7%
+−1.2
+44.1%
+CRISP
+98.7
+36.5%
+96.3
+30.9%
+96.3
+22.5%
+90.0
+19.6%
+−0.5
+27.4%
+CRISP (2.0×)
+98.2 64.2%
+94.6
+53.5% 94.6 43.7% 89.1 38.8%
+−1.6
+50.1%
+Qwen3.6-35B-A3B (Hybrid GDN MoE, 64K budget)
+Base Model
+98.9
+—
+90.0
+—
+87.5
+—
+82.7
+—
+0.0
+—
+Concise prompt 98.0 40.0%
+85.4
+37.9%
+79.6 27.8% 81.3 32.9%
+−3.7
+34.7%
+CRISP
+98.5
+26.1%
+86.7
+40.8% 85.4
+26.3%
+82.7
+30.1%
+−1.5
+30.8%
+GLM-5.3-Flash (KDA+DSA MoE, 64K budget)
+Base Model
+98.3
+—
+94.6
+—
+93.8
+—
+90.4
+—
+0.0
+—
+Concise prompt 94.9 61.8%
+85.8
+32.0% 82.1
+13.9%
+90.5 34.5%
+−5.9
+35.5%
+CRISP
+97.1
+39.1%
+90.4
+30.9%
+84.6 20.5% 89.3
+24.8%
+−3.9
+28.8%
+DeepSeek-V4.1 (MLA+CSA MoE, 552B+197B Engram, 64K budget)
+Base Model
+99.1
+—
+100.0
+—
+99.6
+—
+90.9
+—
+0.0
+—
+Concise prompt 98.6 46.7%
+96.7
+38.7% 97.9 35.6% 90.4 40.9%
+−1.5
+40.5%
+CRISP
+99.0
+41.3%
+99.2
+31.2%
+98.8
+33.9%
+91.5
+39.4%
+−0.3
+36.4%
+CRISP beats every prompt target on 4-set average accuracy for DeepSeek-V4.1 (though prompts cut
+slightly more tokens and pct70 edges it on MMLU), matches or beats all targets on 4-set average
+accuracy for GLM-5.3-Flash and Qwen3-14B, and moves from light compression to 2.0× reduction
+on Qwen3.8-27B where every prompt saturates near 43–45% (note the tradeoff is nuanced on smaller
+dense models: the 30% prompt slightly edges CRISP on Qwen3-8B, and Qwen3.8-27B 2.0× trails
+pct30/pct40 modestly in accuracy to gain extra reduction; Table 9). Third, selective distillation
+beats indiscriminate cuts (Table 10): on Qwen3-8B, CRISP strongly outperforms decoding-time
+NOWAIT (Wang et al., 2025a) on every math benchmark and on 4-set average (while NOWAIT edges
+11
+GPQA-D slightly within noise), and a DLER-style (Liu et al., 2025) truncation-penalized GRPO
+baseline (4K cap, full-parameter, ground-truth rewards, 8× rollouts/step) collapses hard on math
+at 62.8% reduction. Hard token suppression and truncation penalties cut easy and hard reasoning
+indiscriminately, severing verification loops on AIME, whereas reverse KL exerts pressure only
+where the concise teacher itself shifts probability mass.
+Stronger models compress far more cleanly.
+Compression efficiency rises with base capability
+(Table 2). On DeepSeek-V4.1, CRISP eliminates over a third of all output tokens while staying within
+noise of base on 4-set average accuracy (with a small but significant dip on pooled AIME-60; Table 6),
+and Qwen3.8-27B reaches 2.0× compression with modest average loss. Why? Stronger models
+maintain cleaner internal separation between redundant verbalization and load-bearing derivation,
+allowing the conditioned teacher to strip filler without breaking the underlying chain of thought.
+Difficulty-adaptive compression is largely internalized from the teacher.
+Consistent with the
+qualitative trend in Proposition 1, most models compress easier math benchmarks more heavily than
+harder competition sets without any explicit difficulty estimator (Table 2). However, the inference-only
+concise prompt already displays strict MATH-500 > AIME 2024 > AIME 2025 ordering across all
+seven models—indicating that CRISP primarily internalizes instruction-induced adaptivity rather
+than inventing it from scratch. Real-world exceptions also occur (Qwen3.6-35B-A3B compresses
+both AIME sets more than MATH-500, DeepSeek-V4.1 already scores slightly higher on AIME than
+MATH-500 at base, and GPQA-Diamond mixes difficulty with 4-way guessing), reinforcing that
+Proposition 1 is a qualitative intuition rather than a universal law.
+Historical full-parameter headroom results.
+On weaker models with substantial headroom such
+as DeepSeek-R1-Distill-Llama-8B (Appendix F), CRISP improves over base on all five benchmarks
+while shortening traces (and under v2 lifts AIME 2024 even with slightly longer outputs), showing
+that gains can also come from reasoning refinement and format consolidation rather than length
+reduction alone.
+5.3
+Ablation Study
+We summarize controlled mechanistic ablations on Qwen3-8B full-parameter training (Sections 5.3.1–
+5.3.5) that isolate each design choice in CRISP. Because periodic teacher refresh compounds updates
+over time, learning-rate and training-horizon sensitivity varies across model scales and architectures;
+the full cross-model LoRA ablation and checkpoint selection details appear in Appendices E and C.
+5.3.1
+How Much Compression Is Too Much? A Sweet Spot
+To isolate full-epoch compression dynamics, we run a controlled full-parameter Qwen3-8B ablation
+with the difficulty-aware v2 teacher (M=50, 30K budget; Figure 4).
+Finding: compressing up to roughly 2× is a strong operating point on MATH-500, though
+hard-benchmark sensitivity varies. On Qwen3-8B full-parameter training (v2), MATH-500
+stays near 95% up to about 2× compression, while AIME 2024 already begins declining earlier
+(∼6 pp below step 0 near the end of the shaded band) before dropping more sharply beyond 2×.
+Across our LoRA trajectories (Appendix E), Qwen3.8-27B stays near base at 2.0× (50.1% reduction,
+−1.6 pp avg), whereas more sensitive models degrade earlier on AIME 2025 (e.g., GLM-5.3-Flash
+loses −9.2 pp at 1.26× on AIME 2025, and Qwen3-14B loses −5.4 pp at 1.32× on AIME 2025).
+5.3.2
+Which Conciseness Instruction Compresses Best?
+Because the teacher’s behavior is shaped entirely by its conciseness instruction c, we compare
+five earlier instruction styles (v1–v5; Table 3) under controlled full-parameter Qwen3-8B training
+(M=50, 30K budget; note Figures 4–8 use the ablation-suite baseline snapshot, slightly distinct from
+Table 12).
+Figure 5 reveals a clear accuracy–compression frontier across instructions (v1–v5;
+r3_pct70_keep was selected in a subsequent inference-only prompt screening on Qwen3-8B and is
+12
+0
+100
+200
+300
+400
+500
+Training step
+50
+60
+70
+80
+90
+100
+Accuracy (mean@8, %)
+sweet spot (accuracy preserved)
+step 99 (this paper)
+Accuracy
+MATH-500
+AIME 2024
+0
+100
+200
+300
+400
+500
+Training step
+1.0
+1.2
+1.4
+1.6
+1.8
+2.0
+2.2
+2.4
+MATH-500 compression factor (×)
+2 ×
+sweet spot (accuracy preserved)
+step 99 (this paper)
+Compression
+Figure 4: A compression sweet spot (controlled full-parameter Qwen3-8B, v2 teacher, full epoch).
+Left: accuracy over training. Right: MATH-500 compression factor (base length / current length).
+Compression rises steadily with training; accuracy is preserved up to about 2× compression (shaded
+band), and then declines, first on the harder AIME 2024 and later on MATH-500.
+Table 3: Conciseness-instruction variants evaluated in the ablation. Each teacher prompt
+c expresses “be concise” through a different mechanism. The answer-format suffix (“The last
+line...Answer:”) is identical across variants and omitted here. Our unified main-table default
+(r3_pct70_keep, Section 5.1) combines an explicit 70% reduction target with a correctness-
+preservation guardrail.
+ID
+Mechanism
+Instruction c (abridged)
+v1
+Uniform
+Solve concisely and correctly. Be direct: avoid unnecessary elaboration,
+redundant steps, or restating the problem; focus only on the key reasoning
+steps needed to reach the answer.
+v2
+Difficulty-aware
+Solve concisely and correctly; prioritize a correct answer over brevity. Be
+direct on straightforward problems; for hard/multi-step ones do not
+over-compress: keep case analysis, edge cases, and a final check.
+v3
+Redundancy-targeted
+Write only what is needed: omit restatements, narration, and obvious
+arithmetic; keep every logically necessary step (case splits, key idea, a
+one-line check).
+v4
+Expert-reader
+Write for an expert who wants only the essential reasoning: state the key
+steps and decisive computation, skip standard-fact explanations and narration;
+include required case analysis/checks.
+v5
+Terse-structured
+Present the solution as a minimal numbered list: each step one short line, no
+prose, no restatement; keep required cases and end with a one-line
+verification.
+not plotted here). The difficulty-aware v2 instruction best preserves accuracy (+0.0 pp on MATH-500,
+−1.6 pp on AIME 2024) but compresses least (31.6% / 17.1%). The uniform v1 instruction nearly
+doubles MATH-500 compression to 57.4% (and AIME to 36.5%) for a small accuracy cost (−0.1 pp
+/ −2.7 pp), while the more prescriptive v3–v5 push compression further (up to 62.9% MATH-500
+for v3) at a larger drop (−5.4 pp on AIME for v3). In our inference-only Qwen3-8B screening
+(30K budget), r3_pct70_keep outperformed the inference-only NOWAIT baseline (Wang et al.,
+2025a) (−1.9 pp avg at 30.0% avg reduction vs. −7.3 pp avg at 23.1% avg reduction for NOWAIT),
+motivating its selection as the single uniform instruction for Table 2.
+13
+35
+40
+45
+50
+55
+60
+Token reduction (%)
+3.0
+2.5
+2.0
+1.5
+1.0
+0.5
+0.0
+Accuracy vs. base (pp)
+v1
+v2
+v3
+v4
+v5
+MATH-500
+20
+25
+30
+35
+40
+Token reduction (%)
+5
+4
+3
+2
+1
+0
+Accuracy vs. base (pp)
+v1
+v2
+v3
+v4
+v5
+AIME 2024
+v1 uniform
+v2 difficulty-aware
+v3 redundancy
+v4 expert
+v5 terse
+Figure 5: Conciseness-instruction ablation: accuracy–compression trade-off (controlled full-
+parameter Qwen3-8B, 30K budget). Each point is one instruction (v1–v5); axes are token reduction
+(%, vs. base) and accuracy change (∆Acc, pp vs. base mean@8) on a, MATH-500 and b, AIME
+2024. Upper-right is better.
+1
+10
+30
+50
+100
+Teacher update interval M
+0
+20
+40
+60
+80
+100
+Accuracy (mean@8, %)
+default
+Accuracy
+MATH-500
+AIME 2024
+1
+10
+30
+50
+100
+Teacher update interval M
+20
+0
+20
+40
+60
+Token reduction (%)
+Compression
+Figure 6: Teacher update interval M ablation (controlled full-parameter Qwen3-8B, 30K
+budget). Accuracy (left) and token reduction (right) vs. M on MATH-500 and AIME 2024. Smaller
+M compresses more aggressively but, past a point, destabilizes training; M=1 collapses. We use
+M=50 as the default (dotted line).
+5.3.3
+How Sensitive Is Compression to the Teacher Update Interval?
+The teacher update interval M (Eq. 2) controls how frequently the teacher weights are synchronized
+with the student. A larger M provides a more stable distillation target but limits progressive compres-
+sion; a smaller M pushes compression further but risks instability when the teacher chases a rapidly
+moving student. We sweep M ∈{1, 10, 30, 50, 100} on controlled full-parameter Qwen3-8B over
+a fixed horizon where M=100 never reaches its first refresh (acting as a frozen teacher). Figure 6
+reports accuracy and token reduction.
+Figure 6 reveals a clear compression–stability trade-off governed by M: M=1 collapses (MATH-
+500 drops to 60.8% with length increasing by 18.8%; AIME 2024 drops to 6.7% at roughly base
+length), mirroring the moving-target instability in Shenfeld et al. (2026); small non-trivial M (10–30)
+compresses hardest at a steep AIME cost; and the frozen teacher (M=100) preserves accuracy but
+caps compression at the base prompted policy. We adopt M=50 because it sits at the knee between
+stability and progressive compression. A matched frontier comparison between frozen and M=50
+refreshed teachers on DeepSeek-V4.1 and GLM-5.3-Flash (Appendix I, Table 15) confirms this
+mechanism: refreshing consistently unlocks roughly 9–13 pp extra reduction, preserving accuracy
+14
+0.3
+0.6
+1.0
+1.5
+Rollout temperature 
+5
+4
+3
+2
+1
+0
+Accuracy vs. base (pp)
+Accuracy change
+MATH-500
+AIME 2024
+0.3
+0.6
+1.0
+1.5
+Rollout temperature 
+17.5
+20.0
+22.5
+25.0
+27.5
+30.0
+32.5
+Token reduction (%)
+Compression
+Figure 7: Rollout temperature ablation (controlled full-parameter Qwen3-8B, 30K budget).
+Accuracy change (∆Acc vs. base mean@8, left) and token reduction (right) vs. rollout temperature τ.
+MATH-500 accuracy and compression curves are nearly flat across τ ∈[0.3, 1.5], while AIME 2024
+varies by 3.3 pp with τ=1.0 (dotted line) performing best.
+1k
+4k
+8k
+30k
+Max training rollout length (tokens)
+6
+5
+4
+3
+2
+1
+0
+Accuracy vs. base (pp)
+Accuracy change
+MATH-500
+AIME 2024
+1k
+4k
+8k
+30k
+Max training rollout length (tokens)
+15.0
+17.5
+20.0
+22.5
+25.0
+27.5
+30.0
+Token reduction (%)
+Compression
+Figure 8: Training rollout-length ablation (controlled full-parameter Qwen3-8B, 30K eval
+budget). Accuracy change (left) and token reduction (right) vs. maximum training rollout length.
+Even a 1k-token cap trains well; the 8k default (dotted line) is the best operating point, while 30k is
+worse.
+under the conservative difficulty-aware v2 prompt while crossing the knee under the more aggressive
+v1 prompt (where an optional Stage-2 RL polish can recover accuracy when labels exist).
+5.3.4
+How Sensitive Is Compression to the Rollout Temperature?
+We sweep rollout temperature τ ∈{0.3, 0.6, 1.0, 1.5} on controlled full-parameter Qwen3-8B
+(M=50, v2 instruction; Figure 7).
+CRISP is stable on MATH-500 across rollout temperatures τ ∈[0.3, 1.5] (accuracy within 0.7 pp of
+base and compression within 3 pp, 30.8–33.3%). On AIME 2024, accuracy fluctuates more (−4.9 pp
+at τ=0.3, −4.3 pp at τ=0.6, −1.6 pp at τ=1.0, and −3.8 pp at τ=1.5), so we keep τ=1.0 as the
+default (at 17.1% reduction).
+5.3.5
+How Sensitive Is Compression to the Rollout Length?
+Because CRISP optimizes a per-token KL objective rather than an outcome reward, partial trajectories
+already supply a training signal. We cap training rollout length at {1k, 4k, 8k, 30k} tokens on
+controlled full-parameter Qwen3-8B (M=50, v2) and evaluate under the common 30K eval budget
+(Figure 8).
+15
+Even a 1k-token cap, roughly a fifth of the base model’s MATH-500 length, recovers 29.8% MATH-
+500 compression with no MATH-500 accuracy loss, confirming the partial-rollout design. On AIME
+2024, however, the 8k default used in Table 2 clearly dominates (−1.6 pp, 17.1% red.) over both
+1k (−4.9 pp, 13.8% red.) and 30k (−6.5 pp, 13.8% red.; MATH-500 hits 30.5% at 30k vs. 31.6% at
+8k). The fact that raising the training cap to 30k degrades AIME 2024 by 4.9 pp suggests that the 8k
+cap also acts as an implicit regularization/length-limiting bias during training (a caveat noted in our
+claims).
+6
+Limitations and Future Work
+We note four limitations and directions for future work.
+Instruction-following dependence.
+CRISP derives its teacher signal entirely from the conciseness
+instruction c, so it requires a base model capable of following instructions. Characterizing the
+minimum instruction-following threshold needed for effective self-distillation remains open.
+Scale-dependent hyperparameters, over-compression, and remaining baselines.
+Our ablation
+(Appendix E) shows that the optimal LoRA learning rate and checkpoint horizon depend on model
+scale and architecture, and that training past each model’s compression knee erodes AIME 2025 before
+MATH-500 (on GLM-5.3-Flash, even 1.26× on AIME 2025 drops −9.2 pp). While Appendix D
+adds a 5-model prompt-budget sweep plus Qwen3-8B NOWAIT and DLER-style RL baselines,
+and Appendix I adds matched frozen-vs.-refreshed frontier comparisons, controlled length-matched
+RL+length-penalty baselines, shortest-trace SFT, LoRA entropy tracking, and standardized GPU-
+hour/memory benchmarks remain important future work.
+Later checkpoints on frontier MoEs.
+Our DeepSeek-V4.1 (552B backbone + 197B Engram)
+run achieves strong accuracy preservation (−0.3 pp at 36.4% reduction); exploring lower learning
+rates and longer training horizons on frontier MoEs (motivated by the Qwen3-14B/30B-A3B/35B-
+A3B trends in Appendix E) may yield further compression without over-compressing hard AIME
+problems.
+Extension to multi-turn agentic trajectories.
+Extending CRISP from single-turn reasoning to
+multi-turn tool-use trajectories introduces a new design axis: where to place the conciseness instruc-
+tion c (in the system prompt, re-injected per turn after tool observations, or near the final assistant
+turn) while masking tool outputs from the KL loss. Systematically evaluating placement and recency
+effects in multi-turn agentic RL environments is an important direction for future work.
+7
+Conclusion
+We presented CRISP, an on-policy self-distillation method that compresses reasoning by distilling a
+model’s own concise behavior back into its weights. Using a single uniform conciseness instruction,
+mode-seeking reverse KL, periodic teacher refresh, and colocated LoRA adapters, CRISP requires
+no ground-truth answers, no target token budgets, no difficulty estimators, and no separate teacher
+GPU server. Across seven evaluated models spanning dense, MoE, and hybrid architectures up to
+DeepSeek-V4.1 (552B MoE backbone + 197B Engram), CRISP outperforms the identical inference-
+only concise prompt on pooled AIME 2024+2025 for all seven models (by +1.3 to +3.5 pp, avg
++2.2 pp) with zero compression-prompt overhead at inference. Stronger models compress especially
+cleanly: DeepSeek-V4.1 reduces average output length by 36.4% within 0.3 pp of base on 4-set
+average (outperforming the prompt across all four benchmarks), while Qwen3.8-27B reaches 50%
+(2.0×) compression at 1.6 pp average drop. A 5-model prompt-budget sweep confirms that inference-
+only prompting saturates in a narrow band rather than dialing compression continuously, whereas
+CRISP beats all prompt targets on 4-set average accuracy for DeepSeek-V4.1, matches or beats them
+for GLM-5.3-Flash, spans past every prompt in token reduction on Qwen3.8-27B, and outperforms
+NOWAIT overall on Qwen3-8B; matched frontier comparisons confirm that periodic teacher refresh
+unlocks +8.9–13.2 pp extra reduction. Together with our theoretical analysis, paired statistical
+intervals, and scale-dependent learning-rate recipe, these results show that concise reasoning can be
+learned directly from a model’s own distribution without external supervision.

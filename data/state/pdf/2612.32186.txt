@@ -1,0 +1,1697 @@
+ReSink: Why Retaining Recurrent State Breaks
+Attention Sinks in Hybrid LLMs
+Mingfei Lu1, Xixuan Hao2, Zinuo Li3, Xichong Zhang4, Zhuo Cai1
+1University of Technology Sydney 2The Hong Kong University of Science and Technology (Guangzhou) 3The
+University of Western Australia 4The Hong Kong University of Science and Technology
+Hybrid language models interleave fixed-size linear recurrence with softmax attention to bound long-context KV-cache
+memory during serving. Yet evicting historical KV entries while retaining valid recurrent states drives hybrid models
+into severe repetition loops, whereas pure-attention controls remain stable. Across nine hybrid families, we find that
+a zero initial linear state maps any boundary word to a shared sink key and a non-zero sink value. Carrying either
+short-convolution or recurrent state across an eviction seam erases this trigger and strips the boundary sink across layers.
+Because downstream recurrent layers also depend on that non-zero sink value, zero-value virtual sinks that work on pure
+Transformers still induce state drift in hybrid models. This diagnosis leads directly to RESINK, a training-free rule that
+evaluates only the boundary token from a zero linear state while passing prefix states to all subsequent tokens. RESINK
+uses no extra KV slots or special tokens, avoids RoPE drift on pinned sinks, and adds under 0.7% latency overhead.
+Across seven KV eviction policies, three sparse routers, long-video QA, and mid-CoT reasoning, RESINK consistently
+outperforms prior sink remedies without extra KV slots. It maintains stable perplexity and loop-free generation up to 1M
+tokens, and integrates directly into unmodified vLLM and SGLang to substantially improve valid goodput.
+Date: December 22, 2026
+Correspondence: Mingfei Lu (mingfei.lu@student.uts.edu.au)
+1. Introduction
+Modern long-context architectures increasingly pair state-
+space or linear-attention layers, such as Mamba-2 (Dao &
+Gu, 2024), Gated DeltaNet (GDN) (Yang et al., 2024), and
+Kimi Delta Attention (KDA) (Team et al., 2025), with full
+softmax attention at roughly a 3:1 ratio (Lieber et al., 2024;
+Glorioso et al., 2024a; Blakeman et al., 2025; Zuo et al.,
+2025; Yang et al., 2025). While the 75% recurrent layers
+compress history into a constant-size state, the remaining
+25% attention layers still grow linearly with context length
+and account for over 90% of long-context cache memory.
+Keeping serving memory bounded at long horizons or high
+concurrency therefore relies on memory decoupling: evict-
+ing or windowing historical KV entries while retaining the
+compact recurrent state (Pan et al., 2024; Ning et al., 2026).
+In Figure 1, decoupling the KV cache from the recurrent
+state breaks generation across hybrid models. Evicting pre-
+fix KV entries while keeping valid recurrent states drives
+hybrid models into repetition loops and broken structured
+outputs, whereas pure-attention controls under the same
+zero-KV cut stay stable. Prior KV-compression methods
+do not fix this problem because they treat attention sinks
+as static KV entries independent of recurrent state. Poli-
+cies that drop early tokens, such as zero-KV offloading,
+sliding windows, value-norm pruning (Park et al., 2026),
+and dynamic sparse routers (Lu et al., 2025; Yuan et al.,
+2025; DeepSeek-AI, 2025), do not protect the initial sink,
+while carried linear states prevent a new one from forming.
+Pinning token 0 with StreamingLLM (Xiao et al., 2023) or
+SinkTrack (Liu et al., 2026a) reserves permanent KV slots
+and still loses accuracy to long-range RoPE decay, even af-
+ter positional re-indexing (Zhu et al., 2026). Attention-only
+merging and virtual-sink patches (Miller, 2023; Zhang et al.,
+2024; Tang et al., 2025) leave downstream recurrent states
+uncalibrated, so serving engines (Kwon et al., 2023; Zheng
+et al., 2023; Pan et al., 2024) must either keep full prefix
+KV alongside recurrent state or recompute evicted prefixes.
+Analyzing 18 hybrid checkpoints across nine model fam-
+ilies reveals why this happens (Figures 2 and 3). When a
+hybrid model starts from a zero linear state, upstream lay-
+ers map the first token, regardless of what word it is, to a
+nearly identical representation with a shared sink key and
+a non-zero value. When historical KV entries are evicted
+while non-zero convolution and recurrent states are carried
+over, however, the new segment’s first token looks like an
+interior token and no longer forms this sink. Moreover,
+because subsequent recurrent layers rely on that non-zero
+sink value, simply adding a zero-value virtual sink to the
+attention denominator also fails on hybrid models.
+This diagnosis points to a simple fix, RESINK, which de-
+couples boundary anchoring from state propagation. At an
+eviction seam, RESINK runs only the first token from a zero
+1
+arXiv:2612.32186v1  [cs.AI]  19 Dec 2026
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+0
+6
+12
+18
+24
+30
+Window Key Tokens
+0
+6
+12
+18
+24
+30
+Window Query Tokens
+First Token: 0.719
+(a)
+Kimi-48B: Full KV Cache
+0
+6
+12
+18
+24
+30
+Window Key Tokens
+0
+6
+12
+18
+24
+30
+Window Query Tokens
+First Token: 0.021
+(b)
+Kimi-48B: Window Eviction
+0
+6
+12
+18
+24
+30
+Window Key Tokens
+0
+6
+12
+18
+24
+30
+Window Query Tokens
+First Token: 0.766
+(c)
+Kimi-48B: Window + ReSink
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+0.0
+0.5
+1.0
+L3
+L11
+L19
+L31
+L47
+Attention Layer (Qwen3.8-27B)
+0
+25
+50
+75
+100
+Boundary Sink (%)
+1050×
+drop
+(d)
+Full KV
++ ReSink (Ours)
+Window Eviction
+4K
+16K
+64K
+256K
+1M
+Context (Rolling 4K Window)
+8
+12
+16
+20
+PG-19 Perplexity ( ↓)
+1.6× lower (0% loops)
+11.40
+(e)
+Window Eviction
++ Zero-Val Sink
++ StreamingLLM
++ ReSink (Ours)
+4 ×
+Goodput Speedup (SnapKV@10%)
+(f)
+4.2 × 4.6 × 5.0 ×
+54
+58
+62
+LongBench QA (%)
+59.2
+57.7
+59.9
+(100%)
+vLLM
+SnapKV
++ StreamLLM
++ ReSink
+Full KV
+4.0 ×
+4.2 ×
+57.3
+54.8
+61.5
+(+1.6)
+SGLang
+Figure 1. Boundary-Sink Collapse Under Hybrid KV Eviction and Recovery with RESINK. (a–c) Mean active-window causal
+attention maps on Kimi-Linear-48B: evicting prefix KV while retaining recurrent states erases the first-token sink column, and RESINK
+restores it. (d) Layer-wise boundary-sink share across Qwen3.8-27B collapses under window KV eviction and recovers at every layer with
+RESINK. (e) Continuous 4K →1M PG-19 streaming perplexity under a rolling 4K KV window, where prior sink baselines diverge past
+64K while zero-slot RESINK stays stable to 1M. (f) LongBench QA F1 versus valid goodput speedup under SnapKV@10% in vLLM and
+SGLang: StreamingLLM drops below unpatched SnapKV, whereas RESINK matches or exceeds Full-KV accuracy at 4×–5× goodput.
+linear state to rebuild a fresh sink at the boundary, while
+passing prefix states to subsequent tokens. Fused in-place
+into a single linear-attention pass, it requires no training,
+extra KV slots, or special tokens, with negligible latency
+overhead. By forming a fresh local sink with a non-zero
+value at each seam, RESINK avoids both long-range RoPE
+decay on pinned tokens and downstream recurrent-state drift.
+Our main contributions are twofold.
+Mechanistic Diagnosis. We show across 18 hybrid mod-
+els from nine families how retaining linear states erases
+boundary sinks and breaks zero-value virtual sinks.
+Training-Free Decoupling. We propose RESINK, a zero-
+slot rule with exact layer-wise sink recovery in Proposition 2,
+realized in a fused kernel that restores stability across KV
+eviction, sparse routing, multimodal reasoning, 1M-token
+streaming, and unmodified vLLM and SGLang serving.
+2. Related Work
+Hybrid Sequence Architectures. Modern foundation mod-
+els combine linear recurrence, such as Mamba-2/3 (Dao &
+Gu, 2024; Lahoti et al., 2026), GDN (Yang et al., 2024),
+and KDA (Team et al., 2025), with softmax attention to
+balance O(1) memory and exact recall. These layers are
+interleaved either sequentially (Lieber et al., 2024; Glorioso
+et al., 2024b;a; Ren et al., 2024; Blakeman et al., 2025;
+Yang et al., 2025) or in parallel (Dong et al., 2024; Zuo
+et al., 2025). Although recurrent layers compress history
+into tens of megabytes, the remaining 25% attention layers
+still incur O(L) KV growth. Prior architectural work largely
+treats the two pathways as independent, leaving unexamined
+how upstream recurrent state alters downstream attention
+boundaries when KV history is truncated.
+Attention Sinks, Calibration, and Virtual Sinks. In pure
+Transformers, causal masking breaks token-0 symmetry
+and concentrates excess probability on the initial token,
+closely linked to massive activations (Xiao et al., 2023;
+Sun et al., 2024; Gu et al., 2024; Barbero et al., 2025);
+Dong et al. (2024) absorb this mass with pretrained meta-
+tokens. At inference time, ACT (Yu et al., 2024) damps mid-
+sequence sink attention, while SinkTrack (Liu et al., 2026a)
+enriches a pinned token-0 entry via prefix cross-attention.
+Although QK-Norm (Dehghani et al., 2023) and gated atten-
+tion (Qiu et al., 2025; 2026) suppress activation spikes by
+framing sinks as outlier-driven rescaling and were reported
+to be attention-sink-free, subsequent analyses (Sun et al.,
+2026; Park et al., 2026) and our measurements show that
+low-norm directional boundary sinks still persist. Because
+pure-Transformer sinks act mainly as passive denomina-
+tor normalizers, sparse attention designs often inject scalar
+zero-value virtual sinks (v0 = 0) akin to Softmax-1 (Miller,
+2023). SinkState (Jiang et al., 2026) identified low-rank “lin-
+ear attention sinks” inside recurrent states to compress state
+memory via online SVD. In contrast, we show that down-
+2
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+stream softmax sinks in hybrids originate upstream from
+zero-state linear truncation and supply a non-zero residual
+bias (π0WO(gt ⊙v∗)̸ = 0), explaining why prefix carry-
+over strips them and why zero-value sinks fail on hybrids.
+KV Eviction, Sparse Routing, and Hybrid Serving.
+Training-free KV evictors, including H2O (Zhang et al.,
+2023), TOVA (Oren et al., 2024), SnapKV (Li et al., 2024),
+PyramidKV (Cai et al., 2024), DuoAttention (Xiao et al.,
+2025), CriticalKV (Feng et al., 2025), ValueDiff (Park
+et al., 2026), R-KV (Cai et al., 2025), and ThinKV (Ra-
+machandran et al., 2025), assume pure-Transformer geom-
+etry. Cache merging (CaM (Zhang et al., 2024)), com-
+pensation tokens (RazorAttention (Tang et al., 2025)), and
+sparse routers (MoBA (Lu et al., 2025), NSA (Yuan et al.,
+2025), DSA (DeepSeek-AI, 2025), RiRoPE (Zhu et al.,
+2026)) share this assumption. On hybrid models, low-norm
+early anchors are mis-evicted by ValueDiff, diluted 1/|E|
+by RazorAttention and MoBA, and left unrecovered by
+CaM, whereas learned predictors such as GateSight (Li
+et al., 2026) train auxiliary MLPs rather than fixing bound-
+ary desynchronization.
+Engines such as vLLM (Kwon
+et al., 2023), SGLang (Zheng et al., 2023), Marconi (Pan
+et al., 2024), AVMP (Nguyen, 2026), and Tail-Replay (Liu
+et al., 2026c) optimize state paging or couple recurrent
+states to full KV caches. Spool (Ning et al., 2026) ex-
+pires old recurrent blocks yet relies on +1-slot sink pin-
+ning (StreamingLLM), which suffers post-RoPE drift and
+uncleaned seam convolutions. Modular KV reuse meth-
+ods (Gim et al., 2023; Yao et al., 2024; Hu et al., 2024; Liu
+et al., 2026d;b) handle > 1-sink competition under full KV;
+RESINK resolves the 0-sink failure under KV eviction.
+3. Mechanistic Diagnosis and RESINK
+3.1. Problem Setup
+Consider an L-layer hybrid language model that interleaves
+linear recurrence layers Llin with full-attention layers Lattn.
+Let h(l)
+t
+∈RD denote the residual hidden state of token t
+entering layer l. At each linear layer l ∈Llin, the projected
+input zt = Win Norm(h(l)
+t ) first passes through an unbi-
+ased depthwise short convolution of width W and a SiLU
+activation to produce (qt, kt, vt):
+ut,c =
+W −1
+∑︂
+m=0
+wc,mzt−m,c,
+˜zt = SiLU(ut) ↦→(qt, kt, vt).
+(1)
+Given (qt, kt, vt), the layer updates its recurrent state (αt ∈
+(0, 1), diagonal in KDA; βt > 0) and reads out ot:
+St = αtSt−1(I −βtktk⊤
+t ) + βtvtk⊤
+t ,
+ot = Stqt.
+(2)
+Finally, a gated projection writes ot back into the Pre-Norm
+residual stream before the FFN:
+h(l)
+mid,t = h(l)
+t
++ Wout GateNorm(ot),
+h(l+1)
+t
+= h(l)
+mid,t + FFN
+(︁
+Norm(h(l)
+mid,t)
+)︁
+.
+(3)
+At each downstream full-attention layer l ∈Lattn, h(l)
+t
+passes through an entry RMSNorm and key–value projec-
+tions (WK, WV ) to append (k(l)
+t , v(l)
+t ) to the KV cache.
+KV-Eviction Serving Setting.
+After processing a prefix,
+a serving engine bounds memory by truncating, evicting, or
+sparsely routing each attention layer’s historical KV cache
+down to M ≥0 retained entries (K(l)
+mem, V (l)
+mem), while pre-
+serving each linear layer’s compact cross-segment state: the
+short-convolution buffer C(l)
+pre = [z−1, . . . , z−(W −1)] and
+the recurrent state matrix S(l)
+pre ∈Rdv×dk. The model then
+processes a new token segment X = (x0, x1, . . . , xT −1).
+In the remainder of this section, we trace how a zero initial
+linear state generates a shared boundary sink in downstream
+attention (§3.2), why carrying non-zero (Cpre, Spre) across
+an eviction seam strips this sink via a dual-channel AND-
+gate (§3.3), why zero-value virtual sinks fail to repair hybrid
+models (§3.4), and how decoupling boundary formation
+from state propagation yields RESINK (§3.5); Figure 2 maps
+each stage onto the hybrid operator graph.
+3.2. State-Triggered Boundary Anchoring
+We first analyze a clean boundary starting from zero linear
+state (Cpre, Spre) = (0, 0). How do diverse ordinary words
+at t = 0 acquire a shared directional anchor even in posi-
+tionless (NoPE) and base models with no special tokens or
+convolution biases (Figure 3(a), Appendix Figure 5)?
+Proposition 1 (Zero-Bias Variance Truncation Shift). Let
+token projections {zt,c} across ordinary words satisfy
+E[zt,c] = 0, E[z2
+t,c] = σ2
+c > 0, and E[zp,czr,c] = 0 for
+p̸ = r. Comparing a clean boundary (Cpre = 0) against a
+dirty boundary (Cpre̸ = 0), the pre-activation u0,c preserves
+E[u0,c] = 0 but drops in second moment:
+uclean
+0,c
+= wc,0z0,c ⇒E
+[︁
+(uclean
+0,c )2]︁
+= w2
+c,0σ2
+c,
+udirty
+0,c = wc,0z0,c +
+W −1
+∑︂
+m=1
+wc,mz−m,c
+⇒E
+[︁
+(udirty
+0,c )2]︁
+=
+(︂
+w2
+c,0 +
+W −1
+∑︂
+m=1
+w2
+c,m
+)︂
+σ2
+c.
+(4)
+Applying the Taylor expansion around u = 0, SiLU(u) =
+uσ(u) = 1
+2u+ 1
+4u2 +O(u4), the odd linear term cancels in
+expectation while the quadratic term converts this variance
+3
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+(a) Hybrid Architecture and Cross-Layer Dataflow
+\(N\times\)
+RMSNorm
+Linear
++
+\(h_t^{(L)}\)
+\(1\times\)
+RMSNorm
+Full Attn
++
+RMSNorm
+FFN
++
+\(N\times\)
+RMSNorm
+Linear
++
+RMSNorm
+FFN
++
+\(\mathbf{x}_0\)
+\(x_1\)
+···
+\(x_{T-1}\)
+Upper Linear (\(S_t\))
+\(+\,\pi_0 W_O(g_t \odot v_0)\)
+Full-Attention Block
+Linear (\(W_O\))
+×
++
+\(\pi_0 v_0\)
+\((1-\pi_0)\sum \tilde{\alpha}_j v_j\)
+Softmax Attention
+\(\mathbf{KV}_{\text{mem}}\)
+Evicted
+\(q_t\)
+\(k_t\)
+\(v_t\)
+\(\sigma\)
+Linear
+Linear
+Linear
+Linear
+Entry RMSNorm
+\(h_0^{(l)} =\) \(\lambda_l \mathbf{u}_1\) \(+\,\varepsilon_0\)
+SwiGLU FFN Block
+Linear (\(W_{\text{dn}}\)
+×
+Linear
+Linear
+\(\sigma\)
+RMSNorm
+\(h_{\text{mid}}^{(l)}\)
+Linear Token Mixer
+Linear
+×
+RMSNorm
+Gated Recurrence
+1b
+Ch. B: \(S_{\text{pre}}\)
+L2
+\(q\)
+\(k\)
+\(\sigma\)
+\(\sigma\)
+\(v\)
+\(\alpha\)
+\(\beta\)
+\(\sigma\)
+Conv1D
+Conv1D
+1a
+Ch. A: \(C_{\text{pre}}\)
+Linear
+Linear
+Linear
+Linear
+4
+3
+2
+1
+Zero state
++
+St
+0
+0
+0
+z0
+Carried state
++
+St
+z0
+ReSink
++
+St
+0
+0
+0
+z0
+x0
+x1
+x2
+xT−1
+(b) Layer-Wise Sink Formation, Erasure, and Recovery
+Stable upper state
+ht
++ content
+hmid,t
+π0WO(gt ⊙ v∗) ≠ 0
+Sink forms
+x0
+k∗,  v∗ ≠ 0
+High π0
+Shared anchor
+FFN boundary spike
+RMSNorm
+h0 = λlu1 + ε0
+Clean boundary
+Δμ < 0
+Cpre = 0　Zero padding
+Spre = 0　Rank-1 S0
+Upper state drifts
+ht
++ content
+hmid,t
+π0WO(gt ⊙ v0) → 0
+Sink erased
+x0
+k0,  v0
+π0 → 0
+Token-specific
+Spike suppressed
+RMSNorm
+λl → 0,  h0 ≈ ε0
+Boundary masked
+No shift
+Cpre supplies past inputs
+Spre shifts the readout o0
+Anchor bias restored
+ht
++ content
+hmid,t
+π0 WO(gt ⊙ v∗) ≠ 0
+Sink restored
+x0
+k∗,  v∗ ≠ 0
+High π0
+Self only at x0
+FFN spike restored
+RMSNorm
+h0
+ReSink = h0
+clean
+Isolate x0 only
+Δμ < 0
+Cpre ↦ 0 at x0
+Spre ↦ 0 for o0
+ReSink Prefix memory (Cpre, Spre, KVmem)
+⋯
+Rule 3
+Rule 1
+Rule 2
+Figure 2. Boundary-sink formation, carried-state erasure, and RESINK recovery in an N:1 hybrid architecture. (a) Forward pass
+from lower linear and FFN blocks through full attention to upper linear layers across stages 1–4 and channels 1a–1b. (b) At segment start
+x0, a zero state triggers FFN boundary neurons to form a shared non-zero sink (k∗, v∗), whereas carried prefix states mask this trigger
+and cause upper-state drift. RESINK (Rules 1–3) isolates only x0 to restore the sink while passing prefix memory to t ≥1.
+drop into a deterministic, word-independent shift:
+∆µc = E
+[︁
+˜zclean
+0,c
+−˜zdirty
+0,c
+]︁
+= −σ2
+c
+4
+W −1
+∑︂
+m=1
+w2
+c,m + O(σ4
+c) < 0.
+(5)
+Passing the shifted (q0, k0, v0) into Eq. (2) under zero re-
+current state (Spre = 0) collapses S0 to a rank-1 matrix and
+yields a clean readout free of historical interference:
+Sclean
+0
+= β0v0k⊤
+0
+⇒oclean
+0
+= β0(k⊤
+0 q0) v0.
+(6)
+Because (q0, k0, v0) share the deterministic shift ∆µ, oclean
+0
+injects a word-independent offset into the residual stream
+(Eq. (3)), activating sparse boundary-detector neurons in
+downstream FFNs (Appendix B; Table 6).
+Across ordinary words at t = 0, these FFN neurons write
+a shared boundary vector along unit direction u1 ∈RD
+(∥u1∥2 = 1) with amplitude λl > 0, so the hidden state en-
+tering downstream attention layer l ∈Lattn decomposes
+as h(l),clean
+0
+= λlu1 + ε0, where the token-dependent
+residual ε0 ∈RD satisfies ∥ε0∥2 ≪λl. Applying en-
+try RMSNorm(x) =
+√
+D γ ⊙(x/∥x∥2) with learnable
+scale γ ∈RD and elementwise product ⊙, factoring out
+λl > 0 cancels the amplitude and suppresses ε0 into a token-
+independent vector ¯h∗:
+RMSNorm
+(︁
+h(l),clean
+0
+)︁
+=
+√
+D γ ⊙
+u1 + λ−1
+l
+ε0
+∥u1 + λ−1
+l
+ε0∥2
+≈
+√
+D (γ ⊙u1) ≜¯h∗.
+(7)
+Projecting ¯h∗through (WK, WV ) maps any initial word
+to nearly the same sink key k∗= WK¯h∗(up to optional
+QK-Norm) and a non-zero sink value v∗= WV ¯h∗̸ = 0.
+Because Eq. (7) only requires relative dominance (λl ≫
+∥ε0∥2) rather than extreme activation spikes, directional
+sinks persist in QK-Norm and gated hybrids (Figure 3(a)),
+while their modest early-layer value norms explain why
+ValueDiff (Park et al., 2026) prunes token 0 (Table 1).
+3.3. How Carried States Erase the Boundary Sink
+When historical KV is evicted while non-zero prefix states
+(Cpre, Spre)̸ = (0, 0) are retained, evaluating Eqs. (1)–(2)
+at segment start t = 0 exposes two coupled carry-over
+pathways. Channel A (Cpre̸ = 0) restores the prefix con-
+volution taps ∑︁W −1
+m=1 wc,mz−m,c in Eq. (1), eliminating the
+variance-truncation shift ∆µc of Proposition 1. Channel B
+(Spre̸ = 0) perturbs the clean readout oclean
+0
+in Eq. (6) with a
+4
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+0
+25
+50
+75
+100
+H0 Rank-1 Consistency (%)
+Qwen3.8-27B
+Granite-4.0
+Qwen3.6-35B
+Kimi-48B
+Nemotron-4B
+Zamba2-1.2B
+Falcon-H1
+75.0%
+63.1%
+48.3%
+44.6%
+35.4%
+29.1%
+22.4%
+99.7–100%
+(a)
+Carried State
+Zero State
++ ReSink
+L3
+L7
+L11 L15 L19 L23 L27 L31
+Attention Depth (Qwen3.5-9B)
+0.0
+0.3
+0.6
+0.9
+Content KL ( ↓)
+2.2×
+lower
+(b)
+Carried State
++ ReSink (Ours)
+L3: 0.00
+1
+2
+4
+8
+16
+32
+64
+Steps After Attention (t)
+0
+5
+10
+15
+20
+State Drift ‖ΔSt‖/‖St‖ (%)
+20.7% drift
+0.0% drift
+(c)
+Zero-Val (9B Peak)
+Zero-Val (9B Mean)
+Zero-Val (4B Mean)
++ ReSink (Ours)
+Figure 3. Mechanistic verification of boundary anchoring, distortion cascade, and virtual-sink drift. (a) Across 80 ordinary words
+without special tokens, zero states align H0 onto a rank-1 anchor across seven hybrids; carried states collapse this alignment, and RESINK
+restores it exactly. (b) On Qwen3.5-9B, content-attention KL compounds from L3 to L15–L19 under carried states, and RESINK cuts it
+by 2.2×. (c) A zero-value virtual sink drives persistent drift in downstream states St, whereas RESINK keeps drift at zero.
+non-zero carry-over term:
+o0 =
+β0(k⊤
+0 q0) v0
+⏞
+⏟⏟
+⏞
+zero-state intrinsic term
++ α0Spre(I −β0k0k⊤
+0 )q0
+⏞
+⏟⏟
+⏞
+cross-segment state carry-over
+.
+(8)
+Either non-zero pathway breaks the zero-state trigger of
+§3.2, silencing FFN boundary neurons (λl →0), prevent-
+ing downstream RMSNorm from suppressing the token-
+dependent residual ε0, and erasing (k∗, v∗) across layers.
+Once stripped at shallow layers, this missing sink cascades
+through intermediate linear recurrences: while content-
+token attention distribution at shallow L3 remains initially
+unwarped (0.00 KL), residual shifts compound across depth
+into severe mid-to-deep attention distortion (0.86 KL at L15–
+L19), which RESINK cuts by 2.2× (Figure 3(b)). Moreover,
+the 2 × 2 channel ablation in Table 2 confirms a strict logi-
+cal AND-gate: isolating only Channel A or only Channel B
+leaves boundary erasure unresolved, whereas isolating both
+channels restores generation.
+3.4. Why Zero-Value Virtual Sinks Fail on Hybrids
+Before modifying upstream linear layers, a natural short-
+cut is to patch attention directly by adding a zero-value
+virtual sink (v0 = 0, akin to Softmax-1 (Miller, 2023)) to
+the softmax denominator, which incurs zero KV slots and
+zero RoPE drift. We show why this shortcut rescues pure
+Transformers yet fails on hybrids, establishing that both k∗
+and the non-zero v∗must be reconstructed (Appendix B).
+Inside a downstream full-attention layer l ∈Lattn, consider
+any subsequent token t ≥1 whose query qt attends to the
+boundary entry (k0, v0) from §3.2–3.3 and active tokens j ∈
+{1, . . . , t} (for M = 0; any retained M > 0 entries enter B
+identically). Writing attention logits as st,j = q⊤
+t kj/√dk,
+we define the boundary and content partition terms and
+boundary attention share:
+A = est,0,
+B =
+t
+∑︂
+j=1
+est,j,
+π0 =
+A
+A + B .
+(9)
+Splitting out j = 0 from standard softmax attention yields
+the exact output decomposition:
+yt =
+t
+∑︂
+j=0
+est,j
+A + B vj = π0v0 + (1 −π0)
+t
+∑︂
+j=1
+˜αt,jvj,
+˜αt,j = est,j
+B .
+(10)
+Writing WO(gt ⊙yt) (with output projection WO and op-
+tional output gate gt) back into the residual stream gives:
+h(l)
+mid,t = h(l)
+t
++ π0 WO(gt ⊙v0)
+⏞
+⏟⏟
+⏞
+boundary residual bias
++ (1 −π0) WO
+(︂
+gt ⊙
+t
+∑︂
+j=1
+˜αt,jvj
+)︂
+,
+(11)
+which enters subsequent linear layers after the FFN. Equa-
+tions (10)–(11) separate two failure regimes.
+Vanilla carried-state eviction.
+Erasing k∗lowers the
+boundary logit by ∆s = sclean
+t,0
+−sdirty
+t,0
+> 0, driving the
+boundary share down exponentially:
+πdirty
+0
+=
+πclean
+0
+e−∆s
+πclean
+0
+e−∆s + (1 −πclean
+0
+) →0.
+(12)
+As πdirty
+0
+→0, both the content scaling (1 −π0) and the
+boundary residual bias π0WO(gt ⊙v∗) disappear.
+Zero-value virtual sinks (v0 = 0).
+Adding a virtual logit
+essink to the softmax denominator restores the content scaling
+(1 −πsink) in Eq. (10), which suffices to recover generation
+on pure-attention Transformers despite omitting v0. Across
+5
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+hybrid families, however, deleting the non-zero boundary
+bias π0WO(gt ⊙v∗) in Eq. (11) perturbs the residual stream
+entering subsequent linear layers, shifting their (qt, kt, vt)
+projections and write gates βt and compounding into persis-
+tent recurrent-state divergence in St (Figure 3(c), Table 1,
+and Appendix Table 7).
+3.5. Exact Boundary–State Decoupling (RESINK)
+Decoupling Primitive and Zero-Error Guarantee.
+Equations (8) and (11) motivate a simple remedy: decouple
+boundary anchoring at t = 0 from state propagation at
+t ≥1. Using only the serving engine’s chunk-start index
+pos0, RESINK requires no special-token matching, weight
+updates, or KV-layout changes. At pos0 in every layer l, it
+applies three training-free rules:
+Rule 1 (Channel A isolation). Apply native zero left-
+padding (Cpre ↦→0) at pos0.
+Rule 2 (Channel B isolation). Compute the linear readout
+at pos0 from zero state (Spre ↦→0),
+oresink
+0
+= β0(k⊤
+0 q0) v0,
+(13)
+while forwarding Spre verbatim to t ≥1 so prefix memory
+is preserved without injecting boundary-shifted writes.
+Rule 3 (Attention row-0 mask). When M > 0 sparse
+KV entries are retained, set mask[0, : M] = False so pos0
+attends strictly to itself. All t ≥1 tokens still attend to
+100% of [Kmem, K0..t].
+Proposition 2 (Exact Zero-Error Boundary Recovery). For
+any hybrid sequence model with arbitrary prefix states
+(Cpre, Spre) and retained KV cache of length M
+≥0,
+RESINK satisfies ∥h(l)
+0 (resink) −h(l)
+0 (clean)∥∞= 0 for
+every layer l = 0, . . . , L −1, and recovers exact pre-
+RoPE boundary keys and values (k(l),resink
+0
+, v(l),resink
+0
+) =
+(k(l),clean
+0
+, v(l),clean
+0
+) at every attention layer l ∈Lattn.
+Proof sketch. We proceed by induction on l (full proof in Ap-
+pendix A). Rules 1–2 remove all dependence on (Cpre, Spre)
+at t = 0 in Eq. (8). Rule 3 restricts row 0 to pure self-
+attention, whose softmax weight is identically 1, so the
+attention output equals v(l)
+0
+regardless of position offset un-
+der either RoPE or NoPE. Measurements across all tested
+hybrid families confirm exact boundary recovery.
+Comparison Against Existing Sink Remedies.
+Among
+training-free remedies, zero-value virtual sinks omit the non-
+zero boundary residual bias in Eq. (11) (§3.4). Merging and
+calibration heuristics (Yu et al., 2024; Tang et al., 2025)
+dilute or only rescale attention weights without restoring
+(k∗, v∗). Sink pinning (Xiao et al., 2023; Ning et al., 2026)
+is the strongest training-free alternative, retaining the initial
+token’s KV entry across eviction seams. In-place recon-
+struction via RESINK improves on sink pinning in three
+ways. First, it incurs zero KV-slot tax, enabling pure O(1)
+zero-KV offloading. Second, it eliminates the RoPE gap by
+placing pos0 adjacent to active tokens, avoiding 8K–16K
+post-RoPE drift in serving caches (Figures 1(e–f) and 4(a)).
+Third, it clears evicted prefix tails from Cpre across stacked
+linear layers, preventing seam contamination on NoPE hy-
+brids (Tables 1 and 2).
+Efficient Implementation.
+Rather than splitting t = 0
+and t ≥1 into two linear-attention calls, we launch the stan-
+dard Flash-Linear-Attention kernel once over [1..T −1] and
+compute O[pos0] with a lightweight Triton kernel, keeping
+operator latency overhead under 0.7% (Appendix C).
+4. Experiments
+4.1. Experimental Setup
+Models and Benchmarks.
+We test five hybrid mod-
+els: Qwen3.8-27B, Qwen3.6-35B-A3B (Yang et al., 2024;
+2025), Kimi-Linear-48B (Team et al., 2025), Nemotron-
+3.5-30B (Dao & Gu, 2024; Blakeman et al., 2025), and
+GLM-5.3-Flash (GLM-5 Team et al., 2026), alongside pure-
+attention Qwen3-4B as a control. Text evaluations use Long-
+Bench (Bai et al., 2024) for QA and code, while 1M-token
+scaling uses PG-19 (Rae et al., 2020) and RULER (Hsieh
+et al., 2024). Long-video tests run on Video-MME (Fu
+et al., 2025) and MLVU (Zhou et al., 2025); mid-CoT
+reasoning runs on GSM8K (Cobbe et al., 2021), MATH-
+500 (Hendrycks et al., 2021), and HumanEval (Chen et al.,
+2021). Each benchmark pairs its official score with the 4-
+gram loop rate. Serving experiments on vLLM (Kwon et al.,
+2023) and SGLang (Zheng et al., 2023) record peak KV
+memory, latency, and valid goodput (Appendix D.4).
+Eviction Regimes and Baselines. Text KV eviction cov-
+ers seven policies: 0-KV offloading, sliding windows,
+ValueDiff (Park et al., 2026), SnapKV (Li et al., 2024),
+TOVA (Oren et al., 2024), R-KV (Cai et al., 2025), and
+H2O (Zhang et al., 2023). Dynamic sparse routing tests
+MoBA (Lu et al., 2025), NSA (Yuan et al., 2025), and Top-
+K DSA (DeepSeek-AI, 2025), while video KV pruning tests
+VisCache (Wang et al., 2026) and InfiniPot-V (Kim et al.,
+2025). Zero-slot sink baselines are CaM (Zhang et al., 2024),
+Zero-Val Sink (Miller, 2023), and ACT (Yu et al., 2024);
+single-slot baselines are Comp-Token (Tang et al., 2025),
+StreamingLLM (Xiao et al., 2023), SinkTrack (Liu et al.,
+2026a), and RiRoPE-Infer (Zhu et al., 2026). Multimodal
+comparisons add VAR (Kang et al., 2025), LSG (Choi et al.,
+2026), and StreamingVLM (Xu et al., 2026). Full setup
+details are in Appendix C.
+6
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+Table 1. Official LongBench QA and Code KV Eviction (1,650 Samples / Model). Cells report QA F1 / Code EditSim (%) across four
+eviction backbones and eight training-free sink methods: QA averages all six English QA tasks (NarrativeQA, Qasper, MultiFieldQA-en,
+HotpotQA, 2WikiMQA, MuSiQue; n=1,150), and Code evaluates RepoBench-P (n=500).
+Model
+Method (Extra KV)
+0-KV
+Window@5%
+ValueDiff@5%
+SnapKV@5%
+Qwen3.8-27B
+Vanilla (0)
+3.13 / 43.71
+11.43 / 47.93
+26.85 / 56.02
+22.20 / 56.59
+(GDN, RoPE)
+CaM (0)
+—
+11.77 / 47.62
+28.31 / 56.33
+22.38 / 56.57
+Comp-Token (+1)
+3.18 / 43.81
+11.54 / 47.82
+26.49 / 55.84
+21.73 / 56.67
+Zero-Val Sink (0)
+7.48 / 47.51
+15.19 / 50.61
+25.44 / 55.42
+20.79 / 55.00
+ACT (0)
+15.21 / 51.14
+19.08 / 53.16
+24.69 / 55.28
+21.10 / 56.48
+SinkTrack (+1)
+15.77 / 54.12
+20.65 / 56.22
+28.04 / 57.03
+21.90 / 56.73
+StreamingLLM (+1)
+16.02 / 54.04
+20.57 / 56.09
+28.14 / 56.82
+21.93 / 56.93
+RESINK (0, Ours)
+18.43 / 54.72
+19.95 / 56.01
+27.86 / 55.86
+23.66 / 56.59
+Qwen3.6-35B-A3B
+Vanilla (0)
+7.73 / 40.68
+12.31 / 44.44
+19.70 / 51.93
+17.67 / 52.60
+(GDN, RoPE, MoE)
+CaM (0)
+—
+12.15 / 44.82
+19.67 / 52.16
+17.67 / 51.57
+Comp-Token (+1)
+7.08 / 40.53
+12.14 / 45.30
+18.96 / 52.06
+18.01 / 52.32
+Zero-Val Sink (0)
+9.23 / 45.53
+13.78 / 49.12
+19.68 / 51.02
+17.88 / 50.16
+ACT (0)
+15.27 / 46.96
+15.93 / 48.97
+20.19 / 49.41
+18.54 / 50.90
+SinkTrack (+1)
+11.30 / 52.28
+14.59 / 53.89
+20.12 / 51.29
+17.73 / 52.60
+StreamingLLM (+1)
+11.44 / 51.95
+14.71 / 53.52
+19.88 / 51.86
+17.70 / 52.47
+RESINK (0, Ours)
+18.87 / 53.97
+20.05 / 54.98
+22.17 / 53.50
+20.23 / 53.74
+Kimi-Linear-48B
+Vanilla (0)
+13.58 / 42.40
+16.14 / 42.93
+19.36 / 42.83
+22.17 / 44.52
+(KDA, NoPE)
+CaM (0)
+—
+15.80 / 42.98
+19.37 / 43.27
+21.34 / 44.15
+Comp-Token (+1)
+13.40 / 42.46
+16.12 / 43.44
+19.29 / 42.97
+22.30 / 44.53
+Zero-Val Sink (0)
+19.50 / 43.95
+21.22 / 44.04
+25.30 / 43.59
+22.15 / 44.50
+ACT (0)
+13.67 / 42.23
+15.64 / 42.48
+18.31 / 43.68
+18.73 / 43.75
+SinkTrack (+1)
+20.51 / 44.93
+21.19 / 44.94
+25.75 / 44.08
+22.72 / 44.81
+StreamingLLM (+1)
+19.99 / 45.00
+20.88 / 45.01
+25.27 / 44.50
+22.17 / 44.52
+RESINK (0, Ours)
+20.58 / 45.03
+22.35 / 45.10
+25.37 / 44.54
+22.50 / 45.70
+Nemotron-3.5-30B
+Vanilla (0)
+16.37 / 43.77
+19.08 / 44.47
+18.54 / 45.08
+23.25 / 45.18
+(Mamba-2, NoPE)
+CaM (0)
+—
+19.13 / 44.71
+19.07 / 44.41
+22.87 / 45.24
+Comp-Token (+1)
+16.46 / 43.84
+19.47 / 44.87
+18.70 / 44.66
+22.95 / 45.39
+Zero-Val Sink (0)
+15.95 / 44.60
+19.19 / 44.35
+18.76 / 44.97
+23.13 / 45.41
+ACT (0)
+16.37 / 43.78
+19.08 / 44.46
+18.54 / 45.09
+23.25 / 45.18
+SinkTrack (+1)
+16.33 / 44.60
+19.24 / 44.91
+18.67 / 44.98
+23.18 / 45.43
+StreamingLLM (+1)
+16.20 / 45.07
+19.38 / 44.78
+18.70 / 45.44
+23.22 / 45.20
+RESINK (0, Ours)
+20.43 / 45.34
+21.42 / 45.25
+21.12 / 45.62
+23.99 / 45.68
+4.2. KV Eviction and Zero-KV Offloading
+Table 2. Dual-Channel Ablation on LongBench-QA (F1%,
+n=400).
+Isolating only ShortConv (Ch. A) or recurrent state
+(Ch. B) fails; clearing both (RESINK) restores accuracy.
+Model
+Unrep.
+Ch. A
+Ch. B
+RESINK
+(a) Pure 0-KV Prefix Offloading
+Qwen3.8-27B
+1.53
+2.47
+2.20
+31.33
+Qwen3.6-35B
+9.87
+8.19
+9.82
+30.40
+Kimi-48B
+14.46
+16.44
+15.55
+25.13
+Nemotron-30B
+23.79
+22.02
+24.92
+33.37
+(b) Window@5% KV Eviction
+Qwen3.8-27B
+12.81
+14.58
+12.39
+29.32
+Qwen3.6-35B
+13.00
+14.26
+14.77
+28.63
+Kimi-48B
+15.01
+17.02
+16.27
+26.65
+Nemotron-30B
+27.32
+27.24
+28.03
+32.91
+Table 1 reports six-task LongBench (Bai et al., 2024) QA
+and RepoBench-P under 0-KV and three 5% eviction poli-
+cies. Zero-slot patches (CaM, Zero-Val Sink, and ACT) act
+only inside softmax attention, leaving the carried recurrent
+state intact. That carried state suppresses sequence-start
+activations, so the boundary token never produces the high-
+norm sink key that softmax heads expect. StreamingLLM
+and SinkTrack supply an external sink by pinning the first
+prefix token, but RoPE rotation over a long evicted prefix
+weakens its score against late queries. RESINK instead iso-
+lates the recurrent state at the boundary, forming a fresh
+sink at the query start with zero extra KV slots. On Qwen
+models, RESINK ranks first on most columns.
+The gap is widest on Nemotron, where Mamba-2 layers out-
+number softmax layers. Patching sparse KV slots leaves the
+Mamba-2 boundary state untouched, so every softmax-only
+patch stalls near Vanilla. Isolating the Mamba-2 boundary
+in RESINK beats all baselines on every QA and code col-
+umn. On Kimi, NoPE avoids positional decay on the pinned
+token: SinkTrack scores slightly higher on ValueDiff@5%
+and SnapKV@5% QA, while RESINK leads 0-KV, Win-
+dow@5%, and all code columns. Appendix Table 8 extends
+this protocol to TOVA, R-KV, and H2O at 5%, alongside
+Tail-Replay comparisons in Appendix Table 9. Those O(L2)
+score evictors run 1.9× slower at 32K and naturally keep
+token 0, yet RESINK still leads QA on 9/12 cells.
+Sink formation requires the boundary token to reach softmax
+layers with a clean sequence-start state. If either the short
+convolution (Channel A) or the recurrent matrix (Channel B)
+leaks prefix state into the residual stream, the token still
+behaves like an interior step. In Table 2, isolating Channel A
+alone under 0-KV gives 2.47% on Qwen3.8 and Channel B
+alone gives 2.20%; clearing both together restores 31.33%.
+Qwen3.6, Kimi and Nemotron follow the same pattern under
+both 0-KV and Window@5%.
+4.3. Dynamic Sparse-Attention Routing
+Dynamic sparse-attention routers lose the boundary sink
+even when the full KV cache remains in memory. Whenever
+top-k routing skips the initial block, softmax heads lose their
+sequence-start sink while carried recurrent state prevents
+7
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+Table 3. Dynamic Sparse-Attention Routing on LongBench-QA (n=400, F1%). Boundary repair across MoBA, NSA, and Top-K
+DSA on four hybrid models with zero extra KV slots.
+Model
+Method
+MoBA (B=16)
+NSA (Val-Idx)
+Top-K DSA
+Qwen3.8-27B
+Vanilla
+26.51
+30.79
+31.76
++RESINK
+30.29 (↑3.78)
+35.27 (↑4.48)
+34.74 (↑2.98)
+Qwen3.6-35B-A3B
+Vanilla
+20.80
+20.37
+23.57
++RESINK
+24.80 (↑4.00)
+22.75 (↑2.38)
+29.38 (↑5.81)
+Nemotron-3.5-30B
+Vanilla
+34.43
+27.34
+34.47
++RESINK
+35.42 (↑0.99)
+33.37 (↑6.03)
+36.00 (↑1.53)
+GLM-5.3-Flash
+Vanilla
+37.05
+33.51
+38.58
++RESINK
+37.07 (↑0.02)
+37.53 (↑4.02)
+39.36 (↑0.78)
+Table 4. Ultra-Long Context Scaling (4K →1M Tokens) on Qwen3.8-27B. (a) Continuous PG-19 cumulative perplexity under a
+rolling 4K window (↓); green arrows show reduction vs. the best baseline. (b) RULER 0-KV gold NLL / loop rate (↓), alongside O(1)
+state compression and wakeup speedup vs. Full-KV.
+(a) Continuous PG-19 Cumulative Perplexity (Rolling 4K Window, ↓)
+Method
+4K
+32K
+128K
+256K
+512K
+1M
+Vanilla
+11.24
+10.87
+15.51
+17.49
+20.35
+18.66
+CaM
+11.24
+10.87
+15.49
+17.49
+20.35
+18.67
+Comp-Token
+11.24
+10.88
+15.51
+17.52
+20.37
+18.67
+Zero-Val Sink
+11.24
+10.85
+15.22
+17.20
+19.75
+17.44
+StreamingLLM
+11.24
+10.21
+12.75
+15.02
+17.09
+15.30
+SinkTrack
+11.24
+10.21
+12.75
+15.00
+17.08
+15.29
+RiRoPE-Infer
+11.24
+10.19
+11.66
+13.67
+15.98
+14.05
+RESINK
+11.24
+10.19
+10.81 (↓0.85)
+11.75 (↓1.92)
+13.10 (↓2.88)
+11.40 (↓2.65)
+(b) Official 13-Task RULER 32K →1M (n=3,380): 0-KV Gold NLL (↓) / Loop% (↓) and O(1) System Scaling
+Method
+32K
+128K
+512K
+1M
+Vanilla
+10.80 / 28.9%
+8.72 / 55.9%
+7.15 / 81.5%
+7.02 / 80.3%
+Comp-Token
+10.76 / 29.7%
+8.70 / 57.4%
+7.15 / 81.9%
+7.00 / 81.7%
+Zero-Val Sink
+6.49 / 25.8%
+6.42 / 24.2%
+6.09 / 40.8%
+6.08 / 65.4%
+SinkTrack
+4.70 / 2.2%
+4.89 / 6.2%
+4.81 / 11.5%
+4.79 / 11.5%
+StreamingLLM
+4.70 / 2.6%
+4.88 / 5.8%
+4.81 / 11.5%
+4.80 / 14.4%
+RESINK
+3.48 / 0.1%
+3.54 / 0.1%
+3.49 / 0.0%
+3.48 / 0.0%
+State Comp. / Wakeup
+29.4× / 28.9×
+114.8× / 115.6×
+456.1× / 480.6×
+911.2× / 964.9×
+1K
+2K
+4K
+8K
+16K
+Evicted Prefix (Qwen3.6-35B)
+−60
+−30
+0
++20
+KL Recovery (%)
++5.2% (0% loops)
+(a)
+Vanilla
++ StreamingLLM
++ ReSink (Ours)
+RoPE drift (−8.8%)
+T1
+T6
+T12
+T18
+T24
+Dialogue Turn (Qwen3.6-35B)
+0
+20
+40
+60
+Loop Rate (%)
+50.0%
+0.0% (all 24 turns)
+(b)
+Vanilla
++ ReSink (Ours)
+1K
+2K
+4K
+8K
+16K
+Context Length (MoBA, B=16)
+40
+60
+80
+100
+Block-0 Miss (%)
+84.8–88.8% miss
+(c)
+Qwen3.8-27B
+Qwen3.6-35B
+Qwen3.5-4B
+Figure 4. Scaling Across Prefix Length, Dialogue Turns, and Routing Horizon. (a) KL recovery vs. cold start across evicted prefix
+lengths on Qwen3.6-35B. (b) Multi-turn repetition loop rate over 24 dialogue turns on Qwen3.6-35B. (c) Block-0 miss rate vs. context
+length under training-free MoBA (B=16).
+surviving blocks from forming a new one. Under MoBA,
+Block-0 miss rates climb from 45%–50% at 1K to 84.8%–
+88.8% at 16K (Figure 4(c)), so dynamic routers drop the
+initial sink block on nearly nine in ten long queries. Table 3
+applies training-free MoBA (Lu et al., 2025), NSA (Yuan
+et al., 2025), and Top-K DSA (DeepSeek-AI, 2025) routing
+across four hybrid models on LongBench-QA. At the same
+routing budget, zero-slot RESINK improves all 12 model-
+router pairs over Vanilla, led by +6.03 on Nemotron under
+NSA, +5.81 on Qwen3.6 under Top-K DSA, and +4.02 on
+GLM-5.3 under NSA.
+4.4. Long-Context Scaling up to 1M Tokens
+Figure 4(a–b) shows how boundary errors compound with
+prefix length and dialogue depth.
+As evicted prefixes
+grow from 1K to 16K on Qwen3.6, RoPE decay pushes
+StreamingLLM KL recovery below a cold start past 4K,
+whereas RESINK stays positive (+5.2%). Across 24 dia-
+logue turns, unrepaired carried state drives repetition loops
+to 50.0%; RESINK holds 0.0% on every turn.
+Table 4(a) extends this test to 1M tokens on PG-19 (Rae
+et al., 2020) using Qwen3.8 with a rolling 4K KV window.
+8
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+Table 5. Multimodal Long-Video and Mid-CoT KV Eviction. (a) Video-MME (n=2,700) and MLVU (n=2,173) accuracy (%)
+across four visual KV budgets (10% retention for Win, VisCache, and InfiniPot-V). (b) Mid-CoT sliding-window eviction inside native
+<think> traces on Qwen3.8-27B, reporting score (%) / loop rate (%, ↓).
+(a) Multimodal Long-Video KV Eviction (Accuracy %)
+Video-MME (n=2,700)
+MLVU (n=2,173)
+Model
+Method
+0-Vis-KV
+Win@10%
+VisCache
+InfiniPot-V
+0-Vis-KV
+Win@10%
+VisCache
+InfiniPot-V
+Qwen3.8-27B
+Full-KV Oracle
+62.45%
+67.10%
+Vanilla
+33.78
+50.41
+55.78
+57.85
+32.07
+56.24
+61.90
+62.40
+Zero-Val Sink
+45.81
+52.19
+55.78
+57.74
+53.75
+58.68
+61.90
+62.45
+VAR
+33.78
+51.00
+56.11
+58.18
+32.07
+56.19
+61.39
+61.62
+LSG
+33.78
+50.63
+55.96
+56.85
+32.07
+55.73
+61.34
+62.04
+StreamingVLM
+51.96
+54.33
+55.78
+57.71
+58.95
+60.42
+61.90
+62.59
+RESINK
+52.59
+55.30
+56.67
+57.33
+58.77
+59.18
+59.18
+58.90
+Qwen3.6-35B
+Full-KV Oracle
+67.41%
+71.06%
+Vanilla
+46.92
+55.81
+60.19
+62.19
+54.95
+61.02
+65.44
+66.59
+Zero-Val Sink
+49.33
+55.45
+60.19
+62.41
+57.34
+60.88
+65.44
+66.04
+VAR
+46.92
+55.89
+60.48
+62.55
+54.95
+60.88
+65.90
+66.68
+LSG
+46.92
+55.52
+59.52
+61.89
+54.95
+60.74
+64.24
+65.30
+StreamingVLM
+53.48
+57.19
+60.19
+62.41
+59.00
+62.77
+65.44
+66.64
+RESINK
+55.85
+59.52
+60.63
+61.67
+61.30
+63.92
+64.57
+64.98
+(b) Reasoning-Time Mid-CoT Window Eviction (Qwen3.8-27B Native <think>, Score% / Loop%)
+Method
+GSM8K (Acc, n=200)
+MATH-500 (Acc, n=452)
+HumanEval (pass@1,
+n=164)
+3-Bench Mean (↑)
+Avg Loop (↓)
+Vanilla
+86.00 / 4.5%
+54.43 / 28.1%
+61.58 / 18.9%
+67.34
+17.2%
+Zero-Val Sink
+85.50 / 1.0%
+53.98 / 17.7%
+64.64 / 8.5%
+68.04
+9.1%
+StreamingLLM
+86.00 / 0.5%
+55.97 / 13.3%
+70.12 / 8.5%
+70.70
+7.4%
+RESINK
+87.50 / 1.5%
+58.41 / 12.8%
+70.73 / 13.4%
+72.21
+9.2%
+Without boundary repair, Vanilla, CaM, Comp-Token, and
+Zero-Val Sink climb from 11.24 at 4K to 17.44–18.67 per-
+plexity at 1M. StreamingLLM and SinkTrack hold drift
+down at 32K, but RoPE decay on the pinned initial token
+pushes their 1M perplexity to 15.30 and 15.29. RiRoPE-
+Infer re-indexes the pinned token’s RoPE phase yet still
+drifts to 14.05, because carried GDN state continues to dis-
+tort the local window boundary. RESINK rebuilds a fresh
+sink at each window step with zero extra KV slots and holds
+1M perplexity at 11.40, close to its 4K value of 11.24.
+Table 4(b) evaluates all 13 RULER (Hsieh et al., 2024) tasks
+from 32K to 1M tokens under 0-KV offloading. While a
+fixed 72 MB state cannot replace sparse KV for random nee-
+dle lookup, it lifts 0-KV RULER-QA accuracy from 0.7%
+under Vanilla and 7.3% under StreamingLLM to 21.3%
+with RESINK. Across all 13 tasks, Vanilla, Comp-Token,
+and Zero-Val Sink reach 65.4%–81.7% loops by 1M, and
+RoPE decay drives StreamingLLM and SinkTrack from
+2.2%–2.6% at 32K to 14.4% and 11.5% at 1M. RESINK
+records the lowest gold NLL at every scale and holds 0.0%
+loops at 512K and 1M, while shrinking saved cache by
+911.2× and speeding up wakeup by 964.9×; Appendix Ta-
+ble 10 adds the full 6-tier SWA-2K results.
+4.5. Multimodal Long-Video and Mid-CoT Eviction
+In long-video inputs, visual tokens dominate over 90% of
+the prefill KV cache while 3D M-RoPE amplifies positional
+decay on pinned initial tokens. Table 5(a) tests Video-MME
+and MLVU on Qwen3.8 and Qwen3.6 under 0-Vis-KV of-
+floading and three 10% visual KV policies. Dropping all
+visual KV under 0-Vis-KV leaves visual history inside the
+fixed-size GDN state, yet carried-state sink loss pushes
+Qwen3.8 down to 33.78% on Video-MME and 32.07%
+on MLVU, near four-way chance. Pure-attention VLM
+patches such as VAR and LSG give zero gain under 0-Vis-
+KV because they leave that carried GDN state untouched.
+Isolating the visual-to-text boundary in RESINK restores
+52.59% and 58.77% with zero visual KV slots and retains
+over 84% of Full-KV accuracy. On Qwen3.6, RESINK beats
++1-slot StreamingVLM by +2.3 points on both 0-Vis-KV
+benchmarks and also leads both Win@10% columns. Under
+VisCache and InfiniPot-V, which already keep early visual
+tokens, RESINK edges ahead on Video-MME VisCache
+while trailing slightly on InfiniPot-V and MLVU.
+Table 5(b) tests sliding-window eviction during decoding,
+where early reasoning tokens are dropped mid-chain in-
+side native <think> traces on Qwen3.8. Across GSM8K,
+MATH-500, and HumanEval, unrepaired eviction drops
+mean accuracy to 67.34% with a 17.2% average loop
+rate. Because mid-chain truncation removes the initial to-
+ken while GDN state stays active, Zero-Val Sink reaches
+only 68.04% and +1-slot StreamingLLM reaches 70.70%.
+RESINK ranks first on all three benchmarks at 72.21% mean
+accuracy with zero extra KV slots and cuts Vanilla’s loop
+rate nearly in half to 9.2%.
+5. Conclusion
+We analyzed why retaining valid recurrent states breaks
+attention sinks in hybrid language models. Upstream zero-
+state variance truncation creates a shared sink key and non-
+zero value bias that prefix carry-over strips across layers,
+9
+ReSink: Why Retaining Recurrent State Breaks Attention Sinks in Hybrid LLMs
+while zero-value virtual sinks fail to restore the missing
+value coupling. Decoupling t = 0 boundary formation
+from t ≥1 state propagation yields RESINK, a training-
+free primitive with zero-error layer-wise recovery and under
+0.7% latency overhead. We hope RESINK will serve as a
+simple building block for decoupling recurrent and attention
+memory in future hybrid serving systems.

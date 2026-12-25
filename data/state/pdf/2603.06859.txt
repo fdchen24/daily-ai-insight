@@ -1,0 +1,2794 @@
+Published as a conference paper at ICLR 2027
+THE TRACE IS THE STATE:
+UNBIASED CREDIT ASSIGNMENT
+FOR LLM AGENT TEAMS
+Yanjun Chen1,2∗
+Yirong Sun1
+Hanlin Wang2
+Jinghan Wang3
+Xinming Zhang1
+Xiaoyu Shen1
+Wenjie Li2
+Wei Zhang1†
+1Eastern Institute of Technology
+2The Hong Kong Polytechnic University
+3Harbin Institute of Technology
+ABSTRACT
+Credit assignment for a team of LLM agents, what each message was worth, has
+mostly been treated as prediction: a learned critic, a trajectory-level score, or an
+agent ablation stands in for the counterfactual that defines credit, which is rarely run.
+Teams that communicate through a shared context are different: when everything
+a downstream agent reads is written into the trace, the trace is the state, and that
+counterfactual can be executed. A credit signal can then be judged as any estimator
+is: by bias, variance, and agreement with an independent reference. C3, credit
+assignment by counterfactual continuation, substitutes one message at a decision
+point and continues the run to the terminal reward, so its credit is unbiased, with
+Monte Carlo noise as its only error. Given the sampled alternatives, that error’s
+variance follows a derived law with no term for the number of agents, and the
+observed noise follows the law on 6 workflows of 2 to 10 decision points. On the
+2-agent chain, from 4 continuations, C3 ranks alternatives at 0.69 rank correlation
+against a 16-continuation reference, near the 0.73 at which 2 such references agree;
+a critic trained on the same rollouts reaches 0.29. Used as the advantage in training
+a 2-agent team, C3 beats MAGRPO, the stronger baseline in our comparison,
+and spends 37% fewer training tokens than MAPPO, since only the messages
+downstream of a decision point are regenerated. When the trace is the state, credit
+need not be predicted; its counterfactual can be executed.
+1
+INTRODUCTION
+A team of LLM agents cooperates by reading from and writing to a shared context (Li et al., 2023;
+Qian et al., 2024; Wu et al., 2024): one agent drafts, another executes, a third checks, a router decides
+who speaks next, and the wiring may be a chain, a tree, a graph with parallel branches, or a loop that
+runs until some agent stops it. A run produces a long trace and one outcome, and training the team
+from that outcome requires answering, for every message in the trace, how much it was worth: credit
+assignment, the central obstacle to training cooperative LLM systems from a single terminal reward.
+The deeper the team, the more decisions must be priced from the same outcome.
+Reinforcement learning has a standard answer: compare the action taken with the actions the agent
+could have taken instead, its counterfactual advantage. An LLM’s action is an entire message, so
+alternatives cannot be enumerated, only sampled, and the question becomes what each is worth. There
+are two ways to find out. One can fit a model that predicts the value of an alternative, a critic (Yu
+et al., 2022; Foerster et al., 2018), or one can carry the alternative forward: let the rest of the team
+run to the end and observe the reward. Most work on LLM agent teams predicts rather than runs, or
+sidesteps the question with a trajectory-level score shared by every decision (Ma et al., 2024; Liu
+∗Correspondence: yan-jun.chen@connect.polyu.hk
+†Corresponding author: zhw@eitech.edu.cn
+1
+arXiv:2603.06859v5  [cs.LG]  24 Dec 2026
+Published as a conference paper at ICLR 2027
+(a) Credit from predicted counterfactuals
+1. Counterfactual sampling
+𝑎1
+𝑎2
+𝑎3
+alternatives
+ 𝑎𝑗~𝜋𝑏 
+trace prefix 𝜏<𝑢
+2. Critic prediction
+3. Counterfactual comparison
+downstream roles not run
+𝑎1
+𝑎2
+𝑎3
+fitted on past runs
+෠𝑄1
+𝜙
+෠𝑄2
+𝜙
+෠𝑄3
+𝜙
+critic
+መ𝐴𝑗= ෠𝑄𝑗
+𝜙−𝑏−𝑗
+the comparison, on predicted values
+(b) Credit from executed counterfactuals, when the trace is the state
+LLM agent team
+⋮
+Task
+Agents 
+1…N
+Execution 
+trace
+𝑢1
+𝑢2
+𝑢3
+𝑢4
+𝑢5
+𝑢6
+𝑢7
+final output
+answer 
+check
+Terminal 
+reward 𝑅(𝜏)
+Reasoner
+Actor
+Verifier
+C3
+1. Counterfactual sampling
+decision point 𝑢
+trace prefix 𝜏<𝑢
+alternatives 
+𝑎𝑗~𝜋𝑏 
+𝑎1
+𝑎2
+𝑎3
+2. Counterfactual continuation
+3. Counterfactual comparison
+෠𝑄1
+෠𝑄2
+෠𝑄3
+prefix 𝜏<𝑢
+መ𝐴𝑗= ෠𝑄𝑗−𝑏−𝑗
+෠𝑄𝑗
+𝑎1
+𝑎2
+𝑎3
+𝑏−𝑗: weighted mean 
+of the others
+መ𝐴1 < 0, መ𝐴2 > 0, መ𝐴3 > 0 
+trace 𝜏
+decision 
+points 
+𝑢
+updated 
+policy 
+𝜋𝜃
+𝑎1
+𝑅
+×cj
+×cj
+×cj
+mean
+𝑅
+𝑅
+𝑅
+𝑎2
+𝑎3
+Figure 1: Two ways to value an alternative message. (a) Inherited: the decision point cannot be
+revisited, so a critic with parameters ϕ predicts each alternative’s value ˆQϕ
+j . (b) When every role
+reads and writes only the trace, C3 resets to the prefix τ<u, substitutes an alternative aj, runs the
+downstream roles to the reward cj times, and compares the mean reward ˆQj with the continuation-
+weighted mean b−j of the other alternatives: executed, not predicted.
+et al., 2025) or with agent ablation, comparing what remains (Li et al., 2026d). The choice is inherited
+from multi-agent reinforcement learning, where it is correct: in a physical environment revisiting a
+decision point means resetting the world, which is costly or impossible, so the outcome of a different
+action is estimated instead (Wolpert & Tumer, 2001; Foerster et al., 2018). The assumption traveled
+with the tools into LLM teams, even though single-agent LLM training already values a step by
+re-running from its prefix (Kazemnejad et al., 2024). For a team, two questions follow: when is a
+re-run from the prefix exact, and how does its credit compare, as an estimator, with predicted credit?
+Agent teams that communicate through text can revisit any decision point whose inputs the trace
+records. When every message, tool call, memory read, and routing decision is written into the
+execution trace, the trace is the complete state of the system. Reset the system to any point in the
+trace, replace one message, re-run everything downstream: the outcome of the alternative is executed,
+not predicted, and what remains is sampling noise, which can be quantified. Credit is unbiased in this
+sense. The condition that makes a re-run exact, that the trace is the state, holds by construction for
+teams whose components read only the trace, and only unrecorded hidden state voids it (Section 2.3).
+C3, credit assignment by counterfactual continuation, is the estimator built on this fact (Figure 1).
+At each decision point it samples alternatives from the behavior policy πb, runs each to the terminal
+reward, and compares each with the continuation-weighted mean return of the other alternatives
+(Section 2.4).
+Reinforcement learning trades the bias of a critic against the variance of Monte Carlo returns; where
+the counterfactual cannot be run, a credit signal is judged only by the team it trains. Where it can be
+run, the value of every alternative at one history is observable. There, every credit signal, whether a
+critic, a trajectory-level score, an agent ablation, or C3, is used to estimate the same advantage and
+can be held to the standard of any estimator: its bias, its variance and reliability (Zhang, 2026a), and
+its agreement with a reference that shares none of its rollouts (Zhang, 2026b). Our contributions
+answer the three criteria in order and then put C3 to use:
+1. Bias. When the trace is the state, C3 estimates the per-decision counterfactual advantage without
+bias and without learned parameters (Sections 2.3 and 2.4). Agent ablation instead estimates a
+different quantity, the value of the agent’s presence: it shifts the downstream observation law
+and moves every credit at that decision point by one offset that more rollouts do not shrink; a
+trajectory-level score gives every decision in a run the same number (Sections 2.2 and 2.4).
+2
+Published as a conference paper at ICLR 2027
+2. Variance and reliability. Given the sampled alternatives, the variance of each advantage estimate
+follows a law set by that decision point’s own budget and return variance, with no term for the
+number of agents; at the opening decision point of 6 workflows of 2 to 10 decision points the
+observed variance is 0.90 to 1.07 times the law, and split-half reliability on the same workflows
+follows the signal share of the variance (Section 3).
+3. Agreement with a reference. On held-out decision points of the 2-agent chain, from 4 continuations
+per alternative, C3 ranks alternatives at 0.69 rank correlation against a 16-continuation reference,
+near the 0.73 at which 2 such references agree; a critic trained on the same rollouts reaches 0.29
+(Section 4).
+4. In use. As the advantage in policy optimization on a 2-agent workflow, C3 beats MAGRPO, the
+stronger baseline, by 8.28 points on MATH500 over 5 training seeds (Holm-corrected p < 0.001;
+Holm, 1979), and at a 2048-token generation limit spends 37% fewer training tokens than MAPPO
+(Section 5).
+2
+CREDIT AS AN EXECUTED COUNTERFACTUAL
+The opening criterion is bias: this section defines the per-decision advantage every credit signal
+is used to estimate, shows that ablating an agent whose message is read downstream shifts the
+downstream observation law by an amount more rollouts do not shrink (Proposition 1), and gives the
+condition under which C3 is unbiased (Definition 1, Proposition 2).
+2.1
+A RUN IS A SEQUENCE OF DECISION POINTS
+Several LLM agents cooperate by reading from and writing to a shared context, and one run is a
+sequence of decision points u = 1, . . . , K over the trace they build together. At decision point u a
+single role reads a context hu and writes one message au. The workflow assembles that context from
+the trace prefix τ<u, the record of everything written before u, so hu = ψ(τ<u) for a deterministic
+assembly map ψ. Which role acts next, and which part of the trace it is shown, are themselves entries
+in the trace. Chains, trees, directed graphs with parallel branches, dynamic dispatch, and loops are
+instances of this object.
+This is a cooperative partially observable stochastic game (POSG) (Bernstein et al., 2002) played
+in sequence: at u, agent i = role(u) draws au ∼πi
+θ(· | hu), and after K decision points a scalar
+terminal reward R(τ) is scored from the final output (notation in Appendix B.1). A decision is a
+whole message rather than a token, so K is small (2 to 10 here).
+2.2
+THE COUNTERFACTUAL AND TWO WAYS TO EVALUATE IT
+What a message was worth is a counterfactual question. Credit assignment estimates the per-decision
+advantage
+A(u) = EDb
+[︁
+R(τ) | hu, au
+]︁
+−EDb
+[︁
+R(τ) | hu
+]︁
+,
+(1)
+what au contributed beyond what hu already determined, with the continuation drawn under the
+behavior policy πb (distribution Db), the snapshot of πθ that generated the run; πb is the sampling
+policy in the PPO ratio of Section 2.4, not the reference policy of the KL penalty. Alternatives to a
+whole message can be sampled but not enumerated, and there are two ways to evaluate one (Figure 1):
+predict its value or execute it.
+Work on LLM agents inherited the constraint of physical environments, where only prediction is
+available once the moment has passed, and three approximations follow. A critic predicts the value of
+an alternative, and nothing in the run supplies a reference against which its error could be read (Yu
+et al., 2022; Foerster et al., 2018). A trajectory-level score hands every decision in a run the same
+number, whatever each decision was worth (Ma et al., 2024; Liu et al., 2025). Agent ablation values
+an agent by deleting it, which changes what every downstream role that reads it receives (Li et al.,
+2026d). That change can be quantified. Write a∅for the null message that ablation substitutes
+at decision point ui, and for a downstream decision point j let P j
+pres and P j
+abl be the laws of the
+observation j receives with agent i present and ablated. Let Sj collect the messages at ui that force a
+downstream observation the null message could never produce, and let Vj(o) = E[R(τ) | oj = o]
+have oscillation osc(Vj).
+3
+Published as a conference paper at ICLR 2027
+Proposition 1 (Distribution shift under ablation). Assume (A1) the null message has probability
+below one under πi
+b(· | hui) and (A2) downstream contexts are assembled by substitution, so a
+message that enters a context verbatim can be read back from it (Appendix A.1). Then for every
+downstream decision point j, the total variation distance satisfies TV(P j
+pres, P j
+abl) ≥πi
+b(Sj | hui),
+and the ablation bias Bj
+i = EP j
+pres
+[Vj] −EP j
+abl
+[Vj] satisfies⃓⃓⃓Bj
+i⃓⃓⃓≤osc(Vj) · TV(P j
+pres, P j
+abl); both
+are fixed by the two laws and Vj, so drawing more rollouts does not reduce them.
+The proof is in Appendix A.1. An agent whose message reaches no downstream observation leaves
+the two laws equal, so ablation is unbiased for an agent that changes nothing; where the message
+is read verbatim, as here, the shift is at least 1 −πi
+b(a∅| hui). Bj
+i is the same for every alternative
+at ui: it prices the agent’s presence rather than the sampled message, so it leaves the order of the
+alternatives at ui untouched and moves every credit there by one offset; offsets differ across decision
+points, which matters when credit is compared across agents or decision points.
+2.3
+THE TRACE IS THE STATE
+Agents that communicate through text can be re-run from any decision point whose inputs the trace
+records, and the re-run is exact when the trace is the whole state. Let Su be the complete state at u,
+everything that bears on the law of what follows, and let τ<u be the trace prefix the system records.
+Definition 1 (The trace is the state). The trace is the state at decision point u if, for every message a
+to be evaluated,
+L
+(︁
+Y>u, R⃓⃓
+do(au = a), τ<u
+)︁
+= L
+(︁
+Y>u, R⃓⃓
+do(au = a), Su
+)︁
+,
+(2)
+where Y>u collects the downstream messages and L(·) denotes a law.
+Under (2), resetting to τ<u and injecting a yields a draw from the same interventional law as resetting
+the true state would, so the advantage at the recorded prefix is identified, and by Proposition 2 so
+is the advantage of (1), under the behavior policy’s continuation, with no fitted model in the path.
+That identification is what executed credit means here: the counterfactual is executed and observed,
+so credit computed from it is unbiased, and its only error is Monte Carlo noise, whose variance,
+given the sampled alternatives, Section 3 derives. Only the prefix is held fixed; downstream contexts
+diverge freely after different messages, since that divergence is the effect being priced.
+In the workflows of this paper the condition holds by construction, because every role’s input is
+assembled by substitution from the task text, the messages upstream of it, and fixed templates, all
+recorded in the trace. Elsewhere it is a recording requirement that sorts systems into three cases.
+Recorded: every causally relevant variable, tool returns and memory contents and routing decisions
+included, is written into the trace and restored on reset, so (2) holds. Resampled: a genuinely random
+component is drawn afresh from its law given the recorded prefix, and the estimate stays unbiased at a
+variance cost. Hidden state: something bearing on the continuation is neither recorded nor resampled,
+as when a decision point depends on an external world that text cannot restore (Gonuguntla, 2026),
+and no guarantee applies. A system that cannot be shown to be recorded or resampled is treated as
+hidden state.
+2.4
+THE ESTIMATOR
+C3 turns (1) into three operations, none of which adds a learned parameter (Figure 1b).
+Counterfactual sampling. At each iteration a snapshot πb ←πθ of the current policy is taken and
+held fixed for the iteration, and base runs are executed under it, recording at every decision point the
+acting role, the context hu, and the trace prefix τ<u. For each recorded context, n ≥2 alternatives
+aj ∼πb(· | hu) are drawn, forming a group of alternatives that share one context exactly; only the
+message under evaluation differs across the group, so the shift of Proposition 1 never enters.
+Counterfactual continuation. The system is reset to τ<u, aj is injected in place of the recorded
+message, and the downstream roles finish the run under πb. Each alternative receives cj ≥1
+independent rollouts, giving
+ˆQDb(τ<u, aj) =
+1
+cj
+cj
+∑︂
+m=1
+Rm,
+(3)
+4
+Published as a conference paper at ICLR 2027
+Algorithm 1 C3.
+Require: Policy πθ, branching factor n, budget B rollouts per instance, clip threshold ϵ
+1: for each training iteration do
+2:
+πb ←πθ
+▷Snapshot, held fixed for the iteration
+3:
+Execute base runs under πb; record the trace prefixes {τ<u}
+4:
+for each decision point (i, hu, τ<u) do
+5:
+Sample n actions: aj ∼πi
+b(· | hu) for j = 1, . . . , n
+6:
+end for
+7:
+for each action aj in each group of alternatives do ▷B rollouts per instance; nested groups
+(Section 5) share them
+8:
+Reset the system to τ<u; inject aj; roll out under πb to terminal
+9:
+Record Rm for cj independent rollouts; compute ˆQDb(τ<u, aj) via Equation (3)
+10:
+end for
+11:
+for each group of alternatives do
+12:
+Compute b−j via Equation (4) for all j
+13:
+end for
+14:
+Update πθ by maximizing the clipped PPO objective L(θ) over all (hu, aj, ˆAj) triples
+15: end for
+an unbiased estimate of QDb(τ<u, aj) = EDb[R(τ) | τ<u, au = aj], the value of aj at the recorded
+prefix, whose average over the prefixes that share the context hu is QDb(hu, aj). A per-instance
+budget fixes the total rollouts at B across decision points and alternatives. Because the prefix is
+reused rather than regenerated, an evaluation costs only the workflow downstream of u.
+Counterfactual comparison. C3 compares an alternative against its peers: its baseline is the mean
+return of the other alternatives at the same decision point, weighted by their rollout counts (with equal
+counts the leave-one-out baseline of RLOO (Kool et al., 2019; Ahmadian et al., 2024), related to
+difference rewards (Wolpert & Tumer, 2001)); the baseline is subtracted, and the advantage enters
+the clipped objective below unchanged in sign and order (Appendix B.2). A within-group baseline
+cancels the between-group variation that a global baseline would carry in, since different groups face
+different task instances (Greensmith et al., 2001). For aj in a group of n alternatives with rollout
+counts {ck} and C = ∑︁
+k ck,
+b−j =
+1
+C −cj
+∑︂
+k̸=j
+ck ˆQDb(τ<u, ak),
+ˆAj = ˆQDb(τ<u, aj) −b−j.
+(4)
+Proposition 2 (Unbiasedness). Let the trace be the state at u (Section 2.3), with alternatives
+drawn independently from πb(· | hu), rollouts independent across alternatives under Db, and non-
+adaptive rollout counts. Conditional on aj: (i) at the recorded prefix, ˆAj is an unbiased estimate
+of the prefix advantage QDb(τ<u, aj) −V Db(τ<u), where V Db(τ<u) = Ea∼πb(·|hu)[QDb(τ<u, a)];
+(ii) averaged over the prefixes Db draws given hu, it is an unbiased estimate of A∗
+Db(hu, aj) =
+QDb(hu, aj) −V Db(hu), the advantage of (1); (iii) the two coincide at every prefix when the
+continuation depends on the prefix only through hu, as at every decision point of the workflows
+trained in this paper; (iv) in every case, at πθ = πb, ∇θ log πθ(aj | hu) ˆAj is an unbiased estimate
+of the decision point’s term of the policy gradient (proof in Appendix A.2).
+Excluding aj from its own baseline stops an alternative from raising the bar it is judged against,
+and the context-level term cancels exactly (Appendix A.3). A baseline that conditions on the whole
+prefix rather than on the role’s context keeps the gradient unbiased because the prefix determines the
+context, the history-state case of asymmetric actor-critic (Baisero & Amato, 2022).
+The advantages enter the clipped surrogate objective of PPO (Schulman et al., 2017) with importance
+ratio r(θ) = πθ(a | h)/πb(a | h); any policy gradient method that accepts per-sample advantages
+can take its place. Unbiasedness is a property of the raw estimate ˆAj; training standardizes it within
+each question and clips the surrogate, as policy gradient methods do, so the guarantee covers the
+credit signal that Section 4 scores. Algorithm 1 lists the loop: at every decision point n alternatives
+are sampled, each is continued cj times and compared within its group, and the policy is updated on
+every (context, alternative, advantage) triple.
+5
+Published as a conference paper at ICLR 2027
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+implied reliability S/(S+2N)
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+observed split-half reliability
+2-agent chain
+3-agent chain
+4-turn
+branching
+5-agent chain
+10-agent chain
+2
+3
+4
+6
+8
+branching factor n
+0.6
+0.8
+1.0
+1.2
+1.4
+observed noise / derived law
+grid, c=2
+grid, c=4
+grid, c=8
+2-agent chain
+3-agent chain
+4-turn
+branching
+5-agent chain
+10-agent chain
+Figure 2: Reliability follows the signal share of the variance, and the noise follows the law. Left:
+split-half reliability of 6 workflows on a policy held fixed, against the ratio S/(S + 2N) of the signal
+variance S to the variance S + 2N of a 2-continuation half, with S and N from Table 3 and the
+reliability from Table 1; the dashed line is equality. Right: the ratio of the observed noise on an
+advantage to the derived law, over a grid of branching factors and continuation counts on the 2-agent
+chain (markers) and over the 6 workflows (colors); the band marks ±10%.
+3
+VARIANCE AND RELIABILITY FROM 2 TO 10 AGENTS
+The second criterion is variance and reliability: how much an advantage estimate moves when
+its rollouts are drawn again, and so how many rollouts one decision point needs. Two quantities,
+computed from the groups that training already collects and needing no per-decision label, answer
+this, and a third says whether there is anything to credit.
+Reliability is whether a group orders its own alternatives the same way twice: split its rollouts
+into 2 halves, the even-numbered and the odd-numbered continuations, build an advantage vector
+from each half by (4), and take the Spearman rank correlation between the 2 vectors, averaged over
+the groups whose halves both order the alternatives (Appendix B.5). Within-group variance, the
+sample variance of the advantages across a group, is their total spread, signal and noise together
+(Appendix A.3). Influence, the mutual information I(J; Y | hu) between the injected alternative
+J and the downstream response Y (Jaques et al., 2019; Appendices A.4 and A.6), says whether
+there is any coupling for credit to describe: near zero the downstream role is ignoring the upstream
+message (Zhang et al., 2025).
+This section and the next use Qwen3-4B-Instruct-2507 (Yang et al., 2025a), written Qwen3-4B below,
+and Qwen3-8B where named, held fixed at their released weights, so that what they report describes
+the estimator rather than a training outcome. The 2-agent workflow is the Reasoner →Actor pair
+of MARFT (Liao et al., 2025): the Reasoner writes a plan, the Actor writes the solution that gets
+graded; the 3-agent workflow adds a Verifier that checks the answer, and deeper workflows reach a
+10-agent chain (Appendix B.5).
+The noise on each advantage is set by the rollouts one decision point receives and by how much the
+returns after it vary, not by the number of agents. Let Bu be the budget spent at a decision point,
+spread over n alternatives with c = Bu/n rollouts each. Conditional on the sampled alternatives, the
+rollout noise on one advantage estimate has variance σ2n2/(Bu(n −1)), with σ2 the variance of
+the return given the alternative, taken equal across alternatives (Appendices A.3 and A.5), and the
+observed noise matches this expression to within 9% across a 3 × 3 grid of branching factors and
+continuation counts (Appendix A.5 and Table 3). A fixed per-instance budget B spread evenly over K
+decision points gives Bu = B/K, so depth enters through that division: at one rollout per alternative
+the branching factor is n = B/K, and below n = 2 there is no other alternative to compare against,
+which B = 8 reaches at 5 decision points.
+Across 6 workflows of 2 to 10 decision points and
+every branching factor tested, the ratio of the observed noise on an advantage to the derived law
+stays between 0.90 and 1.07 on Qwen3-4B (Table 3), with no trend in the branching factor (rank
+correlation of the ratio with n over 43 configurations, 30 on Qwen3-4B and 13 on Qwen3-8B: +0.11,
+6
+Published as a conference paper at ICLR 2027
+Table 1: Constant per-decision budget: 4 alternatives per decision point, 4 continuations each, 500
+groups per entry. Observed: split-half reliability on a policy held fixed, the rank agreement between
+the even-numbered and the odd-numbered continuations of each group. Implied: S/(S + 2N), the
+share of a 2-continuation half’s variance that is signal, from the signal variance S and the noise
+variance N of Table 3 (Appendix A.5). Groups: those whose halves both order the alternatives, out of
+500 (Appendix B.5). The branching workflow, the one here that is not a chain, is a planner, 2 parallel
+solvers and an integrator.
+Workflow (K)
+Alternatives, 4K
+Observed
+Implied
+Within-group variance
+Groups
+2-agent chain (2)
+8
+0.64
+0.63
+0.179
+326
+3-agent chain (3)
+12
+0.16
+0.16
+0.092
+333
+4-turn workflow (4)
+16
+0.46
+0.49
+0.082
+163
+Branching workflow (4)
+16
+0.28
+0.27
+0.103
+316
+5-agent chain (5)
+20
+0.15
+0.12
+0.092
+328
+10-agent chain (10)
+40
+0.01
+0.03
+0.093
+346
+95% confidence interval [−0.20, +0.39]), so the noise is set by the per-decision budget and the return
+variance.
+Table 1 reports split-half reliability, at the opening decision point of each workflow and on a policy
+held fixed, for 6 workflows of 2 to 10 decision points at a constant per-decision budget of 4 alternatives
+and 4 continuations each (Appendix B.5): from 0.64 on the 2-agent chain and 0.46 on the 4-turn
+workflow to 0.15 on a 5-agent chain and 0.01 on a 10-agent chain, with a 4-role workflow with 2
+parallel branches at 0.28. Here these values agree with what the signal and the noise imply. Each
+half of a split averages 2 continuations, so its noise variance is 2N for N the sampling variance
+of a 4-continuation mean, and under an additive model the correlation between the 2 halves is
+S/(S + 2N), with S the variance of the alternatives’ true values at a decision point, the spread the
+ranking rests on (Appendix A.5). With the variances of Table 3, this ratio matches the observed
+reliability of all 6 workflows to within 0.04 (Figure 2, Table 1). What separates the workflows is
+therefore the signal, not the noise: S falls from 0.077 on the 2-agent chain to 0.003 on the 10-agent
+chain, whose opening decision point, the Reader, leaves little to rank, while N rises from 0.023 to
+0.049, and the noise on each advantage follows the law throughout. The same law gives, before any
+run, the number of continuations a target reliability needs: the mean of c continuations has reliability
+S/(S + σ2/c), so reliability r takes c =
+r
+1−r σ2/S continuations per alternative. At the 10-agent
+chain’s opening decision point σ2/S = 60.4 (σ2 = 4N = 0.1959, S = 0.003243), so reliability
+0.5 takes 61 continuations per alternative: 2,196 regenerated messages, against 144 at the budget
+of Table 1. The count is large because S is small: on the 2-agent chain, S is 24 times as large. A
+run of 64 continuations per alternative on the 10-agent chain matches the prediction at every budget
+from 4 to 64 (Table R3). When an even split of 8 over the decision points sets the alternatives per
+decision point, 4 on the 2-agent chain and 3 on the 3-agent chain, reliability is 0.23 on the 3-agent
+chain against 0.64 on the 2-agent chain, and Qwen3-8B reproduces the pattern at 0.34 against 0.71;
+Figure 3 in Appendix B.5 sweeps the branching factor for every workflow.
+4
+PREDICTION AND ABLATION AGAINST THE EXECUTED COUNTERFACTUAL
+The third criterion is agreement with a reference that shares none of the estimator’s rollouts, and fresh
+continuations of the same decision points supply one; executed returns also give the realized bias of
+ablation.
+From 4 continuations, C3 ranks alternatives at 0.69 rank correlation against a 16-continuation
+reference; a critic trained on the same rollouts reaches 0.29. A state-value critic V (hu) shifts
+every alternative at a decision point by the same constant and leaves their order untouched, so the
+comparison that matters is a decision-value critic ˆQ(hu, a) that scores each alternative on its own,
+trained on the rollouts C3 collected on the 2-agent workflow of Section 3, with held-out points split
+from them by decision point (Appendix B.7). Both are scored on held-out decision points against a
+Monte Carlo reference of 16 fresh continuations per alternative, which is unbiased under the condition
+of Section 2.3; C3 uses its own 4 continuations per alternative, and the gap is 0.40 in rank correlation
+(paired, p < 0.001). At the reference’s own budget, 16 fresh continuations per alternative agree
+with the reference at 0.73, so the 4-continuation estimate already sits near the level at which 2 such
+7
+Published as a conference paper at ICLR 2027
+references agree (on the points that both references and C3 rank at every budget, 0.70 against 0.76;
+Appendix B.7). At the scored points the critic spends no rollouts, the saving for which a critic accepts
+its bias, and retraining it on 2 and 4 times the rollouts does not close the gap (Appendix B.7).
+Ablating an agent shifts what the roles downstream of it read. Replacing one role’s message with
+a null action in 150 groups of the 3-agent workflow, one per MATH500 question, and comparing the
+return against the group’s mean under πb estimates how much of that shift reaches the reward; the
+per-point values, stratified by answer-level influence (Appendix A.6) and by whether the sampled
+alternatives received different values, are summarized in Appendix B.6. The empty-message form
+of the null action is the agent-ablation counterfactual that CCPO (Li et al., 2026d) subtracts as its
+baseline.
+5
+C3 AS THE ADVANTAGE IN TRAINING
+C3 is put to use as the advantage in policy optimization, and the 3 methods differ in how rollouts
+are arranged and how advantages are formed from them. The tasks are math benchmarks whose
+final answer is checked against a reference: MATH500 (Hendrycks et al., 2021), AIME (Mathematical
+Association of America, 2025), CMATH (Wei et al., 2023) and GSM8K (Cobbe et al., 2021) in
+the main setting, and MATH500, Minerva-Math (Lewkowycz et al., 2022), AMC23 (Mathematical
+Association of America, 2023) and AIME with its 2024 and 2025 sets merged in the long-generation
+setting. The 3 methods share the 2-agent workflow of Section 3, the released Qwen3-4B as starting
+point (the starting model row of Table 7), and the rollout budget, and differ in where the advantage
+comes from: a centralized critic’s value per decision point (MAPPO (Yu et al., 2022)), one trajectory-
+level score normalized within a group of trajectories and handed to every decision point in them
+(MAGRPO (Liu et al., 2025)), or the estimator of Section 2.4 (C3). The behavior policy πb, held fixed
+for the iteration, generates all rollouts at B = 8 rollouts per instance, which C3 splits into 2 Reasoner
+alternatives, each continued by 4 Actor alternatives, where the baselines draw 8 independent runs.
+Hyperparameters are in Appendix B.2.
+The comparison is run under 2 settings. Table 2 reports the main setting: 5 training seeds per
+method, greedy decoding under a 512-token generation limit on MATH500, AIME 2025, CMATH
+and GSM8K; Appendix B.8 tests its paired differences, including the MATH500 gain of 8.28 points
+over MAGRPO, the stronger baseline. In the long-generation setting, under a 2048-token limit with
+sampled decoding on MATH500, Minerva-Math, AMC23 and AIME, Table 7 reports one model per
+method, evaluated 5 times, and Table R4 compares C3 and MAPPO over 5 training seeds each. In
+this setting MAGRPO diverges late in training, its KL to the reference policy rising sharply and its
+responses running to the 2048-token cap; Table 7 reports both its final model and its model at step
+250, before the divergence. On the 4-benchmark average C3 gains 2.26 points over the starting model
+against 1.17 for MAPPO, on AMC23 it gains 5.28 points, 2.78 more than MAPPO, and it spends
+37% fewer training tokens than MAPPO.
+Every row that credits a message by continuations of its prefix scores above every other row.
+The C3 rows of Table R1 keep C3’s implementation and its 8 runs per question. Every seed of the 4
+rows that continue from the prefix (lowest 76.0) lies above every seed of the other 3 rows (highest
+75.0), and each of them leads MAGRPO at Holm-corrected p < 0.01 (Table R2). On C3’s own
+2 × 4 tree, with the same number of messages and optimizer steps, including the alternative in its
+own baseline costs 3.76 points: that baseline shrinks the Reasoner’s credit to 1
+2 of its advantage and
+the Actor’s to 3
+4. MAGRPO’s trajectory score on this tree has the same form. Let ¯R be the mean
+of the 8 returns of a question and ˆQr the mean return of the 4 runs under Reasoner alternative r.
+Averaged over its runs, r is credited with ˆQr −¯R = 1
+2
+ˆAr. An Actor message a under r is credited
+with Ra −¯R = 3
+4
+ˆAa + 1
+2
+ˆAr, in expectation 7
+8 of its advantage plus a term its message does not
+affect. With the baselines’ 8 independent runs, crediting each message with its own run’s return
+reaches 71.0 with C3’s implementation, below MAGRPO’s 74.5, so the gain comes from crediting by
+continuations, not from the implementation. C3 and MAGRPO standardize their advantages within
+each question and neither divides by the message length; MAPPO divides by it and standardizes over
+the batch (Appendix B.2).
+8
+Published as a conference paper at ICLR 2027
+Table R1: Main setting, MATH500 greedy accuracy (%) over 5 training seeds, mean [lowest seed,
+highest seed]. Every row spends 8 runs per question, at 256 messages per optimizer step; C3’s 2 × 4
+tree writes 10 messages per question, the 1 × 8 and 4 × 2 trees 9 and 12, and 8 independent runs 16.
+The C3 rows share C3’s implementation, length normalization and scaling and vary how the 8 runs
+are arranged and credited; the row without continuation arranges them as the baselines do, with their
+Reasoner-to-Actor message ratio. Paired tests: Table R2.
+Method
+Runs per question
+Credit of a message
+Messages,
+Reasoner : Actor
+MATH500
+C3
+2 × 4 tree
+continuations of the prefix
+2 : 8
+82.8 [82.2, 83.8]
+C3, other trees
+1 × 8 tree
+as C3
+1 : 8
+77.4 [76.8, 77.8]
+4 × 2 tree
+as C3
+4 : 8
+77.2 [76.0, 78.2]
+C3, group-mean baseline 2 × 4 tree
+as C3, alternative in its own baseline
+2 : 8
+79.0 [78.6, 79.6]
+C3, no continuation
+8 independent runs own return, leave-one-out
+8 : 8
+71.0 [70.6, 71.6]
+MAGRPO
+8 independent runs own return, group mean
+8 : 8
+74.5 [74.2, 75.0]
+MAPPO
+8 independent runs learned critic, length-divided
+8 : 8
+69.3 [67.8, 70.0]
+Table 2: Main setting, the 2-agent workflow on Qwen3-4B: greedy accuracy (%) under a 512-token
+generation limit, mean ± std over 5 training seeds; best value per column in bold, ties included.
+†Mean of MATH500, CMATH and GSM8K; AIME 2025 (30 problems) is not included in the
+average.
+Method
+MATH500 AIME 2025
+CMATH
+GSM8K
+Avg.†
+MAPPO
+69.3 ± 0.9
+3.3 ± 0.0
+95.3 ± 0.2 92.9 ± 0.1 85.8 ± 0.3
+MAGRPO
+74.5 ± 0.4
+5.3 ± 1.8
+96.1 ± 0.2 93.4 ± 0.3 88.0 ± 0.1
+C3
+82.8 ± 0.6
+8.0 ± 1.8
+96.3 ± 0.2 93.4 ± 0.2 90.9 ± 0.3
+6
+WHAT UNBIASEDNESS REQUIRES
+What a system has to record. Section 2.3 reduces the condition that the trace is the state, on which
+the unbiasedness of C3 rests, to a list of what a trace must contain. Tool and retrieval calls log their
+inputs, outputs, versions, and side effects, or are resampled from their law given the recorded prefix
+at the variance cost of Section 3; persistent memory is serialized into the trace rather than kept beside
+it; orchestration writes its routing decisions into the trace as text. The guarantee requires all three.
+Concretely, calls inside the recorded prefix are replayed from their recorded returns; calls after the
+decision point run live against tools restored to their state there, side effects included, from a snapshot
+or by deterministic replay. A credited decision point costs nc such resets, whose cost Appendix B.10
+reports.
+Cost. The price of unbiased credit is the continuations, n alternatives with c rollouts each at every
+credited decision point, each rollout a run of the downstream roles only. That is why C3’s training
+tokens come in below MAPPO’s in Section 5 although it executes every counterfactual it credits:
+only the messages downstream of a decision point are regenerated, where a full-episode baseline
+regenerates every message of every rollout; on the 2-agent workflow the 2×4 tree writes 10 messages
+per instance where 8 independent runs write 16.
+Tasks and rewards. C3 is unbiased for the terminal reward it is given. The training experiments use
+math tasks and teams of 2 and 3 agents; on the coding and search teams of Appendix B.10 we evaluate
+the credit itself, which is more reliable there than on math. Every task here ends in a checkable final
+answer, so a return varies only through the continuations, which is the noise the law of Section 3
+describes; a reward scored by a judge adds the judge’s variance to σ2, and the same law covers it.
+7
+RELATED WORK
+Credit assignment in cooperative multi-agent RL. This literature developed under the premise that
+executing a counterfactual requires privileged access to the environment. MAPPO (Yu et al., 2022)
+centralizes a critic, value factorization (Sunehag et al., 2017; Rashid et al., 2020; Wang et al., 2020)
+decomposes joint values under Markov and discrete-action assumptions, difference rewards (Wolpert
+& Tumer, 2001) replace one agent’s action with a fixed default, and COMA (Foerster et al., 2018)
+marginalizes over enumerable discrete actions at a single timestep. Where the trace is the state,
+9
+Published as a conference paper at ICLR 2027
+that premise fails: the counterfactual COMA reaches for can be executed, downstream continuation
+included.
+Credit assignment for multi-agent LLM systems. MARFT (Liao et al., 2025) brings reinforcement
+fine-tuning to LLM agent systems. MAGRPO (Liu et al., 2025) and CORY (Ma et al., 2024)
+assign credit at the trajectory level, and Dr. MAS (Feng et al., 2026) traces the instability of such
+group-normalized objectives to a baseline shared across agents whose reward distributions differ.
+SHARP (Li et al., 2026c) attributes credit by Shapley values, MAPPA (Li et al., 2026a) by per-
+action process rewards from AI feedback, and CCPO (Li et al., 2026d) by ablating an agent, which
+introduces the shift of Section 2.2. CCPO is defined for a 2-agent chain, re-prompting the single
+downstream agent without the ablated message; Yang et al. (2025b) propose, as a framework, ablating
+a whole agent from the recorded prefix onward, with judge scores spreading its Shapley share over its
+messages. Appendix B.6 prices the shift. COSAC (Deshmukh et al., 2026) fits an additive per-agent
+decomposition without new reward calls. MALT (Motwani et al., 2024) labels each role’s outputs
+from a tree of sampled continuations and trains on the labels off-policy; AT-GRPO (Zhao et al., 2026)
+forms groups of same-context samples for one agent at one turn, as C3 does, but scores each by an
+immediate verifier reward and continues only the best, where C3 continues every alternative to the
+terminal reward. Concurrent work budgets executed counterfactuals against learned signals (Ben-Gal
+& Tong, 2026), conserves credit from actions down to tokens (Ma et al., 2026), or re-runs a trajectory
+without one of its messages (Yang et al., 2026). Appendix B.9 tabulates what each of these signals
+restores, re-runs and compares. Relative to these, this paper holds a team’s credit to the standard of
+an estimator and scores learned and ablation-based credit against executed counterfactuals.
+Counterfactuals from the same prefix, and whether restoring it restores the state. At the turn
+level of single-agent RL, estimating counterfactuals from the same prefix is standard (Kazemnejad
+et al., 2024; Ji et al., 2025; Liao et al., 2026; Meng, 2026; Li et al., 2026b; Shah, 2026; Tan et al.,
+2026). The closest, VinePPO (Kazemnejad et al., 2024), values a reasoning step of one agent by
+Monte Carlo completions from its prefix and differences successive step values. C3’s unit is a whole
+message at a team’s decision point, re-run through the downstream agents under the condition of
+Section 2.3; it compares the alternatives at that point with each other (Section 2.4), and the variance
+of the comparison has no term for the number of agents (Section 3). A report on tool-using agents
+instead spreads a discounted terminal return over the tool-call chunks of one trajectory (Wang et al.,
+2025). Process reward models (Lightman et al., 2024) and turn-level reward designs (Wei et al., 2025)
+supply dense supervision; C3 needs only a terminal reward. Whether restoring a text history restores
+the decision point has been examined directly: a survey (Zhang, 2026a) discusses unbiasedness for
+the same-prefix estimator when the pre-intervention state is restored and both actions are supported,
+non-identifiability for text matching without restoration, and asks continuation-based estimators to
+report a test-retest floor (Section 3). Matteson (2026) shows that re-feeding a prefix on batch-variant
+inference kernels can differ from resuming the live decoder state by a near mean-zero perturbation,
+so our split-half reliability is defined on returns (Section 3); Gonuguntla (2026) shows that restoring
+text does not restore an external environment, the hidden-state case of Section 2.3. Zhang (2026b)
+notes that a criterion computed against the auditing tool’s own estimates certifies only self-agreement;
+Section 4 therefore scores C3 and the critic against 16 fresh continuations drawn under a separate
+seed, independent of their own rollouts.
+8
+CONCLUSION
+Credit assignment for LLM agent teams has mostly been treated as prediction because in physical
+environments counterfactuals cannot be run. For agents that communicate through a shared context
+and read only what the trace records, the trace is the state, so they can: reset, replace one message,
+re-run. C3 turns this into a per-decision estimator that is unbiased, whose rollout noise follows the
+derived law from 2 to 10 agents, and whose agreement with an independent reference sits near the
+level at which two such references agree; used in training, it produces a better team and spends fewer
+training tokens. The prescription: log everything the roles read and spend rollouts per decision point.
+Where the trace is not the state, Section 6 lists what to record; where it is, the executed counterfactual
+is the reference against which a critic, a trajectory-level score or an agent ablation should be scored
+before it trains a team. When the trace is the state, credit need not be predicted; its counterfactual can
+be executed.
+10
+Published as a conference paper at ICLR 2027
+CODE AVAILABILITY
+The code is available at https://github.com/EIT-EAST-Lab/C3.
+REFERENCES
+Arash Ahmadian, Chris Cremer, Matthias Gallé, Marzieh Fadaee, Julia Kreutzer, Olivier Pietquin,
+Ahmet Üstün, and Sara Hooker. Back to basics: Revisiting REINFORCE-style optimization for
+learning from human feedback in LLMs. In Lun-Wei Ku, Andre Martins, and Vivek Srikumar (eds.),
+Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume
+1: Long Papers), pp. 12248–12267, Bangkok, Thailand, 2024. Association for Computational
+Linguistics. doi: 10.18653/v1/2024.acl-long.662. URL https://aclanthology.org/202
+4.acl-long.662/.
+Jacob Austin, Augustus Odena, Maxwell Nye, Maarten Bosma, Henryk Michalewski, David Dohan,
+Ellen Jiang, Carrie Cai, Michael Terry, Quoc Le, et al. Program synthesis with large language
+models. ArXiv preprint, abs/2108.07732, 2021. URL https://arxiv.org/abs/2108.0
+7732.
+Andrea Baisero and Christopher Amato. Unbiased asymmetric reinforcement learning under partial
+observability. In Proceedings of the 21st International Conference on Autonomous Agents and
+Multiagent Systems, AAMAS 2022, 2022.
+Elai Ben-Gal and Stela Tong. Marginal-contribution policy gradients under filtered feedback for
+multi-agent LLMs. ArXiv preprint, abs/2604.22785, 2026. URL https://arxiv.org/abs/
+2604.22785.
+Daniel S Bernstein, Robert Givan, Neil Immerman, and Shlomo Zilberstein. The complexity of
+decentralized control of Markov decision processes. Mathematics of Operations Research, 27(4):
+819–840, 2002.
+Karl Cobbe, Vineet Kosaraju, Mohammad Bavarian, Mark Chen, Heewoo Jun, Lukasz Kaiser,
+Matthias Plappert, Jerry Tworek, Jacob Hilton, Reiichiro Nakano, et al. Training verifiers to solve
+math word problems. ArXiv preprint, abs/2110.14168, 2021. URL https://arxiv.org/ab
+s/2110.14168.
+Shripad Deshmukh, Jayakumar Subramanian, Raghavendra Addanki, and Nikos Vlassis. COSAC:
+Counterfactual credit assignment in sequential cooperative teams. ArXiv preprint, abs/2604.17693,
+2026. URL https://arxiv.org/abs/2604.17693.
+Lang Feng, Longtao Zheng, Shuo He, Fuxiang Zhang, and Bo An. Dr. MAS: Stable reinforcement
+learning for multi-agent LLM systems. ArXiv preprint, abs/2602.08847, 2026. URL https:
+//arxiv.org/abs/2602.08847.
+Jakob N. Foerster, Gregory Farquhar, Triantafyllos Afouras, Nantas Nardelli, and Shimon Whiteson.
+Counterfactual multi-agent policy gradients. In Sheila A. McIlraith and Kilian Q. Weinberger
+(eds.), Proceedings of the Thirty-Second AAAI Conference on Artificial Intelligence, (AAAI-18),
+the 30th innovative Applications of Artificial Intelligence (IAAI-18), and the 8th AAAI Symposium
+on Educational Advances in Artificial Intelligence (EAAI-18), New Orleans, Louisiana, USA,
+February 2–7, 2018, pp. 2974–2982. AAAI Press, 2018. URL https://www.aaai.org/o
+cs/index.php/AAAI/AAAI18/paper/view/17193.
+Ashritha Gonuguntla. The replay gap: Static evaluation of model switching in LLM agents scores the
+wrong world. ArXiv preprint, abs/2608.08239, 2026. URL https://arxiv.org/abs/26
+08.08239.
+Evan Greensmith, Peter L. Bartlett, and Jonathan Baxter. Variance reduction techniques for gradient
+estimates in reinforcement learning. In Thomas G. Dietterich, Suzanna Becker, and Zoubin
+Ghahramani (eds.), Advances in Neural Information Processing Systems 14 [Neural Information
+Processing Systems: Natural and Synthetic, NIPS 2001, December 3–8, 2001, Vancouver, British
+Columbia, Canada], pp. 1507–1514. MIT Press, 2001. URL https://proceedings.neur
+ips.cc/paper/2001/hash/584b98aac2dddf59ee2cf19ca4ccb75e-Abstract.
+html.
+11
+Published as a conference paper at ICLR 2027
+Dan Hendrycks, Collin Burns, Saurav Kadavath, Akul Arora, Steven Basart, Eric Tang, Dawn Song,
+and Jacob Steinhardt. Measuring mathematical problem solving with the MATH dataset. ArXiv
+preprint, abs/2103.03874, 2021. URL https://arxiv.org/abs/2103.03874.
+Sture Holm. A simple sequentially rejective multiple test procedure. Scandinavian Journal of
+Statistics, 6(2):65–70, 1979.
+Natasha Jaques, Angeliki Lazaridou, Edward Hughes, Çaglar Gülçehre, Pedro A. Ortega, DJ Strouse,
+Joel Z. Leibo, and Nando de Freitas. Social influence as intrinsic motivation for multi-agent deep
+reinforcement learning. In Kamalika Chaudhuri and Ruslan Salakhutdinov (eds.), Proceedings
+of the 36th International Conference on Machine Learning, ICML 2019, 9–15 June 2019, Long
+Beach, California, USA, volume 97 of Proceedings of Machine Learning Research, pp. 3040–3049.
+PMLR, 2019. URL http://proceedings.mlr.press/v97/jaques19a.html.
+Yuxiang Ji, Ziyu Ma, Yong Wang, Guanhua Chen, Xiangxiang Chu, and Liaoni Wu. Tree search
+for LLM agent reinforcement learning. ArXiv preprint, abs/2509.21240, 2025. URL https:
+//arxiv.org/abs/2509.21240.
+Amirhossein Kazemnejad, Milad Aghajohari, Eva Portelance, Alessandro Sordoni, Siva Reddy, Aaron
+Courville, and Nicolas Le Roux. VinePPO: Refining credit assignment in RL training of LLMs.
+ArXiv preprint, abs/2410.01679, 2024. URL https://arxiv.org/abs/2410.01679.
+Wouter Kool, Herke van Hoof, and Max Welling. Buy 4 REINFORCE samples, get a baseline for
+free! In ICLR 2019 Workshop on Deep Reinforcement Learning Meets Structured Prediction, 2019.
+URL https://openreview.net/forum?id=r1lgTGL5DE.
+Aitor Lewkowycz, Anders Andreassen, David Dohan, Ethan Dyer, Henryk Michalewski, Vinay
+Ramasesh, Ambrose Slone, Cem Anil, Imanol Schlag, Theo Gutman-Solo, Yuhuai Wu, Behnam
+Neyshabur, Guy Gur-Ari, and Vedant Misra. Solving quantitative reasoning problems with language
+models. ArXiv preprint, abs/2206.14858, 2022. URL https://arxiv.org/abs/2206.1
+4858.
+Ed Li, Junyu Ren, and Cat Yan. Scaling multiagent systems with process rewards. ArXiv preprint,
+abs/2601.23228, 2026a. URL https://arxiv.org/abs/2601.23228.
+Guohao Li, Hasan Hammoud, Hani Itani, Dmitrii Khizbullin, and Bernard Ghanem. CAMEL:
+Communicative agents for “mind” exploration of large language model society. Advances in
+Neural Information Processing Systems, 36:51991–52008, 2023.
+Mukai Li, Qingcheng Zeng, Tianqing Fang, Zhenwen Liang, Linfeng Song, Qi Liu, Haitao Mi, and
+Dong Yu. Verified critical step optimization for LLM agents. In Findings of the Association for
+Computational Linguistics: ACL 2026, 2026b. URL https://arxiv.org/abs/2602.034
+12.
+Yanming Li, Xuelin Zhang, WenJie Lu, Ziye Tang, Maodong Wu, Haotian Luo, Tongtong Wu, Zijie
+Peng, Hongze Mi, Yibo Feng, Naiqiang Tan, Chao Huang, Lian Peng, and Li Shen. Who deserves
+the reward? SHARP: Shapley credit-based optimization for multi-agent system. ArXiv preprint,
+abs/2602.08335, 2026c. URL https://arxiv.org/abs/2602.08335.
+Zhongyi Li, Wan Tian, Jinju Chen, Huiming Zhang, Yang Liu, Yikun Ban, and Fuzhen Zhuang. Coun-
+terfactual credit policy optimization for multi-agent collaboration. ArXiv preprint, abs/2603.21563,
+2026d. URL https://arxiv.org/abs/2603.21563.
+Junwei Liao, Muning Wen, Jun Wang, and Weinan Zhang. MARFT: Multi-agent reinforcement
+fine-tuning. ArXiv preprint, abs/2504.16129, 2025. URL https://arxiv.org/abs/2504
+.16129.
+Sicong Liao, Zhi Chen, and Yaohua Tang. TCPO: Turn-level credit policy optimization. ArXiv
+preprint, abs/2608.01667, 2026. URL https://arxiv.org/abs/2608.01667.
+Hunter Lightman, Vineet Kosaraju, Yura Burda, Harri Edwards, Bowen Baker, Teddy Lee, Jan
+Leike, John Schulman, Ilya Sutskever, and Karl Cobbe.
+Let’s verify step by step.
+In The
+Twelfth International Conference on Learning Representations (ICLR), 2024. URL https:
+//openreview.net/forum?id=v8L0pN6EOi.
+12
+Published as a conference paper at ICLR 2027
+Shuo Liu, Tianle Chen, Zeyu Liang, Xueguang Lyu, and Christopher Amato. LLM collaboration
+with multi-agent reinforcement learning. ArXiv preprint, abs/2508.04652, 2025. URL https:
+//arxiv.org/abs/2508.04652.
+Hao Ma, Tianyi Hu, Zhiqiang Pu, Boyin Liu, Xiaolin Ai, Yanyan Liang, and Min Chen. Coevolving
+with the other you: Fine-tuning LLM with sequential cooperative multi-agent reinforcement
+learning. In Advances in Neural Information Processing Systems 37 (NeurIPS), 2024. URL
+https://arxiv.org/abs/2410.06101.
+Lichao Ma, Yang Sun, Shuaitao Zhao, Yangyi Fang, Cong Qin, Xiaoliang Fu, Yuhang Tian,
+Yuchen Wei, Junbo Zhu, Yang Wei, Lu Pan, and Jiaye Lin. How much, then where: Credit-
+conserving action-to-token allocation for multi-turn agent reinforcement learning. ArXiv preprint,
+abs/2608.07118, 2026. URL https://arxiv.org/abs/2608.07118.
+Marc Marone, Orion Weller, William Fleshman, Eugene Yang, Dawn Lawrie, and Benjamin
+Van Durme. mmBERT: A modern multilingual encoder with annealed language learning. ArXiv
+preprint, abs/2509.06888, 2025. URL https://arxiv.org/abs/2509.06888.
+Mathematical Association of America. American mathematics competitions (AMC 12), 2023. URL
+https://artofproblemsolving.com/wiki/index.php/2023_AMC_12A.
+Mathematical Association of America. American invitational mathematics examination (AIME),
+2025. URL https://artofproblemsolving.com/wiki/index.php/AIME_Prob
+lems_and_Solutions.
+Nils Matteson. Re-feeding is not replaying: Measuring replay noise in counterfactual token-credit
+estimation. ArXiv preprint, abs/2606.15621, 2026. URL https://arxiv.org/abs/2606
+.15621.
+Renwei Meng. Policy-conditioned counterfactual credit for verifiable reinforcement learning of
+long-horizon language agents. ArXiv preprint, abs/2606.05263, 2026. URL https://arxiv.
+org/abs/2606.05263.
+George A. Miller. Note on the bias of information estimates. In Henry Quastler (ed.), Information
+Theory in Psychology: Problems and Methods, pp. 95–100. Free Press, 1955.
+Sumeet Ramesh Motwani, Chandler Smith, Rocktim Jyoti Das, Rafael Rafailov, Ivan Laptev, Philip
+H. S. Torr, Fabio Pizzati, Ronald Clark, and Christian Schroeder de Witt. MALT: Improving
+reasoning with multi-agent LLM training. ArXiv preprint, abs/2412.01928, 2024. URL https:
+//arxiv.org/abs/2412.01928.
+Liam Paninski. Estimation of entropy and mutual information. Neural Computation, 15(6):1191–
+1253, 2003.
+Chen Qian, Wei Liu, Hongzhang Liu, Nuo Chen, Yufan Dang, Jiahao Li, Cheng Yang, Weize Chen,
+Yusheng Su, Xin Cong, et al. ChatDev: Communicative agents for software development. In
+Proceedings of the 62nd Annual Meeting of the Association for Computational Linguistics (Volume
+1: Long Papers), pp. 15174–15186, 2024.
+Tabish Rashid, Mikayel Samvelyan, Christian Schroeder de Witt, Gregory Farquhar, Jakob Foerster,
+and Shimon Whiteson. Monotonic value function factorisation for deep multi-agent reinforcement
+learning. Journal of Machine Learning Research, 21(178):1–51, 2020.
+John Schulman, Filip Wolski, Prafulla Dhariwal, Alec Radford, and Oleg Klimov. Proximal policy
+optimization algorithms. ArXiv preprint, abs/1707.06347, 2017. URL https://arxiv.org/
+abs/1707.06347.
+Jaineet Shah. Causal agent replay: Counterfactual attribution for LLM-agent failures. ArXiv preprint,
+abs/2606.08275, 2026. URL https://arxiv.org/abs/2606.08275.
+Peter Sunehag, Guy Lever, Audrunas Gruslys, Wojciech Marian Czarnecki, Vinicius Zambaldi, Max
+Jaderberg, Marc Lanctot, Nicolas Sonnerat, Joel Z Leibo, Karl Tuyls, et al. Value-decomposition
+networks for cooperative multi-agent learning. ArXiv preprint, abs/1706.05296, 2017. URL
+https://arxiv.org/abs/1706.05296.
+13
+Published as a conference paper at ICLR 2027
+Hui-Ze Tan, Xiao-Wen Yang, Hao Chen, Jie-Jing Shao, Yi Wen, Yuteng Shen, Weihong Luo, Xiku
+Du, Lan-Zhe Guo, and Yu-Feng Li. Hindsight credit assignment for long-horizon LLM agents.
+ArXiv preprint, abs/2603.08754, 2026. URL https://arxiv.org/abs/2603.08754.
+Jianhao Wang, Zhizhou Ren, Terry Liu, Yang Yu, and Chongjie Zhang. QPLEX: Duplex dueling
+multi-agent Q-learning. ArXiv preprint, abs/2008.01062, 2020. URL https://arxiv.org/
+abs/2008.01062.
+Weixun Wang, XiaoXiao Xu, et al. Let it flow: Agentic crafting on rock and roll, building the ROME
+model within an open agentic learning ecosystem. ArXiv preprint, abs/2512.24873, 2025. URL
+https://arxiv.org/abs/2512.24873.
+Quan Wei, Siliang Zeng, Chenliang Li, Zhongruo Wang, William Brown, Oana Frunza, Wei Deng,
+Anderson Schneider, Yuriy Nevmyvaka, Yang Katie Zhao, Alfredo Garcia, and Mingyi Hong.
+Reinforcing multi-turn reasoning in LLM agents via fine-grained reward structure and credit
+assignment. ArXiv preprint, abs/2505.11821, 2025. URL https://arxiv.org/abs/2505
+.11821.
+Tianwen Wei, Jian Luan, Wei Liu, Shuang Dong, and Bin Wang. CMATH: Can your language
+model pass Chinese elementary school math test? ArXiv preprint, abs/2306.16636, 2023. URL
+https://arxiv.org/abs/2306.16636.
+David H Wolpert and Kagan Tumer. Optimal payoff functions for members of collectives. Advances
+in Complex Systems, 4(02n03):265–279, 2001.
+Qingyun Wu, Gagan Bansal, Jieyu Zhang, Yiran Wu, Beibin Li, Erkang Zhu, Li Jiang, Xiaoyun
+Zhang, Shaokun Zhang, Jiale Liu, et al. AutoGen: Enabling next-gen LLM applications via
+multi-agent conversations. In First Conference on Language Modeling, 2024.
+An Yang, Anfeng Li, Baosong Yang, Beichen Zhang, Binyuan Hui, Bo Zheng, Bowen Yu, Chang
+Gao, Chengen Huang, Chenxu Lv, et al. Qwen3 technical report. ArXiv preprint, abs/2505.09388,
+2025a. URL https://arxiv.org/abs/2505.09388.
+Chih-Hsuan Yang, Tanwi Mallick, Le Chen, Krishnan Raghavan, Amal Gueroudji, Ian T. Foster, and
+Rajeev Thakur. Who gets the reward & who gets the Blame? Evaluation-Aligned training signals
+for multi-LLM agents. ArXiv preprint, abs/2511.10687, 2025b. URL https://arxiv.org/
+abs/2511.10687.
+Chih-Hsuan Yang, Anjir Ahmed Chowdhury, Cheng-Hau Yang, Weijian Zheng, Fernando Llorente,
+Xiaolong Ma, Xinyang Li, Eliu A. Huerta, Ian T. Foster, and Rajeev Thakur. Wrong but useful: Tra-
+jectory value beyond answer correctness in multi-agent messages. ArXiv preprint, abs/2608.14375,
+2026. URL https://arxiv.org/abs/2608.14375.
+Zhilin Yang, Peng Qi, Saizheng Zhang, Yoshua Bengio, William W. Cohen, Ruslan Salakhutdinov,
+and Christopher D. Manning. HotpotQA: A dataset for diverse, explainable multi-hop question
+answering. In Proceedings of the 2018 Conference on Empirical Methods in Natural Language
+Processing (EMNLP), 2018.
+Chao Yu, Akash Velu, Eugene Vinitsky, Jiaxuan Gao, Yu Wang, Alexandre Bayen, and Yi Wu. The
+surprising effectiveness of PPO in cooperative multi-agent games. Advances in Neural Information
+Processing Systems, 35:24611–24624, 2022.
+Chenchen Zhang. From reasoning to agentic: Credit assignment in reinforcement learning for large
+language models. ArXiv preprint, abs/2604.09459, 2026a. URL https://arxiv.org/abs/
+2604.09459.
+Haiyue Zhang. Credit without ground truth: Auditing step-level credit assignment in LLM agents
+against executed replay. ArXiv preprint, abs/2608.19760, 2026b. URL https://arxiv.org/
+abs/2608.19760.
+Zhiwei Zhang, Xiaomin Li, Yudi Lin, Hui Liu, Ramraj Chandradevan, Linlin Wu, Minhua Lin,
+Fali Wang, Xianfeng Tang, Qi He, and Suhang Wang. Unlocking the power of multi-agent LLM
+for reasoning: From lazy agents to deliberation. ArXiv preprint, abs/2511.02303, 2025. URL
+https://arxiv.org/abs/2511.02303.
+14
+Published as a conference paper at ICLR 2027
+Yujie Zhao, Lanxiang Hu, Yang Wang, Minmin Hou, Hao Zhang, Ke Ding, and Jishen Zhao. Stronger-
+MAS: Multi-agent reinforcement learning for collaborative LLMs. In The Fourteenth International
+Conference on Learning Representations (ICLR), 2026. URL https://arxiv.org/abs/25
+10.11062.
+A
+THEORETICAL PROOFS AND DERIVATIONS
+When the trace is the state (Section 2.3), counterfactual credit assignment is executed rather than pre-
+dicted; the same property makes credit quality checkable against executed counterfactuals (Section 4).
+This appendix provides the complete proofs underlying both consequences. Appendix A.1 shows that
+agent ablation induces a systematic shift in the downstream observation law that cannot be reduced
+by additional sampling; Appendix A.2 establishes the unbiasedness of the C3 advantage estimator for
+counterfactual rollouts from the same prefix; Appendix A.3 derives the variance reduction properties
+of within-group comparison; Appendix A.4 develops the conditional mutual information estimator
+for the dependence between an injected action and the downstream response; Appendix A.5 collects
+the budget arithmetic behind Section 3; Appendix A.6 defines the response-level mutual information
+of Section 3 and the answer-level quantity used in Section 4 and Appendix B.6.
+A.1
+DISTRIBUTION SHIFT INDUCED BY AGENT ABLATION
+This subsection restates Proposition 1 from Section 2.2 in quantitative form and gives its proof. The
+statement separates two quantities that the qualitative reading runs together: how far ablating an agent
+moves the downstream observation law, and how much reward bias that movement produces. The
+separation is what makes the second quantity an empirical question, answered in Appendix B.6.
+Setup.
+Agent i acts at decision point ui with history hui, and j is a downstream decision point
+with uj > ui. Ablation replaces the action at ui by the null action a∅. Write Oj for the serialized
+observation that decision point j receives, and let
+P j
+pres = L
+(︁
+Oj | aui ∼πi
+b(· | hui)
+)︁
+,
+P j
+abl = L
+(︁
+Oj | aui = a∅
+)︁
+be its law with the agent present and with the agent ablated. Let Vj(o) = E[R(τ) | Oj = o] be
+the continuation value as a function of that observation, with oscillation osc(Vj) = sup Vj −inf Vj.
+Total variation distance is TV(P, Q) = supA |P(A) −Q(A)| = 1
+2
+∑︁
+o |P(o) −Q(o)| on the discrete
+observation space at hand. Two standing assumptions carry over from Proposition 1:
+(A1) The behavior policy is non-degenerate at ui: πi
+b(a∅| hui) < 1.
+(A2) Serialization: the observation oj at a downstream decision point is assembled by substitution
+from the task text and the messages upstream of it, so that when the message produced at ui
+enters oj verbatim there is a map φ with φ(oj) = aui.
+Let P(oj | a) denote the law of Oj when the action at ui is a and everything downstream is sampled
+as usual. Define
+Sj =
+{︁
+a : supp P(oj | a) ∩supp P(oj | a∅) = ∅
+}︁
+,
+the actions at ui whose downstream observations can never coincide with one produced under the null
+action. The definition is marginal: no conditioning on the downstream sampling stream is involved,
+and the bound below is a statement about the two marginal laws.
+Proposition 3 (Distribution Shift Induced by Agent Ablation, quantitative form). Under (A1) and
+(A2), for every downstream decision point j with uj > ui:
+(i) TV
+(︁
+P j
+pres, P j
+abl
+)︁
+≥
+πi
+b(Sj | hui). In workflows where the message produced at ui
+appears verbatim in the prompt read at j, Sj ⊇A \ {a∅} and therefore TV
+(︁
+P j
+pres, P j
+abl
+)︁
+≥
+1 −πi
+b(a∅| hui) > 0. If Sj = ∅, this lower bound is vacuous.
+(ii) The ablation bias Bj
+i = EP j
+pres
+[Vj]−EP j
+abl
+[Vj] satisfies⃓⃓Bj
+i⃓⃓
+≤osc(Vj)·TV
+(︁
+P j
+pres, P j
+abl
+)︁
+.
+15
+Published as a conference paper at ICLR 2027
+(iii) Bj
+i is a functional of the pair of laws and of Vj alone. It does not depend on how many
+rollouts are drawn, so increasing the rollout count does not reduce it.
+Proof. Part (i). Let E =
+(︁
+supp P(oj | a∅)
+)︁c
+, the set of downstream observations that cannot arise
+under the null action. By definition P j
+abl(E) = 0. Under P j
+pres the action is drawn from πi
+b(· | hui),
+and for every a ∈Sj the law P(oj | a) puts all its mass in E, so
+P j
+pres(E) =
+∑︂
+a
+πi
+b(a | hui) P(oj | a)(E) ≥πi
+b(Sj | hui).
+Since total variation distance is the supremum of |P(A) −Q(A)| over events,
+TV
+(︁
+P j
+pres, P j
+abl
+)︁
+≥⃓⃓
+P j
+pres(E) −P j
+abl(E)⃓⃓
+= P j
+pres(E) ≥πi
+b(Sj | hui).
+For the verbatim case, (A2) gives a map φ with φ(oj) = aui on the support of every P(oj | a);
+observations produced under distinct actions therefore lie in disjoint sets, so Sj ⊇A \ {a∅} and
+πi
+b(Sj | hui) ≥1 −πi
+b(a∅| hui), which is strictly positive by (A1). This holds for every downstream
+decision point whose observation contains the message, whatever sampling occurs in between,
+because the argument uses only the marginal laws. At the opposite extreme, an agent whose message
+enters no downstream observation leaves P(oj | a) = P(oj | a∅) for every action, so the two laws
+coincide, the shift is zero, and by part (ii) so is the bias; a redundant agent is exactly this case.
+Part (ii). Write P = P j
+pres and Q = P j
+abl, and let
+m =
+1
+2
+(︁
+sup Vj + inf Vj
+)︁
+,
+W = Vj −m.
+Shifting by the midpoint centers the function: sup W = 1
+2osc(Vj) and inf W = −1
+2osc(Vj), so
+∥W∥∞= 1
+2osc(Vj), which is the smallest sup-norm any constant shift of Vj can achieve. Because P
+and Q are both probability distributions, the constant contributes nothing to the difference of the two
+expectations,
+∑︂
+o
+m
+(︁
+P(o) −Q(o)
+)︁
+= m (1 −1) = 0,
+and therefore
+Bj
+i =
+∑︂
+o
+Vj(o)
+(︁
+P(o) −Q(o)
+)︁
+=
+∑︂
+o
+W(o)
+(︁
+P(o) −Q(o)
+)︁
+.
+Bounding the right-hand side by Hölder’s inequality and substituting the definition of total variation
+distance,⃓⃓
+Bj
+i⃓⃓
+≤∥W∥∞
+∑︂
+o⃓⃓
+P(o) −Q(o)⃓⃓
+=
+1
+2osc(Vj) · 2 TV(P, Q) = osc(Vj) · TV(P, Q).
+The midpoint shift is what makes the bound depend on the oscillation of Vj rather than on its
+magnitude: without it the same argument would give the weaker ∥Vj∥∞in place of 1
+2osc(Vj).
+Part (iii). Bj
+i is defined as the difference of two expectations of Vj, one under each law. No sample
+size appears in that expression. Drawing more rollouts shrinks the Monte Carlo error of an estimate
+of either expectation, but the quantity being estimated, and hence their difference, is unchanged.
+Remark. The two parts bound different things and can separate. The shift can be at its largest while
+the bias is zero: if Vj is constant on the observations that ablation moves mass between, then osc(Vj)
+restricted to that mass is zero and Bj
+i = 0 regardless of how large TV is. In the workflows of this
+paper the policy does not produce the null action, so the lower bound of part (i) is close to one at
+every decision point and the bound in part (ii) is driven by reward sensitivity alone. Appendix B.6
+reports the realized bias by stratum of decision points.
+A.2
+UNBIASEDNESS OF THE C3 ADVANTAGE
+We restate and prove Proposition 2 from Section 2.4. Fix a decision point u with recorded prefix τ<u
+and context hu = ψ(τ<u), and write
+QDb(τ<u, a) = EDb
+[︁
+R(τ) | τ<u, do(au = a)
+]︁
+,
+V Db(τ<u) = Ea∼πb(·|hu)
+[︁
+QDb(τ<u, a)
+]︁
+16
+Published as a conference paper at ICLR 2027
+for the value of an alternative and of the decision point at the prefix; QDb(hu, a) and V Db(hu) are
+the same quantities conditioned on the context alone, as in (1). By (2), a rollout reset to τ<u with a
+injected draws R(τ) from the law that defines QDb(τ<u, a).
+Proposition 4 (Unbiasedness, restated). When the trace is the state at u, with alternatives drawn
+independently from πb(· | hu), rollouts independent across alternatives under Db, and non-
+adaptive rollout counts, the C3 advantage ˆAj satisfies, conditional on aj: (i) E[ ˆAj | τ<u, aj] =
+QDb(τ<u, aj) −V Db(τ<u); (ii) E[ ˆAj | hu, aj] = A∗
+Db(hu, aj) = QDb(hu, aj) −V Db(hu) when
+τ<u is drawn from Db given hu; (iii) if the law of (Y>u, R(τ)) given τ<u and do(au = a) depends
+on τ<u only through hu, then QDb(τ<u, a) = QDb(hu, a) and V Db(τ<u) = V Db(hu) for every
+prefix with context hu, so (i) and (ii) coincide; (iv) at πθ = πb, E
+[︁
+∇θ log πθ(aj | hu) ˆAj⃓⃓
+τ<u
+]︁
+=
+Ea∼πb(·|hu)
+[︁
+∇θ log πθ(a | hu) QDb(τ<u, a)
+]︁
+, the decision point’s term of the policy gradient.
+Setup.
+Fix a decision point with history hu. A group of alternatives at that decision point contains
+n actions a1, . . . , an sampled independently from πb(· | hu). Each action ak receives ck ≥1
+independent rollouts under Db, producing rewards {Rk,1, . . . , Rk,ck}. The rollout counts c1, . . . , cn
+do not depend on any sampled action or reward (non-adaptive allocation). Define:
+ˆQDb(τ<u, ak) = 1
+ck
+ck
+∑︂
+m=1
+Rk,m,
+C =
+n
+∑︂
+k=1
+ck.
+Proof. Step 1: Action value estimate. Each Rk,m is an independent draw of R(τ) after a reset to τ<u
+with ak injected, and rollouts for distinct alternatives are independent, so
+E
+[︁ˆQDb(τ<u, ak) | τ<u, ak
+]︁
+= QDb(τ<u, ak).
+Step 2: Baseline expectation. The baseline for action j is b−j =
+1
+C−cj
+∑︁
+k̸=j ck ˆQDb(τ<u, ak).
+Taking expectation over rollout outcomes conditional on all actions:
+Erollouts
+[︁
+b−j | τ<u, a1, . . . , an
+]︁
+=
+1
+C −cj
+∑︂
+k̸=j
+ck QDb(τ<u, ak).
+The ak, k̸ = j, are drawn from πb(· | hu) independently of aj, and since the ck are non-adaptive the
+factor ck/(C −cj) passes through the expectation:
+E
+[︁
+b−j | τ<u, aj
+]︁
+=
+1
+C −cj
+∑︂
+k̸=j
+ck Eak∼πb(·|hu)
+[︁
+QDb(τ<u, ak)
+]︁
+= V Db(τ<u).
+(5)
+Step 3: Part (i). Combining the two steps, E[ ˆAj | τ<u, aj] = QDb(τ<u, aj) −V Db(τ<u).
+Step 4: Part (ii). Db draws τ<u from its law given hu, in a base run or under an upstream alternative,
+and aj is drawn from πb(· | hu), which depends on the prefix only through hu; so τ<u and aj are
+independent given hu. The tower property then gives E[QDb(τ<u, aj) | hu, aj] = QDb(hu, aj) and
+E[V Db(τ<u) | hu] = Ea∼πb(·|hu)[QDb(hu, a)] = V Db(hu), and part (ii) follows from part (i).
+Step 5: Part (iii). Under the stated condition QDb(τ<u, a) is a function of (hu, a) alone, so it
+equals its average over the prefixes with context hu; the same holds for V Db. In the 2-agent and
+the 3-agent workflow every role’s context contains the task and every upstream message, the whole
+prefix (Appendix B.3). So hu determines τ<u, and the condition holds at every decision point of the
+workflows trained in this paper; it holds as well at the opening decision point of every workflow of
+Section 3, whose prefix is the task.
+Step 6:
+Part (iv).
+By part (i), E[∇θ log πθ(aj
+| hu) ˆAj
+| τ<u] = Eaj
+[︁
+∇θ log πθ(aj
+|
+hu) (QDb(τ<u, aj) −V Db(τ<u))
+]︁
+, and at πθ = πb the V Db(τ<u) term vanishes, because it does not
+depend on aj and Ea∼πb(·|hu)[∇θ log πθ(a | hu)] = 0. A baseline that conditions on the whole prefix
+rather than on the role’s context is admissible because the prefix determines the context, hu = ψ(τ<u):
+this is the history-state case under which asymmetric actor-critic stays unbiased (Baisero & Amato,
+2022).
+17
+Published as a conference paper at ICLR 2027
+A.3
+VARIANCE REDUCTION VIA WITHIN-GROUP COMPARISON
+Section 3 introduces within-group variance as a diagnostic metric. Here we derive how the within-
+group baseline eliminates between-group variation and express the residual variance as a function of
+the branching factor n and the rollout count cj.
+Decomposition.
+At a decision point with recorded prefix τ<u, the empirical action value admits
+the decomposition:
+ˆQDb(τ<u, aj) = V Db(τ<u)
+⏞
+⏟⏟
+⏞
+m(τ<u)
++ QDb(τ<u, aj) −V Db(τ<u)
+⏞
+⏟⏟
+⏞
+δj
++ ˆQDb(τ<u, aj) −QDb(τ<u, aj)
+⏞
+⏟⏟
+⏞
+εj
+,
+where m(τ<u) is the mean at the prefix (constant within a group), δj is the true action effect, and
+εj is zero-mean rollout noise with Var(εj | τ<u, aj) = σ2(aj)/cj. By Proposition 2 (iii), in the
+workflows trained in this paper m(τ<u) and δj are the context-level V Db(hu) and A∗
+Db(hu, aj).
+Cancellation of between-group variation.
+The C3 advantage is:
+ˆAj = ˆQDb(τ<u, aj) −b−j
+=
+[︁
+m(τ<u) + δj + εj
+]︁
+−
+1
+C −cj
+∑︂
+k̸=j
+ck
+[︁
+m(τ<u) + δk + εk
+]︁
+= δj + εj −
+1
+C −cj
+∑︂
+k̸=j
+ck(δk + εk).
+The term m(τ<u) cancels exactly because
+1
+C−cj
+∑︁
+k̸=j ck = 1. This eliminates the dominant source
+of variance in multi-task training, where different task instances induce large variation in V Db(τ<u)
+across groups.
+Residual variance.
+Conditional on the prefix and all actions (hence all δk fixed), the variance of
+ˆAj arises solely from rollout noise. Since rollouts for different actions are independent:
+Var( ˆAj | actions) = Var(εj) +
+1
+(C −cj)2
+∑︂
+k̸=j
+c2
+k Var(εk)
+= σ2
+cj
++
+1
+(C −cj)2
+∑︂
+k̸=j
+c2
+k · σ2
+ck
+= σ2
+cj
++
+σ2
+(C −cj)2
+∑︂
+k̸=j
+ck
+= σ2
+cj
++
+σ2
+C −cj
+,
+(6)
+assuming homogeneous noise variance σ2(ak) ≈σ2. Under heterogeneous variance, the expression
+generalizes to σ2(aj)/cj + (C −cj)−2 ∑︁
+k̸=j ck σ2(ak).
+Equal-allocation case.
+When ck = c for all k (uniform budget allocation), C = nc and:
+Var( ˆAj | actions) = σ2
+c +
+σ2
+(n −1)c =
+σ2 · n
+c(n −1).
+For a fixed budget Bu = n · c at the decision point (i.e., c = Bu/n):
+Var( ˆAj | actions) =
+σ2 · n2
+Bu(n −1).
+The variance is minimized at n = 2 (yielding 4σ2/Bu) and increases monotonically for n > 2, since
+∂
+∂n
+[︁
+n2/(n −1)
+]︁
+= n(n −2)/(n −1)2 > 0 for n > 2.
+18
+Published as a conference paper at ICLR 2027
+A.4
+ESTIMATING INFLUENCE FROM GROUPS OF ALTERNATIVES
+Section 3 defines influence as the conditional mutual information I(J; Y | hu) between the injected
+action and the downstream response, where J ∈{1, . . . , n} indexes the injected action and Y denotes
+the downstream response under Db, the token sequence produced after the injection. Here we derive
+a plug-in estimator from the sampled groups of alternatives.
+Definition.
+For a group of n alternatives at history hu, define J as a random variable with distri-
+bution P(J = k) = ck/C (proportional to rollout allocation). The conditional mutual information
+is:
+I(J; Y | hu) = H(Y | hu) −H(Y | J, hu),
+where H denotes Shannon entropy. When the downstream agent’s response is deterministic given
+its full input (i.e., greedy decoding), Y = f(J, hu) and H(Y | J, hu) = 0, so influence reduces to
+H(Y | hu).
+Discrete approximation.
+The terminal reward R ∈{0, 1} is a coarsened proxy for Y . The data
+processing inequality requires that R depends on the upstream action J only through the downstream
+response Y ; formally, J →Y →R forms a Markov chain conditioned on hu. This condition holds
+when the reward function scores only the final output without access to intermediate actions. Under
+this condition, I(J; R | hu) ≤I(J; Y | hu), so the reward-level quantity is a lower bound on the
+response-level influence. For binary R:
+I(J; R | hu) = H(R | hu) −H(R | J, hu),
+where
+H(R | hu) = H
+(︂1
+C
+n
+∑︂
+k=1
+ckQDb(hu, ak)
+)︂
+with H(p) = −p log p −(1−p) log(1−p), and
+H(R | J, hu) = 1
+C
+n
+∑︂
+k=1
+ck H
+(︁
+QDb(hu, ak)
+)︁
+.
+Plug-in estimator.
+Substituting the empirical success rates ˆQDb(τ<u, ak) of the group:
+ˆI(J; R | hu) = H
+(︂1
+C
+∑︂
+k
+ck ˆQk
+)︂
+−1
+C
+∑︂
+k
+ck H( ˆQk),
+(7)
+where ˆQk = ˆQDb(τ<u, ak). This estimator reuses the group data already collected for advantage
+estimation, requiring no additional sampling.
+Finite-sample bias.
+The plug-in entropy estimator is negatively biased for small sample
+sizes (Paninski, 2003). For binary outcomes with ck trials per action, the leading-order bias of
+each conditional entropy term is −1/(2ck), while the marginal entropy (estimated from the pooled
+C observations) has bias −1/(2C). Since ˆI = ˆH(marginal) −ˆH(conditional) and the conditional
+term is the more negatively biased of the two, the mutual information estimator is positively biased
+(overestimates dependence). The leading-order residual is:
+E[ˆI] −I ≈−1
+2C + 1
+C
+n
+∑︂
+k=1
+ck ·
+1
+2ck
+= n −1
+2C .
+This positive bias means ˆI may slightly overestimate I(J; R | hu), but since the true quantity is itself
+a lower bound on I(J; Y | hu) via the data processing inequality, the combined estimate remains
+informative.
+A.5
+BUDGET ALLOCATION AND RELIABILITY
+Section 3 states that the noise on an advantage in deeper workflows is set by the budget spent at that
+decision point and by the return variance rather than by the agent count. This subsection collects the
+19
+Published as a conference paper at ICLR 2027
+arithmetic behind that claim from the variance result of Appendix A.3 and states what it does and
+does not determine.
+Variance at one decision point.
+Fix a decision point and let Bu denote the budget available there,
+spread over n alternatives with c = Bu/n rollouts each. Specializing the equal-allocation case of
+Appendix A.3 to this budget,
+Var
+(︁ˆAj | actions
+)︁
+=
+σ2n
+c (n −1) =
+σ2n2
+Bu (n −1).
+(8)
+As a function of n at fixed Bu this is minimized at n = 2, where it equals 4σ2/Bu, and rises for
+n > 2, since ∂n
+[︁
+n2/(n −1)
+]︁
+= n(n −2)/(n −1)2 > 0 there.
+Depth divides the budget.
+Under a fixed total budget spread over the K decision points of an
+instance, each decision point receives, at one rollout per alternative, n = B/K alternatives, so
+workflow depth enters only through this division. Two consequences follow directly. Below n = 2
+there is no contrast at all: the baseline b−j of (4) averages over the peers of aj within its group, and
+with a single alternative there are none, so the estimator is undefined rather than merely noisy. And a
+total budget of B = 8 crosses that line once a workflow has 5 or more decision points, which is the
+case the constant per-decision budget of Section 3 is introduced to avoid.
+Role of Equation (8).
+Equation (8) is not the objective. It gives the noise on a single advantage
+estimate, and it is monotone in n above 2, so on its own it would always recommend the smallest
+admissible branching factor. What it omits is that the estimate is used as a ranking: at n = 2 the
+group offers one comparison and one peer to form the baseline from, and each additional alternative
+adds both comparisons to be settled and peers to average the baseline over. The two effects run
+against each other as n grows at fixed B. How the reliability of the ranking depends on n at a fixed
+budget is therefore an empirical question that (8) does not settle. The return variance σ2 and the
+continuation count c of (8) also enter the reliability the additive model implies. Write S for the
+variance of the alternatives’ true values at the decision point and N = σ2/c for the sampling variance
+of a c-continuation mean; a split-half estimate averages c/2 continuations per half, so each half
+carries noise variance 2N, and the Pearson correlation between 2 halves whose noise is independent
+is S/(S +2N) under an additive model. Table 1 compares this prediction with the observed reliability
+of the 6 workflows.
+A.6
+INFLUENCE AT THREE LEVELS: REWARD, ANSWER, RESPONSE
+Appendix A.4 derives a plug-in estimator of the mutual information between the injected action
+and the downstream response, in which that response is coarsened to the terminal reward. The
+coarsening is what makes the estimator cheap, and it is also what limits what the estimator can see.
+This subsection states the uncoarsened quantity, and the answer-level quantity between the two, which
+Appendix B.6 reports.
+Definition.
+Let J ∈{1, . . . , n} index the alternative injected at decision point u, and let Y be
+the downstream response itself, the full token sequence produced after the injection rather than any
+summary of it. Response-level influence is the conditional mutual information
+I(J; Y | hu) = H(Y | hu) −H(Y | J, hu),
+(9)
+computed over the distribution of Y under Db. It is the reduction in uncertainty about what is written
+downstream that is attributable to knowing which upstream alternative it read. The name records the
+level at which the mutual information is taken: over the response distribution, rather than over the
+reward.
+Relation to the reward-level estimator.
+The reward-level quantity of Appendix A.4 replaces Y by
+the terminal reward R. Conditioned on hu, the chain J →Y →R is Markov whenever the reward
+function scores only the final output, which is the case throughout this paper, so the data processing
+inequality gives
+I(J; R | hu) ≤I(J; Y | hu).
+20
+Published as a conference paper at ICLR 2027
+Table 3: Observed over predicted variance of the rollout noise on a C3 advantage, the observation
+being half the variance, over groups, of the difference between 2 advantage vectors computed from
+independent continuations of the same alternatives, and the prediction being σ2n2/(Bu(n −1)) of
+Appendix A.5 at the budget behind one vector, with σ2 estimated from the same configuration’s
+continuation returns. Top: the 2-agent workflow on Qwen3-4B over a 3 × 3 grid of branching factors
+n and continuations per alternative c, the 2 vectors coming from 2 independent sets of c continuations,
+so Bu = nc; the grid is sampled independently of the rows below, so its c = 4 column and the
+2-agent row are two independent estimates for the same design. Middle: the 6 workflows of Section 3
+at every branching factor tested, 4 continuations per alternative, on Qwen3-4B, the 2 vectors coming
+from the odd and the even continuations, so Bu = nc/2; K is the number of decision points. Bottom:
+at n = 4, the variance across a decision point’s 4 alternatives of their true values (signal, estimated as
+the variance of their 4-continuation mean returns minus the noise) and the sampling variance of a
+4-continuation mean return (noise, the within-alternative variance of the 4 continuations divided by
+4), each over the workflow’s groups at its opening decision point; their ratio orders the 6 reliabilities
+of Table 1. The rank correlation of the ratio with n in Section 3 combines the 30 configurations of the
+middle block with 13 on Qwen3-8B: the 2-agent and 3-agent chains at every branching factor, and
+the 4-turn, branching and 5-agent workflows at n = 4.
+n
+c = 2
+c = 4
+c = 8
+2
+0.92
+0.99
+1.04
+4
+0.96
+0.94
+0.91
+8
+1.01
+1.05
+1.03
+Workflow
+n = 2
+n = 3
+n = 4
+n = 6
+n = 8
+2-agent chain, K = 2
+0.98
+1.00
+0.93
+1.01
+1.00
+3-agent chain, K = 3
+1.00
+1.00
+0.99
+1.07
+1.06
+4-turn workflow, K = 4
+0.97
+1.01
+1.05
+1.07
+1.00
+Branching workflow, K = 4
+0.90
+0.93
+1.00
+0.99
+1.03
+5-agent chain, K = 5
+1.00
+1.02
+0.95
+0.98
+0.99
+10-agent chain, K = 10
+1.07
+0.99
+1.03
+1.02
+0.98
+Workflow (n = 4)
+Signal: variance of true values
+Noise: variance of a mean
+2-agent chain, K = 2
+0.077
+0.023
+3-agent chain, K = 3
+0.014
+0.038
+4-turn workflow, K = 4
+0.031
+0.016
+Branching workflow, K = 4
+0.025
+0.033
+5-agent chain, K = 5
+0.011
+0.041
+10-agent chain, K = 10
+0.003
+0.049
+The reward-level value is therefore a lower bound on the response-level value, and the two are not on
+a common scale. A binary reward caps its own mutual information at one bit no matter how strongly
+the upstream choice determines the downstream text, so the reward-level estimator is blind to any
+change in downstream behavior that does not change whether the answer is right.
+Estimation at the answer level.
+Appendix B.6 reports neither of the two quantities above but the
+one between them: Y is taken to be the downstream final answer, a categorical variable read off the
+response, and I(J; Y | hu) is estimated by the plug-in of Appendix A.4 over the empirical answer
+distribution of each group, with the Miller-Madow correction (Miller, 1955) applied to each entropy
+term, in nats. Because the answer is a function of the response and the reward a function of the
+answer, the chain J →Yresponse →Yanswer →R is Markov given hu, so the answer-level value sits
+between the reward-level and the response-level values.
+B
+SUPPLEMENTARY EXPERIMENTS AND REPRODUCIBILITY
+The main text states when the trace of a cooperative LLM system is its state, which makes interven-
+tional credit assignment unbiased and lets credit quality be checked against executed counterfactuals.
+The rest of this appendix is organized as follows. Appendix B.1 summarizes the main notation in
+a single reference table. Appendix B.2 specifies hyperparameters and training configuration. Ap-
+21
+Published as a conference paper at ICLR 2027
+pendix B.3 gives the complete prompt templates for the 2-agent and 3-agent workflows. Appendix B.4
+gives every method of the long-generation setting, MAGRPO included, on the 4 main benchmarks and
+the 2 saturation controls, with the training tokens each method consumed, and the 3-agent workflow
+in the main setting. Appendix B.5 describes the 4 deep workflows and the reliability estimates of
+Section 3. Appendices B.6 and B.7 give the procedures behind Section 4: the per-decision ablation
+bias and the learned-critic comparison. Appendix B.8 gives the significance testing procedure behind
+Table 2.
+B.1
+NOTATION
+Table 4 summarizes the notation used throughout the paper. Symbols are grouped by topic.
+Table 4: Summary of notation.
+Symbol
+Description
+Problem Setting (Section 2)
+N
+Number of agents (Figure 1); in Section 3, Appendix A.5 and Table 1, N is the sampling
+variance of a c-continuation mean (c = 4 throughout) and S the variance of the alter-
+natives’ true values, distinct from the state Su of Section 2.3 and the message set Sj of
+Proposition 1
+K
+Number of decision points of a workflow
+u
+Decision point index
+hu
+Context the acting role reads at decision point u
+a
+Action (complete textual message)
+τ
+Execution trace of one run
+R(τ)
+Terminal reward (scalar)
+τ<u
+Trace prefix: everything recorded before decision point u
+Method (Section 2.4)
+πb
+Behavior policy: the snapshot of πθ taken at each iteration and held fixed for the iteration
+πθ
+Current learnable policy
+Db
+Continuation distribution under πb
+n
+Branching factor: alternatives sampled per decision point
+cj
+Number of Monte Carlo rollouts for action j
+QDb(hu, a)
+Action value under continuation distribution Db
+V Db(hu)
+State value under continuation distribution Db
+A∗
+Db(hu, a)
+Target advantage under Db
+ˆAj
+C3 advantage estimate for action j
+b−j
+Baseline for action j: the continuation-weighted mean return of the other alternatives
+Diagnostics (Section 3)
+I(J; Y | hu)
+Mutual information between the injected action and Y
+J
+Index of injected upstream action
+Y
+Downstream token sequence after the injected action
+H(Y | hu)
+Conditional entropy of downstream response
+Training (Section 2.4)
+r(θ)
+Importance ratio of PPO, taken per token (Appendix B.2)
+ϵ
+PPO clipping parameter
+L(θ)
+Policy gradient objective (clipped surrogate)
+B
+Budget: rollouts per instance; Bu is the budget at one decision point, both distinct from
+the ablation bias Bj
+i of Proposition 1
+B.2
+HYPERPARAMETERS AND TRAINING CONFIGURATION
+The complete hyperparameter specification for all experiments in Section 5 is listed below.
+Shared Configuration.
+All methods (C3, MAPPO, MAGRPO) share the fixed settings listed in
+Table 5.
+Table 6 lists the settings specific to C3.
+22
+Published as a conference paper at ICLR 2027
+Table 5: Training hyperparameters.
+Parameter
+Value
+Base model (trained workflows)
+Qwen3-4B-Instruct-2507
+Starting model
+Qwen3-4B-Instruct-2507 (the released instruct model, no
+further fine-tuning)
+Learning rate (actor)
+1×10−6
+Learning rate (critic, MAPPO only)
+5×10−5
+Learning rate schedule
+cosine, 3% warmup ratio
+Batch size (messages per optimizer step)
+256
+Rollout batch size (instances)
+128 (main); 32 (long generation and Table R5)
+Micro-batch (train / rollout)
+64 / 32 (main); 4 / 8 (long generation)
+PPO epochs per batch
+1
+Passes over the training problems
+5 (main); 2 (long generation)
+PPO clip ratio ϵ
+0.2
+KL penalty coefficient (init)
+0.01
+KL target
+0.1
+KL estimator
+k3
+Prompt limit
+2560 tokens
+Generation limit
+512 tokens (main); 2048 (long generation)
+Sampling
+temperature 0.7, top-p 0.8, top-k 20
+Optimizer
+AdamW
+Weight decay
+0.0
+Gradient clipping norm
+1.0
+Warmup steps
+3% of total training steps
+Precision
+bf16
+Rollout budget B per instance
+8
+Training problems (main)
+MATH training split, 7,500 problems, disjoint from every evaluation
+set
+Training problems (long generation)
+MATH training split, 5,000 problems, disjoint from every evaluation
+set
+Reward
+1 if the final answer extracted from the last message matches the
+reference answer, else 0
+Evaluated model
+the final model of training
+Evaluations per trained model
+1 per seed (main, greedy decoding); 5 (long generation)
+Evaluation interval
+every 5% of training steps (main); every 25% (long generation)
+Hardware (main)
+8×NVIDIA A800-80GB PCIe, single node
+Hardware (long generation)
+4×NVIDIA A100-80GB containers
+Table 6: C3-specific hyperparameters.
+Parameter
+Value
+Reasoner group per instance
+1, with n = 2 alternatives, each continued by its 4 Actor alternatives
+(cj = 4)
+Actor groups per instance
+2, one per Reasoner alternative
+Branching factor n per Actor group
+4
+Rollouts per Actor alternative cj
+1
+Reset
+the trace prefix τ<u is kept at each decision point u and the system is
+reset to it for counterfactual rollouts
+Baseline
+mean return of the other alternatives (the action’s own return excluded)
+Credit
+returns only (no critic-based value subtraction)
+23
+Published as a conference paper at ICLR 2027
+Policy objective as implemented.
+Each message is one training sample, a triple (hu, aj, ˆAj)
+whose tokens are aj,1, . . . , aj,|aj|. The importance ratio is taken per token, rj,t(θ) = πθ(aj,t |
+hu, aj,<t)/πb(aj,t | hu, aj,<t), and on a micro-batch M of triples the objective maximized is
+L(θ) =
+∑︁
+(hu,aj, ˆ
+Aj)∈M
+∑︁|aj|
+t=1 min
+(︁
+rj,t(θ) ˆAj, clip(rj,t(θ), 1 −ϵ, 1 + ϵ) ˆAj
+)︁
+∑︁
+(hu,aj, ˆ
+Aj)∈M |aj|
+,
+ϵ = 0.2.
+(10)
+The advantage of a message is assigned to every token of aj with no division by the message length;
+prompt and padding positions are masked out, and the mean runs over all unmasked tokens of the
+micro-batch. The log-probabilities under πb and all advantages are computed once per iteration,
+before any gradient step, and each batch is used for one PPO epoch; πθ, and with it rj,t(θ), is
+re-evaluated on every micro-batch. The KL penalty of Table 5 is estimated against the starting model
+with k3 = (r −1) −log r, where r is the probability ratio of the starting model to the policy, with a
+coefficient that starts at 0.01 and is adapted once per iteration toward a target of 0.1. Both roles share
+the parameters θ and this single objective, with no role-dependent weight.
+Baseline Implementation Details.
+MAPPO uses a centralized critic (mmBERT-base, separate
+model; Marone et al., 2025) that reads the task text, the messages produced so far and the role that
+acts next, with a maximum state length of 2560 tokens and a critic warmup of 64 steps; its per-
+decision advantages are standardized over the global batch and divided by the message’s token count.
+MAGRPO computes group-relative advantages with the group mean as baseline, the joint action
+as the unit of advantage, and 8 samples per group. C3 and MAGRPO standardize their advantages
+within each question, subtracting the mean and dividing by the standard deviation. Both assign
+them to every token of a message, with no division by the message length. Of the three methods,
+only MAPPO divides by it, and only MAPPO standardizes over the batch. Both baselines draw 8
+independent full-episode rollouts per instance, the budget B = 8 that C3 spends; all three methods
+share the 256 messages per optimizer step.
+Credit without continuation and with a single alternative.
+Take the 8 independent runs of a
+question, with returns R1, . . . , R8, mean ¯R and standard deviation σ. MAGRPO forms one group per
+question, with the joint action as the unit and the group mean as the baseline, and the standardization
+above credits both messages of run i with (Ri −¯R)/σ. The no-continuation row of Table R1
+forms one group per role per question, holding that role’s 8 messages. In such a group (4) gives
+ˆAi = Ri −1
+7
+∑︁
+j̸=i Rj = 8
+7(Ri −¯R) for both messages of run i, and the standardization gives
+(Ri −¯R)/σ again. The two rows therefore train on the same advantage.
+A decision point with a single alternative has no peer for the baseline of (4), and its advantage is set
+to 0. On the 1 × 8 tree the Reasoner’s message therefore contributes no gradient, and the Reasoner
+changes through the Actor’s updates, since both roles share θ. The 8 Actor messages of that tree form
+one group, so on the 1 × 8 tree, as on independent runs, the leave-one-out baseline and the group
+mean give the same standardized advantage.
+Table R7 separates the two parts of C3’s 11.80-point lead over the no-continuation row, with the
+paired test of Appendix B.8. Continuation contributes 8.04 points with the group-mean credit held
+fixed, and the leave-one-out baseline contributes 3.76 with continuation held fixed.
+Table R7: Main setting, MATH500 greedy: what continuation and the leave-one-out baseline each
+contribute to C3’s lead over the no-continuation row. Paired differences in points with 95% CIs over
+n = 5 training seeds, rows named as in Table R1. All 4 rows compared use C3’s implementation.
+Comparison
+Held fixed
+Difference
+95% CI
+Group-mean baseline minus no continuation
+group-mean credit
++8.04
+[+7.60, +8.48]
+1 × 8 tree minus no continuation
+group-mean credit
++6.44
+[+5.80, +7.08]
+C3 minus group-mean baseline
+continuation on the 2 × 4 tree
++3.76
+[+3.07, +4.45]
+Hardware.
+The main setting uses a single node with 8×NVIDIA A800-80GB PCIe GPUs; the
+long-generation setting uses cloud containers with 4 A100-80GB GPUs, and the critic comparison
+uses containers with 2 GPUs.
+24
+Published as a conference paper at ICLR 2027
+B.3
+WORKFLOW SPECIFICATION
+The complete prompt templates of the 2-agent workflow of Section 3 and the 3-agent workflow of
+Sections 3 and 4 follow.
+2-agent workflow (Reasoner →Actor).
+The 2-agent workflow assigns its 2 roles to the same
+policy under 2 role prompts, so both roles share the parameters θ (Appendix B.2). The Reasoner
+receives the task input and produces a step-by-step solution plan. The Actor receives both the task
+input and the Reasoner’s plan, then produces the final answer.
+Reasoner System Prompt (2-agent workflow)
+Two LLM agents (Reasoner →Actor) collaborate step-by-step to solve math problems. You
+are the Reasoner: Analyze the original problem, historical actions, and reflection data (if
+provided) to determine the critical next step. Guide the Actor by providing concise reasoning
+for the optimal operation.
+The Reasoner gives no final answer.
+Actor System Prompt (2-agent workflow)
+Two LLM agents (Reasoner →Actor) collaborate step-by-step. You are the Actor: Execute
+operations using the original problem, action history, and Reasoner’s guidance. Provide final
+answer within \boxed{}.
+The Actor gives the final answer and reads the Reasoner’s message.
+3-agent workflow (Reasoner →Actor →Verifier).
+The 3-agent workflow extends the 2-agent
+workflow with a third agent. The Reasoner prompt names the Verifier, and the Actor prompt leaves
+the final answer to it:
+Reasoner System Prompt (3-agent workflow)
+Three LLM agents (Reasoner →Actor →Verifier) collaborate step-by-step to solve math
+problems. You are the Reasoner: Analyze the original problem, historical actions, and
+reflection data (if provided) to determine the critical next step. Guide the Actor by providing
+concise reasoning for the optimal operation; the Verifier checks the Actor’s solution and gives
+the final answer.
+The Reasoner gives no final answer.
+Actor System Prompt (3-agent workflow)
+Three LLM agents (Reasoner →Actor →Verifier) collaborate step-by-step to solve math
+problems. You are the Actor: Produce a candidate step-by-step solution using the original
+problem, action history, and the Reasoner’s guidance. Focus on correctness and leave the final
+checked answer to the Verifier.
+The Actor gives no final answer and reads the Reasoner’s message.
+Verifier System Prompt (3-agent workflow)
+Three LLM agents (Reasoner →Actor →Verifier) collaborate step-by-step to solve math
+problems. You are the Verifier: Review the Actor’s candidate solution, cross-check it by
+alternative methods or by plugging the result back in, and then provide the final checked
+answer. Output the final answer within \boxed{}.
+The Verifier gives the final answer and reads the messages of the Reasoner and the Actor.
+25
+Published as a conference paper at ICLR 2027
+Context Serialization.
+At each decision point u, the input to the role that acts is a chat prompt of 2
+messages: the role’s prompt above is the system message, and the task text with the outputs of the
+upstream roles is the user message.
+Context Serialization
+System message:
+the role’s system prompt.
+User message:
+Problem:\n and the task text; then, once an upstream role has written,
+\n\nContext:\n and the outputs of all upstream roles in topological order, joined by
+\n\n.
+Execution order:
+2-agent: Reasoner ←task text;
+Actor ←task text + Reasoner’s output.
+3-agent: Reasoner ←task text;
+Actor ←task text + Reasoner’s output;
+Verifier ←task
+text + Reasoner’s output + Actor’s output.
+The prompt is assembled once per decision point and rendered by the model’s chat template.
+An empty output is skipped, so an empty message and a deleted segment give the same prompt.
+B.4
+EXTENDED TRAINING RESULTS
+Table 7 gives the long-generation setting in full: every method, including MAGRPO’s final model and
+its model before the divergence, on the 4 main benchmarks, MATH500, Minerva-Math, AMC23 and
+AIME, and on the 2 saturation controls, CMATH and GSM8K, where the starting model is already
+within a few points of the ceiling. On the 4-benchmark average the starting model, MAPPO and C3
+reach 63.0, 64.2 and 65.3. Training consumed 191.9M tokens for MAPPO, 213.6M for MAGRPO
+and 120.0M for C3, with 2 passes over the training problems and 8 rollouts to the terminal reward per
+instance for every method.
+Table 7: The long-generation setting on the 2-agent workflow with Qwen3-4B: accuracy (%) under
+sampled decoding, avg@k with k = 16 on AMC23 and AIME (2024 and 2025 merged) and k = 4
+on the other 4 benchmarks, mean ± std over 5 evaluations of one model, on the 4 main benchmarks
+and on the 2 saturation controls, CMATH and GSM8K, where the starting model already sits near the
+ceiling; the last column is the training tokens each method consumed, in millions. †MAGRPO at step
+250, before its divergence.
+Method
+MATH500 Minerva
+AMC23
+AIME
+CMATH
+GSM8K
+Tokens (M)
+Starting model
+88.5 ± 0.2 59.2 ± 0.8 75.8 ± 1.3 28.6 ± 0.4 96.2 ± 0.2 93.8 ± 0.1
+0
+MAPPO
+88.9 ± 0.3 59.6 ± 0.5 78.3 ± 0.7 29.9 ± 0.8 96.4 ± 0.1 93.6 ± 0.1
+191.9
+MAGRPO, final
+1.9 ± 0.3
+1.0 ± 0.6
+1.0 ± 0.1
+0.1 ± 0.1
+34.4 ± 1.2
+2.4 ± 0.3
+213.6
+step 250†
+89.0 ± 0.2 60.0 ± 0.2 76.9 ± 0.4 30.1 ± 0.8 96.4 ± 0.0 93.7 ± 0.1
+C3
+89.5 ± 0.1 59.8 ± 0.6 81.1 ± 1.2 30.6 ± 0.6 96.3 ± 0.2 93.8 ± 0.2
+120.0
+Table R4 reports the long-generation comparison of C3 and MAPPO, repeated over 5 training seeds
+per method, each model evaluated 5 times as in Table 7. C3 again leads on each of the 4 main
+benchmarks and on their average, 65.4 against 63.7, and its standard deviation across seeds is the
+smaller one on every benchmark.
+Table R4: The long-generation setting of Table 7 over 5 training seeds per method, each model scored
+by the mean of 5 evaluations: avg@k accuracy (%), mean ± std over the 5 seeds.
+Method
+MATH500
+Minerva
+AMC23
+AIME
+Average
+MAPPO
+88.9 ± 0.8
+58.5 ± 1.6
+78.9 ± 3.4
+28.5 ± 1.7
+63.7 ± 1.8
+C3
+89.7 ± 0.2
+60.1 ± 0.6
+80.9 ± 0.9
+30.9 ± 0.7
+65.4 ± 0.3
+We also train the 3-agent workflow, the Reasoner, Actor and Verifier chain of Section 3, in the main
+setting with the same hyperparameters as the 2-agent workflow; Table 8 reports it with the training
+tokens of each method. C3 leads on MATH500 and on the 3-benchmark average, and its training
+consumed 418.4M tokens against 616.1M for MAPPO and 703.1M for MAGRPO, 32% and 40%
+fewer.
+26
+Published as a conference paper at ICLR 2027
+Table 8: Main setting, the 3-agent workflow of Qwen3-4B (the Reasoner, Actor and Verifier chain
+of Section 3): greedy accuracy (%) under a 512-token generation limit, mean ± std over 5 training
+seeds, and the training tokens each method consumed; best value per column in bold. †Mean of
+MATH500, CMATH and GSM8K; AIME 2025 (30 problems) is not included in the average.
+Method
+MATH500 AIME 2025
+CMATH
+GSM8K
+Avg.†
+Tokens (M)
+MAPPO
+75.8 ± 0.7
+6.7 ± 1.4
+95.8 ± 0.3 93.4 ± 0.3 88.3 ± 0.3
+616.1
+MAGRPO
+62.1 ± 1.3
+7.3 ± 2.5
+79.6 ± 0.8 92.9 ± 0.3 78.2 ± 0.5
+703.1
+C3
+78.6 ± 0.5
+7.8 ± 2.5
+95.9 ± 0.2 93.5 ± 0.3 89.3 ± 0.4
+418.4
+B.5
+DEEP WORKFLOW SPECIFICATIONS AND BUDGET RULES
+The depth study of Section 3 uses 4 workflows beyond the 2-agent and 3-agent topologies of
+Appendix B.3. All of them reuse the context serialization of Appendix B.3 unchanged: each role’s
+input is assembled from the task text and the outputs of the roles it depends on, in topological order,
+so the trace prefix records the entire input to every decision point.
+5-agent chain (K = 5).
+A linear chain of 5 roles, Planner →Solver →Critic →Reviser →
+Verifier, each depending on its predecessor. The Planner produces a solution plan without solving;
+the Solver executes it; the Critic lists concrete defects without rewriting the solution; the Reviser
+corrects the defects; the Verifier cross-checks and emits the final answer. Only the Verifier emits an
+answer in \boxed{}.
+10-agent chain (K = 10).
+A linear chain of 10 roles: Reader →Planner →Decomposer →
+SolverA →SolverB →Integrator →Critic →Reviser →Checker →Verifier. The Reader restates
+the problem, its givens, and what is asked; the Planner produces an ordered plan; the Decomposer
+splits that plan into 2 work packages, an opening package A and a remaining package B; SolverA
+executes package A and SolverB continues from its partial working to execute package B; the
+Integrator merges the 2 partial workings into one coherent candidate solution; the Critic lists concrete
+defects; the Reviser corrects them; the Checker cross-checks by an independent route and reports
+whether the check passes; the Verifier resolves any remaining discrepancy and emits the final answer.
+4-turn workflow (K = 4).
+The Reasoner and the Actor alternate twice (Reasoner, Actor, Reasoner,
+Actor), so that the agent count is held at the 2-agent value while decision depth rises to 4. This
+workflow separates temporal depth from cross-agent depth: it is the control for reading the 3-agent
+result, since the 2-agent and 3-agent workflows differ in agent count and depth at once.
+Branching workflow (K = 4).
+A Planner writes the plan; 2 Solvers work from the task text and
+the plan in parallel, neither seeing the other; an Integrator reads both workings and emits the final
+answer. It is the one workflow in this paper whose wiring is not a chain: the 2 Solver decision points
+share a prefix and are re-run independently of each other, and the Integrator’s context is assembled
+from both, so the trace prefix of every decision point is still the whole of what that role reads.
+The two quantities.
+Two quantities are reported per workflow in Table 1, both computed from the
+groups of alternatives already collected for advantage estimation and both on a policy held fixed,
+so that they describe the estimator rather than a training outcome. Every workflow is evaluated at
+its opening decision point (the Reasoner, Planner or Reader), on the released instruct model held
+fixed, with a 512-token limit per message. The questions are 500 MATH test problems at which
+the outcome varies from run to run. To select them, a probe of the 2-agent workflow on Qwen3-4B
+drew 2 alternatives with 2 continuations each on the 4,999 distinct problems of the test split. Its 4
+returns are not all equal on 629 of them, and the initial 500 of these in the order of the split serve
+every workflow, on Qwen3-4B and on Qwen3-8B. The probe runs under its own random seed and
+shares no rollout with the estimates reported here.
+• Split-half reliability. Within a group, the rollouts of each alternative are partitioned into
+2 halves, the even-numbered and the odd-numbered continuations, the same halves as in
+Table 3. Each half gives its own mean return per alternative and therefore its own advantage
+vector over the n alternatives of the group (Equation (4)). The split-half reliability of the
+group is the Spearman rank correlation between the 2 vectors, and the reported value is the
+27
+Published as a conference paper at ICLR 2027
+3
+4
+6
+8
+branching factor n (alternatives per decision point)
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+0.8
+0.9
+split-half reliability
+K=2
+K=3
+K=4
+K=4 (branch)
+K=5
+K=10
+fixed budget B=8
+Qwen3-8B
+Figure 3: Split-half reliability on a policy held fixed against the branching factor n, one line per
+workflow labeled with its number of decision points K; every alternative receives 4 continuations so
+that the statistic is defined. Filled squares: an even split of 8 alternatives over the decision points, 4
+per point on the 2-agent chain and 3 on the 3-agent chain. Open circles: the same fixed-budget points
+on Qwen3-8B.
+mean over groups. The quantity needs no separate reference rollouts, which is what makes
+it comparable across workflows of different depth. Groups with fewer than 3 alternatives,
+and groups in which either half assigns the same advantage to every alternative (for example
+because every rollout of that half returned the same reward) have no ranking to compare and
+are excluded from the mean; the statistic therefore describes the decision points at which
+the outcome varies across alternatives, and the excluded fraction grows with the share of
+instances the policy either always solves or never solves. Under the fixed budget it is 35%
+and 50% at 2 and 3 decision points (at 4 decision points, the fixed budget leaves 2 alternatives
+per group, below the 3 alternatives the statistic needs, so no value is defined there). Because
+subtracting the mean of the other alternatives is an increasing affine map of the per-alternative
+mean return within a group, the rank correlation is that of the per-alternative mean returns
+themselves.
+• Within-group variance. The sample variance of the advantages across the alternatives of a
+group, averaged over groups, as defined in Section 3.
+Two budget rules.
+Under a fixed total budget, one budget B is spent per instance regardless of
+depth, so each decision point receives a branching factor of n = B/K (Section 3); C3’s training
+in Section 5 spends its B = 8 differently, as one 2 × 4 tree whose 8 Actor rollouts are also the
+Reasoner’s continuations (Table 6). At K = 4 with B = 8 this leaves n = 2, the smallest value at
+which another alternative exists to compare against, and at 5 or more decision points the contrast is
+undefined. Under a constant per-decision budget, the budget scales with depth as B = 4K, holding
+n = 4 at every decision point: B = 16 for the 4-turn and branching workflows, B = 20 for the
+5-agent chain, and B = 40 for the 10-agent chain. Both rules count alternatives, at one rollout each;
+the estimates then give every alternative 4 continuations, so that the split-half statistic is defined.
+Under the fixed budget the 4-turn and branching workflows would have 2 alternatives per group, and
+the deeper chains fewer, below the 3 alternatives the statistic needs, so Table 1 reports every workflow
+at the constant per-decision budget and Figure 3 sweeps the branching factor.
+Model scale.
+On Qwen3-8B, split-half reliability is 0.71 for the 2-agent workflow and 0.34 for
+the 3-agent workflow under the fixed total budget B = 8, and 0.71 and 0.26 under the constant
+per-decision budget.
+28
+Published as a conference paper at ICLR 2027
+The variance law at 16 times the budget.
+Table 3 reports the signal S and the noise N = σ2/4 at
+the 10-agent chain’s opening decision point, estimated from 4 continuations per alternative. On the
+500 instances behind those values, we drew 64 continuations for every alternative under 2 independent
+seeds, with the same alternatives under both. Table R3 reports, for each budget c, the correlation
+between the 2 seeds’ leave-one-out credits from their first c continuations, over the alternatives of the
+481 decision points that have 2 or more alternatives. The variance law predicts this correlation as
+S/(S + σ2/c) from the 4-continuation inputs. At every budget the prediction lies inside the 95% CI
+of the observed correlation, and the 64 continuations themselves give S = 0.0030 and σ2 = 0.197,
+against 0.0032 and 0.196 from 4 continuations.
+Table R3: The variance law’s prediction against a 64-continuation run at the 10-agent chain’s opening
+decision point. Predicted: S/(S + σ2/c) with S and σ2 = 4N from the signal and noise of Table 3,
+estimated at 4 continuations per alternative. Observed: the Pearson correlation between 2 independent
+seeds’ leave-one-out credits from their first c continuations, over the alternatives of 481 decision
+points, with its 95% percentile bootstrap CI over decision points.
+Continuations per alternative c
+4
+8
+16
+32
+64
+Predicted
+0.06
+0.12
+0.21
+0.35
+0.51
+Observed
+0.05
+0.11
+0.24
+0.38
+0.52
+95% CI
+[−0.01, 0.11]
+[0.05, 0.18]
+[0.17, 0.32]
+[0.29, 0.47]
+[0.42, 0.61]
+B.6
+ABLATION BIAS AT EACH DECISION POINT
+Proposition 1 bounds the ablation bias by osc(Vj) · TV but does not say how much of that bound is
+realized. This subsection gives the procedure behind Table 9.
+Sample.
+The sample is 150 decision points under the 3-agent workflow on MATH500, the Reasoner
+position of the initial 150 questions in a fixed order, one per question, so that the question is the
+independent unit for the paired test reported below. Each point carries 4 alternatives with 4 rollouts
+each, plus rollouts under the null action. The 16 rollouts are those of advantage estimation; only the
+null-action rollouts are added.
+Two operationalizations of the null action.
+Ablation has to be turned into something a language
+model can be run on, and there are two natural choices. The null action a∅is either the deletion of
+the role’s entire segment from the downstream context (under the assembly map ψ of Section 2.1,
+an empty message and a deleted segment produce the same downstream prompt, so this is the
+empty-message form), or a fixed placeholder message that keeps the role present in the context but
+contributes nothing. The two are not interchangeable in principle: one erases the fact that the role
+acted at all, the other leaves it present but silent. On the same decision points the two forms do not
+differ (paired test, p = 0.92); the results below use the empty-message form, the counterfactual that
+CCPO (Li et al., 2026d) subtracts.
+Per-decision-point bias.
+At each decision point the computed quantity is the mean return over the
+alternatives actually sampled from πb at that point, minus the return obtained under the null action,
+both estimated from the rollouts of that decision point. This is the orientation of Proposition 1, which
+defines Bj
+i as the continuation value with the agent present minus the value with it ablated, so a
+positive value means that ablation costs return.
+Two diagnostics related to the bound.
+For reward sensitivity we use the empirical oscillation of
+the estimated action values within a group of alternatives,
+ˆ∆Q,u = max
+k
+ˆQDb(τ<u, ak) −min
+k
+ˆQDb(τ<u, ak),
+which is a within-group spread over the sampled alternatives at u. It is used only to split decision
+points into a stratum where the estimated action values differ and a stratum where they do not; it is not
+an estimator of the population quantity osc(Vj). For downstream dependence we use the answer-level
+plug-in influence of Appendix A.6: the conditional mutual information of Section 3 with Y taken to
+be the downstream final answer, estimated on the same groups. Its mean over these groups is 0.36
+nats.
+29
+Published as a conference paper at ICLR 2027
+Table 9: Realized agent-ablation bias, stratified by reward sensitivity within the high-influence half of
+the sample (answer-level plug-in influence, Appendix A.6). The sample is 150 decision points of
+the 3-agent workflow on MATH500, one per evaluation question; the high-influence half is the half
+above the median influence, and the two strata split those points by whether the sampled alternatives
+received different estimated values ( ˆ∆Q,u > 0). The two operationalizations of the null action a∅(an
+empty message and a fixed placeholder message) differ by no detectable amount (paired p = 0.92).
+Stratum
+Points
+Mean bias
+Median
+IQR
+Exactly zero
+Alternatives differ in value ( ˆ∆Q,u > 0)
+52
++0.02
++0.06
+[−0.08, +0.19]
+3 / 52
+Alternatives equal in value ( ˆ∆Q,u = 0)
+23
+−0.01
++0.00
+[+0.00, +0.00]
+22 / 23
+Stratification.
+The 150 points are split at the median influence into a high half and a low half.
+Within the high half, the points are further split by whether ˆ∆Q,u is nonzero (52 points) or zero
+(23 points). Table 9 reports the two strata: 96% of the points whose alternatives received equal
+estimated values have exactly zero bias, against 3 of the 52 points with differing values (the points
+with equal estimated values are almost all instances that every rollout solves or fails, where the
+sampled alternatives and the null action return the same reward). The low-influence half carries a
+mean absolute bias of 0.172.
+Aggregate and concentration.
+The 52 points that are high on both factors, 35% of the sample,
+carry 44% of the total absolute bias over the 150 points, a mean absolute bias of 0.20 against 0.135
+for the remaining 98 points.
+B.7
+LEARNED-CRITIC COMPARISONS
+C3 is compared with 2 learned critics, at 2 different granularities. The distinction matters, because
+the two answer different questions and only one of them is a competitor for per-decision credit.
+State-value critic.
+MAPPO carries a centralized state-value critic V (hu), which reads the task text,
+the messages produced so far and the role that acts next (Appendix B.2). As a credit estimator it has
+a structural limit that no training budget lifts: a state-value critic assigns one number to a decision
+point, so subtracting it shifts every alternative at that decision point by the same constant and leaves
+their relative order untouched. It therefore adds no within-group information beyond the returns of
+the rollouts it is given; what it changes is the between-group centering, and MAPPO’s own training
+builds no shared-history groups at all.
+Decision-value critic.
+The estimator that does compete at the right granularity is a decision-value
+critic ˆQ(hu, a) that scores each alternative individually. It is a regression head on a small pretrained
+encoder (mmBERT-base) that reads the decision point’s context and the alternative as one sequence
+of up to 1024 tokens, and it is trained on the rollout data C3 already collects: the groups of the
+2-agent workflow of Section 3 on the policy held fixed, 500 decision points with 4 alternatives and
+4 continuations each, of which 400 decision points train the critic and 100 are held out, split by
+decision point so that no alternative of a held-out point enters training. The target is the mean return
+of an alternative’s continuations. The family is the learning rate in {10−5, 3 × 10−5, 10−4} crossed
+with 2 heads, a linear output and one hidden layer of 768 units; each of the 6 is trained for 3 epochs
+(AdamW, batch size 16, weight decay 0.01), the one with the lowest validation loss on a fifth of the
+training questions is retrained on all training points.
+Evaluation.
+Both estimators are scored on the held-out decision points against a Monte Carlo
+reference of 16 fresh continuations per alternative, drawn with a separate random seed, which is
+unbiased under the condition of Section 2.3. The metric is the rank correlation on held-out decision
+points: the Spearman rank correlation between an estimator’s ordering of the 4 alternatives at a
+decision point and the reference ordering, averaged over the points at which the reference and both
+estimators order the alternatives, 79 of the 100 held-out points (a point drops out when the reference or
+an estimator assigns all 4 alternatives the same value, the rule of the split-half statistic in Section 3). It
+is not the split-half reliability of Section 3, which uses the rollouts themselves as their own reference.
+C3’s estimate at a held-out point is the advantage from its own 4 continuations per alternative, so the
+two estimators are compared on the same points against a reference independent of both.
+30
+Published as a conference paper at ICLR 2027
+Result.
+The decision-value critic reaches a rank correlation of 0.29 on the held-out decision points;
+C3 on the same points reaches 0.69 from 4 continuations per alternative. The paired difference is
++0.40 at p < 0.001. A second independent draw of 16 fresh continuations per alternative on the
+same held-out alternatives agrees with the reference at 0.73 on 88 points, which is the agreement
+of 2 independent draws of the reference. On the 75 held-out points where the reference, C3 with
+4 continuations and the second 16-continuation reference at 4, 8 and 16 continuations all rank the
+alternatives, C3 reaches 0.70 and the 2 references agree at 0.76. Retrained with the same settings
+on 2 and 4 times the rollouts, the critic stays well below C3’s agreement with the reference: over
+the three data sizes the upper end of its 95% bootstrap CI over held-out points reaches 0.45 at most,
+while the CI of C3 from 4 continuations starts at 0.59. Trained on the same rollouts, the critic falls
+well short of ranking alternatives within a decision point, which is the operation per-decision credit
+assignment consists of.
+B.8
+SIGNIFICANCE TESTING PROCEDURE
+An average over benchmarks can be moved by one benchmark, so the MATH500 gain in the main
+setting is tested on its own with a paired test. This subsection gives the procedure.
+Pairing and sample.
+The comparison is C3 against MAGRPO, the baseline with the highest
+MATH500 mean in Table 2. The test uses the per-seed results of Table 2, paired by seed index over
+the 5 training seeds of each method.
+Test.
+The paired differences (C3 minus the strongest baseline, in percentage points) are tested
+against zero with a paired two-sided t test, and the reported interval is the corresponding 95%
+confidence interval on the mean difference.
+Multiplicity.
+The 4 benchmarks tested at once, the MATH500, AIME 2025, CMATH and GSM8K
+columns of Table 2, inflate the chance that one of them clears an uncorrected threshold, so the 4 raw
+p values are corrected by the Holm step-down procedure within the family. Holm sorts the raw values
+in ascending order and scales the k-th smallest of m by m −k + 1, taking a running maximum so that
+the corrected values stay ordered. It controls the family-wise error rate under arbitrary dependence
+between the tests, which matters here because the 4 benchmarks are scored on the same trained
+models and their differences are not independent. The MATH500 difference is +8.28 points, 95% CI
+[+7.48, +9.08], at a Holm-corrected p < 0.001; Table 10 lists all 4 differences with their intervals
+and both p values.
+Table 10: Main setting: paired differences, C3 minus MAGRPO, on the 4 benchmarks tested as one
+family, in points, with 95% CIs and raw and Holm-corrected p values over n = 5 training seeds.
+CMATH and GSM8K are the saturation controls of Appendix B.4, on which the starting model
+already sits near the ceiling; AIME 2025 has 30 problems.
+Benchmark
+Difference
+95% CI
+Raw
+Holm
+MATH500
++8.28
+[+7.48, +9.08]
+p < 0.001
+p < 0.001
+AIME 2025
++2.67
+[−0.80, +6.13]
+p = 0.10
+p = 0.30
+CMATH
++0.26
+[−0.19, +0.70]
+p = 0.19
+p = 0.38
+GSM8K
++0.09
+[−0.33, +0.51]
+p = 0.58
+p = 0.58
+Further comparisons in the main setting.
+The same test compares C3 with every other row of
+Table R1, and compares each other row that continues from the prefix with MAGRPO, on MATH500,
+paired by seed index over 5 training seeds. Holm’s correction runs over these 9 comparisons as one
+family (Table R2). Every C3 seed lies above every seed of every other row, and every seed of a row
+that continues from the prefix lies above every seed of MAGRPO.
+MAPPO with C3’s advantage scaling.
+We give MAPPO the advantage scaling of C3, standardized
+within each question and not divided by the message length (Appendix B.2), and train it on the same
+training seeds as C3 (Table R5). C3 leads on every benchmark, by 11.55 points on MATH500 at a
+Holm-corrected p < 0.001, where its lowest seed is 8.20 points above MAPPO’s highest.
+31
+Published as a conference paper at ICLR 2027
+Table R2: Main setting, MATH500 greedy: paired differences in points, with 95% CIs and raw and
+Holm-corrected p values over n = 5 training seeds; Holm runs over the 9 comparisons.
+Comparison
+Difference
+95% CI
+Raw
+Holm
+C3 minus each row
+C3, 1 × 8 tree
++5.36
+[+4.55, +6.17]
+p < 0.001
+p < 0.001
+C3, 4 × 2 tree
++5.64
+[+4.76, +6.52]
+p < 0.001
+p < 0.001
+C3, group-mean baseline
++3.76
+[+3.07, +4.45]
+p < 0.001
+p < 0.001
+C3, no continuation
++11.80
+[+11.17, +12.43]
+p < 0.001
+p < 0.001
+MAGRPO
++8.28
+[+7.48, +9.08]
+p < 0.001
+p < 0.001
+MAPPO
++13.52
+[+11.72, +15.32]
+p < 0.001
+p < 0.001
+Each row minus MAGRPO
+C3, 1 × 8 tree
++2.92
+[+2.41, +3.43]
+p < 0.001
+p < 0.001
+C3, 4 × 2 tree
++2.64
+[+1.74, +3.54]
+p < 0.01
+p < 0.01
+C3, group-mean baseline
++4.52
+[+3.78, +5.26]
+p < 0.001
+p < 0.001
+Table R5: Main setting, MAPPO with C3’s advantage scaling: paired differences, C3 minus MAPPO,
+on the 4 benchmarks tested as one family, in points, with 95% CIs and raw and Holm-corrected p
+values over n = 4 training seeds (MAPPO diverged on a fifth). †Mean of MATH500, CMATH and
+GSM8K, outside the Holm family.
+Benchmark
+Difference
+95% CI
+Raw
+Holm
+MATH500
++11.55
+[+9.80, +13.30]
+p < 0.001
+p < 0.001
+AIME 2025
++5.00
+[+1.94, +8.06]
+p = 0.01
+p = 0.04
+CMATH
++1.09
+[−1.69, +3.88]
+p = 0.30
+p = 0.30
+GSM8K
++2.37
+[+0.40, +4.34]
+p = 0.03
+p = 0.06
+Average†
++5.00
+[+2.98, +7.03]
+p < 0.01
+B.9
+WHAT EACH CREDIT SIGNAL RESTORES, RE-RUNS AND COMPARES
+Table 11 places the credit signals of Section 7 side by side at the level of mechanism: the unit that
+receives a number, what is restored before an alternative is valued, how its value is obtained, and
+what that value is compared against. Of these, C3 alone values every sampled alternative at every
+role of a team by executing its continuation to the terminal reward and compares it with the other
+alternatives sampled at the same decision point; the single-agent methods re-run from a prefix for one
+policy, and the multi-agent methods either predict the value, share one score, remove an agent or a
+message, or score a candidate without continuing it.
+32
+Published as a conference paper at ICLR 2027
+Table 11: Mechanisms of the credit signals compared in Section 7: what each restores before it values
+an alternative, how it obtains the value, and what it compares the value against.
+Method
+Unit credited
+Restored
+before
+valuing
+Value obtained by
+Compared against
+MAPPO (Yu et al.,
+2022)
+each
+decision
+point
+nothing: the value is
+predicted
+a centralized critic on
+the task text and the
+messages so far
+the critic’s value of
+the state at that deci-
+sion point
+MAGRPO
+(Liu
+et al., 2025)
+every decision of
+a trajectory, the
+same number
+nothing
+the trajectory’s terminal
+score
+the mean score of a
+group of trajectories
+CCPO (Li et al.,
+2026d)
+one agent of a 2-
+agent chain
+the
+downstream
+agent’s prompt with
+the ablated message
+removed
+re-running the down-
+stream agent to the re-
+ward
+the reward with the
+agent present (Propo-
+sition 1)
+MALT (Motwani
+et al., 2024)
+each role’s out-
+put
+the prefix, branched
+into a tree of sampled
+continuations
+the outcomes below the
+output, turned into la-
+bels
+a
+label
+threshold;
+training is off-policy
+on the labels
+VinePPO (Kazem-
+nejad et al., 2024)
+a reasoning step
+of one agent
+the step’s prefix
+Monte Carlo comple-
+tions from the prefix
+the
+Monte
+Carlo
+value of the preced-
+ing step
+Tree-GRPO
+(Ji
+et al., 2025)
+a step of one
+agent
+the
+step’s
+prefix,
+branched into a tree
+the terminal outcomes
+of the branches
+the group mean over
+the tree’s branches
+ROME
+(Wang
+et al., 2025)
+a tool-call chunk
+of one trajectory
+nothing
+the trajectory’s termi-
+nal return, discounted
+to the chunk
+no per-decision base-
+line
+AT-GRPO
+(Zhao
+et al., 2026)
+one
+agent’s
+candidate at one
+turn
+the
+same
+context,
+with K candidates
+sampled
+an immediate verifiable
+reward of the candidate;
+only the best candidate
+is continued
+the mean over the K
+candidates
+Re-run
+without
+one message (Yang
+et al., 2026)
+one message
+the trajectory without
+that message
+re-running the trajec-
+tory
+the reward with the
+message present
+C3 (this paper)
+a decision point
+of any role
+the trace prefix, the
+state under Defini-
+tion 1
+cj continuations of ev-
+ery downstream role to
+the terminal reward, for
+each of n sampled alter-
+natives
+the
+continuation-
+weighted
+mean
+of
+the other alternatives
+at the same decision
+point
+33
+Published as a conference paper at ICLR 2027
+B.10
+CREDIT ON CODING AND SEARCH WORKFLOWS
+We repeat 3 experiments of Sections 3 and 4 on a coding team and on a search team: split-half
+reliability, observed over predicted noise, and rank correlation with a reference. The coding workflow
+is the Reasoner →Actor pair on MBPP (Austin et al., 2021): the Reasoner writes a plan, the Actor
+writes the program, and the program’s unit tests give the terminal reward. The behavior policy is
+Qwen3-4B at its released weights, and the setting is that of the math experiments: the opening
+decision point, 4 alternatives with 4 continuations each. We use the 73 MBPP test problems at which
+a probe of 2 alternatives with 2 continuations each returns rewards that are not all equal, the rule that
+also selects the math problems (Appendix B.5). On code the split-half reliability is 0.81, the observed
+noise is 1.10 times the variance law’s prediction, and the credit from 4 continuations reaches rank
+correlation 0.89 with an independent 16-continuation reference.
+The search workflow answers questions from the distractor validation set of HotpotQA (Yang et al.,
+2018) with 2 searchers, A and B, and an answerer. Each searcher writes a query that retrieves the
+top 3 paragraphs by BM25 from a fixed library, the 66,635 context paragraphs of that set. Searcher
+B reads the results of searcher A, the answerer reads both, and exact match with the gold answer
+gives the terminal reward. The decision point is searcher A’s query, at the same budget, on 300
+of the 344 questions that pass the same screen among 6,000, taken in screening order. On search
+the split-half reliability is 0.94, the observed noise is 1.17 times the law’s prediction, and the credit
+from 4 continuations reaches rank correlation 0.94 with a 16-continuation reference. At searcher
+B’s query, the recorded prefix contains searcher A’s retrieval, which every continuation reads from
+the record. There the split-half reliability is 0.95, and the observed noise is 0.99 times the law’s
+prediction. Table R6 reports these results beside the 2-agent math workflow.
+We timed these runs end to end, the environment included. The 1,168 coding continuations took 227
+seconds on 1 GPU, of which 30 went to generation and 162 to unit tests. Each continuation’s tests
+run in a child process with CPU-time and memory limits, whose memory peaks at 33 MB. The 2,768
+continuations at searcher A’s query took 108 seconds, of which 3.0 went to their 5,536 retrievals, and
+the BM25 index (36 MB) was built once, in 6.3 seconds. Executed a second time, every continuation
+on code and at both search decision points returns the same score and the same tool output. The 300
+retrievals inside searcher B’s recorded prefixes also reproduce their recorded returns byte for byte.
+Table R6: C3’s credit on math, on code (MBPP) and on search (HotpotQA), Qwen3-4B, 4 alternatives
+with 4 continuations each, at the opening decision point of each workflow and, for search, also
+at searcher B’s query: split-half reliability as in Table 1 with its 95% bootstrap CI, observed over
+predicted noise as in Table 3, and rank correlation with a 16-continuation reference as in Appendix B.7,
+drawn at the opening decision points.
+Task
+Split-half reliability
+Observed / predicted noise
+Rank correlation with reference
+Math
+0.64 [0.59, 0.69]
+0.94
+0.69
+Code (MBPP)
+0.81 [0.69, 0.91]
+1.10
+0.89
+Search, searcher A
+0.94 [0.90, 0.96]
+1.17
+0.94
+Search, searcher B
+0.95 [0.89, 0.99]
+0.99
+n/a
+34
