@@ -544,7 +544,7 @@ Safari 对**未安装到主屏**的站点，7 天无访问会清除 script-writa
 对策：
 
 1. 收藏导出/导入提到 **P0**（v1.0 放在阶段四）。
-2. UI 明确提示："收藏保存在本机浏览器，建议添加到主屏并定期导出。"
+2. 可选择连接 GitHub，将收藏同步至 `data` 分支的 `data/favorites.json`。启用前提示仓库公开，已读和阅读进度仅保存在本机。
 3. 收藏数超过阈值且超过 14 天未导出时，提示导出。
 
 ### 7.4 手机端要求
@@ -873,7 +873,7 @@ Star 增长趋势可视化 · 研究兴趣个性化 · 相关文章关联 · 主
 | 存储 | Git + JSON，按年/月分片 |
 | 前端 | React + Vite + Tailwind CSS + vite-plugin-pwa |
 | 托管 | GitHub Pages（子路径 `/daily-ai-insight/`） |
-| 用户数据 | IndexedDB + 导出导入 |
+| 用户数据 | IndexedDB + 导出导入，收藏可同步至 GitHub data 分支 |
 | 常驻服务器 | 无 |
 | 可变成本 | 仅 DeepSeek API 调用，token 落盘可观测 |
 

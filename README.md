@@ -121,7 +121,7 @@ React 19 + Vite + Tailwind 4 + vite-plugin-pwa，没有后端：页面直接 fet
 | 会议总览 `/conference/catalog` | 会议 × 年份的录用数量表，可筛选、搜索该会议-年份的全部录用论文 |
 | 发现 `/discover` | 按推荐类型与主题筛选最近若干期 |
 | 归档 `/archive` | 按年索引翻历史批次 |
-| 收藏 `/saved` | 收藏与已读台账，可导出/导入 JSON 备份 |
+| 收藏 `/saved` | 收藏云同步、最近阅读、导出和导入本机 JSON 备份 |
 | 详情 `/p/<批次日>/<条目 id>` | TL;DR、作者与单位、引用数、分节解读、链接与校验结论 |
 
 四个前端侧的实现决定：
@@ -130,9 +130,8 @@ React 19 + Vite + Tailwind 4 + vite-plugin-pwa，没有后端：页面直接 fet
   KaTeX woff2（共 256 KiB）一起预缓存，离线时公式不会退化成纯文本。
 - **已读分自动与手动两条路**。详情页停留满 8 秒或滚过半页自动记一次，标题下的
   按钮可以手动补记或撤回——进页面瞬间就记会让"未读"失去意义，只给按钮则没人点。
-- **收藏连标题一起存快照**。只存 id 的话，当期 JSON 被 SW 淘汰后收藏页就只剩一串
-  id。收藏、已读与阅读进度都在本机 IndexedDB，换设备靠导出备份：iOS 对未安装到
-  主屏的站点，7 天无访问就会清掉 script-writable storage。
+- **收藏连标题一起存快照**，离线也能看。IndexedDB 保留本机数据，开启云同步后，
+  多台设备共用 `data` 分支的 `data/favorites.json`。已读与阅读进度只保存在本机。
 - **静态资源 CacheFirst，数据 JSON NetworkFirst**（保留近 40 个文件，够覆盖最近
   7 期离线阅读）。预缓存的 glob 刻意不含 json，否则当期内容被 SW 接管，用户刷新
   也看不到新一期。
@@ -142,7 +141,28 @@ cd web && npm install
 npm run dev        # http://localhost:5173/daily-ai-insight/，data/ 由中间件直读仓库目录
 npm run build      # tsc --noEmit + vite build + 拷 daily/ 与 archive/ 进 dist/data/
 npm run typecheck
+node --test tests/favorites.test.mjs   # Node 22.18+，模拟 GitHub 请求
 ```
+
+### 收藏云同步
+
+1. 在常用设备打开「收藏 → 连接 GitHub」。用有仓库写权限的账号
+   [创建细粒度令牌](https://github.com/settings/personal-access-tokens/new)，只选择
+   `fdchen24/daily-ai-insight`，仓库权限仅设置 Contents 为 Read and write。
+2. 输入令牌，选择「开启并合并收藏」。默认仅在当前标签页会话保存令牌。若选择记住，
+   令牌会保存在本机 localStorage，同源网页脚本也能读取。勿在共用设备上记住令牌。
+3. 在其他设备分别连接。首次同步会合并已有收藏，文件不存在时会创建。站点启动、回到
+   前台、恢复联网、收藏改动和导入备份时自动同步，前台每两分钟检查一次，也可点「立即同步」。
+   「断开并移除令牌」不会删除本机收藏和仓库数据。需要撤销令牌时请在 GitHub 设置中操作。
+
+**仓库公开。** 条目 ID、标题、类型、批次日、收藏和取消时间会进入公开提交历史。
+已读、阅读进度和令牌不写入仓库。换机如需迁移阅读记录，仍可使用原有 JSON 导出和导入。
+
+页面直接读写 GitHub Contents API，无需等待 Pages 重新构建。以条目 ID 合并，按设备时间
+取较新的操作，同一时间以取消为准。取消时保留 ID 和取消时间，防止旧设备恢复收藏。
+写入时带上文件 SHA，并发冲突会重新拉取再合并。同步失败时本机改动仍留在 IndexedDB。
+
+### 发布到 GitHub Pages
 
 发布由 [pages.yml](.github/workflows/pages.yml) 做：daily 跑完、或 `web/` 有代码改动
 推到 main 时各触发一次，检出 `data` 分支取成品 JSON，构建后部署到 Pages。

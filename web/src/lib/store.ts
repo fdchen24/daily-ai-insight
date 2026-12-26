@@ -6,10 +6,10 @@
  *    归档后，收藏页就只剩一串 id。快照很小（标题 + 链接 + 类型），换来收藏页
  *    离线也能用。
  * 2. **记录上次导出时间**。iOS 对未安装到主屏的站点，7 天无访问就清除
- *    script-writable storage（DESIGN 7.3），收藏会静默丢失。导出是唯一的保命
- *    手段，所以这里存 `last_export_at`，由 UI 在超期时提示。
+ *    script-writable storage（DESIGN 7.3）。云端只同步收藏，完整备份仍需导出。
  */
 import type { Item, RecommendationType } from '../types'
+import { newerFavorite } from './favorites.ts'
 
 const DB_NAME = 'daily-ai-insight'
 const DB_VERSION = 1
@@ -27,6 +27,7 @@ export interface MarkSnapshot {
 export interface Mark {
   id: string
   favorite_at?: string | null
+  favorite_removed_at?: string
   read_at?: string | null
   progress?: number
   snapshot?: MarkSnapshot
@@ -70,6 +71,13 @@ export function subscribe(fn: () => void): () => void {
 }
 const notify = () => listeners.forEach((fn) => fn())
 
+// 仅本机主动改动收藏时触发，云端回填和滚动阅读不触发上传。
+const favoriteListeners = new Set<() => void>()
+export function onFavoriteChange(fn: () => void) {
+  favoriteListeners.add(fn)
+  return () => favoriteListeners.delete(fn)
+}
+
 export async function allMarks(): Promise<Record<string, Mark>> {
   const rows = await tx<Mark[]>(MARKS, 'readonly', (s) => s.getAll() as IDBRequest<Mark[]>)
   return Object.fromEntries(rows.map((row) => [row.id, row]))
@@ -85,16 +93,55 @@ function snapshotOf(item: Item): MarkSnapshot {
   }
 }
 
-async function patch(item: Item | string, change: (mark: Mark) => Mark): Promise<void> {
-  const id = typeof item === 'string' ? item : item.id
-  const current = (await tx<Mark | undefined>(MARKS, 'readonly', (s) => s.get(id))) ?? { id }
-  if (typeof item !== 'string') current.snapshot = snapshotOf(item)
-  await tx(MARKS, 'readwrite', (s) => s.put(change(current)))
-  notify()
+// 读、改、写在同一事务内。等待网络时发生的收藏和阅读操作不会被旧快照覆盖。
+async function editMarks(rows: Mark[], edit: (current: Mark, row: Mark) => Mark) {
+  if (!rows.length) return
+  const db = await openDb()
+  let changed = false
+  await new Promise<void>((resolve, reject) => {
+    const t = db.transaction(MARKS, 'readwrite')
+    t.oncomplete = () => resolve()
+    t.onabort = () => reject(t.error)
+    const store = t.objectStore(MARKS)
+    for (const row of rows) {
+      const req = store.get(row.id)
+      req.onsuccess = () => {
+        const current = req.result ?? { id: row.id }
+        const next = edit(current, row)
+        if (next !== current) {
+          store.put(next)
+          changed = true
+        }
+      }
+    }
+  })
+  if (changed) notify()
 }
 
-export const toggleFavorite = (item: Item, on: boolean) =>
-  patch(item, (mark) => ({ ...mark, favorite_at: on ? new Date().toISOString() : null }))
+function patch(item: Item | string, change: (mark: Mark) => Mark) {
+  const id = typeof item === 'string' ? item : item.id
+  return editMarks([{ id }], (current) =>
+    change(typeof item === 'string' ? current : { ...current, snapshot: snapshotOf(item) }))
+}
+
+export async function toggleFavorite(item: Item | string, on: boolean) {
+  await patch(item, (mark) => {
+    const last = Date.parse(mark.favorite_at || mark.favorite_removed_at || '') || 0
+    const now = new Date(Math.max(Date.now(), last + 1)).toISOString()
+    return { ...mark, favorite_at: on ? now : null, favorite_removed_at: on ? undefined : now }
+  })
+  favoriteListeners.forEach((fn) => fn())
+}
+
+export function applyCloudFavorites(rows: Mark[]) {
+  return editMarks(rows, (current, remote) => {
+    if (newerFavorite(current, remote) === current) return current
+    return {
+      ...current, favorite_at: remote.favorite_at, favorite_removed_at: remote.favorite_removed_at,
+      snapshot: current.snapshot ?? remote.snapshot,
+    }
+  })
+}
 
 export const markRead = (item: Item) =>
   patch(item, (mark) => ({ ...mark, read_at: mark.read_at || new Date().toISOString() }))
@@ -140,21 +187,21 @@ export async function importBackup(raw: unknown): Promise<number> {
   const backup = raw as Partial<Backup>
   if (!backup || backup.app !== 'daily-ai-insight' || !Array.isArray(backup.marks))
     throw new Error('不是本站导出的备份文件')
-  const existing = await allMarks()
   const newer = (a?: string | null, b?: string | null) =>
     !a ? b || null : !b ? a : a > b ? a : b
-  for (const mark of backup.marks as Mark[]) {
-    if (!mark?.id) continue
-    const old = existing[mark.id]
-    const merged: Mark = {
+  const rows = backup.marks.filter((m) => typeof m?.id === 'string' && m.id)
+  await editMarks(rows, (old, mark) => {
+    const favorite = newerFavorite(old, mark)
+    return {
       id: mark.id,
-      favorite_at: newer(old?.favorite_at, mark.favorite_at),
-      read_at: newer(old?.read_at, mark.read_at),
-      progress: Math.max(old?.progress ?? 0, mark.progress ?? 0) || undefined,
-      snapshot: mark.snapshot ?? old?.snapshot,
+      favorite_at: favorite.favorite_at,
+      favorite_removed_at: favorite.favorite_removed_at,
+      read_at: newer(old.read_at, mark.read_at),
+      progress: Math.max(old.progress ?? 0, mark.progress ?? 0) || undefined,
+      snapshot: mark.snapshot ?? old.snapshot,
     }
-    await tx(MARKS, 'readwrite', (s) => s.put(merged))
-  }
-  notify()
-  return backup.marks.length
+  })
+  if (rows.some((m) => m.favorite_at || m.favorite_removed_at))
+    favoriteListeners.forEach((fn) => fn())
+  return rows.length
 }

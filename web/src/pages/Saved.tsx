@@ -1,15 +1,11 @@
-/** 收藏与阅读记录：收藏列表、最近阅读、导出与导入。
- *
- * 导出/导入是 P0 而不是锦上添花：Safari 对未安装到主屏的站点，7 天无访问就
- * 清除 IndexedDB（DESIGN 7.3），收藏会静默消失。页面常驻一条风险提示，收藏
- * 过 10 条且 14 天没导出时提示升级为醒目样式。
- */
-import { useEffect, useRef, useState } from 'react'
+/** 收藏可跨设备同步。阅读记录只留在本机，所以仍提供完整备份和导出提醒。 */
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link } from 'react-router-dom'
 import { useMarks } from '../lib/hooks'
 import { TYPE_LABEL } from '../lib/fields'
-import { exportBackup, getMeta, importBackup, toggleFavorite } from '../lib/store'
-import type { Item } from '../types'
+import { exportBackup, getMeta, importBackup, toggleFavorite, type MarkSnapshot } from '../lib/store'
+import { FAVORITES_PATH } from '../lib/favorites'
+import { configureSync, getSyncStatus, subscribeSync, syncNow } from '../lib/favoriteSync'
 import { Empty, SectionTitle, StarButton } from '../components/ui'
 
 const DAY = 24 * 60 * 60 * 1000
@@ -21,6 +17,69 @@ function download(name: string, text: string) {
   anchor.download = name
   anchor.click()
   URL.revokeObjectURL(url)
+}
+
+function FavoriteSync() {
+  const { enabled, busy, error, syncedAt } = useSyncExternalStore(subscribeSync, getSyncStatus)
+  const [showSetup, setShowSetup] = useState(false)
+  const [remember, setRemember] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
+  const button = 'rounded-full px-3 py-1.5 text-sm font-medium ring-1 ring-line hover:bg-raised'
+  return (
+    <section className="mt-3 rounded-xl border border-line bg-surface px-4 py-3 text-sm">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-semibold">收藏云同步</h2>
+        <span role="status" className="text-xs text-muted">
+          {busy ? '正在同步…' : syncedAt ? `已同步 · ${syncedAt.toLocaleTimeString()}`
+            : enabled ? '未同步' : '仅本机'}
+        </span>
+      </div>
+      <p className="text-[13px] text-muted">GitHub · data 分支 · {FAVORITES_PATH}</p>
+      {error && <p role="alert" className="mt-2 text-amber-800 dark:text-amber-200">{error} 本机记录已保留。</p>}
+      {enabled ? (
+        <div className="mt-3 flex flex-wrap gap-2">
+          <button type="button" className={button} disabled={busy} onClick={() => void syncNow()}>立即同步</button>
+          <button type="button" className={button} onClick={() => configureSync('')}>断开并移除令牌</button>
+        </div>
+      ) : !showSetup ? (
+        <button type="button" className="mt-2 font-semibold text-accent" onClick={() => setShowSetup(true)}>
+          连接 GitHub
+        </button>
+      ) : (
+        <form className="mt-2 space-y-2" onSubmit={(event) => {
+          event.preventDefault()
+          const value = input.current?.value.trim()
+          if (!value) return
+          setShowSetup(false)
+          configureSync(value, remember)
+          setRemember(false)
+        }}>
+          <p className="text-[13px]">
+            开启后会合并现有收藏，自动同步收藏和取消操作。仓库公开，任何人都能查看收藏、时间和提交历史。
+            已读和进度只留在本机。
+          </p>
+          <p className="text-[13px] text-muted">
+            <a className="text-accent underline" href="https://github.com/settings/personal-access-tokens/new"
+              target="_blank" rel="noopener noreferrer">创建细粒度令牌</a>
+            ，仅选择 fdchen24/daily-ai-insight，授予 Contents 读写权限。
+          </p>
+          <input type="password" required ref={input} aria-label="GitHub 令牌" autoComplete="off"
+            placeholder="GitHub 令牌" className="w-full rounded-lg border border-line bg-page px-3 py-2" />
+          <label className="flex items-center gap-2 text-[13px]">
+            <input type="checkbox" checked={remember} onChange={(event) => setRemember(event.target.checked)} />
+            在这台可信设备上记住令牌
+          </label>
+          <p className="text-xs text-muted">
+            {remember ? '令牌将长期保存在此浏览器，同源网页脚本也能读取。' : '默认仅在当前标签页会话中保存令牌。'}
+          </p>
+          <div className="flex flex-wrap gap-2">
+            <button type="submit" className="rounded-full bg-accent px-3 py-1.5 font-semibold text-white">开启并合并收藏</button>
+            <button type="button" className={button} onClick={() => { setShowSetup(false); setRemember(false) }}>取消</button>
+          </div>
+        </form>
+      )}
+    </section>
+  )
 }
 
 export default function Saved() {
@@ -67,6 +126,7 @@ export default function Saved() {
     <>
       <div className="px-4 pt-4">
         <h1 className="text-xl font-bold tracking-tight">收藏与阅读记录</h1>
+        <FavoriteSync />
         <p
           className={`mt-2 rounded-md px-3 py-2 text-[13px] ${
             overdue
@@ -74,7 +134,7 @@ export default function Saved() {
               : 'border border-line bg-raised text-muted'
           }`}
         >
-          收藏保存在本机浏览器，建议添加到主屏并定期导出。
+          完整备份包含收藏、已读和阅读进度。
           {lastExport ? `上次导出 ${lastExport.slice(0, 10)}。` : '还没有导出过。'}
           {overdue && ' 已超过 14 天未导出，现在导一份。'}
         </p>
@@ -138,7 +198,7 @@ export default function Saved() {
 
 function SavedRow({ id, snapshot, at, favorite, progress }: {
   id: string
-  snapshot?: { title: string; title_zh?: string; type: string; announce_date?: string; links?: Item['links'] }
+  snapshot?: MarkSnapshot
   at?: string | null
   favorite?: boolean
   progress?: number
@@ -165,19 +225,7 @@ function SavedRow({ id, snapshot, at, favorite, progress }: {
           {progress != null ? ` · 读到 ${Math.round(progress * 100)}%` : ''}
         </p>
       </div>
-      {favorite && snapshot && (
-        <StarButton
-          on
-          onClick={() =>
-            toggleFavorite(
-              { id, title: snapshot.title, title_zh: snapshot.title_zh,
-                recommendation_type: snapshot.type, arxiv_announce_date: date,
-                links: snapshot.links || {} } as unknown as Item,
-              false,
-            )
-          }
-        />
-      )}
+      {favorite && <StarButton on onClick={() => toggleFavorite(id, false)} />}
     </div>
   )
 }

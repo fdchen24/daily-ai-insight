@@ -15,7 +15,14 @@ export function useMarks() {
 
   useEffect(() => {
     reload()
-    return subscribe(reload)
+    const unsubscribe = subscribe(reload)
+    // 同源的其他标签页也会写入这个 IndexedDB。
+    const refresh = () => { if (document.visibilityState === 'visible') reload() }
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      unsubscribe()
+      document.removeEventListener('visibilitychange', refresh)
+    }
   }, [reload])
 
   return { marks, ready }

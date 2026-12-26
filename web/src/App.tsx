@@ -6,6 +6,7 @@
 import { NavLink, Route, Routes } from 'react-router-dom'
 import { useEffect, useState } from 'react'
 import { applyTheme, readTheme, type Theme } from './lib/theme'
+import { startFavoriteSync } from './lib/favoriteSync'
 import Today from './pages/Today'
 import Detail from './pages/Detail'
 import Discover from './pages/Discover'
@@ -43,6 +44,7 @@ function ThemeToggle() {
 }
 
 export default function App() {
+  useEffect(startFavoriteSync, [])
   return (
     <div className="mx-auto flex min-h-full max-w-2xl flex-col">
       <header className="sticky top-0 z-10 flex items-center gap-2 border-b border-line bg-page/95 px-4 py-3 backdrop-blur">
