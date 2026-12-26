@@ -1,0 +1,1028 @@
+WorldRUA: Zero-Shot Robot-Use Agents with a
+Built-in World Model
+Guangyang Wu1,2,*, Zhibin Qin2,*, Wenting Luan3,*, Xiufeng Song1, Wenzhen Li1,
+Xinchao Wang2, Yongbin Zheng3, Xiaohong Liu1,4,†
+1Shanghai Jiao Tong University
+2National University of Singapore
+3National University of Defense Technology
+4Shanghai Innovation Institute
+Robot-use agents let an off-the-shelf language-model agent operate a robot through software, with no robot data and no training.
+A coding agent, however, owes much of its competence to its environment: a repository keeps what it has learned, and tests check
+a change before it ships. A robot’s world offers neither and has no undo, so robot-use agents learn by trial and error on the robot
+and largely relearn in every task. We argue that the agent should grow its own world model while it acts, and present WorldRUA,
+which rehearses every program in this model and runs on the robot only the steps that the rehearsal certifies as safe. Growing
+the model raises three questions. How much to model: only enough to decide the next step, a criterion we call plan sufficiency,
+which yields a foveated model, coarse everywhere and precise where the next contact depends on it. When to look: only when a
+step cannot be certified; the model then names what is in doubt, and the agent actively moves a camera to find out. What to keep:
+the model itself, which is persistent and stays with the scene, so later tasks start from what is already known. On RoboTwin 2.0,
+WorldRUA succeeds in 90.6% of episodes, against 85.0% for the strongest robot-use agent with the same agent model, and takes
+37% less time per episode. The gain holds with a weaker open-weights agent model, with which WorldRUA takes 58% fewer
+environment steps than the same baseline on LIBERO-PRO. Relative to the stronger model, the weaker one doubles the model
+calls but adds only a tenth more environment steps: its extra trial and error stays in the world model, off the robot. On a real
+dual-arm robot, the same system completes 8 of 12 trials across three multi-stage tasks without human intervention, against 5 for
+the best prior robot-use agent, and scene memory makes later tasks in a familiar scene 1.7× faster.
+Project Page: https://wuro-ai.github.io/WorldRUA/
+Real world
+The agent’s own world model
+Each look adds only what the next step needs
+Tested
+in the model first
+Precise
+where it will touch next
+Rough
+everywhere else
+Inferred
+where hidden
+1 A first glance
+head camera
+everything, rough
+2 A look at the rack
+wrist camera
++ the rack, precise
+3 A look at the tube
+wrist camera
++ the tube, precise
+THINK before you touch
+collides
+fits
+for real
+91%
+task success
+85% with no model
+LOOK only when unsure
+Unsure if it fits
+Sure it fits
+2×
+more precise
+after one look
+REMEMBER the scene
+model discarded
+model kept
+task 1
+task 20
+min per task
+1.7×
+faster on later tasks
+20 tasks, same scene
+Figure 1. A world model of its own. To insert a test tube, WorldRUA rehearses the move in a world model it builds itself: precise where
+the gripper will touch next, rough elsewhere, and inferred where no camera has seen (top left). The model grows one look at a time, each
+adding only what the next step needs (top right; blue: precise, grey points: rough). Bottom: what it buys in success, precision, and time.
+*Equal contribution.
+†Corresponding author.
+1
+arXiv:2612.38306v1  [cs.RO]  23 Dec 2026
+1. Introduction
+Language-guided manipulation requires a robot to turn an
+open-ended instruction, such as “put the books back on
+the shelf”, into a sequence of precise actions in a scene
+it may never have seen.
+The prevailing approach learns
+this mapping end to end. Vision-language-action models
+(VLAs) map observations and instructions to motor com-
+mands [6, 55, 63, 78, 84], and world action models (WAMs)
+additionally predict how the scene will evolve [25, 66, 77,
+109, 115, 120]. However, both draw their competence from
+robot data. What they can do is bounded by the embod-
+iments and tasks this data covers, and they remain brittle
+on long-horizon tasks in unfamiliar scenes [121]. Agen-
+tic methods offer an alternative. Robot-use agents (RUAs)
+let an off-the-shelf language-model agent operate a robot
+through software, writing control code or calling robot tools
+itself [15, 17, 27, 81, 101, 116]. They require no robot data
+or training, transfer to a new embodiment through its doc-
+umentation, and improve with the underlying model. They
+also fit long-horizon tasks, whose difficulty often lies less
+in motor skill than in judgment, such as what to do next,
+whether the last step succeeded, and how to recover if it did
+not [13].
+Yet RUAs learn in a way that the physical world does not
+permit. They inherit their loop from computer-use agents
+(CUAs) [110], which act, observe the result, and correct. In
+digital environments this trial and error is inexpensive, be-
+cause the environment itself absorbs mistakes: erroneous
+operations can be reverted, changes can be tested before
+deployment, and a repository keeps what earlier work has
+learned [45, 113].
+The physical world, however, has no
+undo. A dropped glass cannot be restored, and a collision
+cannot be taken back. Nor does a robot’s world keep what
+was learned, so an agent largely relearns each scene in every
+task. Trial and error of this kind is therefore unacceptable
+for a robot. Instead, the agent should try out its actions in
+an internal world model before executing them in the real
+world [21]. Real-to-sim-to-real methods move in this direc-
+tion. Some reconstruct the workspace as a digital twin and
+plan in it [31, 68, 79, 112]. Their designs, however, leave
+three gaps. First, the twin mostly serves to check a plan
+before execution. What contact reveals during execution,
+such as a slipped grasp, rarely flows back into it. Second,
+most reconstruct the whole workspace before acting. This is
+costly and often unnecessary, since most of the scene never
+comes close to the gripper. Third, the twin is built before
+the tasks and is not refined by them, even though an explicit
+model of the scene could improve with every task.
+Human manipulation suggests a different way to model
+the world. To thread a needle, one does not survey the whole
+room. The eyes settle on the needle’s eye just before the
+thread arrives, and the rest of the scene is perceived only
+well enough to avoid collisions [46, 57]. Human vision is
+thus foveated, sharp where the next contact will happen and
+coarse elsewhere. Humans also look actively. They lean
+in, turn an object over, or glance behind it, choosing the
+view the task requires rather than accepting the one they
+are given [3, 4]. In contrast, existing RUAs and twin-based
+methods mostly perceive passively, from viewpoints they do
+not choose.
+Inspired by these observations, we propose WorldRUA,
+a robot-use agent that builds and maintains its own world
+model while it acts. Our key idea is that the agent should re-
+hearse before it acts. Just as a coding agent tests a program
+before shipping it, WorldRUA rehearses every program in
+its world model and executes on the robot only the steps that
+the rehearsal confirms to be safe (Fig. 2). The agent reads
+the outcome of a rehearsal as it would read a failing test and
+revises the program, so mistakes are made and corrected in
+the model rather than on the robot. This world model is not
+a static copy of the scene. It stays synchronized with the
+real world and is updated by every look and every contact
+as the task unfolds. On top of this loop, WorldRUA follows
+three principles.
+Foveated: model only what is necessary.
+The model
+stays coarse overall and becomes precise only where the
+task demands it. We call the criterion plan sufficiency: a
+model suffices for a step when its remaining uncertainty
+cannot change whether the step is safe (Sec. 3.3 and Fig. 1).
+Active: look for what the task needs. Rather than pas-
+sively receiving observations, the agent decides what it
+needs to know and moves its cameras to find out. When
+the model cannot decide a step, it tells the agent which ob-
+ject is in doubt and how precisely it must be seen, so looks
+are spent only where a decision depends on them.
+Persistent: the model belongs to the scene, not the task.
+What the agent learns about a scene, including the robot
+within it, is kept and reused by later tasks, so each new task
+starts from what is already known.
+Our contributions are threefold.
+• We build WorldRUA, a zero-shot robot-use agent with a
+built-in world model. It replaces trial and error on the
+robot with rehearsal in a model that stays synchronized
+with the real world.
+• We introduce three principles into the system, namely
+foveated modeling, active perception, and persistent
+scene memory. Plan sufficiency decides both how much
+to model and when to look.
+• On RoboTwin 2.0 [14], WorldRUA succeeds in 90.6% of
+episodes, compared with 85.0% for the strongest robot-
+use agent with the same agent model.
+On the long-
+horizon suite of LIBERO-PRO [121], its success is higher
+and it takes 58% fewer environment steps. It also outper-
+forms other RUAs in real robot experiments.
+2
+(a) Robot-use agents
+Agent
+Robot
+no model
+command
+images
+(b) Reconstruct, then plan
+Agent
+whole-scene twin
+Robot
+scan
+plan
+execute, open loop
+(c) Ours
+WorldRUA rehearses every step in a model that looks and contacts keep in sync
+WorldRUA
+Agent
+g = model.grasp(book)
+arms.move(g)
+arms.close()
+look(book)
+p = model.place(book)
+arms.move(p)
+arms.open()
+Scene memory
+robot
+workspace
+notebook
+Rehearse in W
+World model W
+precise
+coarse
+Check each step
+h
+ρ
+h: clearance
+ρ: margin
+Look
+camera view
+Robot
+program
+report
+undecided: look
+0 ≤h < ρ
+update
+h ≥ρ
+feasible
+execute
+contacts update W
+Figure 2. Comparison with existing pipelines, on placing a book in a rack. (a) A robot-use agent has no model. It acts, observes, and
+corrects on the robot. (b) Reconstruct-then-plan methods typically scan the scene into a twin once, plan in it, and execute open loop.
+(c) Ours. The agent writes a program, and WorldRUA rehearses each step in the world model W, which is precise where a camera has
+looked closely and coarse elsewhere. A step is feasible if its clearance h exceeds the margin ρ that the uncertainty of W requires (Eq. (1)),
+and only feasible steps run on the robot. An undecided step needs a look first, and a report tells the agent which step and why. What the
+robot sees and touches updates W, which is kept as scene memory. Blue, in the model. Orange, on the robot. The frames are renders.
+2. Related Work
+Robot-use agents. Language models first wrote robot pro-
+grams over hand-built perception and control interfaces [26,
+39, 40, 70, 92], with scene descriptions and success detec-
+tors as feedback [38, 72], and ROS-LLM packages such in-
+terfaces as a library of ROS actions [76]. Robot-use agents
+give a general-purpose agent the robot itself: OpenRUA
+gives a coding agent the robot’s native ROS 2 interface [17],
+and later harnesses vary the model, the embodiment, and
+the action interface, from writing code to calling curated
+tools or choosing discrete actions [15, 27, 81, 95, 101, 116].
+Agents also coordinate several robots [49, 50, 85] and can
+be attacked through their tools [64]. Robo-Harness K1 adds
+calibrated 3D perception tools with tracked anchors [69],
+SafeHarness obstacle checks around execution [111], Thea
+a scene graph kept outside the agent’s context [101], and
+AMP1 an object-level collision model the agent can cor-
+rect [11]. WorldRUA turns such scene state into a model in
+which every program is rehearsed before the robot moves,
+and keeps it across tasks.
+Modeling before acting. Real-to-sim pipelines build sim-
+ulators of the deployment scene to train policies in [16,
+24, 97] or to plan in [31, 79, 112], and agents now per-
+form the reconstruction themselves [12, 68]; a twin can be
+kept aligned with tracked poses [37], and its physical pa-
+rameters identified by probing [1, 83] or from video [44].
+WorldSketch has a language model sketch the kinematics
+of the task-relevant objects, plans whole-body motion on
+the sketch, and revises it when execution disagrees [100].
+Task and motion planning checks feasibility in a model be-
+fore acting, over a domain specified in advance [28, 30, 47];
+in belief space it also plans observations [23, 29, 48], and
+TAMPAgent has a language agent draft such plans over per-
+ception and control tools [74]. Learned world models cap-
+ture how scenes behave in general and predict future obser-
+vations [9, 34, 35, 43, 80, 114]. They build on image and
+video generation [22, 59–61, 67, 102, 105, 107, 119] and
+visual understanding [33, 65, 71, 73, 96, 104]. In most of
+these the model, or at least its domain, is made before the
+task, by an engineer, a pipeline, or training, and is at most
+re-synchronized or rebuilt during it; WorldSketch builds its
+sketch for the task at hand.
+In WorldRUA the model is
+grown during the task, by the agent, where its decisions
+need it, and kept for the tasks that follow.
+Seeing and guessing. That perception should serve the task
+goes back to active and animate vision [2–4], next-best-
+view planning [20, 42], and interactive perception [7]; re-
+cent policies learn where to look [18, 52] or process images
+at gaze-dependent resolution [19]. Dense motion estimation
+tracks what moves [58, 103, 106, 108]. Hidden geometry
+can be inferred by shape completion [98, 117] or primitive
+fitting [82, 88], and human vision completes occluded ob-
+jects amodally [51]. In WorldRUA the agent looks first and
+guesses second.
+Memory and self-models. Language agents keep experi-
+ence as reflections, skills, or principles [62, 91, 99], and ma-
+nipulation agents carry notes and code across episodes [11].
+Spatial perception systems keep persistent scene represen-
+tations [32, 41] that language planners query [75, 86], and
+robots can learn models of their own bodies [8, 10, 36, 56].
+The scene memory of WorldRUA joins the last two: one
+metric model of the workspace and of the robot within it,
+3
+inherited by later tasks.
+3. Method
+3.1. System overview
+WorldRUA is a robot-use agent: an off-the-shelf language-
+model agent that operates a robot through our harness. The
+robot has one or more arms, each with a parallel gripper
+and a wrist RGB-D camera, and a head RGB-D camera that
+overlooks the workspace. A scene is a robot at a workspace,
+and a session is a sequence of language tasks in one scene.
+The agent acts by writing programs against three inter-
+faces. arms moves the arms and grippers. model answers
+geometric queries, such as where an object can be grasped.
+look captures from the cameras the agent chooses. Behind
+these interfaces, WorldRUA keeps a world model W of the
+scene and runs one loop (Fig. 2). The agent writes a pro-
+gram, WorldRUA rehearses it in W, and the robot executes
+only the steps that the rehearsal approves. What the robot
+then sees and touches updates W, and the loop continues.
+The rest of this section follows this loop. Section 3.2 de-
+scribes rehearsal and execution. Sections 3.3 to 3.5 then
+describe how W is built under the three principles.
+It
+is foveated, it grows through active looks, and it persists
+across tasks.
+3.2. Rehearse before acting
+A robot cannot undo a mistake.
+WorldRUA therefore
+checks every program in W before the arm moves.
+Rehearsal. Programs do not hard-code poses. They ask W
+for them when they run, such as a grasp of the book or the
+pose that brings the book into the slot. The same program
+therefore serves both rehearsal and execution. During re-
+hearsal, W moves the robot along each step and measures
+the clearance hj between the moving body and every en-
+tity j the step does not intend to touch; a program declares
+its intended contacts (the touch argument in Fig. 4). The
+clearance must exceed a margin that covers what W does
+not know,
+ρj = k
+(︁
+σj + σr + σheld
+)︁
+,
+(1)
+where σj is the uncertainty of entity j (Sec. 3.3), σr is the
+error of the arm, σheld is the uncertainty of any object in the
+hand, and k is a confidence factor (k=2 in all experiments).
+A step is FEASIBLE if every clearance exceeds its margin,
+INFEASIBLE if some clearance is negative, and UNDECIDED
+otherwise. The agent reads the resulting trace as it would
+read a failing test.
+Execution. Only the steps up to the first one that is not fea-
+sible run on the robot. A later step runs only after a look
+in the program has updated W, and it is then checked again
+against W as it now stands. One program can thus carry a
+whole task, and the agent is called back only when a pro-
+gram stops.
+Staying synchronized. W follows the real world through
+contacts and looks. When a gripper closes or opens on an
+object, W applies the expected outcome and widens that
+object’s uncertainty by a bound on what such a contact can
+do to its pose. When a camera sees the object again, W
+re-registers it and narrows the uncertainty to the registration
+residual. When the robot disagrees with W, for example
+when a grasp misses or a guarded move meets resistance,
+the program stops and W records what the failure revealed.
+The agent then continues from the real state.
+A plan that is checked once and executed open loop can-
+not react to what contact reveals. In WorldRUA, every step
+is checked against the latest state of the scene.
+3.3. Foveated world model
+Most of a scene never comes near the gripper. WorldRUA
+therefore models the scene coarsely by default and precisely
+only where a step needs it.
+What the model holds. W holds the robot state and a set of
+entities, one per object. Each entity ei has observed points,
+a pose, and an uncertainty σi that bounds the position er-
+ror of its surface. W starts from one head-camera frame
+and grows with every look. The uncertainty of an entity
+comes from the depth error of the camera, which grows with
+range [53], and from the contacts since it was last seen,
+σi = β0 + β1z2
+i + σtouch
+i
+,
+(2)
+where zi is the closest range from which the entity was seen
+and β0, β1 come from the sensor’s data sheet. A head cam-
+era a metre away cannot deliver millimetre geometry. A
+wrist camera at 20 cm can.
+How precise is precise enough. The margin of Eq. (1) an-
+swers this question. A step that passes the check stays clear
+even if every entity is off by its full uncertainty, so W is pre-
+cise enough for that step. We call this plan sufficiency. En-
+tities far from every step pass with a coarse model, and only
+entities near a contact must be known precisely. The preci-
+sion of an entity is thus set by how close the program comes
+to it, not by its category or a global resolution (Fig. 1).
+3.4. Active perception
+An undecided step means that W is too uncertain about
+some entity. The next frame from a fixed camera rarely
+fixes this. The agent instead goes and looks.
+What to look at. WorldRUA tells the agent which entity is
+in doubt and how precise it must become for the step to be
+decided,
+σ⋆
+j = hj/k −σr −σheld.
+(3)
+If σ⋆
+j is below what a close look can deliver, the step needs
+more room or a declared contact instead of a look.
+How to look. The agent decides. It can aim a free wrist
+camera at the entity from a chosen side and distance, carry
+4
+Table 1. LIBERO-PRO (LIBERO-10) under the position pertur-
+bation. Success rate (%). The trained policies are from the bench-
+mark’s leaderboard.
+Method
+Agent model
+Train.
+World
+model
+SR (%) ↑
+OpenVLA
+–
+✓
+✗
+0.0
+π0
+–
+✓
+✗
+0.0
+π0.5
+–
+✓
+✗
+8.0
+OpenRUA
+Opus 5
+✗
+✗
+60.4
+ORA
+DeepSeek
+✗
+✗
+66.4
+Opus 5.5
+✗
+✗
+80.6
+DeepSeek
+✗
+✓
+71.4
+WorldRUA
+Opus 5.5
+✗
+✓
+82.0
+OpenRUA
+ORA
+WorldRUA (DeepSeek)
+WorldRUA (Opus 5.5)
+Time (min) ↓
+0
+15
+30
+32.7
+19.2
+12.9
+9.8
+Env. steps ↓
+0
+2.5k
+5k 4,662
+2,533
+1,061 966
+Model calls ↓
+0
+60
+120 110.6
+65.7
+54.9
+25.8
+Figure 3. LIBERO-PRO (LIBERO-10) efficiency. Mean time,
+environment steps, and model calls per episode. OpenRUA and
+ORA use their official models, Opus 5 and DeepSeek. Lower is
+better.
+a held object into a camera’s view, or take a frame from a
+fixed camera. Each capture is fused into W.
+What cannot be seen. Some space cannot be seen until
+an object is moved, such as the back of a mug. There, the
+agent guesses from common sense [51] and moves into the
+guessed space with a guarded motion that stops at the first
+resistance.
+Perception thus follows the task. Looks are spent only
+where a decision depends on them.
+3.5. Persistent scene memory
+A scene outlasts a task. The shelf measured for the first
+book is the same shelf for the twentieth. WorldRUA keeps
+what the agent learns in a scene in three parts.
+The robot as it is.
+A robot’s description lists the joint
+ranges it allows, not always what happens within them. On
+our platform, the forearm meets the upper arm well inside
+the declared range. Once per scene, a check-up drives each
+joint through its range with the contact guard on and records
+the real limits, which then bound every later plan.
+The workspace. W is kept between tasks. A new task
+checks it against one head-camera frame. Entities that agree
+need not be looked at again, entities that have moved are re-
+posed, and new ones are added.
+The notebook. What the agent learns beyond any one task
+is written down in prose, such as how to grasp a slender
+object with this gripper or which camera sees which part of
+the workspace well. The agent adds to it at the end of a task
+and reads it at the start of the next.
+Later tasks inherit all three parts. The cost of a task there-
+fore depends on what has changed in the scene, not on its
+size.
+4. Experiments
+We test whether rehearsing in a world model serves a robot-
+use agent better than trial and error on the robot. Section 4.2
+compares WorldRUA with robot-use agents (RUAs) that
+keep no model, first in success and then in cost, and Sec. 4.3
+moves to a physical robot. Section 5 then analyzes where
+the gains come from.
+4.1. Experimental setup
+Evaluation benchmarks. We evaluate WorldRUA on two
+simulated benchmarks and on a real robot.
+Simulation.
+(1) RoboTwin 2.0 [14] has 50 dual-arm
+tasks for the Agilex-Aloha platform, each in a clean and
+a randomized scene. (2) LIBERO-PRO [121] perturbs the
+LIBERO tasks on a Franka arm. We use its LIBERO-10
+suite of ten long-horizon tasks under its position perturba-
+tion (libero 10 swap), which relocates the objects in
+the scene.
+Real robot. We deploy on a physical dual-arm ARX X5
+with overhead and wrist RGB-D cameras across three rep-
+resentative multi-stage tasks: long-horizon pipetting, egg
+placement, and block stacking (Tab. 3).
+Baselines.
+Our baselines are two open RUAs, Open-
+RUA [17] and ORA [81]. Both follow the act, observe,
+and correct loop and keep no model of the scene, so the
+comparison sets an agent with a world model against agents
+without one. We run each from its official code with its of-
+ficial agent model, Claude Code with Opus 5 for OpenRUA
+and DeepSeek for ORA. We also run ORA with Opus 5.5,
+the model WorldRUA uses, which fixes the agent model be-
+tween the two. WorldRUA itself runs with Opus 5.5 and
+with the same DeepSeek version as ORA. On LIBERO-
+PRO we add the trained policies from the benchmark’s
+leaderboard: OpenVLA [55], π0 [6], and π0.5 [84].
+Protocol. Each benchmark’s own criteria decide success.
+On RoboTwin 2.0, every task runs with 5 fixed seeds in
+clean and in randomized scenes, 250 episodes each, with
+30 minutes per episode. On LIBERO-PRO, each task runs
+50 times as the benchmark prescribes, 500 episodes in to-
+tal, with 40 minutes per episode. An episode that reaches
+its limit counts as a failure, and Time is the mean over all
+episodes, failed ones included. Agents receive the RGB-
+5
+Table 2. RoboTwin 2.0. Success rate (%) in clean and randomized
+scenes, their mean, and the mean time per episode.
+Method
+Agent model
+World
+model Clean ↑Random ↑Avg ↑
+Time
+(min) ↓
+OpenRUA
+Opus 5
+✗
+78.8
+64.0
+71.4
+20.4
+ORA
+DeepSeek
+✗
+79.6
+67.2
+73.4
+16.7
+Opus 5.5
+✗
+88.8
+81.2
+85.0
+12.7
+DeepSeek
+✓
+80.4
+73.6
+77.0
+9.5
+WorldRUA Opus 5.5
+✓
+96.4
+84.8
+90.6
+8.0
+D streams and the task instruction. WorldRUA uses one
+system manual for all tasks and benchmarks, and outside
+Sec. 5.3 every episode starts with an empty model and note-
+book. In all tables, the World model column marks whether
+a method keeps a model of the scene and the Train. column
+whether it is trained on robot demonstrations; the best result
+is in bold and the second best underlined.
+4.2. Main results
+WorldRUA with Opus 5.5 has the highest success rate on
+both benchmarks (Tabs. 1 and 2) and the lowest cost (Tab. 2
+and Fig. 3).
+Success with the agent model fixed. WorldRUA succeeds
+more often than ORA when both use the same agent model.
+On RoboTwin 2.0, WorldRUA succeeds in 96.4% of clean
+and 84.8% of randomized episodes, and ORA with the same
+Opus 5.5 in 88.8% and 81.2% (Tab. 2). The agent model is
+identical in the two rows, so the 5.6 points between their av-
+erages come from the harness rather than the model. Put as
+failures, WorldRUA fails in 3.6% of clean episodes, about a
+third of ORA’s 11.2%. On LIBERO-PRO (LIBERO-10) the
+two are closer, 82.0% against 80.6% (Tab. 1). The trained
+policies fail once the objects are relocated, and the best of
+them, π0.5, succeeds in 8.0% of episodes. Their competence
+is tied to the layouts in their data, whereas an agent reasons
+about the scene in front of it. Even the weakest agent, Open-
+RUA at 60.4%, is more than 50 points above the best trained
+policy, a gap between paradigms that is larger than the gap
+among agents.
+A weaker agent model.
+The gain holds with a weaker
+agent model. With DeepSeek, WorldRUA reaches 77.0%
+on RoboTwin 2.0 and 71.4% on LIBERO-PRO, against
+73.4% and 66.4% for ORA. The margin is widest in ran-
+domized scenes with DeepSeek, 73.6% against 67.2%, and
+in clean scenes with Opus 5.5, 96.4% against 88.8%. With
+DeepSeek, WorldRUA also exceeds OpenRUA with Opus 5
+on both benchmarks. Section 5.2 examines how the two
+models use the harness.
+Cost.
+Rehearsal moves trial and error off the robot, so
+the robot does less (Fig. 3). On LIBERO-PRO with the
+same DeepSeek model, WorldRUA takes 1,061 environ-
+ment steps per episode where ORA takes 2,533, 58% fewer,
+and finishes in 12.9 minutes instead of 19.2, with 54.9
+model calls instead of 65.7. Model calls thus fall by 16%
+while environment steps fall by 58%: the agent is consulted
+almost as often, but each call leads to about half as much
+robot motion (19 against 39 steps per call). RoboTwin 2.0
+shows the same order (Tab. 2): episodes of WorldRUA av-
+erage 8.0 minutes with Opus 5.5 and 9.5 with DeepSeek,
+against 12.7 and 16.7 for ORA and 20.4 for OpenRUA.
+4.3. Real-robot experiments
+The same harness and manual run a physical robot without
+change. WorldRUA completes pipetting in 75% of trials,
+egg placement in 50%, and block stacking in 75%, with no
+human intervention (Tab. 3). ORA completes 50%, 25%,
+and 50%, and OpenRUA 25% of each. Both baselines run
+with their official agent models. When a subtask fails, we
+reset the scene and evaluate the later stages, so every sub-
+task is scored over all four trials.
+WorldRUA is best or
+tied for best on every one of them. Counted per subtask,
+WorldRUA succeeds in 43 of 48 attempts, ORA in 32, and
+OpenRUA in 27. Errors compound over the four stages of
+a trial, which is why complete trials are rarer than subtask
+successes for every agent.
+Figure 4 follows two of these runs. In each, the agent
+writes one program against the world model W, which re-
+turns grasps and placements that are kinematically feasible.
+Before a tight contact, such as inserting the pipette into the
+tube in (a) or lowering the egg into the tray in (b), a wrist
+look sharpens the entity the next touch depends on, and the
+step runs once its rehearsal certifies the clearance. Through
+every look and touch, the model in the top rows stays in step
+with the scene in the bottom rows.
+5. Analysis
+The benchmark and real-robot evaluations show that Worl-
+dRUA works;
+this section asks why, in three parts:
+(1) foveated modeling and targeted looks resolve tight clear-
+ances without dense rescanning (Sec. 5.1); (2) rehearsal
+turns the world model into a search space that agent mod-
+els of different strength can use (Sec. 5.2); and (3) persistent
+scene memory amortizes modeling across the tasks of a ses-
+sion (Sec. 5.3).
+5.1. Foveated geometry and active perception
+Robustness to contact and clearance. To evaluate how
+WorldRUA handles multi-step interactions and tight toler-
+ances, we track task success across episodes grouped by
+the number of physical touches (Fig. 5a) and minimum
+clearance margins. As tasks require more physical touches,
+WorldRUA maintains 86% success even on tasks requiring
+five or more touches, which we attribute to updating and
+re-checking W after each contact (Sec. 3.2). Similarly, as
+clearances shrink toward millimeter tolerances, WorldRUA
+6
+(a) Pipette transfer
+R = arms['right']
+1 look('right_wrist')
+g = geo.grasps('pipette', arm='right')[0]
+R.move(g.pre)
+R.move(g.pose, linear=True, touch='pipette')
+2 R.close(attach=True); R.lift(dz=0.10)
+3 look('left_wrist')
+s = plan_align('pipette', 'tube')
+R.move(s.pre)
+4 R.move(s.final, linear=True, touch='tube')
+R.move(s.pre, linear=True, touch='tube')
+look('right_wrist')
+s = plan_return('pipette', 'beaker')
+R.move(s.pre)
+R.move(s.final, linear=True, touch='beaker')
+5 R.open(); R.back_off()
+in the model
+on the robot
+1 look: pipette
+right wrist camera
+2 touch: grasp
+grasp and lift
+3 look: tip + tube
+left wrist camera
+4 touch: align
+align at tube
+5 touch: return
+open, back off
+(b) Egg placement
+L = arms['left']
+1 look('right_wrist')
+g = geo.grasps('egg', arm='left')[0]
+L.move(g.pre)
+L.move(g.pose, linear=True, touch='egg')
+2 L.close(attach=True); L.lift(dz=0.10)
+3 look('right_wrist')
+s = plan_hover('egg', above='bin')
+L.move(s.final)
+4 inspect('bin', arm='right')
+s = plan_place('egg', inside='bin')
+L.move(s.pre)
+5 L.move(s.final, linear=True, touch='bin')
+L.open(); L.back_off()
+in the model
+on the robot
+1 look: egg
+right wrist camera
+2 touch: grasp
+grasp and lift
+3 look: egg
+right wrist camera
+4 look: bin
+right wrist camera
+5 touch: release
+open, back off
+Figure 4. Real-robot execution traces for (a) pipetting and (b) egg placement. Left: the agent’s program. Top rows: the world model W
+at each keyframe. Bottom rows: the robot at the same moment, seen by its cameras.
+Table 3. Real-robot success rates (%), 4 trials per task. Overall counts completions without human intervention. P1–P4: initial pipetting
+transfer, refill, second transfer, and tool return; E1–E4: sequential egg placements; B1–B4: colored block stacking.
+Method
+Agent model
+World
+model
+Long-horizon pipetting
+Egg placement
+Block stacking
+P1
+P2
+P3
+P4
+Overall
+E1
+E2
+E3
+E4
+Overall
+B1
+B2
+B3
+B4
+Overall
+OpenRUA
+Opus 5
+✗
+50
+50
+50
+75
+25
+75
+50
+50
+25
+25
+75
+50
+50
+75
+25
+ORA
+DeepSeek
+✗
+75
+50
+75
+75
+50
+75
+75
+50
+50
+25
+75
+75
+50
+75
+50
+WorldRUA
+Opus 5.5
+✓
+75
+75
+100
+100
+75
+100
+75
+100
+75
+50
+100
+100
+75
+100
+75
+(a) Touches per task
+1
+2
+3–4
+≥5
+0
+25
+50
+75
+100
+Touches
+Success (%)
+WorldRUA
+(b) Uncertainty of each entity
+1
+10
+100
+1
+10
+σ = h/k
+smallest clearance h (mm)
+σ (mm)
+head only
+close look
+(c) Paired uncertainty change
+<20
+20–<50
+50–<100
+≥100
+Entity minimum clearance  [mm]
+0.25×
+0.5×
+1×
+After / before σ
+Fixed-view baseline
+Earlier wrist view
+Figure 5. Foveated geometry in practice. (a) Success across tasks grouped by number of touches. (b) Entity uncertainty versus required
+clearance: close looks are concentrated on narrow clearances, while unvisited objects remain at head-camera uncertainty (grey band).
+(c) Uncertainty reduction from wrist-camera observations across clearance bins.
+stays at 82% even under < 5 mm clearances, certifying nar-
+row passages in W rather than discovering them through
+physical collision.
+Selective foveation. To investigate how visual precision is
+allocated in practice, we record the relationship between
+each entity’s clearance distance h and its surface uncer-
+tainty σ across the experiments (Fig. 5b). The results show
+that rather than performing costly dense reconstruction of
+the entire workspace, WorldRUA allocates visual attention
+foveally: entities far from planned interactions remain at
+the coarse head-camera uncertainty of 3–6 mm (grey band),
+whereas only objects with narrow clearance margins receive
+targeted looks, bringing their uncertainty below the target
+σ⋆that the step requires (Eq. (3)).
+Efficiency of targeted looks.
+To quantify the precision
+gain of each close observation, we collect the paired un-
+certainty of each entity before and after every wrist-camera
+look across clearance bins (Fig. 5c). The results show that
+active perception achieves the required precision with min-
+imal visual overhead: for an entity seen only by the head
+7
+(a) Thinking (chars)
+0
+150k
+300k
+DeepSeek Opus 5.5
+27.5×
+(b) Cmds vs. Blocks
+0
+30
+60
+DeepSeek
+Opus 5.5
+(c) Time share
+0%
+50%
+100%
+70%
+30%
+DeepSeek
+30%
+70%
+Opus 5.5
+Robot (commands / execution time)
+Agent (thinking text, blocks / time)
+Figure 6. The weaker model reasons more, not less. (a) Median
+thinking text per episode: DeepSeek emits 27.5× more characters
+than Opus 5.5. (b) Physical commands remain comparable, while
+thinking blocks double. (c) Deliberation rises from about 30% to
+about 70% of episode time.
+camera, the first wrist-camera look (Eq. (2)) cuts uncer-
+tainty roughly in half. Subsequent looks on the same entity
+yield diminishing returns, suggesting that one targeted look
+is usually enough and that dense rescanning is unnecessary.
+5.2. Rehearsal as a search space across agent models
+WorldRUA supports agent models of very different capa-
+bility. Replacing Opus 5.5 with the weaker open-weights
+DeepSeek preserves about 85% of the success rate on both
+RoboTwin and LIBERO-PRO, and WorldRUA stays ahead
+of ORA under the same model (Tabs. 1 and 2). This raises a
+natural question: if the weaker model is less capable, where
+does the capability gap go?
+The answer is that the gap moves from the robot into
+the agent’s thinking. Physical execution barely changes:
+per episode, DeepSeek issues about 30 robot commands
+against 30–50 for Opus 5.5, and on LIBERO-PRO its en-
+vironment steps rise by only a tenth (Fig. 3). Reasoning,
+by contrast, grows sharply. DeepSeek produces a median
+of 302k characters of thinking per episode against 11k for
+Opus 5.5 (27×), makes about twice the model calls, and
+spends 60–78% of episode time deliberating against about
+30% (Fig. 6a,c). The weaker model reasons more, not less.
+This conversion is what the world model provides. The
+weaker model forms worse spatial hypotheses: it repeatedly
+re-derives camera frames and object identities that Opus 5.5
+resolves at once. Without a world model, a wrong hypoth-
+esis can only be exposed by acting on it: ORA with the
+same DeepSeek model takes 2.4× the environment steps of
+WorldRUA on LIBERO-PRO (Fig. 3). In WorldRUA, every
+program is rehearsed in W before the arm moves (Eq. (1)),
+so a wrong hypothesis fails in rehearsal, is discarded, and
+is revised. Rehearsal thus makes the world model a back-
+trackable search space, and the weaker model makes up for
+poorer one-shot intuition by searching it longer.
+The two models use this search space differently
+(Fig. 6b). DeepSeek emits 52 thinking blocks for about
+30 commands, testing the task in small, conservative steps.
+Opus 5.5 emits 23 blocks for 30–50 commands, committing
+to longer sequences and adapting from physical feedback.
+1
+5
+10
+15
+20
+0
+2
+4
+6
+8
+10
+Episode in sequence
+Time per task (min)
+full
+robot
+none
+Figure 7. Scene memory in real-robot deployment. Minutes
+per episode over 20 sequential tasks in one physical workspace
+under three persistence regimes: none rebuilds the world model
+from scratch in every episode; robot retains only the measured
+joint limits; full additionally retains the workspace fixtures and
+object geometries.
+In both cases, a failed attempt costs thinking time rather
+than a physical mistake.
+5.3. Persistent scene memory across sessions
+A physical workspace outlasts any single task. Robot-use
+agents without a world model start every task from raw ob-
+servations, so knowledge gathered in one episode is lost in
+the next. In WorldRUA, the world model persists across
+tasks (Sec. 3.5): measured joint limits, static fixtures, and
+object geometries acquired in earlier episodes serve as a
+grounded prior for later ones, which need only verify and
+update the parts of the scene that have changed.
+We measure this effect with an ablation over 20 sequen-
+tial real-robot tasks in a single workspace (Fig. 7), adding
+persistent components one at a time.
+Without memory,
+per-episode time stays flat, averaging 8.3 minutes from the
+eleventh task onward. Retaining the measured joint lim-
+its reduces this to 6.5 minutes, since plans no longer stop at
+kinematic boundaries that the robot description does not de-
+clare. Additionally retaining the workspace and object ge-
+ometries reduces it to 4.8 minutes, 1.7× faster than without
+memory, as later tasks re-verify existing entities against a
+single head-camera frame instead of looking at them again.
+The gains saturate within the first ten tasks, after which the
+cost of an episode reflects what has changed in the scene
+rather than its size. Scene memory thus turns the world
+model from a per-task cost into an amortized asset.
+6. Conclusion
+We asked who should build the world model of a robot-use
+agent, and how much of it. In WorldRUA, the agent grows it
+as it acts: precise where the next touch needs it, rough else-
+where, and kept with the scene. Every program is rehearsed
+there before the arm moves. With the agent model fixed,
+it succeeds in 90.6% of RoboTwin 2.0 episodes, against
+85.0% for the strongest agent without a world model. It
+also takes less time and fewer robot steps, and the same
+harness runs a real robot. With scene memory, later tasks
+finish 1.7× faster.
