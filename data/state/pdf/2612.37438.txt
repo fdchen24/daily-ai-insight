@@ -1,0 +1,1454 @@
+ROLL-JEPA: COMPRESSING THE WORLD WITHOUT LOSING
+CONTROL
+Fan Yang1
+Yuting Su1
+Yuncheng You1
+Zesen Gan2
+Fugui Fan
+Ningyuan Zhao1
+Xiaobo Wang3
+Peiguang Jing1,*
+1Tianjin University
+2The Hong Kong University of Science and Technology
+3Shenzhen University of Advanced Technology
+ABSTRACT
+Learning compact representations for robot manipulation requires suppressing task-irrelevant vari-
+ation while preserving information essential for control. We introduce Roll-JEPA, a simple and
+efficient Joint-Embedding Predictive Architecture for implicit representation compression. Roll-JEPA
+jointly optimizes two complementary objectives. Future prediction encourages compactness by
+suppressing unpredictable variations, while action supervision preserves control-relevant information
+and counteracts representation collapse. This design enables end-to-end training without separate
+target networks or explicit anti-collapse regularization. Roll-JEPA factorizes future latent prediction
+into successive updates conditioned on short blocks of expert actions. We establish conditions under
+which a constant encoder is suboptimal and bound the fraction of feature variance attributable to
+appearance changes. We evaluate Roll-JEPA on five simulation benchmarks and two real-world tasks.
+With 20M parameters at inference, Roll-JEPA achieves 96.7% success across 40 LIBERO tasks after
+two hours of training on one RTX 5090. It also achieves 64.3% on DexJoCo and 86.3%/83.7% on
+RoboTwin 2.0. On LIBERO, future prediction reduces the effective rank of the feature covariance
+by 79% while improving success by 4.17 percentage points. Using only the top 32 of 384 principal
+components, the policy succeeds in 113 of 120 trials. These findings suggest that small robot policies
+can achieve competitive performance with compact representations of the world.
+Homepage: https://teee000.github.io/Roll-JEPA/
+Code: https://github.com/teee000/Roll-JEPA
+(a) Manipulation success
+(b) Model parameters
+Size ratio
+Benchmark
+Roll-JEPA
+Ref.
+Ref. policy
+Ours
+Ref. / ours
+0
+1B
+2B
+3B
+4B
+LIBERO
+97.3%
+97.2%
+VLA-JEPA
+23M
+2B
+87×
+LIBERO-Plus
+86.1%
+85.7%
+π0.5
+23M
+3.3B
+143×
+Meta-World MT50
+91.7%
+91.8%
+Evo-World
+28M
+870M
+31×
+RoboTwin 2.0 (clean)
+86.3%
+86.1%
+ABot-M0
+26M
+4.2B
+162×
+RoboTwin 2.0 (rand.)
+83.7%
+85.1%
+ABot-M0
+26M
+4.2B
+162×
+DexJoCo
+64.3%
+63.7%
+π0.5
+28M
+3.3B
+118×
+(c) Training resources
+Each square represents one GPU
+LIBERO (40 tasks)
+Training GPUs
+Success
+Cosmos Policy
+64 × H100
+98.5%
+VLA-JEPA
+8 × A100
+97.2%
+Roll-JEPA (base) 1 × RTX 5090
+96.7%
+RoboTwin 2.0 (50 tasks)
+Training GPUs
+Clean / Rand.
+Fast-WAM
+64 GPUs
+91.9% / 91.8%
+TurboVLA
+8 × H100
+88.0% / 88.1%
+Roll-JEPA
+1 × RTX 5090
+86.3% / 83.7%
+≈2 h base training
+4 ms inference latency
+≈23 h training time
+10.9 GB training VRAM
+Figure 1: Roll-JEPA learns compact representations of the world for efficient robot control.
+arXiv:2612.37438v2  [cs.RO]  23 Dec 2026
+1
+Introduction
+A robot may generalize better with a more compact representation of the world. The challenge is learning what
+to leave out. Scaling up robot policies can improve generalization in manipulation tasks [1], but parameter count
+alone tells us little about which cues a policy uses. Two policies trained by behavioral cloning (BC) can fit the same
+demonstrations equally well yet rely on different cues. Some of these cues may predict expert actions during training
+only because of correlations that disappear at deployment [2–4]. One promising approach is to reduce redundancy
+in the representations learned through BC [5]. Can small robot policies generalize effectively by learning compact,
+control-relevant representations?
+Joint-Embedding Predictive Architectures (JEPAs) [6–8] offer a way to learn both what to predict and how to predict it.
+Predicting future observations in pixel space [9] requires reconstructing visual details that may be irrelevant to control.
+In a JEPA, the encoder defines the latent space in which predictions are evaluated. For robot control, a predictor can
+model how the latent state evolves under a sequence of actions [10]. When prediction gradients reach both the current
+and future embeddings, two mechanisms can reduce prediction error. The predictor can learn the underlying dynamics,
+while the encoder can suppress variations that are difficult to predict given the current observation and those actions.
+We use the term implicit representation compression when the predictive objective concentrates variance in fewer latent
+directions without reducing the embedding dimension or imposing a compression loss.
+Predictability and control relevance need not coincide. A static background can be easy to predict, while a slight
+misalignment during insertion can be difficult to anticipate yet decisive for the next action. Taken to its extreme,
+compression can lead to representation collapse. A constant representation is perfectly predictable yet provides no
+information for distinguishing observations that require different actions. To mitigate representation collapse, existing
+JEPA-based approaches employ frozen target encoders [11], stop-gradient operations on future representations [12], or
+exponential moving average (EMA) updates of the target encoder [6]. Recent advances in end-to-end JEPA training
+introduce explicit regularization to constrain the distribution of learned representations [8, 13]. Recent work on visual
+pretraining for robotics highlights the role of action supervision in shaping control-relevant representations [14, 15].
+In imitation learning, even subtle visual differences may call for different actions under the same task and robot state.
+Since collapsing such observations into the same embedding can increase the action prediction error, action supervision
+naturally encourages the encoder to preserve these distinctions. In imitation learning, predicting the future helps the
+encoder learn what to discard, while predicting expert actions helps it learn what to retain. This raises a fundamental
+question: Can action supervision alone prevent representation collapse while allowing future prediction to drive
+representation compression?
+We introduce Roll-JEPA, an end-to-end JEPA for robot manipulation. Its key design is to use the future representation
+both as a learnable prediction target and as an input to the policy. A shared encoder maps current and future observations
+to zt and zt+h. Conditioned on zt and the intervening expert actions, a latent predictor forecasts zt+h through successive
+latent updates. A shared action head predicts the expert action chunk following each observation from its corresponding
+embedding. Gradients from both objectives propagate through the current and future representations, allowing action
+supervision to shape the prediction target itself. Future prediction encourages implicit representation compression,
+while action supervision preserves control-relevant distinctions and counteracts collapse. Roll-JEPA jointly optimizes
+the encoder, action head, and latent predictor with only two objectives, without requiring a frozen target encoder,
+stop-gradient operations, EMA targets, or explicit anti-collapse regularization. We summarize our contributions as
+follows.
+• End-to-end JEPA for manipulation. We combine action supervision at both time steps with temporally
+factorized latent prediction. A shared predictor updates the latent state over successive blocks of expert actions.
+Only the final prediction is supervised, so the prediction horizon can be held fixed while varying the number
+of updates.
+• Implicit compression without loss of control. Our findings suggest that future prediction concentrates
+control-relevant information in a low-dimensional subspace. Despite a 79% reduction in effective rank,
+manipulation success improves by 4.17 percentage points on LIBERO. Even after discarding over 90% of the
+principal components, the policy retains its performance without retraining.
+• When does action supervision rule out collapse? We characterize when retaining a visual direction lowers
+the optimal joint risk and give a sufficient condition under which a constant encoder is suboptimal. Under
+assumptions on action sensitivity and appearance predictability, we also bound the fraction of feature variance
+due to changes in appearance at a fixed physical state.
+• Competitive performance with lightweight policies. With 23–28M parameters, Roll-JEPA achieves 97.3%
+success on LIBERO and 86.1% on LIBERO-Plus, alongside competitive results in bimanual manipulation on
+RoboTwin 2.0 and dexterous manipulation on DexJoCo. All policies are trained on a single RTX 5090 GPU.
+2
+Current Observation
+Encoder
+Future Observation
+Encoder
+Action Head
+Shaping Representations for Control
+Behavioral Cloning (BC)
+Roll-JEPA
+⋯
+Latent Loss
+Shared Latent Predictor
+Action Head
+224 × 224 × 3
+384-D
+One token
+224 × 224 × 3
+384-D
+One token
+392×
+392×
+Future Latent Loss
+Action Loss
+Roll-JEPA learns more compact, control-relevant representations.
+Future Prediction
+Action Supervision
+Suppresses unpredictable variation Preserves control-relevant features
+Action Loss
+Action Loss
+zt
+u1
+u2
+un
+zt+h
+Pψ
+B0
+Pψ
+B1
+Pψ
+Bn−1
+Figure 2: Overview of Roll-JEPA. A shared encoder maps current and future observations into latent representations zt
+and zt+h. A shared action head predicts the corresponding expert action chunks from both representations. The latent
+predictor recursively processes action blocks to predict the future representation. Future latent prediction encourages
+implicit representation compression, while action supervision preserves control-relevant information and counteracts
+representation collapse. All components are jointly optimized end-to-end without explicit anti-collapse regularization.
+2
+Related Work
+2.1
+Representation Compression in Robot Learning
+Behavioral cloning can exploit visual cues or action histories that lose predictive value at deployment [2–4, 16]. Reward
+and transition models help identify which distinctions matter for control [17, 18]. Information bottleneck methods limit
+how much input information an embedding retains [19–21]. BC-IB applies this principle to imitation learning through
+a mutual information penalty [5].
+MINERVA studies how small a policy can be while maintaining performance on LIBERO [22]. RL Token (RLT)
+compresses the internal representations of a pretrained vision-language-action model into a single token to support
+efficient online reinforcement learning [23]. Roll-JEPA investigates whether compact representations can emerge
+implicitly through future latent prediction at a fixed embedding width. Drawing on spectral analyses [24], we examine
+how future prediction concentrates variance in fewer latent directions and how these directions support closed-loop
+control.
+2.2
+Visual Representation Learning
+The training objective shapes which aspects of an observation a visual encoder learns to preserve. In self-supervised
+learning, data augmentation provides a means of specifying desirable invariances. SimCLR treats augmented views
+of the same image as a positive pair [25]. BYOL predicts one view’s embedding from another [26], while DINO
+matches teacher and student output distributions across views [27]. The InfoMin principle favors views that share little
+information beyond what the task needs [28].
+General-purpose visual pretraining objectives may overlook distinctions that are essential for downstream tasks. Recent
+work explores learning visual representations directly through task-aligned objectives. Kimi K3 trains its vision encoder
+from scratch through next-token prediction, achieving comparable visual performance to a pretrained initialization
+with improved training stability [29]. In robotics, CAIP learns visual representations through contrastive action-image
+pretraining [14], while π1 incorporates action prediction and contrastive action supervision into visual pretraining [15].
+In Roll-JEPA, action supervision directly shapes both the current representation and the future prediction target,
+encouraging the encoder to preserve distinctions relevant to control.
+3
+In visual control, data augmentation can improve robustness to appearance changes [30, 31]. SPR independently
+augments observations for action-conditioned prediction of future representations [32]. A cue such as background color
+can remain predictable throughout a demonstration yet be irrelevant to control. The augmented variant of Roll-JEPA
+independently transforms current and future images to weaken such correlations while preserving the action labels.
+2.3
+Joint-Embedding Predictive Architectures
+I-JEPA and V-JEPA use momentum encoders to construct prediction targets [6, 7], while DINO-WM and V-JEPA 2-AC
+learn dynamics over frozen visual features [10, 33]. Other strategies for preventing collapse include stopping target
+gradients [34], regularizing variance and covariance [35], and constraining the embedding distribution [8, 36].
+Actions can also shape the representation. Inverse dynamics methods infer actions from observed transitions [37, 38].
+JEPA Policy pairs action prediction with a detached future target [12]. E2EWAM reports collapse in its unregularized
+model even when action gradients reach the world model [39]. In Roll-JEPA, the future prediction loss updates both
+embeddings. A shared head predicts the subsequent expert action chunk from each embedding, providing supervision at
+both time steps without a dedicated anti-collapse loss.
+2.4
+Future Prediction for Policy Learning
+Policies can act on generated plans or subgoals [40–42]. World-action models jointly predict actions and visual
+outcomes [9, 43–46], sometimes restricting video prediction to training [47–49]. Other policies reuse pretrained
+embeddings [50] or predict future visual features [11, 51, 52], proprioceptive embeddings [53], or task-stage representa-
+tions [54].
+For policies that predict action chunks [55, 56], a single future target can be predicted in one or more steps. LiLa-WAM
+supervises the visual outcome at the chunk endpoint [57], while JAM predicts average latent velocities over two
+intervals [13]. Building on action-conditioned dynamics [58] and multi-step prediction [59, 60], Roll-JEPA applies a
+shared predictor to successive action blocks. We vary the number of updates at a fixed horizon, supervise only the final
+embedding, and predict the full action chunk in parallel.
+3
+Method
+In designing Roll-JEPA, we pursue simplicity in both architecture and optimization while preserving the ability to
+learn compact, control-relevant representations. We employ future latent prediction as a training-time regularizer that
+implicitly promotes representation compression. Action supervision encourages the retention of information essential
+for control and counteracts representation collapse. Three principles guide our design.
+Architectural simplicity. Roll-JEPA consists of a shared encoder, an action head, and a latent predictor. We optimize
+two objectives, action prediction and future latent prediction, without explicit anti-collapse regularization.
+End-to-end optimization. The current and future observations share an encoder. Both losses backpropagate through
+both representations. The future target therefore receives gradients directly, without a separate target encoder, a
+stop-gradient operation, or an exponential moving average of the encoder weights.
+Complementary supervision for representation learning. Predictability alone does not guarantee control relevance.
+We therefore impose action supervision on both current and future representations, encouraging the encoder to preserve
+distinctions essential for control.
+3.1
+Shared observation encoder
+We sample two observations ot and ot+h from the same expert demonstration. Let As = (as, . . . , as+h−1) denote the
+chunk of h normalized expert actions starting at s. The expert executes At between the two observations and At+h
+after the second. We encode both observations with the same network Eθ, yielding
+zs = Eθ(os) ∈Rd,
+s ∈{t, t + h}.
+(1)
+With ResNet-18 [61], we flatten the final feature map into spatial tokens, normalize them, and project them to the
+adapter width. A self-attention adapter processes these tokens together with a learned query. We retain the normalized
+query output as the representation of each view. With a vision transformer (ViT) [62], we use the [CLS] token after the
+final layer normalization, with no additional adapter. For multiple cameras, we encode each view with shared weights
+and concatenate the resulting vectors.
+4
+3.2
+Action supervision at both time steps
+We train a shared action head πϕ to predict At from zt and At+h from zt+h. For the second chunk, the head receives
+the embedding of the observed future state. The corresponding action gradient reaches the prediction target without
+passing through the latent rollout.
+The context cs consists of a learned task embedding and optional proprioceptive measurements at time s. Let
+ℓs = ℓact(πϕ; zs, cs, As) denote the action loss at s. The combined action objective is
+Lact = ℓt + λnextℓt+h.
+(2)
+For the default regression policy, we minimize the mean absolute error over h steps and da action coordinates,
+ˆ︁As = πϕ(zs, cs),
+ℓs =
+1
+hda
+h−1
+∑︂
+j=0⃦⃦
+ˆ︁As[j] −as+j⃦⃦
+1.
+(3)
+An MLP head outputs the entire chunk in one pass. A Transformer head uses one learned query per action step. For
+conditional flow matching [63], a velocity prediction loss replaces Eq. (3) at both times. The head also receives an
+interpolated action chunk and the flow time. The latent prediction objective is unchanged. At deployment, the policy
+executes the first m ≤h actions of each chunk before replanning from a new observation.
+3.3
+Temporally factorized latent prediction
+Directly predicting zt+h from zt requires the predictor to model the cumulative effect of h actions in a single update.
+With a lightweight MLP, limited predictive capacity may encourage the encoder to suppress control-relevant features
+whose evolution is difficult to predict over long horizons. Assuming time-homogeneous dynamics, we factorize this
+prediction into a sequence of shorter latent transitions using a shared predictor.
+Specifically, we divide the expert action sequence At into n consecutive blocks of k actions, with h = nk. Starting
+from zt, we recursively apply the shared predictor Pψ to each block,
+Bi = (at+ik, . . . , at+(i+1)k−1),
+u0 = zt,
+ui+1 = Pψ(ui, Bi),
+i = 0, . . . , n −1.
+(4)
+Our predictor projects each flattened action block through a linear layer, concatenates the result with ui, and passes the
+joint vector through an MLP to obtain ui+1.
+We supervise only the final prediction ˆ︁zt+h = un with the mean squared error
+Lfuture = 1
+d⃦⃦ˆ︁zt+h −zt+h⃦⃦
+2
+2.
+(5)
+Following prior work on differentiable world models [64, 65], we use backpropagation through time (BPTT) to
+propagate gradients from the final prediction loss through all n recurrent updates. This formulation requires no
+intermediate observation encodings and allows us to vary the number of updates while keeping the prediction horizon h
+fixed. Direct prediction corresponds to n = 1.
+3.4
+Joint optimization
+We jointly optimize the encoder, action head, and predictor using
+L = Lact + λfutureLfuture = ℓt + λnextℓt+h + λfutureLfuture.
+(6)
+We set λnext = λfuture = 1 by default. We exclude padded actions from the action losses and compute the latent loss
+only for pairs with a valid future observation.
+The latent loss updates the shared encoder through both the rollout from zt and the target zt+h. Each embedding also
+receives a gradient from the action loss at its own time step.
+4
+Theoretical Analysis
+A constant embedding is perfectly predictable. What makes a visual distinction worth retaining for control? We
+analyze the deterministic ℓ1 policy on valid demonstration windows. Write A = E[Lact], P = E[Lfuture], and
+J = A + λfutureP.
+5
+4.1
+Compression Without Collapse
+We assess each direction by comparing optimal risks with and without it [66]. Fix the encoder and remove direction i
+from both zt and zt+h without rescaling the remaining coordinates. After refitting the action head and predictor, let gi
+be the increase in A and δi the signed reduction in P. Let Actx be the infimum of A over shared rules using only cs.
+Proposition 1. Retaining i strictly lowers the optimal joint risk if and only if
+gi > λfutureδi.
+(7)
+A constant visual encoder is strictly suboptimal if some feasible model satisfies
+Actx −A > λfutureP.
+(8)
+If gi = 0 and δi > 0, any positive prediction weight favors removing i. A direction can also reduce prediction risk
+(δi < 0) by helping predict other features. The second inequality excludes complete collapse at a global optimum when
+the action benefit of vision exceeds its weighted prediction cost (Appendix B).
+4.2
+Representation Compactness and Robustness
+We distinguish appearance changes from changes in task content [67]. Let S specify the future physical state, context,
+and expert actions. For zt+h, let V be the total variance per coordinate and Vnuis the average variance per coordinate
+across renderings of the same S. Let ∆be the reduction in mean absolute error over the best context-only rule on the
+first m actions of At+h.
+Proposition 2. Suppose ∆> 0 and the first m actions predicted by πϕ are L-Lipschitz at fixed context, from root
+mean square latent distance to mean absolute action distance. If at least a fraction κ > 0 of Vnuis remains unpredictable
+given (S, zt, At), then
+Vnuis ≤P
+κ ,
+V ≥∆2
+L2 ,
+Vnuis
+V
+≤L2P
+κ∆2 .
+(9)
+Future prediction limits unpredictable variation, while the action advantage requires nonzero variance. The nuisance
+fraction Vnuis/V is invariant to uniform rescaling. A persistent background can escape the prediction penalty if the
+rollout inputs reveal it. Appendix C bounds action sensitivity and, when E[zt+h | S] lies near a low-dimensional
+subspace, the variance outside the leading principal directions.
+5
+Experiments
+We evaluate Roll-JEPA to investigate how compact representations contribute to efficient and generalizable robot
+manipulation. Our experiments address three central questions.
+Q1. How far can small robot policies go? Can a policy with only tens of millions of parameters achieve competitive
+performance across diverse manipulation tasks?
+Q2. Does future prediction improve robustness? How does the policy respond to changes in appearance, object
+layout, and the initial robot state?
+Q3. What information survives compression? How do future prediction and action supervision jointly shape the
+learned representations? Can the policy still act using only the leading principal components of its representation, and
+which channels most influence its actions?
+We investigate these questions through evaluations across five simulation benchmarks and real-world precision manipu-
+lation tasks, complemented by controlled ablations and analyses of the learned representations.
+5.1
+Experimental Setup
+Simulation Benchmarks.
+We jointly train a single policy on all selected tasks within each environment. Unless
+otherwise specified, we run 50 trials per task. On LIBERO [72], we train on 40 tasks spanning the Goal, Spatial, Object,
+and LIBERO-10 suites. We evaluate the same policies on LIBERO-Plus [73] without fine-tuning, with one trial for each
+of the 10,030 instances. On Meta-World MT50 [74], we report two averages, giving equal weight either to the 50 tasks
+or to the four difficulty tiers. On RoboTwin 2.0 [75], we use 50 clean and 500 randomized demonstrations for each of
+50 tasks and evaluate the same checkpoint in clean (CR2C) and randomized (CR2R) scenes. On DexJoCo [76], we
+train on the six single-arm tasks and evaluate with randomized object placement (rand-obj).
+6
+Table 1: Model size and manipulation success on LIBERO and LIBERO-Plus. Aug. denotes training with image
+augmentation.
+LIBERO-Plus
+Method
+Params (M)
+LIBERO
+Camera
+Robot
+Lang.
+Light
+BG
+Noise
+Layout
+Total
+π0
+3,300
+94.2
+13.8
+6.0
+58.8
+85.0
+81.4
+79.0
+68.9
+53.6
+π0 (rerun)
+3,300
+91.3
+61.0
+40.8
+63.5
+89.3
+84.1
+80.1
+76.4
+69.4
+π0-FAST
+3,300
+85.5
+65.1
+21.6
+61.0
+73.2
+73.2
+74.4
+68.8
+61.6
+π0.5
+3,300
+96.9
+75.4
+77.5
+85.6
+96.9
+94.6
+89.7
+85.7
+85.7
+OpenVLA-OFT-m
+7,000
+97.6
+55.6
+21.7
+81.0
+92.7
+91.0
+78.6
+68.7
+67.9
+UniVLA
+7,000
+95.2
+1.8
+46.2
+69.6
+69.0
+81.0
+21.2
+31.9
+42.9
+RIPT-VLA
+7,000
+97.5
+55.2
+31.2
+77.6
+88.4
+91.6
+73.5
+74.2
+68.4
+X-VLA
+900
+98.1
+23.4
+89.7
+75.7
+88.2
+96.0
+62.7
+71.8
+71.4
+HoloBrain-0-GD
+184
+96.7
+65.5
+58.2
+78.7
+88.1
+90.3
+66.9
+79.5
+74.0
+ABot-M0
+4,200
+98.6
+60.4
+67.9
+86.4
+96.2
+91.6
+86.4
+82.6
+80.5
+VLA-JEPA
+2,000
+97.2
+64.2
+67.7
+88.1
+91.8
+93.4
+65.8
+83.9
+77.9
+GE-Act
+2,200
+94.4
+60.7
+77.0
+77.4
+95.8
+86.0
+90.9
+80.2
+80.3
+Cosmos-Policy
+2,000
+98.5
+75.8
+63.3
+81.7
+96.5
+88.9
+92.7
+82.2
+82.2
+Fast-WAM
+6,000
+97.6
+16.4
+44.5
+68.9
+78.2
+53.7
+37.7
+60.7
+51.5
+Roll-JEPA
+23
+96.7
+97.7
+58.6
+97.9
+76.8
+37.1
+97.9
+72.6
+79.0
+Roll-JEPA + Aug.
+23
+97.3
+100.0
+67.2
+100.0
+94.1
+61.3
+100.0
+73.5
+86.1
+We report baseline results following Zhang et al. [68], Lee et al. [69], Lin et al. [70], Wang et al. [71].
+Implementation Details.
+We use AdamW [77] throughout. Each policy in our simulation and real-world exper-
+iments can be trained on a single NVIDIA RTX 5090 GPU. On LIBERO, the policy receives a 224 × 224 wrist
+image, proprioception, and a task ID. On MT50, we use the corner and behindGripper views. On DexJoCo, we use
+head and wrist cameras. Both benchmarks use 224 × 224 images from each view. On RoboTwin 2.0, we use a single
+320 × 240 head camera.
+In our main LIBERO and MT50 experiments, an ImageNet-pretrained ResNet-18 [61] and a self-attention adapter map
+each image to one 384-dimensional token. The adapter has four layers on LIBERO and three on MT50. For multiple
+views, we share the encoder and concatenate the resulting tokens. On LIBERO, we unfreeze the backbone at epoch 30
+by default. For the augmented variant, we independently perturb the current and future images using Gaussian noise or
+changes in brightness, contrast, or saturation.
+By default, we unroll the shared latent predictor for n = 4 updates, each conditioned on k = h/4 consecutive expert
+actions. At inference, the policy predicts h actions and executes the first m before replanning. We use (h, m) = (16, 9)
+on LIBERO and LIBERO-Plus, (8, 4) on MT50, (32, 16) on RoboTwin 2.0, and (24, 12) on DexJoCo.
+Real-World Evaluation.
+We evaluate two tasks that demand precise gripper placement. For insertion, the robot
+aligns a Lightning plug with its port and inserts it. For block stacking, the robot grasps a wooden cube with a side
+length of 9 mm and stacks it on a second cube. We collect 600 demonstrations for insertion and 400 for block stacking,
+and evaluate each policy over 50 trials per task. We use a six-degree-of-freedom AgileX PiPER arm, a parallel-jaw
+gripper, and two third-person Intel RealSense D435 cameras. The controller sends absolute joint angle targets and a
+continuous gripper command at 30 Hz. We run inference asynchronously and apply B-spline smoothing to the predicted
+trajectories to reduce motion jitter [78].
+5.2
+Manipulation Performance of Small Policies
+LIBERO and LIBERO-Plus.
+Table 1 reports 23M parameters for Roll-JEPA. At inference, we discard the latent
+predictor and use approximately 20M parameters. Without augmentation, joint training on one RTX 5090 GPU
+takes about two hours and yields 96.7% success on LIBERO. With augmentation, a single checkpoint achieves 1,946
+successes in 2,000 trials on LIBERO (97.3%) and 8,635 in 10,030 trials on LIBERO-Plus (86.1%). Roll-JEPA scores
+7
+(a) Plug insertion
+(b) Block stacking
+Figure 3: Real-world precision manipulation with Roll-JEPA. (a) The robot grasps a Lightning plug, aligns it with
+the port, and inserts it. (b) The robot picks up a 9 mm wooden cube and stacks it on a second cube. Each sequence
+proceeds from left to right.
+0.4 percentage points above π0.5 on each benchmark with less than 1% of its reported parameters. Success varies
+substantially across appearance changes, from 61.3% on new backgrounds to 94.1% under new lighting. The camera
+and language perturbations affect the external view and instruction text, which our policy does not use.
+Table 2: Model size and manipulation success on Meta-World MT50.
+Task difficulty
+Average
+Method
+Params (M)
+Easy
+Medium
+Hard
+Very Hard
+By tier
+By task
+DP
+100
+23.1
+10.7
+1.9
+6.1
+10.5
+16.1
+π0
+3,300
+71.8
+48.2
+41.7
+30.0
+47.9
+58.8
+starVLA
+4,680
+85.7
+60.0
+46.7
+44.0
+59.1
+71.2
+SmolVLA
+2,250
+87.1
+51.8
+70.0
+64.0
+68.2
+75.0
+RoboTron-Mani
+4,000
+85.5
+67.7
+76.7
+81.0
+77.7
+80.1
+Evo-1
+770
+89.2
+76.8
+77.2
+79.2
+80.6
+84.0
+Evo-Depth
+900
+83.1
+84.7
+87.3
+82.4
+84.4
+83.9
+LA4VLA
+1,000
+88.9
+94.5
+66.7
+100.0
+87.5
+88.6
+FabriVLA
+880
+95.0
+88.2
+86.7
+90.0
+90.0
+92.0
+Evo-World
+870
+93.2
+89.1
+88.3
+94.0
+91.1
+91.8
+Roll-JEPA (Ours)
+28
+96.4
+83.6
+89.7
+85.6
+88.8
+91.7
+By tier and By task denote the unweighted mean success rates across the four difficulty tiers and all 50 tasks, respectively. Baseline
+parameter counts and tier scores follow [79]; baseline task averages are weighted by tier size [80].
+Meta-World MT50.
+The 28M-parameter policy averages 91.7% over all tasks, close to Evo-World (91.8%) and
+FabriVLA (92.0%), each with about 38 times as many parameters (Table 2). Roll-JEPA leads on Easy and Hard.
+Its 96.4% success on the 28 Easy tasks contributes heavily to the task average. When all tiers receive equal weight,
+Roll-JEPA averages 88.8% compared with 91.1% for Evo-World, which performs better on Medium and Very Hard.
+Bimanual manipulation and training cost.
+On RoboTwin 2.0, a single 26M-parameter policy reaches 86.3% in clean
+scenes and 83.7% in randomized scenes (Table 3). With less than 1% of ABot-M0’s reported parameters, Roll-JEPA
+scores 0.2 points higher in clean scenes and 1.4 points lower in randomized scenes. Both scene types appear in training.
+Joint training on 27,500 demonstrations takes about 23 hours on a single RTX 5090 and uses 10.9 GB of GPU memory.
+Dexterous manipulation.
+With only 28M parameters, Roll-JEPA achieves 64.3% success across six single-arm
+dexterous manipulation tasks on DexJoCo (Table 4). It achieves performance comparable to the re-evaluated π0.5
+(63.7%) with less than 1% of its parameter count. Roll-JEPA performs particularly well on Click Mouse, Pick
+Bucket, and Water Plant, achieving success rates of 86.0%, 84.0%, and 88.0%, respectively. These results extend the
+effectiveness of compact policies to high-dimensional dexterous control.
+Real-world precision manipulation.
+We evaluate the effect of future latent prediction on two real-world tasks
+requiring precise gripper alignment (Fig. 3). Adding future prediction improves success from 58.0% to 68.0% on plug
+insertion and from 64.0% to 76.0% on block stacking (Table 5). Across both tasks, Roll-JEPA achieves an overall
+success rate of 72.0%, improving upon the policy without future prediction by 11.0 percentage points. These results
+8
+Table 3: Manipulation performance and training hardware on RoboTwin 2.0. All policies are jointly trained across
+50 tasks using 50 clean and 500 randomized demonstrations per task.
+Method
+Params (M) Training GPUs CR2C (%) CR2R (%)
+π0
+3,300
+–
+65.9
+58.4
+X-VLA
+900
+–
+72.8
+72.8
+π0.5
+3,300
+–
+82.7
+76.8
+Efficient-WAM-RT
+1,000
+–
+83.1
+82.0
+ABot-M0
+4,200
+–
+86.1
+85.1
+Efficient-WAM
+1,000
+–
+86.7
+85.7
+TurboVLA
+400
+8× H100
+88.0
+88.1
+DFM-WAM w/o embodied PT
+2,300
+–
+88.5
+88.3
+Motus
+8,000
+–
+88.7
+87.0
+Roll-JEPA (Ours)
+26
+1× RTX 5090
+86.3
+83.7
+CR2C and CR2R denote evaluation in clean and randomized scenes after mixed training, respectively. Baseline results, model sizes,
+and hardware follow the respective reports [45, 49, 70, 81–84]. PT denotes pretraining. Roll-JEPA requires only 10.9 GB of GPU
+memory during training.
+Table 4: Single-arm manipulation on DexJoCo under rand-obj (%). We average success rates over the six single-
+arm tasks. We group policies by their training tasks.
+Method
+Params
+(M)
+Click
+Mouse
+Fold
+Glasses
+Hammer
+Nail
+Pick
+Bucket
+Pinch
+Tongs
+Water
+Plant
+Avg.
+DP-T
+∼100
+38.7
+11.3
+58.7
+55.3
+6.0
+60.0
+38.3
+π0.5
+3,300
+48.0
+28.0
+74.7
+60.7
+44.0
+79.3
+55.8
+KIWI
+–
+64.0
+44.7
+57.3
+83.3
+44.7
+76.0
+61.7
+InternVLA-A1.5
+∼3,000
+62.0
+46.0
+60.0
+78.0
+56.0
+70.0
+62.0
+AFCE
+–
+54.7
+62.0
+86.7
+80.7
+5.3
+84.7
+62.3
+π0.5
+3,300
+60.0
+38.0
+84.7
+67.3
+43.3
+88.7
+63.7
+Roll-JEPA (Ours)
+28
+86.0
+48.0
+60.0
+84.0
+20.0
+88.0
+64.3
+Baseline success rates follow prior studies [76, 85–87].
+suggest that the benefits of future latent prediction extend to real-world manipulation requiring fine-grained spatial
+precision.
+Table 5: Real-world precision manipulation results. We report success rates over 50 rollouts.
+Method
+Plug insertion
+Block stacking
+Overall
+No future loss
+58.0 (29/50)
+64.0 (32/50)
+61.0 (61/100)
+Roll-JEPA
+68.0 (34/50)
+76.0 (38/50)
+72.0 (72/100)
+Table 6: Visual backbones and pretraining on LIBERO. We report the success rate across 40 manipulation tasks.
+Visual backbone
+Training
+Success (%)
+ViT
+Trained from scratch
+93.85
+ResNet-18
+Trained from scratch
+93.50
+ResNet-18
+ImageNet-pretrained (frozen)
+92.95
+ResNet-18
+ImageNet-pretrained (unfrozen)
+96.70
+We investigate whether Roll-JEPA can learn effective visual representations directly from robot demonstrations (Table 6).
+When trained from scratch, ViT and ResNet-18 achieve 93.85% and 93.50% success on LIBERO, respectively. Both
+perform comparably to a frozen ImageNet-pretrained ResNet-18 (92.95%). Allowing the pretrained backbone to adapt
+9
+during training yields the highest success rate of 96.70%. These results suggest that Roll-JEPA can learn effective
+representations for manipulation without visual pretraining, while benefiting from adapting pretrained representations
+to the control task.
+5.3
+Generalization and Robustness on LIBERO-Plus
+We vary how the policy learns from future observations while keeping both action losses active (Fig. 4). Each
+configuration uses one training seed.
+Table 7: Ablation studies on LIBERO and LIBERO-Plus (%). All variants use a ResNet-18 and retain action
+supervision at both observation times.
+LIBERO
+LIBERO-Plus
+Variant
+Goal
+Spatial
+Object
+Long
+Avg.
+Goal
+Spatial
+Object
+Long
+Total
+Multi-scale
+97.0
+97.8
+98.4
+93.0
+96.6
+83.9
+88.3
+79.8
+64.2
+79.0
+No future loss
+93.6
+97.4
+98.0
+83.8
+93.2
+74.3
+77.9
+75.7
+48.9
+69.1
+Stop-gradient target
+95.4
+96.4
+97.8
+86.8
+94.1
+77.2
+80.9
+70.9
+50.7
+69.9
+Roll-JEPA
+97.6
+98.6
+98.6
+92.0
+96.7
+79.9
+82.3
+83.2
+70.7
+79.0
+Roll-JEPA + Aug.
+98.4
+99.2
+98.8
+92.8
+97.3
+86.8
+92.7
+87.7
+77.5
+86.1
+LIBERO-Plus totals pool all 10,030 trials. We report epoch 48 for Roll-JEPA + Aug. and epoch 44 for all other rows.
+Roll-JEPA
+zt
+Action head
+zt+h
+Action head
+Action loss
+Action loss
+ot
+ResNet-18
+Layer 4
+Adapter
+ot+h
+ResNet-18
+Layer 4
+Adapter
+Predictor
+zt+h
+Future loss
+Expert actions
+(a) Multi-scale
+Layer 3
+Layer 4
+Downsample
+Fuse
+Adapter
+Fuse feature maps from ResNet layers 3 and 4.
+(b) No future loss
+zt
+Action head
+Action loss
+zt+h
+Action head
+Action loss
+Set λfuture = 0 and retain both action losses.
+(c) Stop-gradient target
+zt+h
+Action head
+Action loss
+Stop-grad
+Future loss
+zt+h
+Detach the target only in the future loss.
+(d) Roll-JEPA + Aug.
+ot
+Augment
+ResNet-18
+ot+h
+Augment
+ResNet-18
+Augment the current and future images independently.
+Figure 4: Architectural variants of Roll-JEPA. The top panel illustrates the standard Roll-JEPA architecture. The four
+lower panels highlight the key modifications in each ablation, including (a) multi-scale feature fusion, (b) removal of
+future latent supervision, (c) gradient detachment of the future prediction target, and (d) independent image augmentation.
+All variants retain action supervision at both observation times.
+Future prediction improves transfer most on long tasks.
+Without augmentation, future prediction improves all four
+suites on both benchmarks (Table 7). The gain is larger on LIBERO-Plus (9.9 points) than on LIBERO (3.5 points). On
+LIBERO-10 under perturbations, success rises from 48.9% to 70.7%.
+The gradient through the target matters.
+We detach zt+h only in the prediction loss. The action head still trains the
+encoder at both times, and gradients flow through every predictor update. Detaching the target reduces LIBERO-Plus
+success from 79.0% to 69.9%, close to the 69.1% achieved without future prediction. Across 10,030 trials, the net gain
+over this baseline falls from 994 successes to 76 when we detach the target. Most of the benefit therefore comes from
+allowing prediction gradients to shape the future embedding.
+10
+Feature fusion redistributes gains across tasks.
+Fusing the last two ResNet stages with a three-layer adapter and
+unfreezing at epoch 20 also yields 79.0% on LIBERO-Plus. This variant gains 6.0 points on Spatial and loses 6.5 on
+LIBERO-10 relative to standard Roll-JEPA.
+Augmentation improves robustness to appearance changes.
+At epoch 44, independent augmentation raises
+LIBERO-Plus success from 79.0% to 83.2%. Background and lighting changes account for 366 of the 420 additional
+successes. By epoch 48, the augmented policy records 290 more successes, reaching 86.1%.
+On the 5,293 trials that vary the initial robot state, object layout, lighting, or background, success rises from 51.3%
+without future prediction to 62.2% with it. Augmentation raises this to 70.2% at epoch 44 and 73.6% at epoch 48.
+5.4
+Sensitivity to Control-Irrelevant Visual Perturbations
+Does the encoder discard visual variation that leaves the correct action unchanged? We restore 48 simulator states from
+eight LIBERO tasks and vary only the rendering. Each pair shares the same physical state, proprioception, and expert
+actions. We compare the two unaugmented epoch 44 policies trained with and without future prediction.
+For a clean embedding z and its perturbed counterpart z′, we measure representation drift as ∥z′ −z∥2/∥z∥2. Action
+drift is the mean absolute change in the predicted action chunk. We also measure ∆GT, the increase in mean absolute
+error against the expert chunk relative to each policy’s clean input. Both action metrics use all 16 steps in normalized
+action coordinates.
+Gaussian noise
+Contrast
+Background
+Lighting
+Brightness
+Saturation
+(a)  Representation drift
+0
+25
+50
+75
+100
+91.8
+93.3
+91.9
+93.1
+92.5
+92.7
+(b)  Action drift
+−10
+0
+10
+20
+30
+10.3*
+10.2*
+14.3*
+1.4
+−5.7
+−2.2
+(c)  Error increase (ΔGT)
+−10
+0
+10
+20
+30
+16.6*
+25.3*
+21.0*
+5.0
+4.6
+12.0
+Relative reduction with future prediction (%)
+Figure 5: Sensitivity to visual perturbations. Relative reductions in representation drift, action drift, and perturbation-
+induced imitation error (∆GT) with future prediction. Positive values indicate improved robustness. Asterisks indicate
+that 95% paired bootstrap confidence intervals exclude zero.
+Stable features and accurate actions.
+Future prediction reduces representation drift by 91.8–93.3% across all six
+perturbations (Fig. 5). Action drift decreases for four perturbations and increases slightly for brightness and saturation.
+Yet the increase in imitation error is smaller for all six. These metrics capture different properties of the policy. Drift
+measures agreement with its own clean prediction, whereas ∆GT measures the change in agreement with the expert.
+Robustness across intensities.
+Future prediction reduces ∆GT by 16.6% under Gaussian noise, 25.3% under contrast
+changes, and 21.0% under background changes. For these three perturbations, paired bootstrap confidence intervals
+exclude zero. The advantage persists at all eight tested noise levels and all eight contrast levels (Fig. 6). Background
+changes also reverse the ranking of the two policies. Roll-JEPA has higher imitation error on clean inputs (0.0325 vs.
+0.0262) but lower error on new backgrounds (0.1331 vs. 0.1535). A lower error on the original demonstrations can
+therefore mask greater sensitivity to appearance changes.
+11
+Without future prediction
+With future prediction
+(a)  Gaussian noise
+0
+0.08
+0.16
+0.24
+0
+0.05
+0.10
+0.15
+0.20
+Noise level (σ)
+Error increase (ΔGT)
+(b)  Contrast
+0
+0.05
+0.10
+0.15
+0.25
+0.75 1 1.25
+1.75
+2.25
+Contrast factor
+(c)  MuJoCo lighting
+0
+0.008
+0.016
+0.024
+0.25
+0.75 1 1.25
+1.75
+2.25
+Lighting factor
+Figure 6: Action robustness across perturbation intensities. We report the increase in imitation error (∆GT) relative
+to each policy’s unperturbed baseline. Each point averages 48 matched states. Lower values indicate greater robustness.
+5.5
+Representation Compactness and Control
+Measuring compactness.
+Given the singular values si of a matrix M, we compute its effective rank [88] as
+reff(M) = exp
+⎛
+⎝−
+∑︂
+i:pi>0
+pi log pi
+⎞
+⎠,
+pi =
+si
+∑︁
+j sj
+.
+For the loss weight sweep, we apply this measure to the matrix of 384-dimensional features, with one row per
+observation. We also report D90 to track how many principal components explain 90% of the variance.
+(a)  Effective rank
+50
+75
+100
+125
+150
+0.5
+1
+2
+4
+8
+146.9
+122.2
+92.1
+69.1
+54.9
+(b)  D90  (components)
+5
+10
+15
+20
+0.5
+1
+2
+4
+8
+19
+13
+9
+7
+5
+(c)  LIBERO success (%)
+90.0
+90.5
+91.0
+91.5
+92.0
+92.5
+0.5
+1
+2
+4
+8
+92.3
+92.0
+91.5
+90.8
+91.7
+Future prediction loss weight  λfuture
+Figure 7: Effect of future prediction on representation compactness and control performance. Increasing the
+future prediction loss weight λfuture consistently reduces both the effective rank and D90, while maintaining high
+manipulation success on LIBERO. D90 denotes the minimum number of principal components required to explain 90%
+of the representation variance. All measurements are taken at epoch 40.
+Compression without collapse.
+For each ResNet-18 trained from scratch, we extract features from the same 20,480
+observations, 512 per LIBERO task. As λfuture increases from 0.5 to 8, effective rank falls from 146.9 to 54.9 and
+D90 from 19 to 5 (Fig. 7). Success changes from 92.3% to 91.7% across these endpoints. Between weights 4 and 8,
+the spectrum concentrates further even as success rises from 90.8% to 91.7%. The compression is implicit. Training
+concentrates variance in fewer directions while the policy continues to use the full 384-dimensional token for control.
+Where does the policy attend?
+On RoboTwin 2.0, attention follows the shoe as the gripper moves it and shifts
+between bowls during stacking (Fig. 8). During handover, attention gathers around the block and the two grippers as
+they meet. Across these examples, the attended regions change with the interaction, tracking the objects and contact
+locations relevant to the next action.
+12
+(a) Place shoe
+Step
+RGB input
+Mean (L1–L4)
+0
+32
+64
+96
+128
+(b) Stack two bowls
+Step
+RGB input
+Mean (L1–L4)
+0
+64
+144
+224
+288
+(c) Hand over block
+Step
+RGB input
+Mean (L1–L4)
+0
+160
+320
+480
+640
+Figure 8: Visualization of control-relevant regions on RoboTwin 2.0. Each task shows RGB observations and
+attention maps averaged across the first four layers at selected time steps.
+5.6
+Ablation of Temporally Factorized Latent Prediction
+Does breaking a long prediction into shorter steps change what the encoder retains? We train a vision transformer
+(ViT) [62] from scratch for each variant and extract the 384-dimensional class token. This removes the influence
+of visual pretraining. All variants assign unit weight to action supervision at t and t + h. We fix h = nk = 16
+and set λfuture = 1 for the predictive variants. Direct prediction processes all 16 expert actions in one update. The
+factorized variants reuse the same predictor over shorter action blocks. They see the same final target zt+h and receive
+no intermediate latent targets.
+Table 8: Ablation of temporally factorized latent prediction on LIBERO (%). All variants use a ViT trained from
+scratch. We report the average success rates across checkpoints at epochs 36, 40, and 44.
+LIBERO
+Variant
+n × k
+Goal
+Spatial
+Object
+Long
+Avg.
+No future loss
+4 × 4
+92.1
+93.8
+98.7
+70.6
+88.8
+Direct prediction
+1 × 16
+94.6
+96.5
+99.1
+79.2
+92.4
+Roll-JEPA
+2 × 8
+92.7
+95.7
+98.9
+80.3
+91.9
+Roll-JEPA
+4 × 4
+94.9
+94.5
+99.0
+83.5
+93.0
+Roll-JEPA
+8 × 2
+95.1
+95.3
+99.1
+81.5
+92.8
+n × k denotes n successive updates of a shared latent predictor, each conditioned on k consecutive expert actions. All predictive
+variants share a 16-step prediction horizon and supervise only the final representation. No future loss sets λfuture = 0 while retaining
+action supervision at both observation times. Long denotes LIBERO-10.
+How broadly does future prediction help?
+Holding the 4 × 4 architecture fixed, adding the future loss raises mean
+success from 88.78% to 92.95% (Table 8). Success rises on 27 of 40 tasks, holds steady on seven, and falls on six.
+The gain is 4.17 percentage points overall (95% paired task bootstrap interval [2.18, 6.52]) and 12.87 on LIBERO-10
+([5.87, 21.13]). The intervals reflect task composition within a single run per variant.
+13
+What does temporal factorization add?
+Direct prediction (1 × 16) already improves overall success by 3.58 points
+over the control. Replacing it with four updates adds 0.58 points overall ([−0.55, 1.90]). The gain reaches 4.27 points
+on LIBERO-10 ([0.33, 9.13]), while success on Spatial falls by 2.07 points. Two moka-pot tasks account for 53 of the
+64 net additional successes on LIBERO-10.
+How does future prediction change the feature spectrum?
+We center ViT tokens from a common set of 16,000
+frames and use the normalized eigenvalues of their covariance C as entropy weights. We compare ranks within this
+sweep because the ResNet-18 analysis uses singular values of the feature matrix. Mean reff(C) falls from 234.28
+without future prediction to 45.01 with direct prediction and 49.85 with four updates.
+5.7
+Can a Low-Dimensional Visual Representation Support Control?
+At epoch 44, we freeze each policy and test it on the same three initial states per task. At each replan we change only
+the visual token, keeping the task and robot inputs intact. These 120 trials per condition form a separate evaluation.
+Retaining the leading principal components.
+We fit principal component analysis (PCA) per encoder on 9,600
+frames, project the centered 384-dimensional token onto its leading 32 principal components (PCs), and restore the
+mean before applying the action head. We chose 32 PCs after inspecting offline curves.
+Table 9: Closed-loop interventions on LIBERO. Success (%) on 120 matched trials. ∆reports the change under
+PCA in percentage points with a 95% interval. The last column reports a separate test in which we replace the 38 most
+sensitive channels with their means.
+Variant
+Original
+32 PCs
+∆for 32 PCs
+Top 38
+No future loss
+85.83
+60.83
+−25.00 [−35.83, −14.17]
+87.50
+1 × 16
+91.67
+88.33
+−3.33 [−10.00, 2.50]
+51.67
+2 × 8
+88.33
+92.50
++4.17 [−1.67, 10.00]
+67.50
+4 × 4
+90.00
+94.17
++4.17 [−1.67, 10.00]
+55.83
+8 × 2
+95.00
+90.83
+−4.17 [−8.33, 0.00]
+55.00
+Projection reduces successes from 103 to 73 without future prediction. Across predictive variants, success changes by
+at most 4.17 points in either direction (Table 9). The 4 × 4 policy succeeds in 108 trials before projection and 113 after
+it. Its interval includes zero.
+Replacing channels that influence the action head.
+We rank channels by the change in predicted actions when
+replacing each channel with its mean on 1,280 calibration frames. Replacing the top 38 together reduces 4 × 4 success
+from 108 to 67 trials, compared with 110 for the bottom 38 and 111 for one random subset. Thus, control tolerates
+projection onto a low-dimensional subspace but remains sensitive to specific coordinates (Appendix A).
+6
+Conclusion
+We presented Roll-JEPA, a simple and lightweight JEPA framework for learning compact, control-relevant representa-
+tions for robot manipulation. Roll-JEPA consists of only a shared encoder, an action head, and a latent predictor, all
+trained end-to-end without separate target networks or explicit anti-collapse regularization. Temporally factorized latent
+prediction encourages implicit representation compression, while action supervision preserves distinctions essential for
+control. Our theoretical analysis establishes conditions under which action supervision makes representation collapse
+suboptimal and future prediction suppresses unpredictable visual variations. Experiments across diverse manipulation
+benchmarks show that small robot policies with only tens of millions of parameters can achieve competitive performance
+by learning compact representations of the world. Our findings highlight representation learning as a complementary
+direction to model scaling and suggest that learning what to discard is as important as learning what to retain.

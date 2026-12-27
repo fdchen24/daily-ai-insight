@@ -1,0 +1,1059 @@
+Published as a conference paper at ICLR 2027
+MEMORY AS PROGRAM: SHOULD AGENTS RUN THEIR
+EXPERIENCE INSTEAD OF REREADING IT?
+Tianyi Tang1∗
+Yuyang Li1,2∗
+Jie-Jing Shao1
+Haiyan Yin1#
+1CFAR, IAIC, A*STAR, Singapore
+2National University of Singapore
+∗Equal contribution
+#Corresponding author
+{tang_tianyi,yin_haiyan}@a-star.edu.sg
+E1519922@u.nus.edu, shjjhszs@gmail.com
+ABSTRACT
+Memory allows LLM agents to carry experience from past interactions into new
+situations, where earlier successes and failures can inform their decisions. Yet
+many systems supply retrieved memories as context, leaving their influence on
+action selection to the model’s interpretation. Memory used this way remains
+advisory, suggesting what to do without explicitly determining action admissibility
+or candidate values. We introduce Memory as Program (MemAP), a framework
+that expresses an agent’s control policy through executable programs configured by
+accumulated experience. MemAP exposes memory traces through a programmable
+symbolic interface, allowing executable programs to compare their decision con-
+texts and use the associated feedback. During execution, these programs retrieve
+transferable experience, compute return-grounded action values, and enforce ad-
+missibility constraints, using novelty to guide exploration when return support
+is insufficient. Interaction feedback updates MemAP’s program state, revising
+where stored experience applies and how it influences subsequent decisions while
+leaving program definitions fixed. On WebArena, MemAP achieves 61.9% suc-
+cess with GPT-4o, outperforming the evaluated memory-based baselines in overall
+success, and reaches 68.7% with GPT-5. Ablations also show that executing the
+same experience outperforms contextual reuse and that program-state adaptation
+further improves success. MemAP also better preserves transferable-precedent
+retrieval as memory grows, achieving twice A-MEM’s Hit@5 at the largest tested
+scale, and reuses fixed source-site memory on held-out real-world websites with
+higher success and shorter successful trajectories than A-MEM. Code is available
+at https://github.com/MemoryAsProgram/MemAP-code.
+1
+INTRODUCTION
+Large language model (LLM) agents use memory to carry experience across long interaction horizons
+and draw on it in subsequent decisions. Existing systems organize this experience into consolidated
+facts (Chhikara et al., 2025), hierarchical working memory (Hu et al., 2025), distilled reasoning
+patterns (Ouyang et al., 2026), or reusable workflows (Wang et al., 2025b). Although these systems
+differ in what they retain, experience typically reaches action selection through a similar interface: it
+is placed in context for the LLM to interpret. These advances enrich what an agent remembers, while
+the effect of that memory on its next action remains implicit in the model’s interpretation. Memory
+used this way remains context rather than control: it can inform a decision, but does not itself
+specify which actions are admissible or how competing candidates should be valued.
+Memory used as context leaves the model to determine how past experience should guide the current
+decision. Updating memory in response to feedback changes what the model reads, but does not itself
+specify how its next decision should change. Retrieval-based memory systems support such updates
+by revising what is stored and recalled (Chhikara et al., 2025; Ouyang et al., 2026; Xu et al., 2025).
+A complementary line of work gives experience a reusable procedural form through executable tools
+and skills (Wang et al., 2024; 2025a; Zheng et al., 2025; Shao et al., 2026), with verification and
+failure attribution supporting their refinement (Li et al., 2026; Xiang et al., 2026). Our focus is not
+simply whether experience can be executed, but how accumulated experience parameterizes the
+1
+arXiv:2612.38570v1  [cs.AI]  23 Dec 2026
+Published as a conference paper at ICLR 2027
+MEMORY
+READ
+WRITE
+INTERACT
+ENVIRONMENT
+AGENT
+MEMORY
+PARSE
+COMPOSE
+PROGRAM
+EVOLVE
+POLICY /
+GATING /...
+UPDATE
+CALL
+RETURN
+INTERACT
+ENVIRONMENT
+AGENT
+(a) TRADITIONAL MEMORY
+(b) MEMORY AS PROGRAM (Ours)
+Retrieval Rate
+# of Memory
++0.33
+(c) Precise Retrieval
+Dense RAG
+A-MEM
+MemAP
+Repeat Err. ↓
+Success ↑
+(d) Fewer Errors, More Utility
+No Mem
+A-MEM
+MemAP
+0.03x
+2.2x
+Figure 1: MemAP provides a programmable interface between memory and policy. (a) Tradi-
+tional memory is reread as context. (b) MemAP compiles experience into programs that compute
+action values with gates and evolve with feedback. Compared with A-MEM, MemAP (c) maintains
+more precise retrieval as memory grows and (d) repeats fewer failed actions while improving success.
+decision rule. A memory program determines where stored evidence applies and uses its feedback to
+compute action admissibility and value. Its state can be revised as evidence accumulates, changing
+how previously stored experience contributes to subsequent choices. This makes the use of memory
+itself programmable, extending adaptation from the content of experience to its role in control.
+We take this view further by treating accumulated experience as state that parameterizes a decision
+program. A programmable symbolic interface would expose memory traces as structured records of
+contexts, actions, and feedback. These records, transfer relations, and operating parameters would
+form the persistent program state. Given the current task and agent state, functions over this state
+could determine which experience applies and compute action admissibility and value. Memory
+would thereby parameterize the decision rule, with its contribution traceable to the supporting
+records and operations. Revising this state from interaction feedback would allow its decision effects
+to evolve without changing the function definitions. Realizing this view requires an agent to construct
+and update the program state from its own experience. This raises the question:
+How can an agent turn memory into an evolving program whose execution directly
+shapes the decision rule through admissibility constraints and action values?
+We address this gap with Memory as Program (MemAP) (Fig. 1b), which turns accumulated
+experience into executable programs that directly shape the agent’s decision rule. MemAP lifts
+textual interaction traces into a programmable symbolic interface for retrieving applicable records
+and computing their contributions to action selection. Unlike a skill library, where a skill applies as
+a whole when its preconditions match the current state, MemAP keeps every step as a record and
+uses these records to filter and score each candidate action. It parameterizes explicit action-value
+functions with retrieved returns and structural transferability, while admissibility checks exclude
+actions marked inadmissible in the same symbolic context. These computations connect memory
+retrieval with policy control: the policy exploits highest-valued admissible action when return
+support is sufficient and otherwise favors actions less covered by prior experience. The constraints
+and scores remain traceable to supporting records and operations, making memory’s influence on
+each decision explicit. These operations draw on symbolic planning and experience-based decision
+making; the contribution lies not in any single step but in formulating retrieval, filtering, scoring,
+and exploration as one executable procedure, built from the agent’s own trajectories with no domain
+model and no training.
+As experience accumulates, MemAP updates its program state from interaction feedback, revising
+memory records, transfer relations, and retrieval and reuse thresholds. These updates change more
+than the available evidence: they can alter where an existing record applies, how its return contributes
+to action values, and when that support warrants reuse. MemAP thus adapts the decision role of
+accumulated experience through changes to program state, while the executable function definitions
+remain fixed. Because each exclusion is tied to the record that caused it, an incorrect record can be
+traced and revised: reflection corrects 89.5% of deliberately corrupted admissibility labels within
+three rounds (Appendix A.10). The evolution ablation supports the benefit of these updates over
+executing the program without further state adaptation. These results support four contributions:
+2
+Published as a conference paper at ICLR 2027
+❶We introduce Memory as Program, a decision-making framework whose executable functions
+determine action admissibility and value from accumulated experience.
+❷MemAP couples structural retrieval with action valuation: transferability determines which
+records are retrieved and how their returns contribute to action values, while admissibility constraints
+and novelty guide selection and exploration.
+❸MemAP learns how experience is used, updating records, transfer relations, and decision
+thresholds from interaction feedback to revise where experience applies and when it warrants reuse,
+with executable function definitions held fixed.
+❹Experiments show improved task success on WebArena (Table 1). MemAP also outperforms
+A-MEM and NesyProAct on held-out real-world websites, with higher success and fewer steps among
+successful trajectories (Table 2). As memory grows, MemAP better preserves transferable-precedent
+retrieval, achieving twice A-MEM’s Hit@5 at the largest tested memory size (Fig. 1c). Executing
+constraints and action values as programs adds 28.8pp over applying the same structured information
+in context (Appendix A.9), and MemAP uses the fewest tokens per solved task among the compared
+methods (Appendix A.6).
+2
+RELATED WORK
+Agents for Long-Horizon Tasks. Long-horizon tasks require agents to continually adapt decisions
+over extended interactions as observations and outcomes accumulate. Existing systems address these
+challenges through different organizations of the decision loop. Single-agent approaches interleave
+reasoning and action (Yao et al., 2023; Yang et al., 2025), while planner–executor architectures
+decompose tasks into subgoals and ground them in primitive actions (Zhang et al., 2025b; Erdogan
+et al., 2025). Outcome-driven training further improves action policies through environmental
+feedback (Qi et al., 2025). Beyond planning and coordination, structured verification makes execution
+more inspectable. SkillTracer represents skills as attributed plan graphs to localize failures and support
+targeted refinement (Li et al., 2026), while NesyProAct checks symbolic predicates against the current
+state before committing actions (Xiang et al., 2026). Together, these approaches improve how agents
+organize, execute, and correct extended courses of action. MemAP complements these efforts by
+studying how experience accumulated across interactions can persistently influence subsequent
+decisions, providing executable support for action evaluation, admissibility, and exploration.
+Memory for LLM Agents. Agent memory preserves experience for reuse across decisions and tasks.
+Existing approaches organize it as external stores (Chhikara et al., 2025), hierarchical working mem-
+ory (Hu et al., 2025), procedural guidance (Fang et al., 2026), or distilled reasoning patterns (Ouyang
+et al., 2026; Liu et al., 2025). Skill-based approaches further compile trajectories into reusable
+workflows and executable routines (Wang et al., 2025b;a; Zheng et al., 2025). Structured memory
+captures relationships among experiences: A-MEM maintains interconnected memory notes (Xu
+et al., 2025), while G-Memory organizes insights, queries, and interaction trajectories through hierar-
+chical graphs (Zhang et al., 2025a). Beyond updating stored content, MemEvolve adapts the memory
+architecture itself by evolving programmatic implementations of encoding, storage, retrieval, and
+management (Zhang et al., 2026a). These studies advance the representation, retrieval, reuse, and
+evolution of agent experience. MemAP focuses on the executable interface between stored experience
+and decision making. It constructs programs from parsed memory representations, using structural
+queries, evidence-based scoring, and constraint checking to govern action selection. Execution
+feedback subsequently updates the experience and revises how it is applied in later tasks.
+Symbolic Planning and Experience-Based Decision Making. Each operation on MemAP’s path
+from memory to action has precedents outside agent memory. Classical planners apply an action
+only when its symbolic preconditions hold in the current state (Fikes & Nilsson, 1971), and shielding
+blocks actions that violate a specification before they are executed (Alshiekh et al., 2018). Case-
+based reasoning retrieves past cases by their similarity to the current problem and reuses their
+solutions (Aamodt & Plaza, 1994), episodic control values actions by the returns recorded for similar
+past states (Blundell et al., 2016), and count-based exploration directs the agent towards rarely tried
+actions (Bellemare et al., 2016). MemAP does not claim any of these operations individually. It
+composes them into an executable procedure, retrieve, filter, score, and explore, that turns an LLM
+agent’s experience from text to be reread into programs. The symbols, admissibility labels, and
+3
+Published as a conference paper at ICLR 2027
+Current task
+I want to buy a snack
+that costs $20 or less.
+Catalog
+$18
+$12
+$25
+Current state s:
+• Price filter not set
+• In snack category
+• All snacks visible
+Base agent πθ
+What
+should I do
+next?
+Proposed candidate actions 𝓐 = {a1, a2, a3, a4}
+a1
+Set price
+filters
+a2
+Click content
+a3
+Select
+$25 snack
+a4
+Inspect
+new category
+Parse and Compose
+Compose
+Memory as Program 
+Execute
+Control Policy
+Symbols
+x = (s,q): Context (state, task)
+mj
+Memory record
+= Typed entities
+= Relation
+= Structural match
+Φ = Program State
+τsim Retrieval threshold
+τR Exploitation threshold
+Historical experience
+Success mj
+T-shirt ≤$50
+Set Filter ≤$50
+u(xℓ) ≠ u(x)
+Similar failure mℓ
+T-shirt ≤$50
+Click content
+u(xℓ) ≠ u(x)
+Exact failure mk
+snack ≤$20
+Select $25 snack
+u(xk) = u(x)
+State
+Task
+Action Return
+Memory
+Bank
+Parsed representation
+u(m)
+Entity ei, Type ζi
+e
+Predicate pi
+e1
+e2
+e3
+e4
+Parse
+Relation Graph G
+e.g.    e1: Food
+e5: Clothing
+u(x)
+u(mj)
+e1
+e2
+e3
+e4
+e2
+e3
+e5
+INPUT
+x, 𝓜t, a ∈ 𝓐
+1. Retrieve Program
+ℱR(x,𝓜t)
+Query G: u(x), u(mj)
+ei
+ej
+Entity relativity
+Structure relativity
+Output: Related memory 𝓜*(x)
+2. Constraint Program
+ℱC(𝓜t,x,a)
+u(x)
+mj ∈ 𝓜t
+u(x) = u(mj)
+a = aj
+Permitted actions
+𝓐C
+Output: Permitted action set 𝓐C
+ℱC
+3. Value Program
+ℱV(x,a,𝓜*), ℱN(x,a,𝓜*)
+𝓐
+a
+G
+u(x)
+mj ∈ 𝓜*
+u(mj)
+ℱV: Exploit
+ℱN: Explore
+Output: Reward/ novelty scores
+Executable Program ℱ: Φt ↦ ℱΦt
+a
+𝓐
+Admissible actions
+Retrieved 𝓜*(x)
+Success
+T-shirt ≤$50
+Similar failure
+T-shirt ≤$50
+max ℱV ≥ τR 
+Explore a* = arg max ℱN
+Favor less-covered actions
+Exploit
+a* = arg max ℱV
+Set max price = $20
+ℱC(𝓜t,x,a)
+Exact failure   
+snack ≤ $20
+ak = a3, ℓj = 0
+Reject a3
+mk
+mj
+mℓ
+𝓐 ∩ 𝓐C = {a1, a2, a4}
+No
+Yes
+I. Filter inadmissible actions
+II. Score actions with retrieved memory
+III. Exploit or explore
+a2
+an
+a1
+a4
+⋯
+a2
+a1
+a4
+⋯
+Reward/novelty
+ℱV
+ℱN
+a1
+0.85
+-0.95
+a2
+0.22
+-0.84
+a4
+0.32
+-0.40
+Feedback: Improve
+Memory & Program
+Write memory
+Add new entries
+Update G
+Add nodes/ edges
+Evolve ℱ
+Update program state
+Environment
+Select action & execute
+Outcome: execution result
+/ new memory entries 
+P: Price ≤
+a
+≥ τsim
+Keep
+Yes
+Figure 2: MemAP turns accumulated experience into an executable decision rule. (1) Compose:
+records become typed structures and transfer relations. (2) Execute: retrieval, constraint, and value
+programs filter and score actions; novelty guides selection when evidence is insufficient. (3) Evolve:
+interaction feedback updates memory and program state.
+transfer relations these programs operate on are induced from the agent’s own trajectories rather than
+specified in a domain model, and the returns are kept as explicit records rather than in a trained value
+function; all are revised as experience accumulates, without training (§3.4).
+3
+METHODOLOGY
+We consider an agent that completes a natural-language query q through sequential interaction with
+an environment using a base policy πθ. At step t, the agent forms a state st from its interaction
+history, executes an action at, and stores the resulting interaction, including its return rt, in a memory
+bank Mt. MemAP defines how transferable experience re-enters decisions by exposing it through a
+programmable symbolic interface rather than rereading it as context. Figure 2 presents an overview
+of MemAP, from accumulated experience to program-induced policy and program evolution.
+3.1
+MEMORY AS PROGRAM: FROM EXPERIENCE TO DECISION RULES
+We introduce MemAP to make accumulated experience explicit in action selection. Given decision
+context xt extracted from st and q, MemAP maps evidence to a memory-parameterized decision rule
+through executable functions. We formalize this decision-time interface as Memory as Program.
+Definition 3.1 Memory as Program
+Given accumulated memory Mt, a memory program is a family of executable functions FΦt
+configured by an agent-maintained program state Φt that governs how Mt is queried and
+applied. For a base policy πθ and decision context xt, program execution is defined by
+Φt ↦−→FΦt
+⏞
+⏟⏟
+⏞
+program state configures executable function family
+=⇒
+FΦt : (xt, πθ) ↦−→πθ,Φt(· | xt)
+⏞
+⏟⏟
+⏞
+program execution induces the decision rule
+.
+(1)
+Accumulated experience enters action selection through these executable functions, each with a
+defined effect on the decision rule. As experience accumulates, execution feedback updates Φt,
+so that the functions applied in subsequent decisions are instantiated from the updated state.
+Here, m denotes a memory record and u(m) its symbolic representation in the programmable
+interface. In context-based systems, retrieved records enter the policy as context, so their effect
+4
+Published as a conference paper at ICLR 2027
+on action selection depends on in-context interpretation. MemAP instead executes FΦt over u(m),
+retrieving structurally transferable records, applying associated constraints to determine admissibility,
+and using interaction returns to parameterize action values. Because these functions share an interface
+and their outputs remain linked to the records from which they are computed, memory-induced
+control is explicit, composable, and auditable. As evidence accumulates, interaction feedback
+updates Φt to revise evidence transfer, return-grounded valuation, and active constraints. Memory
+therefore enters the policy as executable decision logic that is revised through interaction.
+3.2
+PROGRAMMABLE MEMORY INTERFACE
+We construct a programmable memory interface that maps accumulated interaction traces into
+structured objects that executable functions can query and compare. At step t, the memory bank
+contains Nt records, Mt = {mi = ⟨si, qi, ai, ri, ℓi⟩}Nt
+i=1. Each record associates a decision context
+(si, qi) and executed action ai with its feedback return ri and a feedback-derived admissibility label
+ℓi ∈{0, 1}. Each record thus preserves both the conditions under which experience may transfer and
+the feedback that governs its decision-time effect.
+Programmable representation.
+The parser u maps a decision context (si, qi) to a typed relational
+representation in U. For a memory record mi, we write u(mi) ≡u(si, qi), where (si, qi) is its stored
+context; the same parser applies to the current context xt. Each representation contains entities and
+relations annotated with types and predicates:
+u(m) =
+⟨︂
+{(ei, ζe
+i , pi)}Nm
+i=1, {(ei, ej, ζr
+ij, pij)}(i,j)
+⟩︂
+,
+(2)
+where ei identifies an entity, ζe
+i and ζr
+ij are entity and relation types from the shared vocabulary Z,
+and pi, pij ⊆P are sets of predicate annotations. The feedback-derived return ri and admissibility
+label ℓi remain attributes of mi, separate from its parsed representation. Matching symbolic contexts
+scope the applicability of admissibility checks.
+MemAP maintains a transferability graph G, expressed at the query interface over parsed contexts:
+G = (V, E),
+V ⊆U,
+E : V × V →[0, 1].
+(3)
+Here V contains parsed contexts; unseen contexts are added before their first query, with fixed initial
+weights assigned to new connections. E assigns directed transferability weights revised through
+interaction feedback. Specifically, E(u(mj), u(mi)) measures transferability from mj to mi based
+on their symbolic structure, giving σG(mi, mj) = E(u(mj), u(mi)). These scores govern retrieval
+and weight stored returns in action evaluation. Together with the retrieval and exploitation thresholds,
+Mt and G form the program state Φt that configures the executable functions FΦt. Here t indexes
+decision steps, while k indexes trajectory-level updates in the evolution formulation.
+3.3
+PROGRAM EXECUTION AND MEMORY-INDUCED CONTROL
+MemAP bridges stored experience and action selection by composing retrieval, constraint, value,
+and novelty functions into an executable decision rule. For the current decision, we define the
+context as x ≜(s, q), where s is the current state and q is the task query. For each stored experience
+mj = ⟨sj, qj, aj, rj, ℓj⟩, its corresponding decision context is xj ≜(sj, qj).
+Retrieval program. The retrieval program FR identifies past experiences transferable to the current
+decision. Given the current context x and memory bank Mt, it evaluates each record’s transferability
+and returns the retrieved memory set M∗(x) = FR(x, Mt):
+FR(x, Mt) = {mj ∈Mt | σG(x, mj) ≥τsim} .
+(4)
+Here τsim is the minimum transferability score required for a record to enter M∗(x). The selected
+records provide the evidence used by the subsequent value programs to evaluate candidate actions.
+Constraint program. The constraint program FC filters candidate actions proposed by the base
+policy πθ, excluding actions marked inadmissible under an identical symbolic context. It takes
+the memory bank Mt, current context x, and a candidate action ai as input and returns a binary
+5
+Published as a conference paper at ICLR 2027
+admissibility indicator. We sample k candidate actions ai ∼πθ(· | x) to form Ak = {ai}k
+i=1, and
+retain the admissible candidates:
+FC(Mt, x, ai) =
+∏︂
+mj∈Mt,ai
+u(xj)=u(x)
+ℓj,
+AC(Mt, x) = {ai ∈Ak | FC(Mt, x, ai) = 1} ,
+(5)
+where Mt,ai = {mj ∈Mt | aj = ai} contains the records associated with action ai, with each
+admissibility label scoped to the symbolic context u(xj) in which it was obtained. The product
+therefore applies only labels whose symbolic scope matches the current context u(x). The output
+FC(Mt, x, ai) is 0 if any matching record marks the action inadmissible and 1 otherwise. The empty
+product is defined as 1, so candidates without matching memories are not excluded. The resulting
+set AC(Mt, x) ⊆Ak contains the admissible candidates. If AC is empty, MemAP requests fresh
+proposals and reapplies the gate. Once a nonempty admissible set is obtained, the control policy
+below determines whether to exploit or explore.
+Value programs. The value program FV measures return support for exploitation, whereas the
+novelty program FN measures the absence of transferable support for exploration. Both take the
+current context x, candidate action ai, and retrieved memory set M∗(x) as input, and return the
+scalar value and novelty scores:
+FV (x, ai, M∗)=
+1
+|M∗ai|
+∑︂
+mj∈M∗ai
+σG(x, mj) rj,
+FN(x, ai, M∗)=−
+1
+|M∗ai|
+∑︂
+mj∈M∗ai
+σG(x, mj).
+Here M∗= M∗(x), and M∗
+ai = {mj ∈M∗| aj = ai} contains the retrieved memories associated
+with action ai. The value score FV averages the similarity-weighted interaction returns, while the
+novelty score is the negative mean transferability of the available precedents. By convention, both
+scores are zero when M∗
+ai = ∅, leaving an uncovered action unsupported for exploitation but
+available to novelty-guided exploration.
+Control policy. The policy selects among admissible candidates using value and novelty scores:
+a∗=
+⎧
+⎪
+⎨
+⎪
+⎩
+arg max
+ai∈AC(Mt,x)
+FV (x, ai, M∗(x)) ,
+max
+ai∈AC(Mt,x)
+FV (x, ai, M∗(x)) ≥τR
+(exploitation),
+arg max
+ai∈AC(Mt,x)
+FN(x, ai, M∗(x)) ,
+otherwise
+(exploration).
+τR > 0 is the minimum return support for exploitation. MemAP selects the admissible action with
+highest return FV when the threshold is met; otherwise, it selects the one with highest novelty FN.
+3.4
+PROGRAM EVOLUTION FROM INTERACTION FEEDBACK
+With the evaluation rules in §3.3 fixed, MemAP adapts its program state at update round k:
+Φk ≜(Mk, Gk, τsim,k, τR,k).
+(6)
+After each trajectory, the reflection agent updates this state using the interaction trace, retrieved
+memories, and execution feedback:
+Φk+1 = ReflectLLM
+(︂
+Φk,
+{︁
+(xt, M∗
+k(xt), at)
+}︁T
+t=1, R
+)︂
+.
+(7)
+Here k indexes trajectory-level update rounds, T is the number of decision steps, and R contains
+observed action outcomes and the task-level result. Using this feedback together with recorded
+observations and tool responses, the reflection agent assigns or revises record-level returns ri and
+admissibility labels ℓi. These are agent-assigned assessments, with admissibility evaluated within the
+corresponding symbolic context using local execution evidence.
+During execution, query-time registration expands the graph as Vk+1 = Vk ∪{u(xt)}T
+t=1. After the
+trajectory, reflection writes or revises memory records and updates the weights of existing graph
+connections. Reflection also adjusts τsim,k and τR,k, which govern retrieval eligibility and the value
+support required for exploitation, respectively. The next trajectory runs under Φk+1, while the
+executable function definitions remain unchanged. At the end of a task, reflection receives the
+candidates rejected by FC together with the records that rejected them, and revises a record when it
+conflicts with the stored observations. A constraint thus binds at each decision yet remains defeasible
+(Appendix A.10).
+6
+Published as a conference paper at ICLR 2027
+4
+EXPERIMENTS
+4.1
+EXPERIMENTAL SETUP
+Benchmark and Evaluation. We assess the efficacy of MemAP on WebArena (Zhou et al., 2024), a
+high-fidelity benchmark comprising 812 complex tasks that simulate real-world web interactions.
+These tasks span five core domains: Shopping, Admin, Reddit, GitLab, and Map, and diverse
+cross-domain challenges. For our WebArena evaluations, task success is determined strictly by the
+standard WebArena evaluator, which is widely adopted in prior work such as ASI (Wang et al.,
+2025a), to ensure a fair comparison. The harness checks the environment’s final state (e.g., database
+records, URL parameters, and DOM elements) to provide a binary success signal. We retain the same
+evaluator configuration across methods evaluated in our experiments.
+Backbone LM and Agent Architecture. We evaluate MemAP with two backbone LLMs: GPT-4o
+(OpenAI et al., 2024) for standard comparative analysis and GPT-5 (OpenAI, 2025) to evaluate
+performance under advanced reasoning scales. We utilize the default action set Ap from WebArena
+as the foundation for our agentic control, as detailed in Appendix C, and adopt a ReAct-style (Yao
+et al., 2023) reasoning–acting interface without additional task-specific engineering. For cross-page
+memory matching, action targets are compared using symbolic descriptors comprising their accessible
+names and local structural context. Numeric element IDs serve as page-local execution handles and
+are not part of these memory-matching descriptors.
+Baselines. We benchmark MemAP against three paradigms: (i) Single-Agent Systems: the Re-
+Act baseline from (Zhou et al., 2024), Branch-and-Browse (He et al., 2026), Plan-MCTS (Zhang
+et al., 2026b), AgentOccam (Yang et al., 2025), WebOperator (Dihan et al., 2025), and WebNaviga-
+tor (Zhang et al., 2026c); (ii) Multi-Agent Systems (WebPilot (Zhang et al., 2025b) and WALT (Prabhu
+et al., 2026)); and (iii) Memory-Augmented Agents, spanning the three forms memory takes in current
+agents: trajectory-level memory (AWM (Wang et al., 2025b), CER (Liu et al., 2025), A-MEM (Xu
+et al., 2025)), skill-based memory, where successful trajectories are compiled into reusable sub-
+routines (SkillWeaver (Zheng et al., 2025), ASI (Wang et al., 2025a)), and neuro-symbolic memory,
+where experience is stored as predicates checked against the current state (NesyProAct (Xiang et al.,
+2026)). This last category is the one MemAP belongs to, so it carries the comparison that isolates
+our contribution: what differs is not whether experience is symbolized, but whether the resulting
+structures execute as admissibility and value signals at decision time. We compare MemAP with
+baselines using the same backbone, GPT-4o or GPT-5, to limit differences attributable to model
+capacity. We evaluate A-MEM and ASI under GPT-4o; the GPT-4o AWM results are reported by
+Wang et al. (2025a). WebDART and CER report only four and five domains, respectively, so their
+averages do not cover the full task split.
+4.2
+MAIN RESULTS
+We present the benchmark comparison in Table 1, where MemAP achieves the highest overall success
+rate among the methods evaluated under each backbone.
+MemAP scales consistently with stronger backbones. We first evaluate end-to-end task success
+across the six WebArena domains. As shown in Table 1, MemAP achieves 61.9% overall success
+with GPT-4o and 68.7% with GPT-5. The resulting 6.8pp improvement is shared by all six domains
+rather than driven by a single category, with the largest increases on Map (+15.6pp) and Admin
+(+9.4pp). MemAP therefore continues to benefit from improvements in the underlying policy while
+retaining the same executable memory mechanism.
+Executable memory substantially outperforms context and skill reuse. The clearest separation
+appears among methods that differ in how accumulated experience re-enters the policy. Under
+GPT-4o and the complete six-domain evaluation, MemAP reaches 61.9%, compared with 27.7%
+for A-MEM, 29.4% for ASI, and 35.5% for AWM. These 26.4–34.2pp margins extend across
+note-based memory, induced skills, and reusable workflows, rather than arising from comparison
+with one particular memory representation. Among the two systems in Table 1 that apply symbolic
+operations to candidate actions, MemAP obtains the higher overall score and leads NesyProAct in
+five of six domains; NesyProAct remains stronger on Reddit. This boundary case is retained rather
+than attributed to a mechanism not isolated by the present evaluation. Under GPT-5 on WebArena-
+7
+Published as a conference paper at ICLR 2027
+Methods
+LLM Backbone
+Domain
+Avg.
+Shopping
+Admin
+Reddit
+GitLab
+Map
+Cross
+Single-Agent Systems
+ReAct baseline (Zhou et al., 2024)
+GPT-4o
+13.9
+10.4
+6.6
+15.0
+15.6
+8.3
+12.3
+Tree Search (Koh et al., 2025)
+GPT-4o
+27.8
+16.5
+11.3
+13.9
+26.6
+16.7
+19.2
+Branch-and-Browse (He et al., 2026)
+GPT-4o
+34.6
+26.4
+50.9
+36.7
+46.8
+18.8
+35.8
+API-Based Agent (Song et al., 2025)
+GPT-4o
+25.7
+41.2
+51.9
+44.4
+45.9
+16.7
+38.9
+Plan-MCTS (Zhang et al., 2026b)
+GPT-4o
+43.6
+40.5
+54.1
+33.7
+24.6
+–
+39.2
+AgentOccam (Yang et al., 2025)
+GPT-4o
+33.7
+46.7
+60.4
+44.4
+40.4
+25.0
+42.9
+WebDART (Yang et al., 2026)
+GPT-4o
+36.0
+41.2
+67.9
+47.2
+–
+–
+48.1
+WebOperator (Dihan et al., 2025)
+GPT-4o
+49.2
+55.0
+76.4
+52.8
+55.2
+31.3
+54.6
+WebNavigator (Zhang et al., 2026c)
+GPT-4o
+44.4
+48.6
+73.6
+42.2
+51.4
+50.0
+49.9
+Multi-Agent Systems
+WebPilot (Zhang et al., 2025b)
+GPT-4o
+36.9
+24.7
+65.1
+39.4
+33.9
+–
+37.2
+WALT (Prabhu et al., 2026)
+GPT-5
+41.2
+56.2
+48.5
+57.0
+58.7
+20.8
+50.1
+Memory-Augmented Agents
+A-MEM† (Xu et al., 2025)
+GPT-4o
+36.9
+19.8
+15.1
+22.8
+50.5
+16.7
+27.7
+ASI† (Wang et al., 2025a)
+GPT-4o
+31.6
+33.2
+32.6
+28.9
+22.5
+16.7
+29.4
+SkillWeaver (Zheng et al., 2025)
+GPT-4o
+27.2
+25.8
+50.0
+22.2
+33.9
+–
+29.8
+AWM (Wang et al., 2025b)
+GPT-4o
+32.1
+29.1
+54.7
+35.0
+42.2
+18.8
+35.5
+CER (Liu et al., 2025)
+GPT-4o
+32.8
+41.2
+41.2
+37.2
+30.4
+–
+36.7
+NesyProAct (Xiang et al., 2026)
+GPT-4o
+58.1
+47.6
+85.8
+56.7
+55.0
+41.7
+58.2
+MemAP (Ours)
+GPT-4o
+63.1
+59.3
+77.4
+57.8
+59.6
+52.1
+61.9
+GPT-5
+69.5
+68.7
+81.1
+60.0
+75.2
+56.3
+68.7
+Table 1: Performance comparison on WebArena. Under the same GPT-4o backbone, memory-
+based closest baselines (A-MEM, AWM, CER, ASI, SkillWeaver) reach 27.7% – 36.7%, while the
+two that operate on the candidate set reach 58.2% and 61.9%. MemAP gains most where experience
+must carry across pages, Admin by 11.7pp and Cross-site by 10.4pp over NesyProAct, where each
+step can be verified locally. With GPT-4o it also exceeds the GPT-5 multi-agent system WALT.
+†Evaluated under our GPT-4o evaluation configuration; all other baseline results are taken from the
+cited work under their original evaluation settings.
+Lite, MemAP reaches 62.4%, against 49.1% for NesyProAct and 49.7% for NSI (Shao et al., 2026)
+(Appendix A.5).
+Structural retrieval remains effective as memory grows. We next isolate retrieval from downstream
+action selection by keeping the transferable precedent in memory while enlarging the bank only with
+distractors (Figure 1(c) in §1; full protocol and confidence intervals in Appendix A.2 and Figure 3).
+As the library grows from 59 to 2,325 experiences, MemAP loses 14pp in Hit@5, compared with
+29pp for dense retrieval and 35pp for A-MEM. At the largest scale, MemAP is 33pp above the dense
+retriever and retains twice A-MEM’s Hit@5. The increasing separation indicates that the advantage
+is not a fixed offset at a favorable memory size: MemAP preserves access to transferable precedents
+as irrelevant experience accumulates around them. NesyProAct, whose skills apply only when their
+preconditions match the current state, stays at 0.22–0.23 at every size.
+Executable memory prevents repeated failures. Finally, we isolate how memory is used from how
+it is retrieved by giving every method the same oracle memory at decision points where a failure has
+already been recorded (Figure 1(d) in §1; full protocol and confidence intervals in Appendix A.3
+and Table 5). Across 62 WebArena GitLab decision points, A-MEM, which presents the recorded
+failures as textual experience, lowers the repeated-error rate from 26.8% to 10.6%, whereas MemAP
+lowers it to 0.3%. On the 17 prior-conflict points, where the memory-free agent persistently prefers
+the failed action, A-MEM still repeats it in 30.6% of selections, compared with 1.2% for MemAP.
+NesyProAct repeats the failure in 4.2% and 15.3% of selections. The separation is largest where
+the model’s own preference conflicts with the record: MemAP makes a recorded failure act on the
+decision rather than leaving it as advice that the policy can override.
+The experiments locate MemAP’s advantage along the complete path from memory to action.
+Structural retrieval keeps transferable precedents reachable as the memory bank grows; constraint and
+8
+Published as a conference paper at ICLR 2027
+value programs then make recorded failures binding on action selection rather than advisory. Together
+with the consistent gains across backbones in Table 1, this turns accumulated experience into a scalable
+source of decision-time control rather than additional context for the policy to reinterpret. MemAP
+also uses 125.1k tokens per solved task, the lowest among the compared methods (Appendix A.6).
+4.3
+CROSS-WEBSITE GENERALIZATION OF MEMORY-INDUCED CONTROL
+Table 2: Cross-website generalization to held-out real-
+world websites (WebArena-Lite shopping →Ama-
+zon and Target). With source-site memory held fixed,
+MemAP leads on both targets, improving success over
+A-MEM by 66.2%–74.8% while requiring 8.6%–20.8%
+fewer steps on successful trajectories.
+Method
+Amazon (39 tasks)
+Target (36 tasks)
+SR (%↑)
+Steps ↓
+SR (%↑)
+Steps ↓
+No memory
+5.1
+15.2
+13.9
+16.0
+A-MEM
+15.4
+14.0
+11.1
+15.4
+NesyProAct
+12.8
+13.6
+13.9
+16.4
+MemAP
+25.6
+12.8
+19.4
+12.2
+Using GPT-4o, we evaluate whether
+memory acquired in WebArena-Lite
+Shopping remains useful when the agent
+moves to a different website, rather
+than merely to unseen tasks within the
+source environment. Table 2 reports per-
+formance on 39 Amazon and 36 Tar-
+get tasks, whose layouts and interaction
+structures were not encountered during
+source-memory construction. MemAP
+achieves the highest success rate on both
+websites, reaching 25.6% on Amazon
+and 19.4% on Target.
+Relative to A-
+MEM, these results represent gains of
+10.2pp and 8.3pp; relative to No mem-
+ory, the gains are 20.5pp and 5.5pp. The
+neuro-symbolic baseline NesyProAct reaches 12.8% and 13.9%, below MemAP on both websites:
+a skill is reused only when its preconditions match the current state, which holds less often on a
+new website. The direction of transfer is also informative. A-MEM improves over No memory on
+Amazon but falls 2.8pp below it on Target, whereas MemAP remains above the no-memory agent on
+both websites. Access to source-site experience alone therefore does not guarantee positive transfer.
+The success gains are obtained efficiently with reduced explorations steps. Among successful
+trajectories, MemAP uses 12.8 steps on Amazon and 12.2 on Target, respectively 1.2 and 3.2 fewer
+than A-MEM. Higher success and shorter successful trajectories indicate that the transferred memory
+improves action selection rather than merely extending the search process. Across these two held-out
+websites, the results support the central role of the programmable interface: prior experience remains
+useful when its applicability and decision effect can be recomputed for the new interface, rather than
+supplied as source-site context for the model to reinterpret. On the 300 open-ended live-website tasks
+of Online-Mind2Web (Xue et al., 2025), where MemAP starts from an empty memory, it reaches
+32.3%, against 27.0% for NesyProAct and 16.0% for ASI (Appendix A.11).
+4.4
+ABLATION STUDY
+Table 3: Controlled ablations (WebArena-Lite).
+Each component contributes to task success; MemAP-
+Context leaves action selection to in-context interpretation
+and scores 35.2pp below full MemAP.
+Variant
+SR (%)
+Drop (pp)
+MemAP (Full)
+57.9
+—
+w/o Programmatic Retrieval
+31.8
+↓26.1
+w/o Programmatic Scoring
+40.9
+↓17.0
+w/o Programmatic Constraint
+34.5
+↓23.4
+w/o Programmatic Evolution
+33.5
+↓24.4
+Memory as Context
+22.7
+↓35.2
+No memory
+11.5
+↓46.4
+We ablate MemAP on WebArena-Lite
+to examine the contributions of four
+key modules: structural retrieval, pro-
+grammatic scoring, programmatic con-
+straints, and program evolution. We re-
+place structural retrieval with embedding
+retrieval, remove candidate scoring, re-
+move the constraint program FC, or dis-
+able feedback-driven evolution in sep-
+arate variants.
+In the evolution abla-
+tion, memory records continue to accu-
+mulate, while transferability weights and
+both decision thresholds remain fixed at
+their initial values throughout evaluation.
+We also introduce Memory as Context
+(MemAP-Context), which supplies the accumulated experiences and candidate actions as prompt
+context, with executable gating and scoring disabled. All variants share the gpt-4o backbone,
+action space, planner, and outer loop. Table 3 reports the results. The ablations distinguish selecting
+9
+Published as a conference paper at ICLR 2027
+transferable experience from using it to evaluate actions: retaining either retrieval or scoring does
+not recover full performance. The evolution ablation further shows that these executable operations
+benefit from updating the evidence and parameters on which they act.
+Full MemAP achieves 57.9% success (Table 3). (i) Structural retrieval contributes beyond
+scoring. Replacing it with semantic embedding retrieval lowers success to 31.8% (−26.1pp), with
+downstream scoring unchanged. The same scoring programs thus perform differently depending
+on which experience supplies their evidence, making retrieval part of the control mechanism rather
+than merely a lookup step. (ii) Retrieval alone does not recover the benefit of candidate scoring.
+Retaining structural retrieval but removing candidate scoring reduces success to 40.9% (−17.0pp).
+Selecting a transferable precedent and evaluating a current action are distinct operations: scoring
+uses transferability and recorded returns to turn retrieved experience into candidate-specific values.
+(iii) Fixed programs benefit from state updates. Freezing memory records, transfer relations, and
+decision thresholds while retaining retrieval and scoring lowers success to 33.5% (−24.4pp). The
+gain supports program state as an effective target of adaptation, through which new experience can
+revise the evidence used for action selection and the conditions for its reuse without rewriting the
+executable programs. These updates also repair incorrect memory: when the admissibility labels
+behind every critical decision are deliberately corrupted, success recovers from 23.3% to 88.3%
+within three rounds with reflection and stays at 6.7% without it (Appendix A.10). (iv) Constraints
+and scoring are complementary. Removing the constraint program FC lowers success to 34.5%
+(−23.4pp). Together the two programs add 30.6pp over the variant with neither, more than the sum
+of their separate gains (13.6pp and 7.2pp), and a simple gate that blocks every previously failed
+action on the same page reaches only 18.2% (Appendix A.8). Without memory, the underlying policy
+reaches 11.5%, below every variant.
+MemAP-Context reaches 22.7% success, 35.2pp below full MemAP (Table 3). Although experience
+remains available, the model must infer its implications for action selection. Recorded inadmissibility
+is no longer enforced by a gate, and recorded returns no longer enter an explicit value computation.
+Beyond changing memory format, this transfers constraint application and candidate valuation back
+to in-context reasoning. Full MemAP performs these operations explicitly, so applicable constraints
+affect eligibility and supporting returns enter candidate scores before selection. The comparison
+therefore concerns how available experience is applied, rather than whether the agent has access
+to it. To separate the information from its execution, we also give the LLM the same structured
+information as each program and instruct it to apply the constraints and action values in context.
+With both applied in context, success is 29.1%, 28.8pp below full MemAP. Executing the constraints
+as programs brings the larger gain (29.1% to 50.3%) and executing the action values a smaller one
+(29.1% to 33.9%): in context, the agent still executes an excluded action in up to 6.3% of the decisions
+where a constraint applies (Appendix A.9). We further examine this distinction in a repeated-error
+probe, where MemAP repeats fewer failed actions than A-MEM when both receive the relevant
+failure records (Appendix A.3). The ablation supports the task-level benefit of executable memory
+use, while the probe provides behavioral evidence that MemAP more effectively avoids actions
+associated with recorded failures. Replacing both the parser and reflection models with GPT-4o-mini
+lowers success to 45.5%, still above every variant that removes a component (Appendix A.7).
+5
+CONCLUSION
+We introduced Memory as Program (MemAP), a framework that gives accumulated experience a
+defined computational effect on action selection. MemAP uses executable programs to determine
+which records apply to the current context, how their evidence constrains admissible actions, and how
+interaction returns contribute to action-value estimates. Experiments show improved task success
+across two model backbones, retrieval resilience as memory grows, and cross-website transfer with
+source-site memory held fixed. Controlled ablations show that executing experience through gating
+and scoring outperforms contextual reuse, while updating program state improves success over
+fixed-state execution. These findings support the memory–policy interface as a means of turning
+stored experience into explicit constraints and values that govern action selection.
+MemAP adapts its programmable interface through program state. Interaction feedback updates
+memory records, transfer relations, and retrieval and reuse thresholds, while program definitions
+remain fixed. The agent can thus revise where experience applies and when it warrants reuse without
+10
+Published as a conference paper at ICLR 2027
+rewriting the decision procedure. The resulting constraints and scores remain traceable to supporting
+records and computations. Our evaluation focuses on web tasks, including transfer to held-out
+shopping websites and open-ended tasks on live websites; extending the symbolic interface to other
+environments remains an open direction. An incorrect record can still exclude a valid action until
+reflection revises it. Memory as Program makes accumulated experience part of the agent’s control
+policy, with an explicit computational role that can be revised through interaction.
+ETHICS STATEMENT
+The experiments in this work do not involve human subjects or consequential real-world transactions.
+WebArena is evaluated in sandboxed environments, and the cross-website study is limited to no-login
+search and navigation tasks on Amazon and Target. No authentication credentials or private personal
+data are stored in memory. Deployment on real user accounts would require appropriate retention
+and deletion controls, together with explicit authorization for irreversible actions.
+AI USE STATEMENT
+In this work, we used generative AI tools for editing assistance, specifically grammar, spelling, and
+word choice in the manuscript. We did not use generative AI tools for research ideation, experimental
+design, analysis of results, or the generation of citations. Large language models are also an object of
+study in this work: GPT-4o and GPT-5 serve as the agent backbones under evaluation, as described in
+Section 4.1. The authors reviewed all AI-assisted material, verified citations against their original
+sources and numerical claims against the underlying experimental records, and retained responsibility
+for all research, design, and interpretive decisions.
+ACKNOWLEDGMENTS
+This research is supported by the National Research Foundation, Singapore under its AI Singapore
+Programme (AISG Award No: AISG-NMLP-2024-003), and the National Research Foundation,
+Singapore and Infocomm Media Development Authority under its Trust Tech Funding Initiative. Any
+opinions, findings and conclusions or recommendations expressed in this material are those of the
+author(s) and do not reflect the views of the National Research Foundation, Singapore, the Agency
+for Science, Technology and Research, or the Infocomm Media Development Authority.
