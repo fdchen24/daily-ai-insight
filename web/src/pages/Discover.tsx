@@ -3,7 +3,8 @@
  * 条目池是最近 7 期合并（lib/data 的 `loadRecent`）：静态站点没有检索接口，
  * 全历史下载会越跑越慢，而 7 期正好与离线缓存范围一致。
  */
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
+import { useListPosition, useListState } from '../lib/listState'
 import type { ReactNode } from 'react'
 import { loadRecent } from '../lib/data'
 import { useAsync, useMarks } from '../lib/hooks'
@@ -25,10 +26,11 @@ const TYPES: RecommendationType[] = ['frontier', 'survey', 'classic', 'github']
 export default function Discover() {
   const { data, error, loading } = useAsync(() => loadRecent(7), [])
   const { marks } = useMarks()
-  const [query, setQuery] = useState('')
-  const [topic, setTopic] = useState<string | null>(null)
-  const [type, setType] = useState<RecommendationType | null>(null)
-  const [sort, setSort] = useState<Sort>('score')
+  const [query, setQuery] = useListState('query', '')
+  const [topic, setTopic] = useListState<string | null>('topic', null)
+  const [type, setType] = useListState<RecommendationType | null>('type', null)
+  const [sort, setSort] = useListState<Sort>('sort', 'score')
+  useListPosition(!!data)
 
   const pool = useMemo(() => {
     const rows: { item: Item; date: string }[] = []

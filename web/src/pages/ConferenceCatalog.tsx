@@ -7,9 +7,9 @@
  * 与「会议精选」的分工：精选只收 Best Paper / Oral / Spotlight，每天 3 条；
  * 这里是完整底账，accepted 也能查到，但不带摘要——摘要回 arXiv 看。
  */
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
+import { useListPosition, useListState } from '../lib/listState'
 import type { ReactNode } from 'react'
-import { Link as RouterLink } from 'react-router-dom'
 import type { CatalogItem, VenueStatsRow, VenueStatus } from '../types'
 import { loadCatalogShard, loadVenueStats } from '../lib/data'
 import { useAsync } from '../lib/hooks'
@@ -48,10 +48,11 @@ export default function ConferenceCatalog() {
     return out
   }, [rows])
 
-  const [confSel, setConfSel] = useState<string | null>(null)
-  const [yearSel, setYearSel] = useState<number | null>(null)
+  const [confSel, setConfSel] = useListState<string | null>('conference', null)
+  const [yearSel, setYearSel] = useListState<number | null>('year', null)
   const conference = confSel ?? conferences[0] ?? null
-  const year = yearSel ?? years[0] ?? null
+  const availableYears = years.filter((y) => byCell.has(`${conference}-${y}`))
+  const year = yearSel && availableYears.includes(yearSel) ? yearSel : availableYears[0] ?? null
 
   const { data: shard, loading: shardLoading, error } = useAsync(
     () =>
@@ -61,9 +62,10 @@ export default function ConferenceCatalog() {
     [conference, year],
   )
 
-  const [status, setStatus] = useState<VenueStatus | null>(null)
-  const [query, setQuery] = useState('')
-  const [limit, setLimit] = useState(PAGE)
+  const [status, setStatus] = useListState<VenueStatus | null>('status', null)
+  const [query, setQuery] = useListState('query', '')
+  const [limit, setLimit] = useListState('limit', PAGE)
+  useListPosition(!!shard)
 
   const items = useMemo(() => {
     const needle = query.trim().toLowerCase()
@@ -99,17 +101,9 @@ export default function ConferenceCatalog() {
 
   return (
     <>
-      <div className="space-y-3 px-4 pt-4">
+      <div className="space-y-3 px-4 pt-2">
         <div>
-          <div className="flex items-start justify-between gap-2">
-            <h1 className="text-[20px] font-bold text-body">会议总览</h1>
-            <RouterLink
-              to="/conference"
-              className="shrink-0 pt-1 text-xs text-accent hover:underline"
-            >
-              会议精选 →
-            </RouterLink>
-          </div>
+          <h1 className="text-[20px] font-bold text-body">会议总览</h1>
           <p className="mt-1 text-[13px] leading-relaxed text-muted">
             近年 CCF-A（人工智能类）主会录用论文的统计与检索。数字取自作者在 arXiv
             备注里写下的录用信息，不是官方接收名单；workshop 不计入，摘要回 arXiv 看。
@@ -134,7 +128,7 @@ export default function ConferenceCatalog() {
           ))}
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          {years.map((value) => (
+          {availableYears.map((value) => (
             <Chip key={value} on={value === year} onClick={() => select(conference, value)}>
               {value}
             </Chip>
@@ -260,7 +254,7 @@ function CatalogCard({ item }: { item: CatalogItem }) {
             Accepted
           </span>
         )}
-        {item.venue.year && (
+        {item.venue.status === 'accepted' && item.venue.year && (
           <span className="text-xs text-faint">{item.venue.year}</span>
         )}
         {item.primary_category && (

@@ -3,8 +3,8 @@
  * 详情页路由带批次日（`/p/:date/:id`）：静态站点没有按 id 查询的接口，带上日期
  * 才能直接取 `data/daily/YYYY/MM/DD.json`，深链接也因此可分享、刷新不丢。
  */
-import { NavLink, Route, Routes } from 'react-router-dom'
-import { useEffect, useState } from 'react'
+import { NavLink, Route, Routes, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { useEffect, useLayoutEffect, useState, type ReactNode } from 'react'
 import { applyTheme, readTheme, type Theme } from './lib/theme'
 import { startFavoriteSync } from './lib/favoriteSync'
 import Today from './pages/Today'
@@ -43,8 +43,40 @@ function ThemeToggle() {
   )
 }
 
+/** 用站内历史返回。外链/新标签没有上一级时，替换当前记录，避免在两页间循环。 */
+function Subpage({ children, fallback }: { children: ReactNode; fallback?: string }) {
+  const navigate = useNavigate()
+  const { date } = useParams()
+  function back() {
+    if (window.history.state?.idx > 0) {
+      void navigate(-1)
+      return
+    }
+    const batch = date && /^\d{4}-\d{2}-\d{2}$/.test(date) ? `/archive/${date}` : '/'
+    void navigate(fallback ?? batch, { replace: true })
+  }
+  return (
+    <>
+      <div className="flex items-center gap-3 px-4 pt-3 text-sm">
+        <button type="button" onClick={back} className="py-1 font-medium text-accent hover:underline">
+          ← 返回上一级
+        </button>
+        {!fallback && date && <span className="text-xs text-muted">{date} 批次</span>}
+      </div>
+      {children}
+    </>
+  )
+}
+
 export default function App() {
   useEffect(startFavoriteSync, [])
+  const { key } = useLocation()
+  useLayoutEffect(() => {
+    const previous = window.history.scrollRestoration
+    window.history.scrollRestoration = 'manual'
+    return () => { window.history.scrollRestoration = previous }
+  }, [])
+  useLayoutEffect(() => { window.scrollTo(0, 0) }, [key])
   return (
     <div className="mx-auto flex min-h-full max-w-2xl flex-col">
       <header className="sticky top-0 z-10 flex items-center gap-2 border-b border-line bg-page/95 px-4 py-3 backdrop-blur">
@@ -56,14 +88,14 @@ export default function App() {
       </header>
 
       <main className="flex-1 pb-20">
-        <Routes>
+        <Routes key={key}>
           <Route path="/" element={<Today />} />
-          <Route path="/p/:date/:id" element={<Detail />} />
-          <Route path="/conference" element={<Conference />} />
-          <Route path="/conference/catalog" element={<ConferenceCatalog />} />
+          <Route path="/p/:date/:id" element={<Subpage><Detail /></Subpage>} />
+          <Route path="/conference" element={<Subpage fallback="/"><Conference /></Subpage>} />
+          <Route path="/conference/catalog" element={<Subpage fallback="/conference"><ConferenceCatalog /></Subpage>} />
           <Route path="/discover" element={<Discover />} />
           <Route path="/archive" element={<Archive />} />
-          <Route path="/archive/:date" element={<Archive />} />
+          <Route path="/archive/:date" element={<Subpage fallback="/archive"><Archive /></Subpage>} />
           <Route path="/saved" element={<Saved />} />
           <Route path="*" element={<Today />} />
         </Routes>

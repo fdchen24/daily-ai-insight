@@ -28,7 +28,7 @@ import re
 from functools import lru_cache
 from typing import Any
 
-from .common import load_config
+from .common import load_config, utcnow
 
 STATUS_LABEL = {
     "best_paper": "Best Paper",
@@ -60,8 +60,27 @@ _NOMINATION_RE = re.compile(
     r"(?:nomina(?:ted|tion|tee)|candidate|finalist)[^.;]{0,30}best paper|"
     r"best paper[^.;]{0,25}(?:nomina(?:ted|tion|tee)|candidate|finalist)")
 
-_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d)")
-_SHORT_YEAR_RE = re.compile(r"^\s*['’\-–]?\s*([2-3]\d)(?!\d)")
+_YEAR_RE = re.compile(r"(?<!\d)(20\d{2})(?!\d|\.\d)")
+_AFTER_NAME = re.compile(r"^[\s,@:'’()\-–]*(20\d{2})(?!\d|\.\d)")
+_SHORT_YEAR_RE = re.compile(
+    r"^\s*(['’\-–]?)\s*(\d{2})(?!\w|\.\d|\s*(?:%|pages?\b|figures?\b|tables?\b))")
+_TEMPLATE_RE = re.compile(r"^\s*20\d{2}\s+(?:format|template|manuscript style)\b")
+_REFERENCE_RE = re.compile(
+    r"\b(?:a parallel (?:work|paper)\b[^.;]{0,240}|"
+    r"compar(?:es?|ed|ing) with (?:the )?related\s+|"
+    r"rejoinder to [^.;]{0,80}discussion of [^.;]{0,40})$")
+_BASELINE_RE = re.compile(r"^\s*20\d{2}\)\s+as\s+(?:\w+\s+){0,2}baseline\b")
+
+
+def _venue_mentions(text: str, pattern: re.Pattern):
+    """排版模板、比较基线和引用的其他论文均不能用来判定本篇的录用年份。"""
+    for mention in pattern.finditer(text):
+        tail = text[mention.end():mention.end() + 70]
+        if _TEMPLATE_RE.match(tail) or _BASELINE_RE.match(tail):
+            continue
+        if _REFERENCE_RE.search(text[max(0, mention.start() - 280):mention.start()]):
+            continue
+        yield mention
 
 
 def parse_venue(comment: str | None,
@@ -90,6 +109,10 @@ def parse_venue(comment: str | None,
         return _result(None, None, "accepted", rules, text) \
             if _real_journal(journal_ref) else None
 
+    # "AI Magazine (AAAI), 2023" 是期刊署名，不能拿期刊年份给会议分届。
+    if name == "AAAI" and re.search(r"\bai magazine\s*\(\s*$", lowered[:match.start()]):
+        return _result(None, None, "accepted", rules, text)
+
     status = "workshop" if forced_workshop else _match_status(lowered, match, rules)
     if status is None:
         # 只写了会议名、没写报告形式：多数情况是"已录用"，但 "Under review
@@ -104,7 +127,7 @@ def _result(name: str | None, match: re.Match | None, status: str,
             rules: dict, text: str) -> dict[str, Any]:
     return {
         "name": name,
-        "year": _match_year(text.lower(), match),
+        "year": _match_year(text.lower(), match, name),
         "status": status,
         "rank": rules["ranks"].get(status, 0),
         "ccf": (rules["by_name"].get(name) or {}).get("ccf") if name else None,
@@ -150,15 +173,17 @@ def conference_entry(name: str | None) -> dict[str, Any]:
 @lru_cache(maxsize=1)
 def _rules() -> dict[str, Any]:
     cfg = load_config("venue")
+    name_patterns = {e["name"]: [_pattern(alias) for alias in e["aliases"]]
+                     for e in cfg["conferences"]}
     return {
         "ranks": {k: int(v) for k, v in cfg["status_ranks"].items()},
         "status_patterns": {
             status: [_pattern(kw) for kw in cfg["status_keywords"].get(status) or []]
             for status in _STATUS_ORDER
         },
+        "name_patterns": name_patterns,
         "conferences": [
-            (entry["name"], [_pattern(alias) for alias in entry["aliases"]],
-             entry)
+            (entry["name"], name_patterns[entry["name"]], entry)
             for entry in cfg["conferences"]
         ],
         "by_name": {entry["name"]: entry for entry in cfg["conferences"]},
@@ -312,7 +337,7 @@ def _match_conference(text: str,
     best: tuple[int, str, re.Match, dict] | None = None
     for name, patterns, entry in rules["conferences"]:
         for pattern in patterns:
-            match = pattern.search(text)
+            match = next(_venue_mentions(text, pattern), None)
             if match and (best is None or match.start() < best[0]):
                 best = (match.start(), name, match, entry)
     if best is None:
@@ -339,16 +364,35 @@ def _match_workshop_conference(text: str,
     return best[1], best[2]
 
 
-def _match_year(text: str, match: re.Match | None) -> int | None:
-    """优先取会议名后面紧跟的年份（"ICML'26"、"AAAI-26"），再退回全文。"""
-    if match is not None:
-        tail = text[match.end():match.end() + 12]
-        short = _SHORT_YEAR_RE.match(tail)
-        if short:
-            value = int(short.group(1))
-            return 2000 + value
-        year = _YEAR_RE.search(tail)
-        if year:
-            return int(year.group(1))
-    year = _YEAR_RE.search(text)
-    return int(year.group(1)) if year else None
+def _match_year(text: str, match: re.Match | None, name: str | None) -> int | None:
+    """同一会议可能先写全称、卷号，再在括号内标明缩写和实际年份。"""
+    # 年末可能已经公布下一届录用。超过下一年的数字不能作为录用年份。
+    latest = utcnow().year + 1
+    if match is not None and name:
+        patterns = _rules()["name_patterns"][name]
+        mentions = sorted((m for pattern in patterns for m in _venue_mentions(text, pattern)),
+                          key=lambda m: m.start())
+        short_year = None
+        for mention in mentions:
+            tail = text[mention.end():]
+            year = _AFTER_NAME.match(tail)
+            if year:
+                value = int(year.group(1))
+                return value if value <= latest else None
+            # 只允许缩写带两位年份。全称后面的 31、35 等通常是论文集卷号。
+            if " " not in mention.group() and short_year is None:
+                short = _SHORT_YEAR_RE.match(tail)
+                if short:
+                    value = 2000 + int(short.group(2))
+                    if short.group(1) and value <= latest:
+                        return value
+                    if 2020 <= value <= latest:
+                        short_year = value
+        before = re.search(r"(?<!\d)(20\d{2})\s*$", text[:match.start()])
+        if before and int(before.group(1)) <= latest:
+            return int(before.group(1))
+        if short_year is not None:
+            return short_year
+    # 只有唯一明确的年份时才回退，避免误取别的论文或会议的年份。
+    years = {int(y) for y in _YEAR_RE.findall(text) if int(y) <= latest}
+    return next(iter(years)) if len(years) == 1 else None

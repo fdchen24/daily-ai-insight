@@ -9,7 +9,8 @@
  * 就成了第二个 arXiv 列表。卡片直链 arXiv，不做 L2 解读——专栏的定位是"看到
  * 值得读的顶会工作"，不是再生成一份摘要。
  */
-import { useMemo, useState } from 'react'
+import { useMemo } from 'react'
+import { useListPosition, useListState } from '../lib/listState'
 import type { ReactNode } from 'react'
 import { Link as RouterLink } from 'react-router-dom'
 import type { ConferenceEntry, ConferenceEdition, VenueStatus } from '../types'
@@ -30,14 +31,15 @@ const shortDate = (iso: string) => iso.slice(5)
 export default function Conference() {
   const { data: latest, loading } = useAsync(loadConferenceLatest, [])
   const { data: index } = useAsync(loadConferenceIndex, [])
-  const [selected, setSelected] = useState<string | null>(null)
+  const [selected, setSelected] = useListState<string | null>('selected', null)
   const { data: past, loading: pastLoading } = useAsync(
     () => (selected ? loadConferenceDay(selected) : Promise.resolve(null)),
     [selected],
   )
-  const [status, setStatus] = useState<VenueStatus | null>(null)
+  const [status, setStatus] = useListState<VenueStatus | null>('status', null)
 
   const edition: ConferenceEdition | null = (selected ? past : latest) ?? null
+  useListPosition(!!edition && !loading && !pastLoading)
   const counts = useMemo(() => {
     const out: Record<string, number> = {}
     for (const entry of edition?.items || []) {
@@ -70,7 +72,7 @@ export default function Conference() {
 
   return (
     <>
-      <div className="space-y-3 px-4 pt-4">
+      <div className="space-y-3 px-4 pt-2">
         <div>
           <h1 className="text-[20px] font-bold text-body">会议精选</h1>
           <p className="mt-1 text-[13px] leading-relaxed text-muted">
@@ -135,9 +137,6 @@ function ConferenceCard({ entry }: { entry: ConferenceEntry }) {
           <span className="rounded border border-line px-1.5 py-0.5 text-xs text-muted">
             CCF-{entry.ccf}
           </span>
-        )}
-        {entry.venue.year && (
-          <span className="text-xs text-faint">{entry.venue.year}</span>
         )}
       </div>
       <h3 className="text-[17px] font-bold leading-snug text-body">{entry.title}</h3>

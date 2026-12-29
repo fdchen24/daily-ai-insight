@@ -5,6 +5,7 @@
  */
 import { loadLatest } from '../lib/data'
 import { useAsync, useMarks } from '../lib/hooks'
+import { useListPosition } from '../lib/listState'
 import { TYPE_LABEL } from '../lib/fields'
 import { ItemCard } from '../components/ItemCard'
 import { Empty, ErrorBox, Loading, SectionTitle } from '../components/ui'
@@ -15,6 +16,7 @@ const ORDER: RecommendationType[] = ['frontier', 'survey', 'classic', 'github']
 export default function Today() {
   const { data, error, loading } = useAsync(loadLatest, [])
   const { marks } = useMarks()
+  useListPosition(!!data)
 
   if (loading) return <Loading what="当期内容" />
   if (error || !data) return <ErrorBox message={error || '当期数据为空'} />

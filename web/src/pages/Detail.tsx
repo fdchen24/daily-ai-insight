@@ -12,7 +12,7 @@
  * 原文片段只是把页面拉长。两者都还在 JSON 里，要查随时能查。
  */
 import { useEffect, useRef } from 'react'
-import { Link, useParams } from 'react-router-dom'
+import { useParams } from 'react-router-dom'
 import { loadDay } from '../lib/data'
 import { useAsync, useMarks } from '../lib/hooks'
 import { EVIDENCE_LABEL, leadText } from '../lib/fields'
@@ -107,11 +107,8 @@ export default function Detail() {
 
   return (
     <article>
-      <div className="px-4 pt-5">
-        <Link to="/" className="text-xs text-muted hover:text-accent">
-          ← {date} 批次
-        </Link>
-        <div className="mt-2.5 flex items-start gap-2">
+      <div className="px-4 pt-2">
+        <div className="flex items-start gap-2">
           <h1 className="flex-1 text-[24px] font-bold leading-snug text-body">
             {item.title_zh || item.title}
           </h1>

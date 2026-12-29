@@ -157,7 +157,8 @@ def harvest(*, years: tuple[int, int] | None = None,
                             continue
                         venue = parse_venue(parsed.get("comment"),
                                             parsed.get("journal_ref"))
-                        if not column_eligible(venue) or venue["name"] != conf["name"]:
+                        if (not column_eligible(venue) or venue["name"] != conf["name"]
+                                or venue.get("year") != year):
                             continue
                         entry = _entry_from_item(parsed, venue,
                                                  source="harvest", now=now,

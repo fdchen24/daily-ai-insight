@@ -151,7 +151,8 @@ def _harvest_one(client: HttpClient, conf: dict, year: int, query: str,
                                 parsed.get("journal_ref"))
             # workshop 不计入；comment 里提了别的会（"ICLR 2025 Oral, at
             # NeurIPS 2024 Workshop"）也归不到这一届
-            if not venue or venue.get("name") != conf["name"]:
+            # 检索命中还可能只是引用另一届论文；会议和年份都须与该分片一致。
+            if not venue or venue.get("name") != conf["name"] or venue.get("year") != year:
                 continue
             if venue.get("status") == "workshop":
                 continue

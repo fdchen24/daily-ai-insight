@@ -1,6 +1,7 @@
 /** 收藏可跨设备同步。阅读记录只留在本机，所以仍提供完整备份和导出提醒。 */
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Link } from 'react-router-dom'
+import { useListPosition } from '../lib/listState'
 import { useMarks } from '../lib/hooks'
 import { TYPE_LABEL } from '../lib/fields'
 import { exportBackup, getMeta, importBackup, toggleFavorite, type MarkSnapshot } from '../lib/store'
@@ -84,6 +85,7 @@ function FavoriteSync() {
 
 export default function Saved() {
   const { marks, ready } = useMarks()
+  useListPosition(ready)
   const [lastExport, setLastExport] = useState<string | null>(null)
   const [message, setMessage] = useState('')
   const fileInput = useRef<HTMLInputElement>(null)

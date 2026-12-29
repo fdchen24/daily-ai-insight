@@ -3,10 +3,10 @@
  * 索引按年分片（DESIGN 8.3），所以这里一次只下载一个年份的索引文件；条目正文
  * 只在点开某一期时才取，首页与归档列表都不会把全部历史拖下来。
  */
-import { useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { loadArchiveIndex, loadDay } from '../lib/data'
 import { useAsync, useMarks } from '../lib/hooks'
+import { useListPosition, useListState } from '../lib/listState'
 import { TYPE_LABEL } from '../lib/fields'
 import { ItemCard } from '../components/ItemCard'
 import { Empty, ErrorBox, Loading, SectionTitle } from '../components/ui'
@@ -17,17 +17,15 @@ const ORDER: RecommendationType[] = ['frontier', 'survey', 'classic', 'github']
 function DayView({ date }: { date: string }) {
   const { data, error, loading } = useAsync(() => loadDay(date), [date])
   const { marks } = useMarks()
+  useListPosition(!!data)
 
   if (loading) return <Loading what={`${date} 批次`} />
   if (error) return <ErrorBox message={error} />
 
   return (
     <>
-      <div className="px-4 pt-4">
-        <Link to="/archive" className="text-xs text-muted hover:text-accent">
-          ← 归档
-        </Link>
-        <h1 className="mt-2 text-xl font-bold tracking-tight">{date} 批次</h1>
+      <div className="px-4 pt-2">
+        <h1 className="text-xl font-bold tracking-tight">{date} 批次</h1>
         <p className="mt-1.5 text-sm text-muted">
           共 {data?.items.length || 0} 篇
         </p>
@@ -56,10 +54,15 @@ function DayView({ date }: { date: string }) {
 
 export default function Archive() {
   const { date } = useParams()
-  const [year, setYear] = useState(new Date().getFullYear())
-  const { data, error, loading } = useAsync(() => loadArchiveIndex(year), [year])
-
   if (date) return <DayView date={date} />
+  return <YearView />
+}
+
+function YearView() {
+  const [year, setYear] = useListState('year', new Date().getFullYear())
+  const { data, error, loading } = useAsync(() => loadArchiveIndex(year), [year])
+  useListPosition(!!data)
+
   if (loading) return <Loading what="归档索引" />
   if (error) return <ErrorBox message={error} />
 
