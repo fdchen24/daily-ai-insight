@@ -1,0 +1,935 @@
+WoRV-0: Native Robot Control with Memory and Reasoning
+from Simulated Demonstrations
+Suhwan Choi2♦
+Jaeyoon Jung1♦
+Seonghu Jeon1,3♦
+Woojin Cheong1,2♦
+MinSeo Kim1,2♦
+Tongmin Kim1,3
+Jin Hyeon Kim1,3
+Junsu Kim1,3
+Kyochul Jang2
+Junhyeok Choi1,2
+Hyunkoo Lee1,3
+Seungryong Kim3†
+Youngjae Yu2†
+Sunghwan Hong4♦†
+Yunsung Lee1♦†
+, 1MAUM.AI, 2Seoul National University, 3KAIST, 4ETH Zurich
+♦Core contributor, †Corresponding author, Contributions
+Figure 1. WoRV-0. A training demonstration (top), the model (middle) and results with compute cost (bottom).
+Abstract
+Frontier vision-language models (VLMs) can control robots through their native text interface even on tasks
+that require memory and reasoning. On RoboMME, zero-shot success reaches 92.1% for GPT-6 Astra but
+only 2.6–18.5% for the three open-weight robot control VLMs we evaluate. We introduce WoRV-0, a compact
+9B VLM trained in simulation to remember, reason and act. It remembers evidence that is no longer visible,
+infers rules from the outcomes of its actions and controls the robot through Adaptive Keypose, a text-based
+action representation that specifies how to move and when to request feedback. Our data engine provides
+supervision for all three abilities by recording what an expert observes, remembers and decides throughout each
+demonstration. After just 401 H200 GPU-hours of supervised robot training on 26K simulated demonstrations,
+a single checkpoint achieves 93.1% success on RoboMME, scores 33.8 on the Mind2Act World Clean validation
+split and reaches 71.5% success on LIBERO-PRO. WoRV-0 uses about 1/82 of the robot training GPU-hours
+and 1/84 of the model time per LIBERO-PRO episode reported for PEAR. Our model weights, code, and
+data are available at https://worv-ai.github.io/worv-0/
+1
+arXiv:2612.47164v1  [cs.RO]  29 Dec 2026
+Contents
+1
+Introduction
+3
+2
+Related Work
+4
+3
+WoRV-0
+5
+3.1
+Robot Control as a Multi-Turn Conversation
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+5
+3.2
+Reasoning and Memory
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+5
+3.3
+Adaptive Keypose
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+5
+4
+Learning from Simulated Experience
+6
+4.1
+Generating Expert Demonstrations
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+6
+4.2
+Training Domains and Data Composition
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+7
+4.3
+Training WoRV-0
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+7
+4.4
+Efficient Long-Context Training . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+8
+5
+Experiments
+8
+5.1
+Evaluation Setup
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+8
+5.2
+Do Manipulation Skills Transfer to Memory Tasks? . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+9
+5.3
+Can a 9B Model Learn to Reason and Remember? . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+9
+5.4
+Can One Model Match Manipulation Specialists? . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+10
+5.5
+Training and Inference Efficiency . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+10
+6
+Discussion and Limitations
+11
+7
+Conclusion
+11
+Appendix
+16
+A
+Robot Control Interface and Execution
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+16
+B
+LIBERO Layout Generation and Overlap Checks
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+17
+C
+Training and Inference Details . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+18
+D
+Embodied Reasoning Evaluation
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+19
+E
+Robot Control Evaluation
+. . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . . .
+20
+2
+Figure 2. WoRV-0 in Mind2Act World. The model recalls symbol values to compute a keypad code (a), learns a
+control rule by probing buttons (b) and predicts where to place a macaron as the cake rotates (c).
+1
+Introduction
+Frontier vision-language models (VLMs) can control robots through their native text interface [19]. Given a
+task instruction and camera observations, the language decoder directly generates executable motion commands
+as text. The robot executes these commands and returns new observations. This form of native robot control
+allows the model to draw on earlier observations and revise its decisions as the task unfolds.
+Smaller, open-weight VLMs trained for native robot control (robot control VLMs) manipulate objects in
+unfamiliar scenes and operate physical robots [3, 15, 41]. On RoboMME [8], however, GPT-6 Astra solves
+92.1% of episodes zero-shot [19], compared with 2.6–18.5% for PEAR, PEAR-Go and SPAR [3, 41, 50] in our
+zero-shot evaluation (Table 3).
+One difficulty is that the same scene can call for different actions depending on what happened earlier. A
+robot counting completed placements must distinguish successful transfers from missed grasps. Some tasks
+also require active exploration. In Mind2Act World [16], a robot tests how four unlabelled buttons move a
+slider (Figure 2b). The slider resets and a target appears. The robot can see the target, but only its earlier
+experiments tell it which button to press.
+Even physically simple tasks can demand substantial reasoning. The Mind suite of Mind2Act World tests
+whether robots can infer and apply rules while keeping the physical demands low. On the Clean test split,
+HWM-0 [42] leads 17 end-to-end policies with 17.8 out of 100. GPT-6 Astra scores 55.9 in the separate agent
+track (Table 13). These results suggest that learning to manipulate objects does not necessarily teach a model
+to remember past observations or reason from the consequences of its actions. Frontier VLMs demonstrate
+that these capabilities can coexist in a single model.
+How can we teach a compact VLM to remember, reason and act during manipulation?
+We introduce WoRV-0, a 9B VLM that learns to remember, reason and act from simulated experience. Our
+demonstrations explicitly record what the robot discovers, when it discovers it and how that knowledge guides
+its actions. To generate this supervision, we run reactive experts in simulation. At each decision, our data
+engine records the expert’s memory updates, reasoning and actions using only the evidence available up to that
+point. We train WoRV-0 to generate all three in a single text response. Predicting one gripper pose at a time
+requires a model call at every waypoint. We introduce Adaptive Keypose, a text format that pairs a sequence
+of timed gripper poses with a deadline for the next observation (Figure 4). The model can thus plan a grasp
+and a lift in one response, then check whether the grasp holds before continuing the lift.
+3
+Figure 3. From memory to motion. In this RoboMME training example, the expert tracks the cover hiding a cube
+(a), uses its last recorded position to select a grasp (b) and checks the finger gap before continuing the lift (c).
+We first train WoRV-0-Base on visual reasoning about objects, space and motion. We then jointly train WoRV-0
+on 26K simulated demonstrations from LIBERO, RoboMME and Mind2Act World, interleaved with visual
+reasoning examples. A single supervised training run produces one checkpoint for all three domains without
+online reinforcement learning.
+Contributions.
+1. Native robot control with memory and reasoning. A single 9B checkpoint solves 93.1% of RoboMME
+test episodes and scores 33.8 on the Mind2Act World Clean validation split, with 56.7 on Mind. It reaches
+71.5% on LIBERO-PRO, ahead of PEAR and PEAR-Go by 9.4 and 8.2 points.
+2. Learning from simulated experience. Our data engine generates 26K demonstrations across 84 tasks,
+recording how reactive experts revise their plans as new evidence emerges. We introduce Adaptive Keypose
+to express motion paths, arrival times and the next observation deadline alongside the model’s reasoning.
+3. Training and inference efficiency. We vary batch size to balance supervision across updates and
+distribute long sequences across GPUs. Joint robot training takes 401 H200 GPU-hours, and inference
+averages 6.78 seconds of model time per LIBERO-PRO episode. The corresponding figures reported for
+PEAR are 82× and 84× as high, respectively [3, 15].
+2
+Related Work
+Native robot control. OpenVLA uses discrete action tokens [24]. Robot control VLMs write commands
+as text. PEAR transfers to physical robots [41], PEAR-Go [3] improves transfer to RoboLab [44] and RoMA
+transfers to LIBERO-PRO without LIBERO training [15]. TurboRUA combines demonstrations with RL [49].
+Concurrent work SPAR trains a 9B model across multiple embodiments [50].
+Memory and reasoning in robot control. LTM-π encodes visual transitions [39], while GPS-VLA combines
+perceptual and symbolic memory [30]. PonderPounce [5] keeps the episode history in a pretrained multimodal
+language model. A separate controller acts on its latest representation. SimpleMemVLA [45] conditions a
+flow-matching action head on timestamped video features. RoboMME compares symbolic, perceptual, and
+recurrent memory under a shared policy backbone and finds that their relative strengths vary by task [8]. In
+WoRV-0, a single decoder can consult both earlier images and its own written record of events when generating
+motion commands.
+Learning from simulation. MimicGen adapts human motions to new scenes [31]. Guava distils frontier
+interactions and recovery attempts [29]. Agentic Data Curation uses policy failures to improve the expert and
+its demonstrations [22, 55]. Datum uses simulator state to script reasoning and actions for LIBERO [48]. Our
+expert also records how the evidence for an action accumulates over time, including observations made while
+the robot waits.
+4
+Figure 4. Adaptive Keypose. The model specifies the path (a), arrival times (b) and the next observation deadline
+(c). A completed wait can trigger an earlier call.
+3
+WoRV-0
+Native robot control requires the model to retain information across observations, revise its plans in response
+to feedback and decide when to observe the scene again. WoRV-0 formulates robot control as a multi-turn
+conversation, with explicit reasoning and memory to support decisions across turns. We introduce Adaptive
+Keypose, a text-based action representation that specifies both how the robot moves and when the model
+receives new observations.
+3.1
+Robot Control as a Multi-Turn Conversation
+At each turn, the Qwen3.5-9B [35] decoder uses the conversation so far to reason and issue commands without a
+separate action head. The task instruction and fixed camera calibration start the conversation. Each turn adds
+images, gripper poses and openings, and feedback on the last command. The model can update its memory,
+reason and direct one or both arms. An executor translates commands into joint movements.
+Inference.
+Because robot commands are text, WoRV-0 runs on the same vLLM [25] inference engine as
+a multimodal chat model. Prefix caching avoids repeated computation over the conversation history. With
+multi-token prediction, it can verify up to three draft tokens in one pass, reducing decoding steps when drafts
+are accepted.
+3.2
+Reasoning and Memory
+As an episode unfolds, WoRV-0 records facts that may inform later decisions, even after the original evidence
+disappears from view. It draws on these records together with new observations to interpret the current
+situation, assess the outcome of previous actions and revise its plan.
+Recording evidence. In Figure 3a, identical covers swap places. After each swap, the expert writes the new
+location of the cover hiding the cube in a memory entry. These entries preserve information that the current
+observation alone cannot provide.
+Choosing a subtask. At 9 s the expert uses that record to identify the correct cover (think) and sets the
+goal of lifting it (plan). A plan can span several commands. The model omits fields it does not need.
+Grounding and feedback. For a spatial target, the model uses camera calibration to convert a pixel and
+estimated height into a point in the robot frame [15]. It writes the motion in centimetres in the act field. On
+the next turn it can check the wrist image and finger gap. If the grasp holds, the lift can continue. If the object
+slips, the model can command another approach (Section A).
+3.3
+Adaptive Keypose
+A robot can plan a lift before closing its fingers but may need feedback midway through the motion. Writing
+every control step in text makes long motions expensive to describe. Issuing one pose per response requires
+another model call at every waypoint. With Adaptive Keypose, a single response specifies a sequence of gripper
+5
+Figure 5. Training WoRV-0. Token shares for Base (a) and joint training (b). Both use embodied reasoning (ER)
+examples (c).
+poses for each arm and a shared deadline for the next observation (Figure 4). The executor can request an
+earlier decision when an event occurs.
+Path. Each key gives an absolute pose in the robot frame, independent of the camera view. The executor
+joins pass waypoints and the following stop into one continuous motion. The hand can pass above an obstacle
+and stop at the grasp pose. Neither key alone triggers a model call. A touch key slows the final approach.
+Motion timing. With @auto, the executor chooses the shortest feasible duration under the robot’s motion
+limits. All pass keys use this mode. The model only needs to specify an arrival time when the task requires
+one. For instance, @10 requests arrival at a moving block’s predicted position 10 control steps after the decision.
+Two arms can also synchronise their arrivals.
+Decision timing. The model sets an observation deadline in control steps (20 Hz in LIBERO and RoboMME,
+30 Hz in Mind2Act World). At 20 Hz, changing next 8 to next 20 shifts the next call from the reach (0.4 s) to
+finger closure (1 s) without changing the motion. At either call, continue preserves the remaining motion on
+its original clock. The model can also hold position or issue new poses (Table 7).
+For example, g0.00 wait grip delays the lift until the fingers settle. The executor can then start lifting and
+request a decision at the next observation. In Figure 4c this occurs at step 18, two steps before the deadline.
+Exhausting the plan or rejecting a target also triggers a call.
+4
+Learning from Simulated Experience
+The response format in Section 3 poses a problem for data collection. A completed trajectory makes it easy
+to tell which attempt succeeded. To teach the robot when to retry, however, we need to identify the first
+observation that revealed the failure. We generate the trajectory and its decision labels together so that each
+response can be learned from the history available at that point.
+4.1
+Generating Expert Demonstrations
+Choosing the next action. Our reactive experts use behaviour trees [7]. A shared record, the blackboard,
+stores observations about the scene and the arms. At each decision the expert checks which goals already hold
+and selects an action to establish the next missing precondition. Each new observation triggers a fresh check.
+For example, placing the blue block in Figure 1 requires both knowing where it belongs and holding it securely.
+After the colours disappear, the expert tracks the slot using its initial position and the rotation of the tray. If
+the block slips, the expert returns to grasping while retaining its estimate of the slot’s location. If the block is
+already in place, it can skip both motions.
+Turning a decision into supervision. At each decision, we pair the observation history with the expert’s
+memory updates, inferences, plan and Adaptive Keypose commands. The tree and its skill calls are internal to
+the expert. The model learns to produce the gripper poses, timing and observation deadline that the executor
+accepts directly. The same executor runs these commands during generation, replay and deployment. A single
+observation can support several later decisions. In Figure 3, the expert updates the target location as the
+6
+Table 2. Embodied reasoning (%). High denotes high reasoning effort. Bold marks the best open model shown. See
+Table 9 for all models.
+Model
+Thinking
+Avg.
+Point
+RefSp.
+RoboSp.
+W2P
+ERQA
+EmbSp.
+SAT
+BLINK
+Embodied foundation models
+ABot-ER-27B
+✗
+72.5
+61.3
+65.0
+72.7
+76.4
+50.5
+82.6
+82.0
+89.5
+RynnBrain-1.1-9B
+✗
+72.3
+62.3
+68.0
+71.4
+77.8
+47.2
+83.2
+77.7
+91.1
+Cosmos 3 Nano, 16B
+✗
+69.3
+71.3
+51.8
+65.7
+70.4
+47.0
+81.8
+73.3
+92.7
+Embodied-R1.5, 8B
+✓
+68.7
+72.8
+53.3
+72.6
+73.9
+41.5
+76.8
+72.3
+86.3
+Training stages (9B)
+Qwen3.5-9B
+✗
+66.5
+68.8
+51.7
+68.3
+65.0
+45.0
+76.4
+69.7
+87.1
+WoRV-0-Base
+✗
+74.9
+73.0
+64.0
+77.4
+78.1
+51.2
+83.0
+77.0
+95.2
+WoRV-0
+✗
+70.7
+64.9
+57.1
+69.1
+72.2
+50.0
+81.6
+78.0
+92.7
+General-purpose API models (for reference only)
+GPT-6 Astra
+High
+82.9
+78.3
+80.9
+74.1
+72.9
+78.8
+83.9
+97.7
+96.8
+GPT-6 Sol
+High
+75.8
+77.1
+67.4
+67.2
+64.6
+65.5
+81.3
+92.0
+91.1
+GPT-5.6 Sol
+High
+71.7
+70.4
+60.0
+63.0
+56.2
+64.8
+80.7
+88.3
+90.3
+covers move. When it is time to grasp, that record identifies the cover and the current image determines where
+to reach. After the fingers close, the measured gap provides evidence about the grasp. Each fact enters the
+record when the expert can first observe or infer it.
+What the policy can observe. The reactive expert can query simulator poses, joint states and contacts. We
+design labels that the policy can infer from images, calibration and robot feedback. When the wrist image and
+finger gap show a missed grasp, we record a new plan from the current state. We vary the wording of labels
+while preserving the order of events.
+Checking a demonstration. We remove observations after a decision and regenerate its label. A change
+reveals a dependence on future evidence. Separately, we replay recorded commands to check that the motions
+produce the intended task outcomes. We can generate new layouts and event sequences without annotating
+individual trajectories by hand.
+4.2
+Training Domains and Data Composition
+We choose three domains that vary what the model
+must learn from its observations (Table 1). LIBERO [28]
+varies where to reach and grasp. We resample lay-
+outs while preserving the instruction and its spatial
+constraints. Of 8,963 demonstrations, 6,552 start in
+resampled scenes across 38 tasks, 386 at official starts
+and 2,025 partway through an expert attempt (Sec-
+tion B). RoboMME varies how the robot learns what
+to do. An earlier cue can identify the target, a video
+can specify a motion, and the outcome of a previous
+Table 1. Robot training data. Candidates are LIBERO
+recordings, RoboMME scenes and Mind2Act layouts. Tasks
+and passes refer to retained demonstrations.
+Domain
+Tasks Candidates Retained Passes
+LIBERO
+40
+15,737
+8,963
+4
+RoboMME
+16
+15,987
+15,939
+3
+Mind2Act World
+28
+1,730
+1,492
+10
+Total
+84
+26,394
+action can determine whether to repeat it. Mind2Act World adds interactive rule discovery, motion prediction
+and coordinated manipulation. Our retained demonstrations cover 28 of its 30 tasks, while we evaluate on all
+30 (Section E.3).
+4.3
+Training WoRV-0
+Building WoRV-0-Base. Placing an object requires identifying free space and locating the target across views.
+We train Qwen3.5-9B on 1.1B curated tokens from about 30 sources covering grounding, spatial questions,
+video, motion and multiple views (Figure 5). With thinking disabled, average accuracy on eight ER benchmarks
+rises from 66.5% to 74.9%. WoRV-0-Base leads the open models up to 30B shown in Table 2, 2.4 points above
+7
+Figure 6. Batching and parallel execution. Panel (c) shows one of eight batches from the same length bucket.
+Each strip is a Mind2Act sequence, with ticks at response ends. Panel (b) shows G and (d) distributes A–H across four
+GPU groups.
+ABot-ER-27B and 0.9 below GPT-6 Sol at high reasoning effort.
+Joint robot training. We fine-tune all parameters of WoRV-0-Base on LIBERO, RoboMME and Mind2Act
+in a shared response format. To maintain spatial skills, we interleave ER examples, which account for 8% of all
+tokens and a quarter of supervised tokens. Only response tokens contribute to the loss. Training spans 4.23B
+tokens over 5,698 updates (Table 8).
+4.4
+Efficient Long-Context Training
+Mind2Act accounts for only 5.7% of demonstrations but 66.7% of training tokens because its episodes are long
+and we train on them for ten passes (Figure 5). On four tasks, every demonstration exceeds 384K tokens
+(Section E.3). At the 278,192-token context limit, we carry forward the memory entries, the active plan and the
+ten most recent turns during both training and inference. Long sequences can contain very little supervision.
+In sequence G, for example, only 403 of 113K tokens contribute to the loss (Figure 6b). We average the loss
+over supervised tokens in each update, so doubling their number halves the weight of each token. In an offline
+simulation with a fixed number of sequences per update, Mind2Act contributes 44.8% of supervised tokens
+but receives only 17.3% of the loss weight. Varying the batch size to target 46K supervised tokens per update
+restores its 44.8% share (Section C.2). To balance computation as well, we bucket sequences by length before
+forming batches, since attention cost grows quadratically with length. Within each update, we distribute
+sequences across four groups of eight GPUs, assigning the longest remaining sequence to the group with the
+fewest tokens so far (Figure 6c–d).
+5
+Experiments
+5.1
+Evaluation Setup
+We first test zero-shot transfer to memory tasks, then ask whether one WoRV-0 checkpoint can learn these
+skills while matching manipulation specialists. We compare robot control VLMs with prompted general-
+purpose VLMs, vision-language-action models (VLAs) and world action models (WAMs). We report success
+on RoboMME [8], LIBERO [28] and LIBERO-PRO [54]. Mind2Act World [16] assigns a score from 0 to 100
+with partial credit for progress. Mind tests reasoning and Act tests execution of specified operations. In the
+Mind2Act (M2A) suite, each action outcome informs the next decision. Mind and Act each contribute 25% to
+the overall score and M2A contributes 50% (Section E.3).
+8
+5.2
+Do Manipulation Skills Transfer to Memory Tasks?
+PEAR-Go solves 63.3% of LIBERO-PRO trials, which
+vary objects, positions, instructions or goals (Table 5).
+In RoboMME, the relevant information can arrive well
+before the robot has to act. We evaluate PEAR-Go,
+PEAR and SPAR on the same 800 RoboMME test
+episodes without training on RoboMME or providing
+subgoal annotations. Each model receives the initial
+video on tasks that provide one (Section E.2).
+Table 3. RoboMME test success (%). Columns cover
+Counting, Permanence, Reference and Imitation.
+Zero
+denotes zero-shot transfer and 1× denotes about 1,600
+demonstrations. Bold marks the best scores per family.
+Model
+Demos Cnt. Perm.
+Ref. Imit.
+All
+Robot control VLMs
+PEAR, 27B
+0
+5.0
+16.0
+46.0
+7.0
+18.5
+PEAR-Go, 27B
+0
+3.5
+6.5
+22.0
+3.5
+8.9
+SPAR-9B-CoSFT
+0
+0.0
+1.5
+7.0
+2.0
+2.6
+WoRV-0
+10× 97.0
+89.0 96.5 90.0 93.1
+General-purpose VLMs
+GPT-6 Astra
+0
+87.5
+97.0
+99.0
+85.0
+92.1
+VLAs and WAMs
+π0.5, no memory
+1×
+28.8
+17.0
+17.2
+8.8
+17.9
+LTM-π
+1×
+86.3
+57.2
+28.5
+58.7
+57.7
+PonderPounce
+1×
+74.7
+62.8
+72.2
+33.7
+60.8
+PonderPounce-WM
+1×
+84.8
+68.8
+72.0
+44.0
+67.4
+GPS-VLA
+1×
+85.3
+92.0
+81.7
+51.8
+77.7
+SimpleMemVLA
+1×
+87.5
+67.3
+79.7
+84.8
+79.8
+PonderPounce
+9×
+81.3
+80.2 92.7
+48.0
+75.5
+LTM-π
+10× 95.0
+84.0
+76.0 95.0 87.5
+Transfer depends on what the robot must re-
+member. PEAR solves 18.5% of episodes, PEAR-Go
+8.9% and SPAR-9B-CoSFT 2.6% (Table 3). All three
+perform best on Reference, where an earlier cue iden-
+tifies the target or the order of actions. For PEAR,
+this suite alone accounts for 92 of its 148 successes.
+It solves 46.0% of Reference episodes but only 9.3%
+across the other three suites. Counting is particu-
+larly difficult. All three models score at most 5%,
+while GPT-6 Astra achieves 87.5% without training
+on RoboMME [19]. Success under changes to a scene
+or instruction does not guarantee that a policy can
+track its own progress.
+5.3
+Can a 9B Model Learn to Reason and Remember?
+Success across four forms of memory. With 16K
+RoboMME demonstrations in joint training, WoRV-
+0 solves 745 of 800 test episodes (93.1%). Success
+reaches at least 89% in every suite. In particular, the
+model succeeds on 97.0% of Counting episodes and
+90.0% of Imitation episodes. These tasks demand
+different uses of history. In Counting, the robot must
+update its record as actions succeed or fail. In Imita-
+tion, it must retain how another agent performed the
+task before it takes its first action [8].
+Table 4. Mind2Act World Clean scores. M2A denotes
+the Mind2Act suite combining reasoning and execution.
+Bold marks the best validation scores and the best test
+scores per family. Validation uses 900 trials. Test uses 450
+for general-purpose VLMs and 4,500 for VLAs and WAMs.
+Model
+Split Mind
+Act M2A Overall
+Robot control VLMs
+WoRV-0
+Val.
+56.7 43.0 17.7
+33.8
+General-purpose VLMs
+GPT-6 Astra
+Test
+55.9 44.6 13.3
+31.8
+DeepSeek V4.1 Flash
+Test
+11.0
+11.8
+0.2
+5.8
+Gemini 4 Argon
+Test
+5.7
+13.2
+0.1
+4.8
+VLAs and WAMs
+HWM-0
+Test
+17.8 39.9 15.3
+22.1
+WAX
+Val.
+15.0
+35.6
+8.3
+16.8
+DM0.5
+Test
+13.0
+28.2
+5.2
+12.9
+InternW0-∆
+Test
+6.0
+20.9
+4.9
+9.2
+π0.5
+Test
+6.6
+16.7
+6.2
+8.9
+X-VLA
+Test
+2.1
+23.2
+0.9
+6.8
+GR00T-N1.7
+Test
+0.5
+8.4
+0.3
+2.4
+Comparison at a similar data scale. We also
+compare with policies trained on roughly ten times
+the original 1,600 demonstrations. LTM-π [39] scores
+87.5% overall. The largest difference is on Reference,
+where WoRV-0 scores 96.5% and LTM-π scores 76.0%.
+On Imitation the ordering reverses (90.0% vs. 95.0%).
+Remembering which object an earlier cue identified
+and reproducing how it was manipulated remain dis-
+tinct challenges.
+The largest gap is on Mind. On the same 900
+Clean validation layouts, WoRV-0 scores 33.8 overall versus 16.8 for WAX [40]. The two models differ by 41.7
+points on Mind (56.7 vs. 15.0). The gap is smaller on Act (43.0 vs. 35.6) and on M2A (17.7 vs. 8.3).
+Using earlier evidence. In Figure 2a, a display first assigns values to symbols and later presents an expression.
+The model retrieves the assignments, computes 796 and plans a sequence of three key presses. In Figure 2b,
+the robot must discover a mapping between four buttons and the directions of a slider. It observes that button
+three moves the slider right. After the slider resets, it uses that observation to move toward a new target.
+When it needs to move up, the model identifies the only button it has yet to map, tries it and records the
+9
+result. The reset clears the effect of the exploratory button presses on the slider, but the model can still use
+what it learned from them.
+5.4
+Can One Model Match Manipulation Specialists?
+Familiar tasks. The same checkpoint solves 89.8%
+of 2,000 standard LIBERO trials [28], compared with
+73.4% for PEAR and 76.5% for PEAR-Go (Table 5).
+The widest margin over PEAR-Go comes on LIBERO-
+Long, where the robot must complete several opera-
+tions in sequence (83.0% vs. 52.0%). PEAR-Go leads
+on LIBERO-Object (98.2% vs. 89.0%).
+Table 5. LIBERO and LIBERO-PRO success rates
+(%). Perturbations change objects, positions, language or
+tasks. Bold marks the best scores per family.
+LIBERO-PRO
+Model
+LIBERO Obj. Pos. Lang. Task Avg.
+Robot control VLMs
+PEAR, 27B
+73.4 60.2 57.5
+73.3 57.4
+62.1
+PEAR-Go, 27B
+76.5 59.7 56.7
+73.7 63.0
+63.3
+WoRV-0
+89.8 70.0 67.3
+87.0 61.9 71.5
+General-purpose VLMs
+GPT-6 Astra
+77.5
+–
+–
+–
+–
+73.1
+VLAs and WAMs
+OpenVLA-OFT
+97.1 27.6
+5.8
+59.0
+0.6
+23.3
+π0
+94.2 90.5
+0.0
+90.5
+0.0
+45.3
+OpenVLA
+76.5 93.0
+0.0
+97.3
+0.0
+47.6
+HABILIS Brain 0
+99.6 71.9 18.1
+93.0 21.5
+51.1
+RLDX-1.1
+97.0 83.5 11.1
+97.5 16.6
+52.2
+π0.5
+97.7 87.5 27.6
+96.4 26.7
+59.6
+SANA-Robot-AR
+– 89.0 47.7
+98.1 37.7 68.1
+Changing the scene or the instruction. Across
+8,000 LIBERO-PRO trials [54], WoRV-0 scores 71.5%,
+ahead of PEAR by 9.4 points and PEAR-Go by 8.2.
+GPT-6 Astra scores 73.1% [37].
+Concurrent work
+SPAR-9B [50] reports 80.25% in fast mode. When the
+scene changes, WoRV-0 leads PEAR-Go by 10.3 points
+on object changes and 10.6 on position changes. Two
+changes to the instruction have different effects. When
+the wording changes but the goal stays fixed, WoRV-
+0 leads PEAR-Go by 13.3 points. When the scene
+stays fixed but the instruction specifies a different
+goal, PEAR-Go leads by 1.1 points.
+5.5
+Training and Inference Efficiency
+Robot training. Joint supervised training from WoRV-0-Base across all three domains takes 401 H200
+GPU-hours. For reinforcement learning on LIBERO alone, PEAR uses 33K H100-hours (about 82× as many
+GPU-hours) and PEAR-Go uses 3K B200-hours [3]. These totals count GPU-hours across different accelerator
+types (Section C.3).
+Token usage and prefix caching. Across all 8,000 LIBERO-PRO episodes, WoRV-0 generates 1.73K tokens
+per episode, versus 14.4K for PEAR-Go and 72K for PEAR [3]. On the input side, because WoRV-0 runs as a
+multi-turn conversation, each call appends the new observation to an unchanged prefix of prior turns; across all
+856 calls in our 60 timed trials, prefix caching hits 93.8% of input tokens, leaving prefill largely to the newly
+appended turn.
+Model time.
+Across 60 LIBERO-PRO episodes,
+WoRV-0 averages 6.78 seconds of model time per
+episode on one H100 (Table 6). For PEAR on two
+H100s, Hu et al. [15, Table 6] report a mean of 568.1
+seconds per episode across the same 60 tasks, about
+84× as long.
+Table 6.
+LIBERO-PRO inference (means over 60
+episodes).
+Calls and generated tokens are per episode;
+PEAR and RoMA follow [15]. Bold marks the best values.
+Model
+H100s Calls Tokens s/call s/ep.
+PEAR 27B
+2
+13.5 44,000 42.23 568.1
+PEAR-Go 27B
+2
+19.5 12,466
+7.35 143.5
+RoMA 27B
+2
+23.1
+8,700
+4.75 109.9
+GPT-6 Astra
+– 12.3 10,293 18.18 223.0
+WoRV-0
+1
+14.3
+1,858
+0.48 6.78
+We also timed PEAR-Go on two H100s over the same
+60 trials as WoRV-0, summing input processing and
+generation time across calls. PEAR-Go averages 143.5
+seconds per episode. With a mean of 1,858 generated
+tokens per episode, WoRV-0 produces about one sev-
+enth as much text as PEAR-Go on these trials. Most
+of the 21× difference comes from time per call. PEAR-Go makes 1.4× as many calls per episode (19.5 vs. 14.3),
+but each call takes 15× as long on average (7.35 vs. 0.48 seconds). Median model time per episode is 2.98
+seconds for WoRV-0 and 113.6 for PEAR-Go. On the same tasks, GPT-6 Astra makes the fewest calls (12.3)
+but takes 223.0 seconds per episode through its API.
+10
+6
+Discussion and Limitations
+What to record in a demonstration. The same physical action can require different reasoning depending
+on when and how the relevant information becomes available. A robot may identify a grasp target from the
+current observation, recall a target identified by an earlier cue or infer which object to grasp from the outcome
+of a previous interaction. Recording when the expert acquires this information and how it guides subsequent
+decisions provides supervision for both memory and reasoning. Varying the availability of such information
+offers a way to introduce different cognitive demands into existing manipulation tasks while preserving their
+physical goals.
+Combining reasoning and action. Although WoRV-0 performs relatively well on tasks that primarily
+require reasoning or manipulation, its performance drops considerably when both capabilities are required. On
+Mind2Act World, WoRV-0 scores 56.7 on Mind and 43.0 on Act, compared with only 17.7 on the combined
+Mind2Act suite. This gap suggests that coordinating reasoning and execution remains a challenge. For example,
+even an accurate prediction of a moving target’s future position can lead to a failed placement if the arm arrives
+too early or too late. Such errors can accumulate over successive actions, particularly in the combined suite,
+where tasks tend to involve longer interactions [16]. Bridging the gap between reasoning and execution over
+extended interactions remains a key direction for future research.
+Scope of transfer. The evaluation of WoRV-0 spans three simulation domains, all of which are represented
+in the training data. Within these domains, LIBERO-PRO tests generalisation to changes in object layouts
+and task goals while keeping the robot and its control interface fixed. Transferring these capabilities to
+physical robots introduces additional challenges, particularly for tasks that require precise timing. In Mind2Act
+World, the simulator pauses while the model generates a response, whereas in physical environments, the scene
+continues to evolve during inference. An important direction for future work is to evaluate how well WoRV-0
+generalises across robot embodiments and coordinates reasoning and action under real-time constraints.
+7
+Conclusion
+We have shown that a compact vision-language model can learn to remember, reason and act during robotic
+manipulation through supervised learning on simulated experience. WoRV-0 brings these capabilities together
+in a single 9B model that controls robots through its native text interface.
+A central idea behind WoRV-0 is that demonstrations can teach a model how to make decisions as well as how
+to move. The evidence that determines a robot’s next action may have appeared many steps earlier, or the
+robot may have to act to discover it. Our data engine records what an expert learns through interaction, which
+facts it carries forward and how new evidence changes its plan. At each decision, the expert can draw only on
+information available up to that point. We train WoRV-0 to express its reasoning and the resulting motion in a
+single response. With Adaptive Keypose, the model can plan several movements ahead while deciding when to
+observe the scene again. It can then use that observation to continue or revise a movement already in progress.
+With 26K simulated demonstrations and 401 H200 GPU-hours of supervised robot training, a single checkpoint
+achieves 93.1% success on RoboMME, scores 33.8 on the Mind2Act World Clean validation split and reaches
+71.5% success on LIBERO-PRO. These evaluations ask the same model to track events over time, infer rules
+through interaction and adapt its movements to changes in the scene or instruction. On LIBERO-PRO, WoRV-0
+outperforms PEAR by 9.4 percentage points while using roughly 1/82 of its reported robot training GPU-hours
+and 1/84 of its reported model time per episode.
+These results raise a natural question. How far can native robot control scale with the breadth and complexity
+of simulated experience? The 84 tasks studied here vary in how long the robot must retain what it learns and
+how often it must revise its plan. Our data engine lets us vary these demands even when the physical goal
+stays fixed. This opens a way to test which kinds of experience help a robot apply what it has learned to
+unfamiliar tasks.
+11
+Author Contributions
+Project Lead
+Suhwan Choi♦led the WoRV-0 project, defining its research direction and model capabilities. He developed WoRV-0-
+Base and led the design of the data engine and Adaptive Keypose. He designed the joint training mixture, developed
+the long-context training infrastructure and token-budget batching, and led model training and evaluation.
+Core Contributors
+Jaeyoon Jung♦helped shape the research direction and led the RoboMME experiments. He contributed to Adaptive
+Keypose development, training data format refinement, and reasoning annotations. He also conducted multi-task
+training experiments and analyzed failure modes on RoboMME and Mind2Act World.
+Seonghu Jeon♦led the LIBERO-PRO experiments. He refined the training data format for LIBERO, analyzed failure
+modes, and conducted ablation studies on Adaptive Keypose. He also led the project’s overall branding, typography,
+and visual design.
+Woojin Cheong♦helped conduct the Mind2Act World experiments and analyzed failure modes. He improved the
+Mind2Act expert and training data format to better connect memory, reasoning, and planning, and conducted ablations
+on their integration with Adaptive Keypose in Mind2Act World.
+MinSeo Kim♦improved the LIBERO expert used to generate training demonstrations, trained and evaluated LIBERO
+models, and analyzed failure modes on LIBERO-PRO. She also contributed to figures and manuscript writing.
+Contributors
+Tongmin Kim contributed to research discussions, Adaptive Keypose experiments, and manuscript depvelopment.
+Jin Hyeon Kim contributed to research discussions, manuscript development, and the review of Adaptive Keypose
+experiments.
+Junsu Kim contributed to research discussions, Mind2Act World evaluation, and manuscript review.
+Kyochul Jang contributed to research discussions, manuscript development, and review of effective long-term training.
+Junhyeok Choi contributed to research discussions, manuscript development, and the survey of reasoning and action
+benchmarks.
+Hyunkoo Lee contributed to the guidelines for reasoning labels, research discussions, and manuscript development.
+Research Supervision
+Seungryong Kim† advised the project and supervised participating researchers.
+Youngjae Yu† advised the project and provided detailed feedback on the experiments and manuscript.
+Sunghwan Hong♦† provided extensive research feedback throughout the project, advising on research strategy,
+evaluation and the framing of the paper.
+Yunsung Lee♦† initiated and led the research programme behind WoRV-0, set its high-level direction and milestones,
+coordinated the teams and supervised the research.
+Acknowledgements
+We are especially grateful to Chris Choi, CEO of MAUM.AI, for championing and supporting this research. We thank
+Junggun Lee, Sunhoo Kim, Myunchul Joe, Sungmin Kim, Taeseok Kim, Minjae Ko and Samwoo Seong for
+supporting the broader research programme across robot systems, data collection, simulation and partnerships. We also
+thank Jihun Moon, Chaeyun Kim, Sungwoong Kim, Jisang Han, Giyeong Oh, Junyoung Seo and Jaewoo
+Jung for helpful discussions and insights. We thank Jiwon Kang and Jaeeun Lee for their help organising the early
+data annotation effort.
+This work was supported by Institute of Information & communications Technology Planning & Evaluation (IITP)
+grant funded by the Korea government (MSIT) (No. RS-2026-25522885, Development of a World Foundation Model for
+Training and Deployment of Physical AI Systems).

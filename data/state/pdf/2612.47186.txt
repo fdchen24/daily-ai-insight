@@ -1,0 +1,917 @@
+WorldBind: Surfel-Anchored Memory for Persistent World Generation
+Zijie Wu1,2
+Wenbo Hu2†
+Wangbo Yu2
+Kunhao Liu2
+Menghan Xia1
+Ying Shan2
+Xiang Bai1∗
+1Huazhong University of Science and Technology
+2ARC Lab, Tencent IEG
+https://jarrentwu1031.github.io/WorldBind
+Multi-Cycle Revisit Consistency
+Input Frame (F0)
+1st Visit to Region A (F125)
+5th Revisit to Region A (F845)
+Fine-Grained Detail & Text Preservation
+Input Frame (F0)
+Oblique Novel View (F224)
+Explore New Region (F256)
+Input Frame Revisit (F320)
+Input Frame Revisit (F960)
+Figure 1. WorldBind maintains a surfel-anchored 3D memory via 2D association and historical keyframe anchoring for persistent world
+generation. It preserves fine-grained details and legible text across oblique novel views and revisits after out-of-view excursions, while
+suppressing closed-loop drift across multi-cycle revisits to both the initial view and explored regions.
+Abstract
+Generating persistent scenes across viewpoint changes in
+video world models requires memory that can reliably con-
+solidate generated observations. Existing explicit 3D mem-
+ories associate surfaces by noisy 3D proximity and suffer
+from false splits/merges and in-place overwriting, whereas
+retrieval-based memories lack consistent 3D surface align-
+ment across novel views and accumulate drifted revisit obser-
+vations that contaminate future rollouts. We present World-
+Bind, a video world model equipped with a hybrid surfel-
+anchored memory that couples explicit 3D surfel geometry
+with historical keyframe textures. Rather than relying on
+metric 3D alignment, our approach tracks surface correspon-
+dences in 2D space, updates 3D surfel geometry only when
+multi-view rays are consistent, and anchors appearance
+to trusted earlier keyframes, which are backward-warped
+through surfel depth to synthesize geometrically aligned
+conditioning views. Across controlled memory corruptions,
+multi-cycle revisits, and long-horizon roaming benchmarks,
+WorldBind suppresses closed-loop drift, maintains a com-
+pact memory footprint, and outperforms existing explicit 3D
+and retrieval-based systems.
+†Project lead.
+∗Corresponding author.
+1. Introduction
+Long-horizon world models must maintain a persistent scene
+across viewpoint changes beyond short temporal context.
+Existing memory system designs pursue this goal along two
+primary paradigms, explicit 3D memory and retrieval-based
+memory, yet both progressively degrade over long rollouts,
+albeit for complementary reasons.
+In explicit 3D memory [26, 43, 53, 76, 101], observations
+are lifted into 3D to maintain a spatial cache or fused global
+map for spatially aligned conditioning. However, because
+generated frames inevitably suffer from pose–content mis-
+match, monocular depth errors, and photometric drift, deter-
+mining whether a newly generated region depicts an already
+stored surface by proximity in predicted 3D space is inher-
+ently fragile: tight geometric supports miss prior surfaces
+and spawn duplicate layers (false splits), whereas relaxed
+supports collapse distinct structures (false merges). Further-
+more, unconditionally updating fused 3D state with drifted
+observations overwrites clean geometry and appearance.
+Conversely, retrieval-based memory [36, 52, 57, 86, 91]
+avoids fragile global 3D fusion by storing generated views or
+features in a history pool and retrieving relevant context for
+the target camera. Yet without global surface consolidation,
+retrieved context lacks consistent 3D alignment across novel
+viewpoints, while unmerged history accumulates redundant
+1
+arXiv:2612.47186v2  [cs.CV]  30 Dec 2026
+and drifted observations over long rollouts that contaminate
+subsequent generation.
+We argue that overcoming both failure modes requires
+a hybrid design that couples explicit 3D surface geometry
+with historical keyframe appearance via two complementary
+mechanisms: (1) 2D surface association to resolve the sur-
+face matching problem of explicit 3D fusion, and (2) histori-
+cal keyframe anchoring to prevent the in-place overwriting
+and revisit contamination that plague explicit and retrieval-
+based memories alike. First, rather than requiring two obser-
+vations to align in noisy predicted 3D space, 2D association
+can reliably determine whether a generated region observes
+an existing physical surface despite pose, depth, and mod-
+erate photometric drift. Second, because each closed-loop
+regeneration pass compounds drift, earlier observations of
+a surface remain free of accumulated multi-cycle drift com-
+pared with later revisits. Once a revisited surface is matched,
+anchoring its appearance to trusted earlier keyframes (with-
+out overwriting prior textures or admitting drifted revisit
+frames into the pool) and updating 3D rays only when multi-
+view constraints agree suppresses generation drift across
+multi-cycle revisits while keeping memory compact (Fig. 1).
+We realize these principles in WorldBind, a video world
+model built on a surfel-anchored 3D memory. Surfels act
+as persistent surface anchors whose 3D positions are trian-
+gulated from accumulated viewing rays, while keyframes
+preserve intact, high-resolution historical textures. During
+memory writing, predicted geometry retrieves visible can-
+didate surfels, and two-stage 2D association (short-range
+tracking and keyframe fallback matching) binds current re-
+gions to existing surfels. A geometric ray-consistency gate
+then decides whether an accepted match updates the surfel’s
+3D ray system or binds the 2D observation without perturb-
+ing geometry, while only unexplained regions spawn new
+surfels and trigger selective keyframe promotion. During
+memory reading, visible surfels rasterize query-view depth
+and vote for their anchored keyframes, whose textures are
+occlusion-tested and backward-warped into the query cam-
+era to condition world generation.
+Our experiments validate this design across both con-
+trolled memory evaluations and end-to-end closed-loop
+world generation, demonstrating that our approach consis-
+tently suppresses drift accumulation, maintains compact
+memory across repeated revisits, and outperforms existing
+explicit 3D and retrieval-based memory systems. Our contri-
+butions are threefold:
+• We diagnose why existing world memories amplify closed-
+loop drift: explicit 3D memory suffers from fragile 3D-
+proximity surface association and in-place overwriting,
+whereas retrieval-based memory accumulates and retrieves
+drifted revisit frames without surface consolidation.
+• We introduce WorldBind and its surfel-anchored memory
+that resolves surface association via split-gated 2D match-
+ing and prevents drift contamination by anchoring surfaces
+to trusted earlier keyframes.
+• Across controlled backend corruptions and 961-frame
+closed-loop world generation, our method achieves sub-
+pixel revisit stability, compact memory footprint, and state-
+of-the-art long-horizon roaming performance (full bench-
+mark results in the Suppl.).
+2. Related Work
+Interactive World Models and Explicit 3D Memory. Re-
+cent video world models turn video diffusion [62] into
+interactive simulation [2, 7, 13, 48, 49, 65] by combin-
+ing streaming autoregressive generation and rollout distilla-
+tion [9, 20, 27, 32, 41, 54, 55, 58, 82, 94, 97, 102, 104] with
+action or camera control [3–5, 18, 19, 37, 70, 80, 89, 90, 95]
+for long-horizon exploration [1, 11, 14, 17, 24, 28, 34, 44–
+46, 59, 61, 64, 72, 87, 96, 98, 103]. Because streaming con-
+text and camera conditioning alone cannot preserve scene
+content once regions leave the local window, explicit 3D
+memories lift observations into 3D or warp history views
+along target poses [26, 35, 43, 53, 61, 71, 76, 81, 85, 90,
+100, 101], drawing on classical point, voxel, and surfel map-
+ping [16, 22, 74]: GEN3C [53], Voyager [26], and World-
+Stereo [100] maintain incrementally updated point clouds
+or geometric memories to guide target-view generation; Sp-
+Mem [76] and OctWorld [43] fuse observations into TSDF
+volumes or octree maps; and Spatia [101] updates a persis-
+tent point-cloud memory across generation rounds. However,
+these methods rely on predicted 3D proximity or append-
+only caching during write-back: under coupled pose and
+depth errors in generated frames, geometry-based associ-
+ation produces false splits and false merges, while uncon-
+strained in-place updates feed drift back into future rollouts.
+Retrieval-Based World Memory. A second line of work
+stores past frames, patches, or tokens in a history pool and
+selects relevant context via frustum overlap, surface index-
+ing, correspondence routing, or patch reprojection [8, 11,
+12, 21, 23, 36, 47, 50, 52, 57, 59, 78, 79, 83, 84, 86, 88, 92],
+or aggregates retrieved views through multi-view 3D en-
+coders [25, 29, 30, 60, 66, 73, 91]. Other implicit approaches
+compress history into recurrent, state-space, or distilled
+memory tokens [10, 38, 51, 56, 69, 75, 77, 93, 96]. Al-
+though VMem [36] also maintains surfels alongside stored
+views, it uses predicted 3D surfels merely as a view-retrieval
+index and feeds whole retrieved frames into attention, while
+unmerged history pools [36, 57, 91] accumulate drifted re-
+visit frames over long rollouts. In contrast, our method
+associates surfaces in 2D space, refines surfel geometry via
+ray-gated triangulation, and uses the resulting 3D surfels to
+occlusion-test and backward-warp trusted earlier keyframes
+into geometrically aligned target views.
+2D Correspondence and Multi-View Geometry. Dense
+2
+(b) Surfel-Anchored Memory Write-Back
+History Frames
+Past Chunks
+Recent History
+Generated Frames
+Surfel Memory (Geometry)
+Keyframes (Texture)
+…
+Query Camera
+Query Depth
+Render
+Backward Warp
+Memory Readouts
+Surfel-Voted Anchored Views
+Memory
+Recent
+Noise
+Generated Frames
+RGB + Depth
+2D Association
+Ray-Consistency Gate
+Pass
+Fail
+Triangulate & Update
+3D Surfels
+Bind 2D Identity Only
+Updated Memory
+Retained RGB
+Historical Appearance
+Keyframe Admission
+Video DiT
+Feed Forward
+Cross-Attention
+Camera Conditioning
+Self-Attention
+VAE Encoder
+(a) Memory Readout & Video Generation
+Figure 2. Overview of WorldBind. (a) During readout and generation, our surfel memory renders query-view depth and votes for anchored
+historical keyframes, which are backward-warped, encoded, and concatenated with recent history and noise tokens to condition the Video
+DiT. (b) During write-back, generated frames are associated with existing surfels via 2D association, filtered by a ray-consistency gate before
+updating 3D surfel geometry, and selectively admitted into the historical keyframe pool.
+optical flow, feature matching, and point tracking [15, 31,
+63, 99] establish pixel-level 2D correspondence across views
+and time, while feed-forward geometry estimators [33, 39,
+66–68] predict dense depth, pointmaps, and camera poses
+directly from image streams. Building on these advances, we
+integrate 2D correspondence with multi-view ray constraints
+to associate revisited surfaces and gate 3D surfel updates
+during closed-loop world generation.
+3. Surfel-Anchored 3D Memory
+3.1. Drift-Amplifying 3D Write-Back
+Generated Observations Are Not Metric Measurements.
+At step t, the world model generates an image It for cam-
+era Pt with predicted depth Dt, lifting a pixel p to 3D via
+xt(p) = π−1(p, Dt(p); Pt). Unlike metric sensors where re-
+peated views of a static surface i agree at its true location x∗
+i ,
+generated frames exhibit pose–content mismatch, depth er-
+rors, and photometric drift, yielding displaced 3D estimates
+xt(p) = x∗
+i + ∆xt(p) and drifted appearance It(p).
+3D Proximity Does Not Reliably Associate Surfaces.
+Append-only caches [53, 69] store every observation as new
+state, accumulating duplicate layers whenever ∆xt(p)̸ = 0.
+Fusion-based memories [43, 76, 101] instead merge an ob-
+servation into state i within a 3D radius ∥xt(p) −xi∥≤τ.
+Under coupled pose and depth errors, ∥∆xt(p)∥> τ misses
+prior support and spawns duplicate surfaces (false split),
+whereas enlarging τ collapses distinct nearby structures
+(false merge); moreover, unconditional updates overwrite
+clean history with drifted It(p).
+Write-Back Closes the Feedback Loop. With R, G, and U
+denoting memory readout, generation, and update on persis-
+tent memory Mt, the closed loop evolves as
+Ct = R(Mt−1, Pt),
+It = G(Pt, Ct),
+Mt = U(Mt−1, It, Dt, Pt).
+(1)
+Any false split, false merge, or appearance corruption written
+into Mt degrades Ct+1 and compounds across rollout steps.
+Breaking this feedback loop requires: (i) associating surfaces
+in 2D space rather than by predicted 3D proximity; (ii) gating
+3D geometric updates by multi-view ray consistency while
+anchoring appearance to trusted earlier keyframes (Sec. 3.3);
+and (iii) using 3D surfel geometry for candidate retrieval and
+occlusion-aware readout (Sec. 3.4).
+3.2. Method Overview
+Our memory couples a global 3D surfel map with retained
+historical keyframes (Fig. 2). Each surfel stores 3D geometry
+(position, normal, radius, and a multi-view ray accumula-
+tor) alongside 2D correspondence anchors, while keyframes
+3
+Stage 1: Short-Range Track
+Preceding Frame 𝑰𝒕"𝟏
+Current Write Frame 𝑰𝒕
+Stage 2: Keyframe Fallback
+Top-𝑴Historical Keyframes
+Figure 3. Two-stage 2D association. Stage 1 tracks overlapping
+regions from the preceding write frame It−1, while Stage 2 matches
+remaining visible surfels from the top-M keyframes.
+preserve intact historical RGB textures. Write-back uses
+2D association and a ray-consistency gate to bind surfaces
+and update 3D surfels (Sec. 3.3), whereas readout rasterizes
+surfel depth and backward-warps surfel-voted keyframes to
+condition the world model (Sec. 3.4).
+3.3. Surfel-Anchored Memory Write-Back
+Two-Stage 2D Association. Given a generated frame It at
+camera Pt, we estimate its depth Dt via streaming DA3 [39],
+align its global scale to the rendered surfel depth ˆDt, and
+extract the visible surfel set Vt from the rasterized index map
+Jt. To determine whether regions in It re-observe existing
+surfaces or expose new ones without relying on noisy 3D
+proximity, we match in 2D image space using UFM-G [99].
+Each surfel i tracks two 2D anchors: a short-range anchor
+(tlast
+i , plast
+i ) at its most recent matched frame, and a long-range
+anchor (ki, pkf
+i ) on an associated keyframe (surfels spawned
+on a non-keyframe are bound at birth to the latest keyframe
+via cycle-consistent 2D flow).
+As shown in Fig. 3, association proceeds in two stages:
+(1) short-range tracking tracks surfels seen in the preced-
+ing write (tlast
+i
+= t −1) from It−1 to It, where view-
+point change is small; (2) long-range fallback matches
+remaining visible surfels in Vt (including re-entering sur-
+faces) from the top-M keyframes covering the most un-
+matched visible surfels. For a source anchor pa
+i in view
+Ia (a ∈{t −1, ki}), the predicted match qi = Φa→t(pa
+i )
+is accepted if it passes co-visibility confidence, forward–
+backward consistency ∥Φt→a(qi) −pa
+i ∥2 ≤ϵfb, and a loose
+projection window ∥π(xi; Pt) −qi∥2 < τproj. Unmatched
+visible surfels in textureless regions whose aligned depth Dt
+agrees with ˆDt are also claimed to prevent duplicate spawn-
+ing, while leaving their 2D anchors unchanged so projection
+noise never seeds future tracking.
+Split-Gated Geometric State Update. A valid 2D match
+confirms surface identity, yet pose–content mismatch or lo-
+cal distortion in It may still corrupt its 3D viewing ray.
+Rather than unconditionally fusing every matched ray, we
+decouple 2D association from 3D geometry update via a
+ray-consistency gate (Fig. 2b). For an associated observa-
+tion j with camera center oij, unit ray dij, and aligned
+depth tij, we check whether the ray is geometrically con-
+sistent with both the surfel’s birth ray and its current 3D
+position xi, requiring bounded angular skew distance to the
+birth ray and a bounded depth-normalized point-to-ray resid-
+ual ∥P⊥(dij)(xi −oij)∥2/tij ≤τray, where P⊥(dij) =
+I −dijd⊤
+ij. If the gate passes, the observation updates the
+surfel’s 3D position by accumulating normal-equation terms
+that combine multi-view ray triangulation (w⊥) with a weak
+depth prior (w∥≪w⊥):
+Aij = w⊥P⊥(dij) + w∥dijd⊤
+ij,
+bij = Aijoij + w∥tijdij,
+(2)
+yielding Ai ←Ai +Aij, bi ←bi +bij, and xi = A−1
+i bi.
+If the gate fails, we bind the 2D identity only (updating
+plast
+i
+= qi and marking the surface as explained) while freez-
+ing (Ai, bi) so transient geometric drift never corrupts the
+3D map. Accepted matches from different host views that
+land within a tight pixel neighborhood and agree in depth
+and birth-ray geometry are merged into the older surfel.
+Historical Appearance Anchoring and Map Growth. To
+prevent photometric drift from overwriting clean history,
+we anchor appearance to immutable historical observations
+rather than blending colors into a mutable texture. A write
+frame becomes a keyframe if it is the first write, if its pose
+exceeds (τtrans, τrot) from all existing keyframes, or if newly
+uncovered regions exceed a fraction τnew of an 8 × 8 im-
+age grid. Keyframes retain their full RGB images intact
+and update ki for correspondence-confirmed surfels (while
+preserving their birth keyframe), whereas non-keyframes
+are released after short-range tracking so persistent texture
+memory scales only with promoted keyframes. Grid cells
+spawn new surfels only when they have valid depth and are
+explained by neither an accepted association footprint nor
+ˆDt, while multi-scale surfel refinement and free-space visi-
+bility carving maintain surface resolution and prune spurious
+geometry over time (see the Suppl. for map maintenance
+details and fixed hyperparameter settings).
+3.4. Memory Readout and World Generation
+Query-View Geometry. For a query camera Pq, a spatial
+voxel index retrieves surfels intersecting the viewing frustum.
+We rasterize their oriented tangent disks with a resolution-
+aware z-buffer to obtain query depth ˆDq and surfel-index
+map Jq. Edge-aware depth filtering then closes small inter-
+disk gaps on continuous surfaces while preserving occlusion
+boundaries, before back-projecting each valid pixel p to a
+3D query point Xq(p) = π−1(p, ˆDq(p); Pq).
+Surfel-Anchored Historical View Selection.
+To color
+Xq(p), we form a candidate keyframe pool from the closest
+keyframes in camera pose, augmented by the top keyframes
+receiving the most votes from visible surfels in Jq (each
+voting for its birth keyframe and latest correspondence-
+confirmed keyframe ki, with ties broken in favor of earlier
+keyframes). For each candidate keyframe k, we project
+4
+GEN3C
+OctWorld
+Lyra2.0
+WCrafter
+Spatia
+VMem
+MG3.5
+Ours
+1st Visit
+Revisit 4
+Revisit 7
+1st Visit
+Revisit 4
+Revisit 7
+Figure 4. Repetitive revisit and memory dynamics. Top: Qualitative progression across 7 revisits (961 frames). Bottom: Quantitative
+evolution across revisit passes: (a) closure drift, (b) revisit self-PSNR, (c) global camera control (single Pass-1 alignment, no per-cycle
+refitting), and (d) persistent memory. Spatia uses last-valid carry-forward after early OOM/timeout truncation; VMem’s high self-PSNR
+reflects blur collapse under stalled camera motion (Sec. 4.2.1).
+Xq(p) into Pk and compare its depth against keyframe
+k’s map-aligned depth to reject occluded samples.
+We
+then greedily select up to Kmax keyframes that maximize
+newly covered query pixels weighted by pose proximity, and
+backward-warp their RGB observations in selection order:
+ˆIq(p) = Ik(π(Xq(p); Pk)) .
+(3)
+Beyond primary visible regions, pixels whose visible surfel
+is explicitly anchored to keyframe k admit a widened occlu-
+sion tolerance during warping so confirmed 2D associations
+tolerate modest 3D geometric drift, while remaining unob-
+served regions are filled via pull–push completion before
+VAE encoding (see the Suppl. for readout details).
+Causal World-Model Conditioning. We integrate our mem-
+ory with a chunked video world model [91, 94] while strictly
+preserving the causal loop in Eq. 1. Each 33-frame gener-
+ated chunk corresponds to nine latent-aligned frame slots
+s ∈{0, . . . , 8} (strided every four video frames). Before
+generating chunk c, we query the memory at its target camera
+slots (2, 4, 6, 8), encode the four rendered RGB conditions
+with the video VAE, and supply the resulting four latent
+frames as long-term spatial memory tokens alongside the
+model’s short- and mid-range temporal context (the first
+chunk uses zero memory tokens). Only after chunk c is
+generated do we estimate streaming DA3 depths across its
+nine slots (fixing the global depth-to-pose scale on the initial
+chunk) and write slots (0, 4, 8) into the surfel map.
+4. Experiments
+4.1. Experimental Setup
+Implementation Details. We build our world model on
+Helios-base [94] with UCPE [95] relative-camera attention,
+generating 33-frame chunks at 640 × 384 resolution condi-
+tioned on 4 prepended latent memory frames and short/mid-
+range FramePack [97] history. Initializing from the camera-
+conditioned base checkpoint of WorldCrafter [91] (without
+a memory module), we curate paired memory-conditioning
+data from 6,011 DL3DV [40] videos (disjoint from evalua-
+tion scenes) annotated with DA3 [39] camera poses/depths
+and Qwen2.5-VL [6] captions, render causal memory views
+from preceding chunks (Sec. 3.4), and fine-tune a rank-
+128 DiT LoRA and the UCPE branch for 10,000 steps on
+32 GPUs. Our surfel-anchored 3D memory operates at
+5
+GEN3C
+OctWorld
+Lyra2.0
+WCrafter
+Spatia
+VMem
+MG3.5
+Ours
+Input (F0)
+Oblique View (F860)
+Input Revisit (F960)
+Input (F0)
+Oblique View (F860)
+Input Revisit (F960)
+Figure 5. Qualitative comparison on ORBIA long-horizon roaming across input view (F0), oblique view (F860), and long-range revisit
+(F960). Panels are uniformly scaled for display (stretching VMem’s native 576 × 576 intrinsics-adapted center crop; evaluation uses native
+resolutions). Matrix-Game 3.5’s yellow indices (0/900/1004) reflect its 80+4 lookahead numbering (j(0) = 0, and j(t) = t+4⌊(t−1)/80⌋
+for t ≥1); padding is stripped before evaluation to align with F0/F860/F960.
+Table 1. Closed-loop world generation comparison on repeated revisits (left) and ORBIA [42] long-horizon roaming (right; full results in
+the Suppl.). ∗2-frame buffer retaining initial seed and latest frame; †shares our base generator; ‡inflated by low-frequency blur collapse and
+stalled camera (Cam. 17.30); §OOM/timeout truncations use last-valid carry-forward. Bold / underline: best / second-best.
+Repeated Revisits (7 Cycles, 16 Trajectories)
+Long-Horizon Roaming on ORBIA (32 Trajectories)
+System
+Memory Paradigm
+PSNRr=7 ↑PSNRmean ↑Driftr=7 ↓Driftmean ↓Cam.r=7 ↑Mem. (MB)↓Cam.↑Qual.↑Inp.↑Rev.↑Geom.↑Temp.↑Overall↑
+GEN3C [53]
+RGB-D View Cache
+12.06
+12.16
+213.74 px
+197.13 px
+49.67
+7.86∗
+70.34
+67.85
+73.26
+64.12
+61.75
+78.13
+70.09
+Spatia§ [101]
+Updatable Point Cloud
+13.67
+14.15
+91.05 px
+80.99 px
+33.00
+107.85
+63.71
+72.33
+72.83
+66.35
+65.47
+74.73
+69.42
+OctWorld [43]
+Octree / OctMap 3D
+12.17
+12.48
+74.26 px
+73.80 px
+73.87
+1767.81
+57.40
+71.20
+61.98
+47.15
+54.50
+74.69
+63.45
+VMem [36]
+Surfel-Indexed Views
+24.81‡
+25.54‡
+3.40 px
+2.59 px
+17.30
+622.33
+37.23
+67.59
+64.19
+77.13
+66.02
+74.89
+61.92
+Lyra 2.0 [57]
+Correspondence Routing
+13.57
+13.79
+56.97 px
+49.35 px
+76.97
+170.99
+77.54
+73.01
+66.73
+65.56
+61.24
+83.08
+73.61
+WorldCrafter† [91]
+Implicit RepEncoder
+14.45
+16.32
+62.53 px
+37.54 px
+84.26
+68.57
+88.68
+75.64
+76.57
+81.49
+67.62
+88.21
+81.29
+Matrix-Game 3.5 [52] 3D Patch + Warped PRoPE
+14.55
+16.00
+19.18 px
+16.45 px
+72.38
+447.44
+82.89
+75.15
+72.04
+70.65
+64.82
+85.80
+77.42
+Ours
+Surfel-Anchored Memory
+24.82
+25.09
+0.33 px
+0.46 px
+93.99
+9.43
+89.90
+77.04
+77.09
+83.36
+70.28
+89.14
+82.64
+640 × 384 on an 8 ×8 spawn grid using streaming DA3 [39]
+depth and UFM-G [99] matching without learned memory
+parameters (see the Suppl. for full implementation details).
+Benchmarks and Evaluation Tracks.
+Track A (Closed-loop world generation): We evaluate
+(1) multi-cycle repeated revisits across 16 scene–trajectory
+cases spanning Forward–Backward, Lateral+Yaw, and Yaw-
+90◦motions over 7 full revisit cycles (961 frames per video);
+to prevent first-frame attention-sink shortcuts, each trajectory
+begins with a 90◦in-place rotation so the initial frame leaves
+the field of view before repeatedly revisiting newly generated
+regions. We further evaluate (2) long-horizon roaming on
+32 paired cases from the ORBIA benchmark [42] (16 short
+357-frame and 16 linked long 961-frame trajectories), deter-
+ministically sampled with a fixed random seed via stratified
+balancing across all six trajectory templates and scenes.
+Track B (Controlled memory-backend evaluation): To
+isolate memory backends from generator differences, all
+backends receive the exact same observation stream, write
+schedule, and held-out read queries. We evaluate (1) causal
+readout quality (single forward pass without revisits) and
+backend efficiency, and (2) multi-pass revisit robustness
+across three severity levels of camera-pose, depth-scale, and
+photometric write drift when queried at clean held-out views.
+Metrics. In Track A, we evaluate repeated-revisit consis-
+tency using revisit self-PSNR, median correspondence drift
+(px) on forward–backward consistent pixels, global OR-
+BIA camera control (Cam., single Pass-1 alignment, no per-
+cycle refitting), and resolution-normalized persistent mem-
+ory (MB); for long-horizon roaming, we report the six offi-
+cial ORBIA metrics covering camera control (Cam.), visual
+quality (Qual.), input preservation (Inp.), revisit consistency
+(Rev.), 3D geometric consistency (Geom.), and long-horizon
+temporal stability (Temp.). In Track B and our ablation
+study (Sec. 4.4), we report full-frame readout PSNR, LPIPS,
+valid read coverage, amortized per-frame write/read laten-
+cies (ms/f), and persistent surfel growth (see the Suppl. for
+metric definitions).
+4.2. End-to-End Closed-Loop World Generation
+We compare against seven official world models across two
+memory paradigms: explicit 3D memory (GEN3C [53],
+6
+Pose Drift
+Depth Drift
+Photo Drift
+GT
+GEN3C
+Spatia
+OctWorld
+WorldCrafter
+Ours
+Figure 6. Qualitative memory-backend readouts at held-out query views under large pose, depth-scale, and photometric write drift.
+Spatia [101], OctWorld [43]) and retrieval-based memory
+(VMem [36], Lyra 2.0 [57], WorldCrafter [91], Matrix-
+Game 3.5 [52]). All systems receive identical source frames,
+prompts, and metric camera trajectories, adapted to each
+model’s native resolution via intrinsics-aware center crop-
+ping (e.g., 576 × 576 for VMem).
+4.2.1. Repeated Revisit and Memory Dynamics
+World models require newly explored regions to remain per-
+sistently consistent upon repeated revisits; unlike single-loop
+trajectories, multi-cycle revisits strictly stress read–write sta-
+bility and reveal how generation drift evolves over time
+(Tab. 1 left and Fig. 4).
+Across all cases, our method maintains sub-pixel closed-
+loop drift (0.33 px at r = 7; 99.4% valid pixels, identical
+0.33 px unfiltered median), high self-PSNR (24.82 dB), and
+stable camera control (93.99) from r = 1 to r = 7, keeping
+revisited views geometrically aligned and visually consistent
+after 7 cycles (961 frames). In contrast, all baselines suffer
+visual degradation, structural distortion, or trajectory drift;
+VMem’s high self-PSNR (24.81 dB) reflects low-frequency
+blur collapse under stalled camera motion (Cam. 17.30),
+and Spatia frequently terminates early before 961 frames
+(OOM/timeout).
+The persistent memory dynamics in Fig. 4d further reflect
+our surface consolidation. From r = 1 to r = 7, our memory
+footprint grows by only 1.01×, whereas baselines retaining
+long-term history expand by 2.66 × –5.47× (GEN3C keeps
+only two views). Associating revisited regions to existing
+surfels and anchors suppresses redundant surface spawning
+and keyframe accumulation over long rollouts (see the Suppl.
+for detailed memory breakdown).
+4.2.2. Long-Horizon Roaming on ORBIA
+Tab. 1 (right) and Fig. 5 evaluate long-horizon roaming
+across the ORBIA benchmark [42]. Our method achieves
+the best performance across all six evaluation dimensions
+and the highest overall score (82.64), with particularly clear
+gains on revisit consistency (Rev., 83.36) and 3D geometric
+Table 2. Controlled memory-backend comparison across pub-
+lished official memory modules (Causal Read: single-pass forward
+readout; Pose/Depth/Photo: revisit readout under large write drift).
+Causal Read
+Pose
+Depth
+Photo
+Cost (ms/f)↓
+Memory Backend
+PSNR↑
+Cov.↑
+PSNR↑PSNR↑PSNR↑Write
+Read
+GEN3C Cache [53]
+15.05
+91.2%
+10.78
+11.30
+10.89
+45.8
+9.8
+Spatia [101]
+12.51
+90.7%
+13.83
+14.78
+13.86
+64.2
+14.4
+OctWorld [43]
+12.24
+82.9%
+12.61
+14.61
+14.65
+142.7
+3.4
+WorldCrafter RepEncoder [91]
+15.48
+100.0%
+14.28
+16.46
+14.42
+47.2
+27.2
+Ours
+15.88
+92.2%
+20.92
+23.27
+23.83
+97.6
+6.8
+GEN3C
+OctWorld
+Spatia
+WorldCrafter
+Ours
+Small
+Mid
+Large
+Reprojection error
+10
+14
+18
+22
+26
+Retained PSNR (dB)
+(a) Pose drift
+Small
+Mid
+Large
+Depth-scale error
+(b) Depth drift
+Small
+Mid
+Large
+RGB gain drift
+(c) Photometric drift
+Figure 7. Retained readout PSNR across drift levels under in-
+creasing (a) pose, (b) depth-scale, and (c) photometric write drift.
+consistency (Geom., 70.28). As shown in Fig. 5, our method
+preserves coherent 3D courtyard geometry and sharp archi-
+tectural details from an oblique novel viewpoint (F860) and
+faithfully recovers the initial scene appearance (F0) upon
+long-range revisit (F960), showcasing both cross-view 3D
+consistency and long-horizon revisit stability. In contrast,
+baseline systems suffer from geometric collapse, blur, or
+viewpoint drift across oblique views and long-range revisits.
+4.3. Controlled Memory-Backend Comparison
+To isolate memory backends from video generators, we
+directly evaluate official memory modules from pub-
+lished repositories (GEN3C Cache [53], Spatia [101], Oct-
+World [43], and WorldCrafter RepEncoder [91]) on real
+multi-pass DL3DV [40] RGB-D streams under identical
+write schedules and held-out query views (Tab. 2 and Figs. 6–
+7; see the Suppl. for the detailed Track B write/read schedule
+and single-axis perturbation protocol).
+Causal Readout Quality and Backend Efficiency. Un-
+der single-pass causal exploration without revisits (Causal
+7
+Pose Drift
+Depth Drift
+Photo Drift
+GT
+w/o Both
+w/o Hist. Anchor
+w/o 2D Assoc.
+Ours (Full)
+Figure 8. Qualitative ablation of our core memory mechanisms under large pose, depth-scale, and photometric write drift.
+Read), where held-out query views contain newly exposed
+regions not yet fully covered by prior writes, our backend
+achieves the highest full-frame readout PSNR (15.88 dB)
+with 92.2% valid coverage and a low amortized read/write
+overhead of 6.8 ms/97.6 ms per generated video frame (<
+2% of 50-step Base sampling; see Suppl. for H20 timing).
+Although RepEncoder reports 100% coverage by halluci-
+nating unobserved regions from dense latents, its implicit
+readout is over-smoothed and loses fine textures that our
+keyframe-anchored readout preserves.
+Retained Quality under Pose, Depth, and Photometric
+Drift. During multi-pass revisit (after pass 0 establishes
+scene coverage), injecting increasing pose, depth-scale, and
+photometric drift on write passes ≥1 at clean held-out
+queries (Figs. 6 and 7) highlights our backend’s flat PSNR
+and sharp readouts (20.92–23.83 dB under large drift). In
+contrast, explicit 3D backends (GEN3C, Spatia, OctWorld)
+suffer ghosting, structural fragmentation, and color overwrit-
+ing as drifted writes corrupt their 3D state, while RepEn-
+coder absorbs drifted writes into its retrieved latents, causing
+global viewpoint shifts and severe color casts.
+4.4. Ablation Study
+Finally, we ablate our two core mechanisms, 2D surface
+association (vs. depth-consistency-only association) and his-
+torical anchoring (split-gated ray updates with immutable
+keyframe readout vs. latest-frame overwriting), within the
+same surfel representation and write/read schedule (Fig. 8
+and Tab. 3; see the Suppl. for sub-component and closed-
+loop generation ablations).
+Role of 2D Surface Association. Comparing w/o 2D As-
+soc. against Ours (Full) isolates the effect of 2D association
+when historical anchoring is enabled. Without 2D associa-
+tion, write-back relies on 3D depth-consistency checks alone
+(without 2D matching); under pose or depth drift, revis-
+Table 3. Quantitative ablation of 2D surface association (2D
+Assoc.) and historical geometry/appearance anchoring (Anchor).
+Mechanism
+Pose Drift
+Depth Drift
+Photo Drift
+Surfel
+Ablation Variant 2D Assoc. Anchor PSNR↑LPIPS↓PSNR↑LPIPS↓PSNR↑LPIPS↓Growth↓
+w/o Both
+×
+×
+13.74
+0.514
+14.29
+0.454
+15.53
+0.444
+2.28×
+w/o Hist. Anchor
+✓
+×
+13.23
+0.559
+16.18
+0.448
+15.17
+0.483
+1.36×
+w/o 2D Assoc.
+×
+✓
+17.20
+0.389
+17.23
+0.383
+18.94
+0.335
+2.15×
+Ours (Full)
+✓
+✓
+20.92
+0.224
+23.27
+0.167
+23.83
+0.144
+1.31×
+ited surfaces fail to match existing surfels and repeatedly
+spawn redundant, misaligned surfel layers (2.15× growth vs.
+1.31× for Ours). At readout, these competing surfel layers
+pull textures from inconsistent keyframes, producing severe
+ghosting and structural fragmentation on the stone pedestal
+and foliage (Fig. 8, col. 4). Enabling two-stage 2D associa-
+tion accurately consolidates revisited surfaces into existing
+surfels and eliminates ghosting, lifting readout PSNR by
++3.72 to + 6.04 dB across all drift axes.
+Role of Historical Anchoring. Comparing w/o Hist. Anchor
+against Ours (Full) isolates the state update policy when 2D
+association is active. Although 2D association correctly links
+revisited surfaces and keeps surfel growth compact (1.36×),
+allowing follow-current updates to overwrite canonical state
+and promote drifted keyframes causes severe geometric tear-
+ing and photometric darkening and color shift (Fig. 8, col. 3).
+Removing both mechanisms (w/o Both) combines surface
+duplication (2.28× growth) with appearance overwriting.
+Together, Fig. 8 and Tab. 3 confirm that 2D association and
+historical anchoring are strongly synergistic: 2D association
+prevents false surface splitting by consolidating revisits onto
+persistent surfels, while historical anchoring ensures those
+surfels preserve clean canonical geometry and appearance
+across repeated writes.
+5. Discussion
+We presented WorldBind, a video world model with a surfel-
+anchored 3D memory for persistent, long-horizon world
+8
+generation. By decoupling 2D surface association from 3D
+geometric state update and anchoring appearance to trusted
+earlier keyframes, our memory remains resilient to closed-
+loop generation drift while maintaining a compact memory
+footprint across long rollouts.
+Several limitations remain. First, our framework currently
+targets static scenes and does not explicitly model dynamic
+objects. Second, write-back relies on off-the-shelf depth
+estimation and 2D matching, which can degrade on sub-grid
+thin structures, featureless/specular surfaces, and extreme
+viewpoint changes. Jointly learning correspondence and
+depth with the generator, or incorporating semantic priors for
+object-aware consolidation, are promising future directions.
