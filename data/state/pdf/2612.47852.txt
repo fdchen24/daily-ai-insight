@@ -1,0 +1,997 @@
+Attention Harness:
+An Intrinsic Dashboard for Monitoring Visual Reasoning
+Jianmin Chen1∗, Jiaqi Tang2∗, Wei Wei1†, Yuyang Xia1, Ruizheng Wu3,
+Pengguang Chen3, Jiangbo Lu3, Shu Liu3, Botong Geng1, Yingying Yan1,
+Qianzhou Wang1, Lei Zhang1, Qifeng Chen2
+1Northwestern Polytechnical University
+2The Hong Kong University of Science and Technology
+3SmartMore
+weiweinwpu@nwpu.edu.cn
+Abstract
+Reliable visual reasoning requires a model to keep its evolv-
+ing reasoning aligned with image evidence. Yet, as genera-
+tion proceeds, text can dominate the context, causing visual
+attention to weaken or concentrate on regions irrelevant to
+the current inference. This imbalance can allow unsupported
+intermediate claims to propagate into coherent conclusions
+that remain insufficiently grounded in the image. Existing
+approaches improve the retention of visual information, but
+typically apply visual support uniformly and do not adapt su-
+pervision as reasoning evolves. We introduce Attention Har-
+ness, an inference-time framework that monitors and guides
+a fixed multimodal actor without parameter updates. To this
+end, Attention Harness jointly considers intrinsic visual at-
+tention signals and the current reasoning context to determine
+when a visual check is needed and which visual evidence to
+inspect, issuing a bounded, targeted intervention. Its guidance
+neither revises prior content nor supplies answers; the actor re-
+mains solely responsible for deriving the reasoning steps and
+final answer. Experiments across diverse multimodal reason-
+ing benchmarks demonstrate consistent improvements across
+model families and scales. On Qwen3-VL-4B, Attention Har-
+ness achieves a more favorable accuracy–latency trade-off
+than all evaluated sampling-based methods across both math-
+ematical and vision-dependent reasoning benchmarks.
+Code — https://github.com/Ch921-cell/Attention-Harness
+1
+Introduction
+Visual reasoning is a fundamental capability of multimodal
+large language models (MLLMs). It enables models to move
+beyond identifying the content of an image and to infer the
+implications of the entities, structures, and relationships de-
+picted within it (Alayrac et al. 2022; Li et al. 2023; Liu et al.
+2023; Huang et al. 2026a,b; Yan et al. 2026). This capa-
+bility is essential in tasks where the correct answer cannot
+be derived from a single visual cue, such as chart analysis
+∗These authors contributed equally.
+†Corresponding author.
+Copyright © 2027, Association for the Advancement of Artificial
+Intelligence (www.aaai.org). All rights reserved.
+A. Visual Recall Methods
+C. Attention Harness (Ours)
+Question: Is the 
+number of shiny 
+buses less than 
+the matte things?
+GT: Yes
+Crop
+Actor
+Step 1
+Cropped 
+Image
+...
+Final
+Answer
+No.
+B. Visual Preserving Methods
+Question: Is the 
+number of shiny 
+buses less than 
+the matte things?
+GT: Yes
+Actor
+Step 1
+Step 2
+Annotation
+Step 2
+Calculate 
+Perception Reward
+Question: Is the 
+number of shiny 
+buses less than 
+the matte things?
+GT: Yes
+Actor
+Step 1
+Step 2
+...
+Final
+Answer
+Yes.
+Intrinsic Dashboard
+Monitor
+Visual Attn Ratio
+Heatmap
+Reasoning Trace
+Intervention
+...
+Final
+Answer
+No.
+Step 3
+Intervention 
+History
+...
+Figure 1: Representative methods for enhancing visual ca-
+pabilities: (A) Visual Recall methods revisit selected image
+crops during reasoning; (B) Visual Preserving methods de-
+rive supervisory signals from annotations to retain visual in-
+formation; (C) Attention Harness intervenes adaptively dur-
+ing reasoning.
+(Masry et al. 2022; Methani et al. 2020), diagram under-
+standing (Kembhavi et al. 2016; Lu et al. 2021), scientific
+question answering (Lu et al. 2022), and visual mathemati-
+cal reasoning (Lu et al. 2024; Zhang et al. 2024; Qiao et al.
+2025; Xiao et al. 2024; Yue et al. 2024). Success in these
+settings requires the model to maintain consistent alignment
+between its evolving reasoning trajectory and the visual evi-
+dence throughout the generation process.
+arXiv:2612.47852v1  [cs.CV]  30 Dec 2026
+Maintaining such alignment becomes increasingly chal-
+lenging as the reasoning trace grows longer. The accumulated
+textual context exerts a progressively stronger influence on
+subsequent generation, which may encourage the model to
+continue elaborating on its previous statements rather than
+returning to the image (Wei et al. 2022; Zhang et al. 2023; Sun
+et al. 2025; Tian et al. 2025; Yang et al. 2025). As a result, at-
+tention to visual information may gradually diminish. Even
+when visual attention remains active, it may focus on im-
+age regions that are irrelevant to the inference required at the
+current reasoning step. Unsupported intermediate claims can
+therefore propagate through subsequent steps and eventually
+form a rationale that appears fluent and internally coherent
+but is insufficiently supported by the image. This failure poses
+a fundamental challenge to the reliability of visual reasoning
+because the generated trace alone does not indicate whether
+each intermediate inference remains supported by the visual
+evidence.
+One line of work adopts Visual Recall methods, which
+crop task-relevant image regions and reintroduce them dur-
+ing later reasoning steps, as illustrated in Figure 1(A) (Sun
+et al. 2025). Another line uses Visual Preserving methods,
+which introduce visually related probing questions or super-
+visory signals from annotations to retain visual information
+throughout reasoning, as shown in Figure 1(B) (Yang et al.
+2025; Tian et al. 2025; Wang et al. 2026). Although these ap-
+proaches can help recover or retain visual information during
+reasoning, they do not explicitly adapt the form and timing
+of visual support to the changing needs of individual steps.
+Because different steps may require different visual evidence
+or checks, a single visual-support strategy may leave some
+inferences insufficiently grounded while adding unnecessary
+guidance to others.
+To overcome this limitation, we propose Attention Har-
+ness, an inference-time framework that augments a fixed mul-
+timodal actor with step-level monitoring and selective visual
+intervention, as illustrated in Figure 1(C). After each rea-
+soning step, the Intrinsic Dashboard records the token-level
+visual attention ratio curve and the spatial heatmap of the lat-
+est completed actor step. The monitor reviews these signals
+together with the partial reasoning trajectory and returns ei-
+ther NO_INTERVENTION or one visual-check intervention.
+An accepted intervention is appended to the actor context to
+direct subsequent reasoning back to the image evidence. The
+Intervention History records accepted interventions so that
+later decisions can avoid exact repetitions while accounting
+for earlier guidance.
+This design enables targeted visual supervision across rea-
+soning steps while preserving the actor’s autonomy in gener-
+ating the reasoning trajectory. By restricting the monitor to
+a compact set of structured visual checks, Attention Harness
+turns open-ended feedback generation into bounded inter-
+vention selection (Ahn et al. 2022; Liu et al. 2026). This
+formulation reduces response ambiguity and keeps the mon-
+itor focused on whether and how the actor should re-examine
+visual evidence.
+We evaluate Attention Harness on Qwen3-VL and In-
+ternVL3.5 actors at 4B and 8B scales across mathemati-
+cal and vision-dependent reasoning benchmarks. Controlled
+comparisons and ablation studies quantify the gains of the
+full framework and its individual components, while anal-
+yses show that interventions coincide with sustained visual
+attention during extended reasoning. Our main contributions
+are summarized as follows:
+• We formulate sustained alignment between reasoning and
+visual evidence as a dynamic supervision problem: visual
+support should adapt to the changing needs of individual
+reasoning steps rather than be applied uniformly through-
+out the trajectory.
+• We propose Attention Harness, an inference-time frame-
+work that combines an Intrinsic Dashboard, a monitor
+instantiated from the same fixed model checkpoint under
+a role-specific prompt, structured visual-check skills, and
+an Intervention History to monitor visual attention and
+selectively guide a fixed actor without parameter updates.
+• We evaluate the method on Qwen3-VL and InternVL3.5
+actors at 4B and 8B scales across mathematical and
+vision-dependent reasoning benchmarks and observe
+consistent gains in all matched actor configurations.
+Comparisons with sampling-based inference-time scaling
+methods show a favorable accuracy–efficiency trade-off.
+2
+Related Work
+2.1
+Visual Evidence in Multimodal Reasoning
+Multimodal reasoning requires models to revisit image evi-
+dence as textual context accumulates. Existing methods rein-
+troduce cropped regions or use visually grounded probes
+and training objectives to sustain access to image informa-
+tion (Liu, Zheng, and Chen 2024; Sun et al. 2025; Yang
+et al. 2025; Tian et al. 2025; Wang et al. 2026; Tang et al.
+2026a,b). However, continued visual attention does not en-
+sure that the current inference uses the relevant object, region,
+or relation (Huang et al. 2026c). Moreover, attention weights
+are not causal explanations of predictions (Jain and Wallace
+2019; Serrano and Smith 2019). We therefore treat tempo-
+ral and spatial attention patterns only as monitoring signals.
+Rather than applying visual support uniformly throughout
+the trajectory, Attention Harness uses them to determine
+when a visual-check intervention is needed and what evi-
+dence should be re-examined.
+2.2
+Harnesses and Inference-Time Control
+Inference-time methods organize generation through tool
+use, search, or iterative refinement (Yao et al. 2023b; Schick
+et al. 2023; Yao et al. 2023a; Shinn et al. 2023; Madaan et al.
+2023). Representative mechanisms interleave reasoning with
+environment interactions, issue API calls, search candidate
+states, or use feedback to improve later attempts. Across
+these methods, intermediate outputs guide subsequent com-
+putation instead of relying on a single uninterrupted decod-
+ing pass. Model harnesses more broadly coordinate traces,
+memory, observability, and history-aware control (Pan et al.
+2026; Zhou et al. 2026; Ning et al. 2026; Lee et al. 2026;
+Lin et al. 2026). Attention Harness adopts this perspective
+within a single actor trajectory: its monitor does not gener-
+ate reasoning, revise prior steps, or answer the question; it
+Intrinsic Dashboard
+Q: How many times is the 
+number of players greater 
+than the total number of 
+goalkeepers and referees?
+Actor
+Visual Question
+Actor Reasoning Trace
+Step 1
+Step 2
+...
+Final
+Answer
+Intervention
+Visual
+Attn Ratio
+Visual
+Heatmap
+Skill Library
+Intervention History
+Monitor
+Evidence Recall
+Claim Check
+Target Locate
+Attribute Inspect
+Evidence-Recall: the players 
+wearing red and ....
+H1
+∙∙∙
+Reasoning 
+Trace
+Intervention
+History
+Skill 
+Library
+Visual 
+Question
+Intrinsic
+Dashboard
+Target-Locate: the specific 
+roles(player vs. official)...
+H2
+Step 3
+Monitor
+No intervention
+Low Visual Engagement 
+Task Visual Mismatch
+Diagnose
+Selected
+Intervention
+Insert
+Store
+Low Visual Engagement
+Task Visual Mismatch
+Figure 2: Overview of Attention Harness. A fixed actor generates the reasoning trace, while the harness builds an Intrinsic
+Dashboard from the token-level visual attention ratio curve and the spatial heatmap of the latest completed actor step. The
+monitor reviews the Dashboard together with the partial trace and returns either NO_INTERVENTION or one bounded visual-
+check intervention. The Intervention History supplies accepted interventions to later reviews.
+returns only NO_INTERVENTION or one bounded visual-
+check intervention, leaving the reasoning process and final
+answer to the actor.
+3
+Methodology
+3.1
+Preliminaries
+Problem Formulation.
+Given an image I and a question
+q, a fixed multimodal actor M generates a sequence of rea-
+soning steps Y1:T = (y1, . . . , yT ) of length T, followed by a
+final answer ˆa. Let Y<j = (y1, . . . , yj−1) denote the prefix
+of the actor reasoning trace before actor step j. Generation
+can be written as
+yj ∼pM(· | I, q, Y<j),
+ˆa ∼pM(· | I, q, Y1:T ).
+(1)
+Although the image remains available throughout generation,
+the growing textual prefix has an increasing influence on later
+steps. The actor may therefore continue from its own earlier
+statements without checking the image evidence needed by
+the current inference. Once an unsupported statement enters
+the prefix, later steps can build on it and carry the error to
+the final answer.
+Overview.
+Attention Harness pairs a fixed actor with a
+monitor instantiated from the same model checkpoint. The
+actor generates the reasoning trace and final answer. The
+monitor reviews each step, returning NO_INTERVENTION
+or one bounded visual-check intervention. The harness sum-
+marizes the actor’s visual attention in an Intrinsic Dashboard
+and appends each accepted intervention to the actor con-
+text, after which the actor continues without revising earlier
+actor steps. To control auxiliary inference cost and interven-
+tion frequency, Attention Harness imposes a budget K on
+the number of accepted interventions per trajectory. Figure 2
+illustrates the overall framework; the following subsections
+define its components.
+3.2
+Intrinsic Dashboard
+The Intrinsic Dashboard records the token-level visual atten-
+tion ratio curve and the spatial heatmap of the latest com-
+pleted actor step. The two views capture complementary sig-
+nals: the curve tracks how relative attention to image tokens
+changes across generated tokens, whereas the heatmap local-
+izes where visual attention concentrates during the current
+step, enabling the monitor to assess spatial alignment with
+the ongoing inference. Following Jian et al. (2025), we com-
+pute both signals from the final transformer layer and average
+over all attention heads.
+Visual Attention Ratio Curve.
+To track visual attention
+throughout generation, we compute a visual attention ratio for
+each actor-generated token. Let Rj denote the content-token
+indices of actor step yj, excluding structural step markers and
+inserted interventions; let V denote the image-token indices
+and Tt the non-image context-token indices visible to token
+t ∈Rj. We write A(L,h)
+t,k
+for the attention weight from
+query token t to key token k in the final layer L and head
+h ∈{1, . . . , H}.
+For each token t ∈Rj, we compute the token-count-
+normalized visual attention ratio
+rt = 1
+H
+H
+∑︂
+h=1
+|V|−1 ∑︁
+k∈V A(L,h)
+t,k
+|Tt|−1 ∑︁
+k∈Tt
+A(L,h)
+t,k
++ ϵ
+,
+(2)
+where ϵ = 10−8 prevents division by zero. Dividing by
+|V| and |Tt| makes the image and non-image attention terms
+comparable despite their different token counts. Tracking this
+ratio across successive tokens reveals how the actor’s relative
+attention to visual evidence changes as reasoning progresses.
+Spatial Heatmap.
+The visual attention ratio curve charac-
+terizes how the strength of visual attention changes during
+generation, but it does not indicate which image regions re-
+ceive that attention. At review point j, we therefore construct
+a spatial heatmap for the latest completed actor step j. This
+step-level representation summarizes the current spatial fo-
+cus while avoiding the variability and visual redundancy of
+displaying a separate heatmap for every generated token.
+For a token t ∈Rj, its attention to image tokens defines a
+token-level spatial distribution over the actor’s vision-token
+grid. Let m(·) map each image token k ∈V to its corre-
+sponding patch on the vision-token grid. We normalize the
+attention within the image-token set and average the resulting
+token-level distributions over all tokens in actor step j and
+all attention heads:
+Πj(p) =
+1
+H|Rj|
+∑︂
+t∈Rj
+H
+∑︂
+h=1
+∑︂
+k∈V
+m(k)=p
+A(L,h)
+t,k
+∑︁
+k′∈V A(L,h)
+t,k′
++ ϵ
+. (3)
+The resulting Πj is the spatialheatmap of the latest completed
+actor step. For models that resize, pad, or tile the input image,
+the inverse preprocessing transform maps the patch values
+back to the original image coordinates.
+The Intrinsic Dashboard is therefore defined as
+dj = (Gj, Πj),
+(4)
+where Gj records the ordered sequence of token-level ratios
+(rt) across R1, . . . , Rj, and Πj summarizes the spatial at-
+tention of the latest completed actor step. Both Gj and Πj
+are provided to the monitor as rendered images.
+3.3
+Monitor
+The monitor is instantiated from the same fixed model check-
+point under a role-specific prompt. At each review point,
+it returns exactly one output from a bounded intervention
+space: either NO_INTERVENTION or one proposed visual-
+check intervention. The monitor does not extend the rea-
+soning trace, revise earlier actor steps, or produce the final
+answer.
+At review point j, the monitor receives the role-specific
+prompt, the original image I, the question q, the partial actor
+trace Y1:j, the Intrinsic Dashboard dj = (Gj, Πj), and the
+Intervention History Bj. It is also provided with the fixed
+Skill Library S, which defines the available visual-check
+interventions. The image provides the visual evidence for
+direct inspection, the trace identifies the current inference,
+the Dashboard summarizes its temporal and spatial attention
+patterns, and the history records the accepted interventions
+from earlier review points.
+Formally, the monitor output is
+oj ∈{NO_INTERVENTION} ∪{Is(θs) : s ∈S},
+(5)
+where S denotes the Skill Library, Is is the fixed interven-
+tion template for skill s, and θs contains its slot values. If
+oj = NO_INTERVENTION, the actor continues without an
+inserted intervention. Otherwise, the harness accepts the pro-
+posed intervention and appends it to the actor context before
+generation resumes.
+3.4
+Skill Library
+The Skill Library defines four structured visual-check inter-
+ventions available to the monitor. Each intervention prompts
+the actor to re-examine the visual evidence without providing
+additional reasoning or an answer.
+Conceptually, the four skills are organized around two re-
+curring visual-grounding failure modes rather than a fixed
+routing rule. Low Visual Engagement describes a step that
+makes insufficient use of image evidence relevant to the cur-
+rent inference. Task Visual Mismatch describes a step whose
+visual focus is not aligned with the object, region, attribute,
+or relation required by the current inference. The monitor
+selects an intervention directly from the full Skill Library.
+Evidence-Recall asks the actor to re-examine the main
+visual subject specified by the question, while Attribute-
+Inspect focuses on a particular attribute or relation of a
+known subject. These two skills target Low Visual Engage-
+ment, where the current reasoning makes limited use of rel-
+evant visual evidence.
+Target-Locate asks the actor to locate a relevant entity or
+image region, while Claim-Check asks the actor to verify an
+explicit visual claim in the completed reasoning trace. These
+two skills address Task Visual Mismatch, where the current
+visual focus does not support the ongoing inference.
+Each skill defines a structured visual-check intervention
+Is(θs), where θs specifies the visual content to be checked.
+The slot values specify the target object, attribute, region, or
+claim to be verified from the question or partial trace.
+3.5
+Intervention History
+The Intervention History provides the monitor with an ex-
+plicit record of the accepted interventions introduced earlier
+in the reasoning trajectory. This record helps the monitor
+interpret the current actor step in light of previous interven-
+tions, avoid requesting the same check repeatedly, and select
+a different or more specific check when further visual verifi-
+cation is needed.
+Formally, let Bj = ((sℓ, θℓ))nj
+ℓ=1 denote the ordered list
+of nj accepted interventions prior to review point j, where
+each entry records the selected skill sℓand its slot values θℓ.
+Recording both fields allows the monitor to distinguish re-
+peated checks from applications of the same skill to different
+visual targets.
+4
+Experiments
+4.1
+Settings
+Benchmarks.
+We evaluate on two groups of multimodal
+reasoning benchmarks. The mathematical reasoning group
+contains MathVista (Lu et al. 2024), MathVerse (Zhang
+et al. 2024), and We-Math (Qiao et al. 2025). The vision-
+dependent reasoning group contains LogicVista (Xiao et al.
+2024), MathVerse-V (Zhang et al. 2024), and RealWorldQA
+(xAI 2024).
+Method
+Mathematical Reasoning
+Avg.
+Math
+Vision-Dependent Reasoning
+Avg.
+Vision
+MathVista
+MathVerse
+We-Math
+LogicVista
+MathVerse-V
+RealWorldQA
+Actor baselines
+Qwen3-VL-4B
+69.30
+41.90
+41.62
+50.94
+47.87
+30.33
+70.33
+49.51
+Qwen3-VL-8B
+72.70
+61.68
+45.14
+59.84
+51.45
+37.82
+70.59
+53.29
+InternVL3.5-4B
+69.80
+45.56
+27.81
+47.72
+45.19
+40.61
+60.65
+48.82
+InternVL3.5-8B
+72.10
+45.81
+32.76
+50.22
+51.00
+40.99
+65.75
+52.58
+VLAA-Thinker-7B
+68.00
+48.02
+41.54
+52.52
+48.77
+43.15
+65.36
+52.43
+Visual-evidence baselines
+TVC
+62.10
+39.19
+32.46
+44.58
+38.70
+30.45
+62.22
+43.79
+VAPO
+71.60
+51.27
+44.19
+55.69
+49.89
+42.26
+69.80
+53.98
+VGPO
+73.70
+53.30
+39.62
+55.54
+48.99
+39.21
+68.62
+52.27
+Inference-time monitoring with Attention Harness
+Qwen3-VL-4B
++Attention Harness
+71.70
+49.95
+46.38
+56.01 (+5.07)
+49.89
+45.94
+70.71
+55.51 (+6.00)
+Qwen3-VL-8B
++Attention Harness
+74.60
+62.06
+49.43
+62.03 (+2.19)
+52.34
+48.86
+71.37
+57.52 (+4.24)
+InternVL3.5-4B
++Attention Harness
+70.10
+47.11
+38.19
+51.80 (+4.08)
+47.65
+44.67
+61.05
+51.12 (+2.31)
+InternVL3.5-8B
++Attention Harness
+73.70
+47.71
+41.14
+54.18 (+3.96)
+53.46
+43.40
+67.85
+54.90 (+2.32)
+Table 1: Accuracy (%) on mathematical and vision-dependent multimodal reasoning benchmarks. Rows labeled with Attention
+Harness use the same fixed actor as the corresponding actor-only row, and parenthesized values report absolute improvements
+in group averages computed from unrounded values.
+Baselines.
+Table 1 reports actor baselines and visual-
+evidence baselines. Our primary comparison pairs each
+Qwen3-VL-4B/8B (Bai et al. 2025) and InternVL3.5-4B/8B
+(Wang et al. 2025) actor-only run with its actor+Attention
+Harness run using the same checkpoint, model parameters,
+and decoding configuration. For reference, we also report the
+RL-trained reasoning model VLAA-Thinker-7B (Chen et al.
+2025) under actor baselines alongside representative visual-
+evidence baselines, including TVC (Sun et al. 2025), VAPO
+(Tian et al. 2025), and VGPO (Wang et al. 2026).
+Implementation Details.
+In all monitor-based settings, the
+monitor shares the same fixed checkpoint as the actor under a
+role-specific prompt. A review follows each completed actor
+step, with a budget of K = 10 accepted interventions per
+trajectory.
+4.2
+Main Results
+Mathematical Reasoning.
+As shown in Table 1, Attention
+Harness improves average mathematical accuracy for all four
+actor configurations, with gains ranging from 2.19 to 5.07
+points. All 12 matched scores increase across MathVista,
+MathVerse, and We-Math. The distribution of these gains dif-
+fers by actor: Qwen3-VL-4B improves most on MathVerse,
+while the largest InternVL3.5 changes occur on We-Math.
+Qwen3-VL-8B has the smallest group-average gain, whereas
+the two InternVL3.5 scales improve by similar amounts.
+Overall, Attention Harness consistently improves all eval-
+uated actors, with the largest gains concentrating on different
+benchmarks by model family.
+Vision-Dependent Reasoning.
+We also observe consis-
+tent gains on LogicVista, MathVerse-V, and RealWorldQA.
+All 12 matched scores increase, and group-average gains
+range from 2.31 to 6.00 points. For both Qwen3-VL scales,
+the largest changes occur on MathVerse-V, while the Real-
+WorldQA gains are comparatively small. InternVL3.5 shows
+more moderate group-average improvements; in particular,
+its 8B actor gains between 2.10 and 2.46 points on each of
+the three benchmarks. The gains across all evaluated settings
+suggest that the framework is not tied to a single type of
+visual relation or reasoning demand. Thus, improvements
+hold consistently across the vision-dependent group, while
+the gain distribution varies across actor families.
+Across Model Families and Scales.
+Accuracy improves in
+all 24 matched comparisons across both task groups. Qwen3-
+VL gains more on vision-dependent reasoning than on mathe-
+matical reasoning at both scales, whereas InternVL3.5 shows
+the reverse pattern. Scale also affects the gain profile differ-
+ently: Qwen3-VL-8B improves less than Qwen3-VL-4B on
+both group averages, while the 4B and 8B InternVL3.5 actors
+obtain nearly identical gains within each group. At the same
+time, the 8B actors retain higher absolute group averages than
+their 4B counterparts after applying Attention Harness. As
+a contextual reference, Qwen3-VL-4B with Attention Har-
+ness reaches 56.01% on Avg. Math and 55.51% on Avg.
+Vision, exceeding the group averages of TVC, VAPO, and
+VGPO without parameter updates. Together, these paired
+Component Setting
+Mathematical Reasoning
+Avg.
+Math
+Vision-Dependent Reasoning
+Avg.
+Vision
+MathVista MathVerse We-Math
+LogicVista MathVerse-V RealWorldQA
+Actor only (w/o Monitor)
+69.30
+41.90
+41.62
+50.94 (−5.07)
+47.87
+30.33
+70.33
+49.51 (−6.00)
+w/o Dashboard
+69.90
+44.01
+43.10
+52.34 (−3.67)
+47.42
+31.72
+70.33
+49.82 (−5.69)
+w/o Skill Library
+69.50
+45.30
+45.71
+53.50 (−2.51)
+48.10
+35.02
+67.97
+50.36 (−5.15)
+w/o Intervention History
+70.30
+48.09
+46.29
+54.89 (−1.12)
+49.83
+43.90
+70.59
+54.77 (−0.74)
+Attention Harness (Ours)
+71.70
+49.95
+46.38
+56.01
+49.89
+45.94
+70.71
+55.51
+Table 2: Component-level ablations on Qwen3-VL-4B (accuracy, %). Parenthesized values show drops in group averages relative
+to the full method.
+results show that the framework improves every evaluated
+configuration, while the magnitude and task distribution of
+the improvement depend on the actor family and scale.
+4.3
+Case Study
+Figure 3 compares two trajectories on a Pythagorean-tree
+problem. The actor-only trajectory recognizes the construc-
+tion but makes an unchecked visual interpretation and pre-
+dicts 15 (A). With Attention Harness, Evidence-Recall
+prompts the actor to revisit the geometric structure and derive
+8 (D), after which Claim-Check prompts the actor to verify
+that square C lies on the hypotenuse. Around the two inter-
+ventions, the visual attention ratio increases and the displayed
+heatmap focus shifts across the two review points toward the
+relevant geometry, illustrating a broad re-examination of the
+image followed by a claim-specific check while the actor
+remains responsible for the derivation and final answer.
+4.4
+Ablation Study
+We conduct component and fine-grained ablations to evalu-
+ate the major modules, Dashboard signals, and intervention
+policy.
+Component Ablations.
+Table 2 compares the full frame-
+work with the actor-only baseline and variants that remove
+one component at a time.
+(i) Overall framework. The complete harness improves
+Avg. Math and Avg. Vision over the actor-only baseline
+by 5.07 and 6.00 points, respectively, showing that the
+monitoring-and-intervention path provides gains beyond the
+underlying actor.
+(ii) Intrinsic Dashboard. Removing the Dashboard
+causes the largest component-level drop, reducing Avg. Math
+by 3.67 points and Avg. Vision by 5.69 points. Because
+the monitor still receives the image, question, actor trace,
+and Intervention History, these results support the value of
+attention-derived temporal and spatial signals for monitor
+decisions.
+(iii) Skill Library. Without the Skill Library, the monitor
+generates intervention content directly rather than selecting
+one of the four predefined visual-check skills. This variant
+lowers Avg. Math and Avg. Vision by 2.51 and 5.15 points, re-
+spectively, supporting the effectiveness of structured visual-
+check skills, particularly on vision-dependent tasks. These
+Step 1: The figure shows a geometric construction known as a 
+Pythagorean tree, where each right triangle has squares constructed on 
+its legs and hypotenuse. ... This configuration directly relates to the 
+Pythagorean theorem.[Monitor Intervention 1: Focus on task subject: 
+Pythagorean tree.]\nStep 2:  The areas of the squares are proportional 
+to the squares of the lengths of the sides of the right triangle they are 
+built upon...Step 3:  The computed area of square C is 8, which matches 
+option (D). The figure visually confirms that square C is built on the 
+hypotenuse of the right triangle formed by squares A and B, making the 
+Pythagorean theorem applicable here.[Monitor Intervention 2: Verify: 
+Square C built on hypotenuse.]\nStep 4:  Rechecking the figure: The 
+square labeled C is positioned directly below ...Final Answer:  D
+Qwen3-VL-4B+Attention Harness
+Step 1: The figure shows a geometric construction known as a 
+Pythagorean tree, where each right triangle has squares constructed on 
+its legs and hypotenuse. ... This configuration directly relates to the 
+Pythagorean theorem.\nStep 2:  Looking at the figure, I see square A and 
+square B next to each other at the bottom. Square C is above them and 
+looks very large. Intuitively ...Step 3:  Therefore, the area of the largest 
+square C is 15, corresponding to choice (A). 
+Qwen3-VL-4B
+Q：As shown in the figure, there is a beautiful 
+Pythagorean tree, in which all quadrilaterals are 
+squares and all triangles are right triangles. If the 
+areas of squares A and B are 5 and 3 respectively, 
+then the area of the largest square C is ( )
+Choices: (A) 15 (B) 13 (C) 11 (D) 8
+Multimodal Question
+...
+...
+Intervention 1
+Intervention 2
+...
+Heat
+map
+Attn
+Ratio
+Figure 3: Qualitative comparison on a Pythagorean-tree
+problem.
+skills help the monitor translate attention patterns into more
+targeted visual checks.
+(iv) Intervention History. Although removing Interven-
+tion History leads to a smaller drop in average accuracy than
+removing the Dashboard or the Skill Library, accuracy still
+declines on all six benchmarks. This consistent decline in-
+dicates that Intervention History contributes to performance
+even when the monitor has access to the actor’s reasoning
+trace. An explicit record of prior checks may help the monitor
+identify which visual evidence still requires verification.
+Fine-Grained Setting
+Avg. Math
+Avg. Vision
+Dashboard Signals
+Temporal Ratio Only
+54.48
+53.19
+Spatial Heatmap Only
+53.81
+53.78
+Intervention Policy
+Generic Visual Check
+54.28
+53.38
+Fixed Visual Check
+52.05
+50.79
+Attention Harness (Ours)
+56.01
+55.51
+Table 3: Fine-grained ablations on Qwen3-VL-4B. All results
+are accuracy (%). All variants use the same actor, decoding
+configuration, and intervention budget; monitor-based vari-
+ants also share the review schedule.
+(A)
+(B)
+Figure 4: Intervention and visual-attention analyses with
+Qwen3-VL-4B. Results are reported for the mathematical
+and vision-dependent benchmark groups. (A) Accuracy at
+different retention ratios for monitor-proposed interventions.
+(B) The visual attention ratio declines over decoding, but
+Attention Harness maintains a higher ratio at later token po-
+sitions.
+Fine-Grained Ablations.
+Table 3 isolates individual
+Dashboard signals and compares intervention policies.
+(i) Dashboard signals. Temporal Ratio Only retains Gj
+without Πj, whereas Spatial Heatmap Only retains Πj with-
+out Gj, with other components unchanged. Relative to At-
+tention Harness, they reduce Avg. Math by 1.53 and 2.20
+points and Avg. Vision by 2.32 and 1.73 points, respectively.
+Combining the two attention signals improves both group
+averages, suggesting that they provide complementary infor-
+mation. Temporal Ratio Only scores higher on mathematical
+reasoning, whereas Spatial Heatmap Only scores higher on
+vision-dependent reasoning.
+(ii) Intervention policy. Generic Visual Check replaces
+skill-specific checks with a generic reminder under adaptive
+monitoring. Fixed Visual Check presents the same reminder
+on a frequency-matched schedule. In both task groups, the
+full framework outperforms Generic Visual Check, which
+in turn outperforms Fixed Visual Check (Table 3). These
+results highlight two complementary aspects of the policy—
+adaptive timing and targeted visual guidance.
+4.5
+Additional Analysis
+Intervention-Retention Sensitivity.
+Figure 4(A) evalu-
+ates performance across retention ratios of monitor-proposed
+interventions, omitting rejected proposals before continua-
+1
+2
+4
+6
+8
+Latency Multiplier
+0.0
+1.5
+3.0
+4.5
+6.0
+7.5
+Accuracy Gain
+(a) Mathematical Reasoning
+Actor only
+SC-2
+SC-4
+SC-8
+BoN-2
+BoN-4
+BoN-8
+DeepConf
+Attention Harness
+1
+2
+4
+6
+8
+Latency Multiplier
+(b) Vision-Dependent Reasoning
+Actor only
+SC-2
+SC-4
+SC-8
+BoN-2
+BoN-4
+BoN-8
+DeepConf
+Attention Harness
+Figure 5: Accuracy–latency trade-off for Qwen3-VL-4B on
+(a) mathematical and (b) vision-dependent reasoning. The
+axes report latency normalized to actor-only inference and
+group-average accuracy gain; marker area is proportional to
+all tokens processed by the actor and auxiliary calls.
+tion. Both group averages improve monotonically from 0%
+to 100% retention, suggesting cumulative benefits from re-
+viewing overlooked or misaligned visual evidence.
+Visual Attention Ratio Dynamics.
+Figure 4(B) compares
+the token-level visual attention ratios for the actor-only base-
+line and the actor with Attention Harness. The two curves are
+similar early in generation, but the ratio remains higher with
+monitoring at later token positions. Because a trajectory can
+include multiple interventions, the curves capture the aggre-
+gate effect of monitoring without isolating the contribution
+of any individual intervention. These observations suggest
+that Attention Harness helps maintain the actor’s attention to
+visual information as the reasoning trajectory unfolds.
+Accuracy–Efficiency Analysis.
+Figure 5 compares Atten-
+tion Harness with Self-Consistency (Wang et al. 2023) and
+Best-of-N (N ∈{2, 4, 8}), as well as DeepConf (Fu et al.
+2025), under the same hardware setting. Across both task
+groups, Attention Harness achieves the largest accuracy gain
+over the actor-only baseline with a relatively low latency mul-
+tiplier. Scaling Self-Consistency and Best-of-N from N = 2
+to N = 8 steadily raises latency and token usage while still
+yielding smaller gains. By targeting visual checks along a
+single trajectory rather than multi-path sampling, Attention
+Harness offers a favorable accuracy–efficiency trade-off.
+5
+Conclusion
+We introduced Attention Harness, an inference-time frame-
+work that guides visual reasoning without updating model
+parameters. The monitor uses visual attention patterns and
+the evolving reasoning trace to determine when to request a
+visual check and which evidence the actor should revisit. The
+actor alone generates the reasoning steps and final answer.
+Attention Harness improved accuracy on all six mathemat-
+ical and vision-dependent reasoning benchmarks for the 4B
+and 8B variants of both Qwen3-VL and InternVL3.5. On
+Qwen3-VL-4B, removing any of the three components re-
+duced average accuracy in both task groups. The full frame-
+work achieved higher average accuracy at lower latency than
+all evaluated sampling-based methods.
+Acknowledgments
+This work was supported by the National Natural Science
+Foundation of China under Grants 62472359 and 62372379.
