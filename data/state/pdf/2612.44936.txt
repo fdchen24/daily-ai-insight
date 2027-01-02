@@ -1,0 +1,2430 @@
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Mahir Labib Dihan 1 Mohammed Eunus Ali 2 Md Rizwan Parvez 3
+Abstract
+Test-time scaling is a promising way to improve
+LLM-based coding agents. However, giving a
+coding agent more steps or branches does not
+always improve its repairs. We present SWE-
+Xplorer, a tree-search framework that uses ad-
+ditional compute through repeated search itera-
+tions. Each iteration explores alternative paths,
+combines information from paths with the same
+code state, and selects the most promising paths
+to continue in the next iteration.
+Path scores
+guide exploration within each iteration, and a
+final tournament selects the best patch found
+during the search.
+On SWE-bench Verified
+(gpt-5-mini), increasing from three to five iter-
+ations improves SWE-Xplorer from 54.6% to
+61.4%, while the prior tree-search framework
+SWE-Search improves from 54.2% to 54.8%.
+SWE-Xplorer achieves this higher accuracy with
+64.9% lower reported API cost and 32.2% lower
+average runtime than SWE-Search. It achieves a
+higher resolved rate than strong single-trajectory
+agents—Claude Code and OpenHands—while
+costing less than either. Relative to its single-
+trajectory backbone (mini-SWE-agent), SWE-
+Xplorer improves resolved rate with all three eval-
+uated models on both SWE-bench Verified and
+SWE-bench Multilingual. These results show
+that SWE-Xplorer improves repair accuracy as
+more compute is allocated to additional search
+iterations. All our resources are open-sourced
+at https://mahirlabibdihan.github.
+io/SWE-Xplorer/.
+1. Introduction
+Effective software debugging is an inherently exploratory
+process. It involves reading relevant parts of the codebase,
+1Department
+of
+Computer
+Science
+and
+Engineering,
+Bangladesh University of Engineering and Technology (BUET).
+2Faculty of Information Technology, Monash University. 3Qatar
+Computing Research Institute (QCRI).
+dihan@cse.buet.ac.bd,
+eunus.ali@monash.edu,
+mparvez@hbku.edu.qa.
+forming and discarding hypotheses, and sometimes discov-
+ering that two lines of investigation explored independently
+contain complementary clues that, taken together, point
+directly to the fix. This kind of flexible, multi-threaded
+investigation is a hallmark of effective debugging. Single-
+trajectory coding agents instead follow one sequence of
+actions (Yang et al., 2024; Wang et al., 2025), making it dif-
+ficult to compare alternative lines of investigation or return
+to an earlier decision point.
+Test-time compute scaling offers a natural remedy: prior
+work explores multiple candidate solutions through parallel
+rollouts (Ehrlich et al., 2025), sequential refinement (Kim
+et al., 2026), and tree search (Zhou et al., 2024; Antoni-
+ades et al., 2025; Dihan et al., 2025; Koh et al., 2025),
+establishing that exploring alternative repair strategies can
+outperform a single trajectory. Tree search supports this ex-
+ploration by keeping unfinished repair attempts and letting
+the agent choose which to extend next. Paths can share ear-
+lier steps, allowing the agent to explore alternatives without
+restarting each attempt from the beginning.
+However, giving tree search a larger budget does not guar-
+antee better repairs. At each step, the search must choose
+which unfinished path to continue. If a promising path re-
+ceives a low score at one step, other paths may be explored
+first. Under a limited budget, the search may never return
+to it, even if its earlier steps were useful. A larger budget
+also allows more branches to be created. As the frontier
+grows, the search can spend its remaining steps on many
+unfinished attempts instead of developing a few promising
+repairs. Pruning limits the number of paths, but useful ob-
+servations from discarded paths may then go unused. These
+observations could still help another path find the fix. The
+challenge is therefore to focus further search while retaining
+useful progress and findings from earlier exploration.
+We introduce SWE-Xplorer, an iterative tree-search frame-
+work for scaling coding agents. It divides the expansion
+budget into repeated rounds of search. Each round explores
+alternative paths and selects the top-k paths for the next
+round. Larger budgets add more iterations, allowing further
+repair attempts that build on earlier progress. Within each
+round, path-level best-first selection scores recent actions to-
+gether, so one low-scoring action need not stop an otherwise
+promising path. Before pruning, cross-path reconciliation
+1
+arXiv:2612.44936v1  [cs.AI]  28 Dec 2026
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+combines findings from paths with the same code state to
+propose a shared next action. For example, paths that in-
+spect different files without changing the code can use their
+findings together.
+To choose among patches found across iterations, deferred
+termination records a proposed patch without ending the
+search. Automated solution augmentation adds edited code
+states to the candidate pool even when the agent has not
+explicitly submitted them. After search ends, recursive
+tournament voting, adopted from Kim et al. (2026), com-
+pares candidates head-to-head to select the final patch. The
+iterative framework builds on earlier work in tree search, it-
+erative refinement, and reuse of previous findings, including
+SWE-Search (Antoniades et al., 2025), Kim et al. (2026),
+and SWE-Replay (Ding & Zhang, 2026).
+Our scaling study tests whether additional search iterations
+improve repair accuracy. On SWE-bench Verified with gpt-
+5-mini, increasing from three to five iterations (budgets 30
+to 50) raises SWE-Xplorer from 54.6% to 61.4% (+6.8
+points), while mini-SWE-agent and SWE-Search gain only
+1.6 and 0.6 points over the corresponding budgets. To test
+whether iterative search uses compute more effectively than
+independent sampling, we compare SWE-Xplorer with five
+independent mini-SWE-agent runs using the same tourna-
+ment selector. SWE-Xplorer resolves more tasks (61.4%
+versus 57.2%) at a lower reported cost per task ($0.137
+versus $0.158).
+We also evaluate SWE-Xplorer on the full 500-task SWE-
+bench Verified and 300-task SWE-bench Multilingual
+benchmarks with three backend model families. Across
+all six model–benchmark settings, SWE-Xplorer improves
+over mini-SWE-agent by 3.0–22.3 percentage points. With
+DeepSeek-V4-Flash, it reaches 65.4% on Verified and
+49.33% on Multilingual. On Verified with gpt-5-mini, its
+five-iteration configuration also outperforms SWE-Search
+with 64.9% lower reported API cost and 32.2% lower aver-
+age runtime. It also resolves more tasks than OpenHands
+and Claude Code at lower reported API cost.
+2. Related Work
+Coding
+agents
+and
+test-time
+scaling.
+SWE-
+bench (Jimenez et al., 2024) has motivated systems
+that produce one patch through a single pipeline or
+interaction trajectory, including SWE-agent (Yang et al.,
+2024), OpenHands (Wang et al., 2025), and Agentless (Xia
+et al., 2024).
+A complementary line of work scales
+test-time computation by sampling independent trajectories,
+refining earlier solutions, or branching retrospectively from
+completed runs (Ehrlich et al., 2025; Kim et al., 2026;
+Ding & Zhang, 2026). These methods increase solution
+diversity, but independent runs repeatedly rediscover the
+same repository context, while retrospective branching can
+exploit an alternative only after the original trajectory has
+unfolded. SWE-Xplorer instead maintains an online tree:
+alternatives share their common prefix and compete for
+subsequent expansions as evidence arrives. In Kim et al.
+(2026), fresh rollouts reuse summaries of earlier attempts;
+in SWE-Replay, a new rollout resumes an archived prefix.
+SWE-Xplorer organizes an active search tree into iterations.
+Each round continues selected paths from the previous
+round and combines findings from paths with the same
+code state before pruning. We adopt tournament selection
+from Kim et al. (2026); our focus is how the iterative search
+produces candidates as the compute budget grows.
+Search for language and coding agents.
+Tree of
+Thoughts (Yao et al., 2023a) and LATS (Zhou et al., 2024)
+established tree search as a way to deliberate over language-
+model decisions. In software engineering, SWE-Search (An-
+toniades et al., 2025) applies Monte Carlo tree search, while
+DARS (Aggarwal et al., 2025) revisits consequential ac-
+tion points through adaptive resampling. SWE-Xplorer uses
+repeated rounds of exploration and pruning, with larger
+budgets adding more rounds. Recent path scores guide ex-
+ploration, and reconciliation combines findings across paths
+before each pruning step. The final patch is selected after
+search ends. Appendix A provides a detailed conceptual
+comparison.
+3. Method
+SWE-Xplorer divides tree search into repeated iterations.
+Each iteration starts from the paths selected in the previous
+round, explores further actions, combines information from
+paths with the same code state, and selects paths for the next
+round. More compute is used by adding iterations. Path
+scoring guides exploration within each round; a tournament
+chooses the final patch after search ends.
+3.1. Problem Formulation
+We formulate issue resolution as search over agent–
+environment interaction trajectories. A task specifies an
+issue description I and an initial codebase C0; the goal is to
+produce a patch that resolves the issue when applied to C0.
+The environment is a sandboxed checkout of the codebase,
+which the agent accesses through an action interface. The
+agent selects actions a1, a2, . . . from an action space A that
+includes file reads, searches, code edits, test runs, and patch
+submission. Executing action at produces an observation ot.
+An interaction trajectory is therefore an alternating sequence
+ht = (a1, o1, a2, o2, . . . , at, ot).
+The action type τ(a) is one of read, search, edit,
+test, or submit. Each action executes in a fresh shell
+2
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Prune
+...
+Iteration 1
+Iteration 2
+Iteration N-1
+Iteration N
+Prune
+Prune
+Prune
+Global best-first tree search with path-
+level node selection; Edit actions
+commit a new codebase state
+Prune to top-k paths;
+reconcile pairs sharing
+the same codebase state
+Prune to top-k paths
+that contain at least
+one edit
+Local best-first search to
+focus remaining budget on
+exploiting the best edit path
+...
+RTV
+Final 
+Selection
+Best Patch
+Selected
++
+Issue
+Description
+Input
+Codebase
+(Repository)
+Edit
+Submit
+Initial
+Codebase
+Codebase
+changed
+after Edit
+Figure 1. Overview of SWE-Xplorer. Given an issue description and a codebase, the system divides its search budget across a sequence
+of tree-search iterations to produce a patch. At each step, the node with the highest path score is selected for expansion. Edit actions (red
+edges) produce a new codebase state; non-edit actions leave the codebase unchanged. For example, in Iteration 1 the search expands
+nodes from the root by path score alone; when two expansions reach the same codebase state (highlighted), they are reconciled into a
+single merged node before the frontier is pruned to its top-k survivors, which seed Iteration 2. In the final iterations, the search narrows to
+paths that have made at least one edit and focuses on finalizing the fixes found so far rather than exploring new directions. The resulting
+patch candidates are passed to Recursive Tournament Voting (RTV) for final selection.
+with no shared shell-session state; for example, a directory
+change in one action does not carry over to the next. The
+search models only edit actions as changes to tracked
+repository content. Other action types must leave that con-
+tent unchanged. State restoration and caching cover tracked
+files, with limitations for ignored files and other side effects
+in Appendix B.
+SWE-Xplorer represents these trajectories as a rooted tree
+T . The root represents the initial codebase with no actions
+taken. Each other node n records an action, its resulting
+observation, a reward v(n), and the resulting code state. The
+path from the root to n is the agent’s interaction history at
+that node. The frontier F contains the nodes available for
+expansion and initially contains only the root. Expanding a
+node means generating and executing candidate next actions,
+each of which creates a child node.
+3.2. Iteration-Based Search
+Each expansion can add several new paths to the frontier.
+Without pruning, the search can spread its budget across
+many unfinished paths rather than developing promising re-
+pairs. SWE-Xplorer addresses this through a repeatable iter-
+ation design: the total expansion budget B is divided across
+N iterations of roughly B/N expansions each. Within each
+iteration, the search ranks paths using the scores of their
+recent actions and expands the highest-ranked path. At each
+iteration boundary, pruning keeps the top-k paths for the
+next round and discards the rest. Unlike standard beam
+search, which keeps the top k paths at each tree level, SWE-
+Xplorer prunes only at iteration boundaries. This allows
+paths of different lengths to compete for expansion within
+the same iteration. The next iteration continues from these
+selected paths rather than restarting from scratch. Before
+pruning, reconciliation lets paths with the same code state
+combine their findings to propose a shared next action. Fig-
+ure 1 illustrates this cycle of expansion and pruning.
+Convergence-forcing. As the expansion budget runs down,
+continuing to follow paths that have not edited the codebase
+can leave the search with too few candidate patches. SWE-
+Xplorer therefore prioritizes edit paths—paths containing
+at least one edit action—during the final two iterations.
+In the pruning step before iteration N −1, edit paths rank
+first among the k survivors. This gives partial fixes an-
+other round of actions. The agent can inspect their effects,
+run tests, and revise the code during that round. The next
+pruning step can then choose among more developed repair
+attempts. Before iteration N, the search retains only the
+best edit path instead of k paths. The final iteration then
+shifts from exploring multiple approaches to completing the
+selected repair through local best-first search: after each
+expansion, it continues with the highest-scoring child that
+has not submitted a patch. This keeps the remaining budget
+on that line of work rather than moving between branches.
+When few expansions remain in the budget, the agent re-
+ceives an explicit prompt instructing it to prioritize complet-
+ing any pending code fix rather than continuing to explore.
+This makes the agent’s proposed actions responsive to the
+remaining budget, encouraging it to finish a repair in the
+final expansions.
+3.3. Path-Level Best-First Search
+To score each action, an action-type-specific LLM evalua-
+tor assesses the action and its resulting observation. The
+3
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+raw score is adjusted using execution status, file relevance,
+observation length, edit size, and semantic similarity to ob-
+tain v(n) (Appendix C.3). Each node also stores its action
+type and accessed files. Children of non-edit actions inherit
+their parent’s code state; an edit child records the changed
+state. To rank frontier nodes, SWE-Xplorer uses a path
+score Vpath(n), a discounted average of the most recent W
+node rewards along the root-to-n path. Limiting the window
+prevents early rewards from sustaining a path indefinitely,
+while discounting older rewards gives the latest actions more
+weight. For a non-root node, let ℓ(n) = min(W, depth(n)).
+Then
+Vpath(n) =
+Pℓ(n)−1
+i=0
+γiv(pi(n))
+Pℓ(n)−1
+i=0
+γi
+.
+Here pi(n) is the i-th ancestor of n, with p0(n) = n, and γ
+is the discount factor. The unscored root is excluded from
+the average and has initial priority 0 as the sole starting node.
+At each step, SWE-Xplorer selects the frontier node n∗with
+the highest path score.
+Before expanding n∗, the framework restores its recorded
+codebase state via Git if necessary (Appendix C.4). It then
+generates candidate actions (Appendix C.2) and executes
+each one, reusing a cached observation when the same ac-
+tion was previously executed from the same codebase state.
+Each resulting child node is scored and, unless produced by
+a Submit action, added to F. A Submit action creates
+a terminating node: it ends that trajectory, so the node is
+retained as a patch candidate rather than expanded. Other
+frontier nodes remain available for expansion.
+Insight (The dead-end problem). Action-level best-first
+selection can strand a useful investigation after one low-
+scoring step: its frontier node may never rank high enough
+to be expanded again. Scoring recent actions together al-
+lows the search to continue a path after one low-scoring
+action if its other recent actions scored well.
+3.4. Cross-Path Reconciliation
+One naive approach to pruning at each iteration boundary
+is to simply pick the top-k nodes by path score and discard
+the rest, losing all investigative findings accumulated along
+the pruned trajectories. To maximize information gain from
+the full frontier before it is narrowed, SWE-Xplorer applies
+cross-path reconciliation. Frontier nodes are grouped into
+reconcilable pairs, and for each pair the agent creates a
+merged node informed by the observations along both tra-
+jectories. It replaces the pair in the frontier but has only
+one structural parent, so the search structure remains a tree.
+Appendix F visualizes a complete search tree from an actual
+run, including cross-path reconciliation events.
+Two nodes nA and nB are reconcilable if they share the
+same codebase state—meaning the tracked repository files
+have identical content at both nodes. Equality is detected by
+Git tree hash (Appendix C.4); it does not establish equality
+of ignored files or external process state. For example, one
+path may inspect a caller while another inspects a config-
+uration file. Both can leave the tracked code unchanged,
+yet their observations can jointly motivate a next action that
+neither history alone suggests. Reconciliation combines
+that evidence before selecting survivors. Among all eligible
+pairs, SWE-Xplorer greedily forms disjoint pairs by struc-
+tural proximity in the tree, measured as the sum of each
+node’s distance to their lowest common ancestor, so that
+trajectories that diverged most recently are merged together.
+The agent receives the shared history up to the common
+ancestor, followed by the actions and observations from
+both branches, and uses this information to propose the next
+action.
+The synthesized action is executed once from the code-
+base state shared by nA and nB, producing a single action–
+observation pair and resulting codebase state for the merged
+node m. We do not re-execute the action from each tra-
+jectory. Instead, we evaluate this same realized outcome
+twice: once with the history ending at nA in the reward-
+model prompt and once with the history ending at nB. Thus,
+r(m | nA) and r(m | nB) are two trajectory-conditioned
+assessments of one execution, and may differ because the
+histories provide different evidence about the action’s rel-
+evance and information gain. The merged value is their
+weighted combination:
+˜v(m) = wA · r(m | nA) + wB · r(m | nB),
+where wX = Vpath(nX)/(Vpath(nA) + Vpath(nB)). The
+merged value serves as m’s reward in subsequent path scor-
+ing. The parent of m is whichever of nA and nB gives
+the higher trajectory-conditioned reward, r(m | nA) or
+r(m | nB). The combined histories inform this synthe-
+sized step; subsequent ordinary expansions follow m’s sin-
+gle structural lineage. Reconciliation does not merge code
+patches or guarantee that every finding from both histories
+is retained in later context.
+3.5. Deferred Termination and Solution Selection
+A common failure mode of coding agents is termination tim-
+ing: the agent either submits too early or exhausts its budget
+without submitting at all. SWE-Xplorer decouples termi-
+nation generation from termination execution throughout
+the search. Whenever the agent emits a Submit action, the
+corresponding terminating node is recorded as a candidate
+rather than ending the episode, and exploration continues
+within the current iteration. To guard against submitting
+too early, the search checks for at least two terminating
+candidates representing at least one distinct edited state (Ap-
+pendix C.1). This check occurs only at iteration boundaries,
+so it does not interrupt a round already under way. Other-
+wise, exploration continues to the expansion limit or until
+4
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+no eligible frontier node remains.
+Once exploration ends, SWE-Xplorer applies automated so-
+lution augmentation: every unique codebase state produced
+by an edit action, except the initial codebase, is a potential
+solution. For any such state that does not already have an
+explicit Submit candidate, one is programmatically gen-
+erated. This ensures that adequate fixes the agent reached
+but never explicitly submitted are not lost due to budget
+exhaustion.
+Given the resulting pool of candidates, selecting by raw
+reward score alone is unreliable due to reward model noise
+and known biases in LLM-based evaluation (Zheng et al.,
+2023). Instead, SWE-Xplorer runs recursive tournament
+voting (Kim et al., 2026). Candidates are pre-sorted using a
+composite score that considers their reward, discovery order,
+provenance (agent-generated or automatically augmented),
+and path score. The top-ranked candidates enter a bracket,
+and an LLM judge compares pairs head-to-head based on
+a structured trajectory summary (root cause, files changed,
+fix strategy, regression risk). Winners advance until a single
+candidate remains.
+4. Experiments
+4.1. Experimental Setup
+Benchmarks. We evaluate SWE-Xplorer on SWE-bench
+Verified (Jimenez et al., 2024) and SWE-bench Multilin-
+gual (Yang et al., 2026). SWE-bench Verified contains 500
+real GitHub issues drawn from popular Python reposito-
+ries, each paired with a test suite that programmatically
+verifies whether a submitted patch resolves the issue. SWE-
+bench Multilingual contains 300 issues spanning multiple
+programming languages; we use it to test whether gains
+transfer beyond Python. The benchmark measures the re-
+solved rate: the fraction of issues for which the submitted
+patch causes all associated tests to pass.
+Implementation.
+SWE-Xplorer
+uses
+mini-SWE-
+agent (Yang et al., 2024) as its action agent. Within each
+experimental configuration, the same language model is
+used for action generation, cross-path reconciliation, and
+tournament voting. Unless otherwise stated, this model
+is gpt-5-mini.
+We also evaluate Qwen-2.5-7B (Team,
+2024) and DeepSeek-V4-Flash (Xu et al., 2026a) in these
+roles.
+For reward scoring, we use Qwen-2.5-7B as a
+lightweight evaluator, keeping the evaluator fixed across
+model configurations while limiting scoring cost.
+We
+use test-time budget as the common term throughout: it
+counts interaction steps for a single-trajectory agent and
+tree expansions for a tree-search agent. Unless otherwise
+stated, SWE-Xplorer uses a branching factor b = 2,
+frontier size k = 4, N = 5 iterations, and an expansion
+budget of B = 50 per task (10 expansions per iteration).
+Hyperparameters are detailed in Appendix C. Coding-agent
+prompts are provided in Appendix H.
+Baselines. We compare SWE-Xplorer against mini-SWE-
+agent running as a single-trajectory agent with the same
+model and the same nominal test-time budget of 50. This
+comparison keeps the underlying agent model and numeric
+budget fixed; because each tree expansion samples up to
+b actions and invokes a reward model, it is not a token- or
+API-call-matched comparison. For a cost-matched compari-
+son, we add best-of-k: k independent mini-SWE-agent runs
+whose final patch is chosen by the same recursive tourna-
+ment voting as SWE-Xplorer (Section 4.4). We also evalu-
+ate SWE-Search (Antoniades et al., 2025) as a tree-search
+baseline on SWE-bench Verified with gpt-5-mini, an expan-
+sion budget of 50, and branching factor 2, matching these
+settings in SWE-Xplorer. We additionally include Open-
+Hands (Wang et al., 2025), OpenCode (Anomaly, 2026),
+and Claude Code (Anthropic, 2026) in the cost–performance
+comparison.
+Cost accounting. Reported API costs include action gener-
+ation, reconciliation, candidate summaries, and tournament
+selection. Self-hosted reward inference is assigned zero
+monetary cost; Appendix E.6 reports token usage. API
+expenditure does not measure total inference compute or
+deployment cost.
+4.2. Main Results
+Table 1’s Overall rows report resolved rates on SWE-bench
+Verified and SWE-bench Multilingual. SWE-Xplorer out-
+performs the single-trajectory mini-SWE-agent baseline
+for each evaluated model. With gpt-5-mini, SWE-Xplorer
+achieves 61.4% against 53.2% for the baseline (+8.2
+points). With Qwen-2.5-7B, SWE-Xplorer achieves 4.2%
+versus 1.0% (+3.2 points); because both values are low,
+we do not draw a strong conclusion from this configuration
+alone. With DeepSeek-V4-Flash, SWE-Xplorer achieves
+65.4% against 54.0% (+11.4 points), demonstrating that
+the gains transfer across model families. Across the three
+Verified difficulty tiers with at least 42 tasks, gpt-5-mini
+gains 6.2, 10.3, and 4.8 points, respectively. DeepSeek-V4-
+Flash also gains in each of these tiers; the >4-hour tier has
+only three tasks.
+The gains also extend across languages. On SWE-bench
+Multilingual, SWE-Xplorer improves gpt-5-mini from
+26.0% to 43.33% (+17.33 points) and DeepSeek-V4-Flash
+from 27.0% to 49.33% (+22.33 points). Both gains are
+larger than their corresponding gains on SWE-bench Ver-
+ified, indicating that the search procedure remains useful
+when repository languages and toolchains vary. The Qwen
+result also rises from 0.0% to 3.00%. In Table 1’s per-
+language rows, gpt-5-mini improves in all nine Multilingual
+languages (+2.3 to +37.2 points); DeepSeek-V4-Flash im-
+5
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Table 1. Resolved rate (%, mini-SWE-agent / SWE-Xplorer) across all three backbones, broken down by SWE-bench Verified’s official
+difficulty tier (Python only) and by each of SWE-bench Multilingual’s nine implementation languages.
+Resolved rate (%): mini-SWE-agent / SWE-Xplorer
+Language
+Difficulty
+n
+gpt-5-mini
+Qwen-2.5-7B
+DeepSeek-V4-Flash
+Verified
+Python
+<15 min fix
+194
+71.1 / 77.3
+2.1 / 9.8
+74.7 / 81.4
+15 min–1 hour
+261
+46.4 / 56.7
+0.4 / 0.8
+46.0 / 61.7
+1–4 hours
+42
+16.7 / 21.4
+0.0 / 0.0
+11.9 / 16.7
+>4 hours
+3
+0.0 / 0.0
+0.0 / 0.0
+0.0 / 33.3
+Overall
+500
+53.2 / 61.4
+1.0 / 4.2
+54.0 / 65.4
+Multilingual
+Ruby
+44
+36.4 / 43.2
+0.0 / 2.3
+50.0 / 45.5
+Java
+43
+20.9 / 51.2
+0.0 / 2.3
+18.6 / 41.9
+PHP
+43
+16.3 / 53.5
+0.0 / 0.0
+16.3 / 58.1
+Rust
+43
+44.2 / 46.5
+0.0 / 2.3
+39.5 / 58.1
+Go
+42
+14.3 / 26.2
+0.0 / 0.0
+14.3 / 35.7
+JavaScript
+33
+21.2 / 48.5
+0.0 / 0.0
+30.3 / 54.5
+C
+30
+33.3 / 43.3
+0.0 / 0.0
+26.7 / 56.7
+C++
+12
+16.7 / 25.0
+0.0 / 50.0
+16.7 / 50.0
+TypeScript
+10
+20.0 / 30.0
+0.0 / 0.0
+10.0 / 40.0
+Overall
+300
+26.0 / 43.3
+0.0 / 3.0
+27.0 / 49.3
+proves in eight, with Ruby the exception (45.5% vs. 50.0%,
+n = 44). Some subgroups are small, so the individual
+differences are descriptive rather than conclusive.
+These results indicate that iterative tree search with path-
+level selection and cross-path reconciliation can extract
+more value from a fixed nominal test-time budget than a
+single-trajectory agent, at the cost of additional branching
+and scoring calls per expansion.
+4.3. Scaling Analysis
+We test whether SWE-Xplorer improves repair accuracy as
+more search iterations are added. Each iteration receives 10
+expansions, so budgets 10 to 50 use one to five iterations.
+We compare against mini-SWE-agent and SWE-Search over
+the same nominal budgets on SWE-bench Verified with gpt-
+5-mini (Figure 2).
+mini-SWE-agent improves sharply from 19.6% at a budget
+of 10 to 51.6% at 30, but then reaches only 52.6% at 40
+and 53.2% at 50. SWE-Search follows a similar pattern:
+it rises from 43.0% at 10 to 54.2% at 30, then plateaus at
+54.8% for both 40 and 50. Thus, from a budget of 30 to
+50, mini-SWE-agent and SWE-Search gain only 1.6 and 0.6
+percentage points, respectively.
+SWE-Xplorer resolves 47.2% at a budget of 10 and is level
+with SWE-Search through 20 (50.8% vs 51.2%). With
+three, four, and five iterations, it resolves 54.6%, 57.2%, and
+61.4%, respectively. The two additional iterations give a 6.8-
+point gain, while the baselines gain 1.6 and 0.6 points over
+the corresponding budgets. These results support the frame-
+work’s ability to use additional compute over the tested
+range. Since iteration count and total budget increase to-
+40
+45
+50
+55
+60
+65
+70
+54.8
+53.2
+48.8
+53.4
+60.8
+63.8
+67.0
+47.2
+50.8
+54.6
+57.2
+61.4
+mini-SWE-agent
+SWE-Search
+SWE-Xplorer
+SWE-Xplorer [tournament pool]
+10
+20
+30
+40
+50
+Test-Time Budget
+20
+Resolved Rate (%)
+Figure 2. Resolved rate by test-time budget on SWE-bench Verified
+(gpt-5-mini). The dashed line is the candidate-pool ceiling: the rate
+if a resolving patch in the tournament pool were always chosen.
+gether, this study does not isolate the effect of iteration count
+at a fixed budget.
+Is the search re-ranking a fixed pool, or finding new so-
+lutions? To answer this, we compute the candidate-pool
+ceiling shown in Figure 2. At each budget, a task counts
+as solvable if any candidate entering the first tournament
+round resolves it. The ceiling rises from 48.8% at budget
+10 to 67.0% at 50, including a rise from 60.8% to 67.0%
+between budgets 30 and 50. The continued increase shows
+that additional exploration brings resolving patches into the
+candidate pool as the budget grows. Figure 9 in Appendix G
+makes the same point on a single issue, showing one in-
+stance’s complete search tree at all five budgets: it fails
+at 10 through 40 and resolves only at 50, as each added
+iteration buys further distinct edit attempts to compare.
+6
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+4.4. Cost and Runtime Analysis
+Cost–accuracy tradeoff. Figure 3 places SWE-Xplorer at
+61.4% resolved rate and $0.137 per task. This is a fivefold
+cost increase over its mini-SWE-agent backbone ($0.028),
+but the additional $0.109 raises performance from 53.2% to
+61.4% (+8.2 points). Among the stronger single-trajectory
+agents, SWE-Xplorer achieves a higher resolved rate than
+OpenHands ($0.21) and Claude Code ($0.67) while costing
+less than either; Claude Code reaches 57.0% at approx-
+imately 4.8× the cost. mini-SWE-agent and OpenCode
+(52.0% at $0.033) remain cheaper, lower-performance al-
+ternatives. Thus, the search overhead yields a favorable
+tradeoff relative to agents with comparable performance.
+Table 2 tracks all three quantities as the budget grows. Over
+the five tested budgets, cost and runtime are approximately
+linear in the expansion limit, at roughly $0.0029 and 0.37
+minutes per expansion (R2 = 0.97 and 0.98 for a fit through
+the origin). This empirical fit is not an asymptotic complex-
+ity guarantee: histories and the number of edited states can
+grow with search. Frontier pruning and tournament size are
+explicitly limited (Table 5). At the N −1 = 4 boundaries
+between iterations, reconciliation runs and the frontier is
+pruned to at most k = 4 nodes; it can grow between bound-
+aries. The tournament compares at most 2k = 8 candidates
+however many the search produced. The 4.9× rise in cost
+and runtime from a budget of 10 to 50 therefore buys 14.2
+points of resolved rate at a stable marginal price.
+Runtime tradeoff. Against SWE-Search with the same
+model, expansion limit, and branching factor, SWE-Xplorer
+improves resolved rate from 54.8% to 61.4% while reducing
+average cost from $0.390 to $0.137 (64.9%) and runtime
+from 27.03 to 18.32 minutes (32.2%). The shared limit
+does not mean equal realized search effort: SWE-Search
+records 40.9 expansions per task, versus 30.1 for SWE-
+Xplorer (Table 2). SWE-Xplorer builds its search on the
+simple mini-SWE-agent action agent. It checks whether
+enough terminating candidates have accumulated at iteration
+boundaries, allowing the search to stop before exhausting its
+expansion budget (Section 3.5). SWE-Search uses a custom
+layer to track and reverse file changes; SWE-Xplorer uses
+lightweight version control for state restoration instead (Ap-
+pendix C.4). It also reuses cached observations for repeated
+(state, action) pairs (Appendix E.3). The boundary-based
+stopping rule helps explain the lower average expansion
+count; the simple action agent, lightweight state restoration,
+and caching may also limit overhead. These results do not
+measure the cost or runtime savings from each design choice
+separately.
+Matched-cost comparison with independent sampling.
+We compare SWE-Xplorer with best-of-k: k independent
+mini-SWE-agent runs using the same recursive tournament
+voting. Each run is limited to 30 steps, matching SWE-
+0.0
+0.1
+0.2
+0.3
+0.4
+0.5
+0.6
+0.7
+Avg. Cost per Task ($)
+40
+45
+50
+55
+60
+65
+70
+75
+Resolved Rate (%)
+50.8%
+52.0%
+53.2%
+57.0%
+54.8%
+61.4%
+OpenHands
+OpenCode
+Claude Code
+mini-SWE-agent
+SWE-Search
+SWE-Xplorer
+Figure 3. Resolved rate vs average cost per task on SWE-bench
+Verified (gpt-5-mini, budget 50). Both tree-search methods use
+branching factor 2.
+Table 2. Resolved rate, average cost, and average runtime per task
+as the test-time budget grows on SWE-bench Verified (gpt-5-mini).
+Budget is the expansion limit; SWE-Search is shown at 50. Avg.
+exp. is the mean number of recorded expansions over all 500 tasks.
+Agent
+Budget Avg. Resolved
+Cost
+Time
+exp.
+(%)
+($/task) (min/task)
+SWE-Search
+50
+40.9
+54.8
+0.390
+27.03
+SWE-Xplorer
+10
+9.0
+47.2
+0.028
+3.72
+20
+14.3
+50.8
+0.046
+5.96
+30
+24.0
+54.6
+0.095
+12.36
+40
+28.0
+57.2
+0.117
+15.28
+50
+30.1
+61.4
+0.137
+18.32
+Xplorer’s per-path depth limit, and reported costs include
+tournament selection. Figure 4 shows that independent
+sampling is more cost-efficient at low budgets: best-of-2
+resolves 55.4% of tasks at $0.063, compared with 54.6% at
+$0.095 for SWE-Xplorer with budget 30. However, increas-
+ing the number of independent runs from two to five raises
+the resolved rate by only 1.8 points, to 57.2% at $0.158.
+SWE-Xplorer reaches 61.4% at $0.137, exceeding best-of-5
+by 4.2 points at 13.3% lower reported cost. Candidate-
+pool coverage also supports the value of continued search:
+SWE-Xplorer’s coverage rises from 60.8% to 67.0% be-
+tween budgets 30 and 50, while best-of-k coverage rises
+from 60.6% to 65.5% between two and five runs. Higher
+coverage supports improved candidate discovery, although
+final accuracy also depends on selection errors in each pool.
+Using the same tournament procedure controls the selection
+mechanism; it does not equalize its errors across different
+candidate pools.
+4.5. Ablation Study
+Table 3 reports one-at-a-time ablations on the full SWE-
+bench Verified benchmark using gpt-5-mini. Each row dis-
+7
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+0.00
+0.03
+0.06
+0.09
+0.12
+0.15
+0.18
+Avg. Cost per Task ($)
+45
+50
+55
+60
+65
+70
+75
+Resolved Rate (%)
+57.2%
+61.4%
+Best-of-k (k=1–5)
+SWE-Xplorer (B=10–50)
+Pool coverage
+Figure 4.
+Resolved rate (solid) and candidate-pool coverage
+(dashed) vs average cost per task on SWE-bench Verified (gpt-
+5-mini). SWE-Xplorer varies the expansion budget B; best-of-k
+selects among k independent mini-SWE-agent runs with the same
+tournament.
+Table 3. Ablation study on SWE-bench Verified with gpt-5-mini.
+∆is relative to SWE-Xplorer (full).
+Configuration
+SR (%)
+∆
+mini-SWE-agent
+53.2
+−8.2
+SWE-Xplorer (full)
+61.4
+—
+w/o cross-path reconciliation
+58.2
+−3.2
+w/o deferred termination
+58.2
+−3.2
+w/o automated solution augmentation
+60.2
+−1.2
+w/o recursive tournament voting
+59.6
+−1.8
+w/o convergence-forcing
+58.4
+−3.0
+w/o path-level selection
+55.2
+−6.2
+ables one mechanism: w/o cross-path reconciliation takes
+the top-k frontier nodes directly instead of merging same-
+state branches; w/o deferred termination applies the stop-
+ping check as soon as the threshold is met instead of defer-
+ring it to the next iteration boundary; w/o recursive tourna-
+ment voting submits the candidate ranked highest by reward
+alone; w/o path-level selection ranks the frontier by each
+node’s own reward rather than its path score Vpath(n). Path-
+level selection has the largest observed difference (−6.2
+points). Removing reconciliation or deferred termination
+reduces resolved rate by 3.2 points; the other observed dif-
+ferences range from 1.2 to 3.0 points. Each configuration
+was run once. These differences are conditional on the
+remaining components and should not be interpreted as ad-
+ditive or as established run-to-run effects. In particular, the
+reconciliation ablation removes its synthesis and scoring
+calls without reallocating that work to ordinary expansion.
+It therefore measures the effect of disabling the operation,
+but does not isolate evidence synthesis from the additional
+computation. Comparing with same-state deduplication at
+matched cost would help isolate this effect.
+4.6. Error Analysis
+Table 4. Tournament judge accuracy on discriminative pairs, where
+exactly one candidate passes the harness (SWE-bench Verified,
+gpt-5-mini, budget 50).
+Discriminative
+Judge
+pairs
+accuracy
+Round 1
+204
+79.9%
+Round 2
+100
+83.0%
+Round 3
+55
+80.0%
+All rounds
+359
+80.8%
+Figure 2 also exposes a selection gap: the candidate-pool
+ceiling exceeds the reported resolved rate by 1.6 points at
+budget 10 and 5.6 points at 50. These are tasks for which
+the search finds a resolving patch but the final selection
+chooses another candidate. The widening gap points to
+candidate selection as a source of remaining error. Recursive
+tournament voting selects the final patch through pairwise
+comparisons. At a budget of 50, we assess this selection step
+by comparing each judge decision with the held-out harness
+verdicts for pairs where exactly one candidate resolves the
+issue; pairs where both or neither resolve it do not have a
+correct choice. Across 359 discriminative comparisons, the
+judge advances the resolving candidate 290 times (80.8%;
+Table 4). Accuracy is similar across rounds, but a wrong
+choice can eliminate a correct patch before the final vote.
+Such errors help explain the gap in Figure 2 and point to
+better candidate selection as an avenue for improvement.
+Appendix E.2 further classifies unresolved instances across
+all evaluated agents by empty submissions and incorrect
+patches.
+5. Conclusion
+We presented SWE-Xplorer, an iterative tree-search frame-
+work for autonomous issue resolution. Each iteration ex-
+plores promising paths, combines findings from paths with
+the same code state, and selects paths for the next round.
+Path scoring and reconciliation support this repeated search.
+It consistently improves over its single-trajectory backbone
+across three model families on SWE-bench Verified and
+SWE-bench Multilingual, showing that the benefits extend
+across models and beyond Python repositories. On SWE-
+bench Verified with gpt-5-mini, increasing from three to five
+iterations (budgets 30 to 50) improves accuracy from 54.6%
+to 61.4%, while mini-SWE-agent and SWE-Search gain 1.6
+and 0.6 points over the corresponding budgets. The candi-
+date pool also contains resolving patches for more tasks as
+the budget grows. These results support iterative search as
+a way to use additional compute for better repairs over the
+tested range.
+8
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Impact Statement
+This work studies automated software repair. More capable
+coding agents may reduce maintenance effort, but generated
+patches can still be incorrect or introduce unintended be-
+havior. They require testing and review before deployment.
+Larger search budgets also increase inference and execu-
+tion costs; the paper reports accuracy, API expenditure, and
+runtime to make these tradeoffs visible.
+AI Disclosure Statement
+We used generative AI tools to assist with manuscript revi-
+sion and the development of analysis and plotting scripts.
+AI-assisted analyses and figures were checked against
+recorded experiment outputs and candidate evaluations, and
+comparisons with prior work were checked against the cited
+papers. The authors take full responsibility for the final
+manuscript, code, and reported results.
+References
+Aggarwal, V., Kamal, O., Japesh, A., Jin, Z., and Sch¨olkopf,
+B. Dars: Dynamic action re-sampling to enhance coding
+agent performance by adaptive tree traversal. In Proceed-
+ings of the 63rd Annual Meeting of the Association for
+Computational Linguistics (Volume 1: Long Papers), pp.
+19808–19855, 2025.
+Anomaly.
+OpenCode:
+The open source ai cod-
+ing agent.
+https://github.com/anomalyco/
+opencode, 2026.
+Software, accessed September 2,
+2026.
+Anthropic.
+Claude Code.
+https://github.com/
+anthropics/claude-code, 2026.
+Software, ac-
+cessed September 2, 2026.
+Antoniades, A., ¨Orwall, A., Zhang, K., Xie, Y., Goyal, A.,
+and Wang, W. Swe-search: Enhancing software agents
+with monte carlo tree search and iterative refinement. In
+International Conference on Learning Representations,
+volume 2025, pp. 64485–64515, 2025.
+Chae, H., Kim, S., Cho, J., Kim, S., Moon, S., Hwangbo,
+G., Lim, D., Kim, M., Hwang, Y., Gwak, M., et al. Web-
+shepherd: Advancing prms for reinforcing web agents.
+Advances in Neural Information Processing Systems, 38:
+63314–63356, 2026.
+Dihan, M. L., Hashem, T., Ali, M. E., and Parvez,
+M. R. Weboperator: Action-aware tree search for au-
+tonomous agents in web environment. arXiv preprint
+arXiv:2512.12692, 2025.
+Ding, Y. and Zhang, L. Swe-replay: Efficient test-time
+scaling for software engineering agents. arXiv preprint
+arXiv:2601.22129, 2026.
+Ehrlich, R., Brown, B., Juravsky, J., Clark, R., R´e, C.,
+and Mirhoseini, A. Codemonkeys: Scaling test-time
+compute for software engineering.
+arXiv preprint
+arXiv:2501.14723, 2025.
+Jimenez, C. E., Yang, J., Wettig, A., Yao, S., Pei, K., Press,
+O., and Narasimhan, K. Swe-bench: Can language mod-
+els resolve real-world github issues?
+In International
+Conference on Learning Representations, volume 2024,
+pp. 54107–54157, 2024.
+Kim, J., Yang, W., Niu, K., Zhang, H., Zhu, Y., Helenowski,
+E., Silva, R., Chen, Z., Iyer, S., Zaheer, M., Fried, D.,
+Hajishirzi, H., Arora, S., Salakhutdinov, R., Synnaeve,
+G., and Goyal, A. Scaling test-time compute for agentic
+coding. In Third Conference on Language Modeling,
+2026. URL https://openreview.net/forum?
+id=J9kWWkRzUM.
+Koh, J. Y., McAleer, S. M., Fried, D., and Salakhutdinov,
+R. Tree search for language model agents. Transac-
+tions on Machine Learning Research, 2025. ISSN 2835-
+8856. URL https://openreview.net/forum?
+id=QF0N3x2XVm.
+Kwok, J., Li, S., Atreya, P., Liu, Y., Jiang, Y., Finn, C.,
+Pavone, M., Stoica, I., and Mirhoseini, A.
+LLM-as-
+a-verifier: A general-purpose verification framework.
+In COLM 2026 The 2nd Workshop on Lifelong Agents:
+Learning, Aligning, and Evolving, 2026. URL https:
+//openreview.net/forum?id=cMipVV8wEo.
+Robertson, S. and Zaragoza, H. The probabilistic relevance
+framework: Bm25 and beyond. Foundations and trends®
+in information retrieval, 4(1-2):1–174, 2009.
+Snell, C., Lee, J., Xu, K., and Kumar, A.
+Scaling llm
+test-time compute optimally can be more effective than
+scaling parameters for reasoning. In International Con-
+ference on Learning Representations, volume 2025, pp.
+10131–10165, 2025.
+Team, Q. Qwen2.5: A party of foundation models, Septem-
+ber 2024.
+URL https://qwenlm.github.io/
+blog/qwen2.5/.
+Wang, X., Li, B., Song, Y., Xu, F. F., Tang, X., Zhuge, M.,
+Pan, J., Song, Y., Li, B., Singh, J., et al. Openhands:
+An open platform for ai software developers as gener-
+alist agents. In International Conference on Learning
+Representations, volume 2025, pp. 65882–65919, 2025.
+Xia, C. S., Deng, Y., Dunn, S., and Zhang, L. Agentless: De-
+mystifying llm-based software engineering agents. arXiv
+preprint arXiv:2407.01489, 2024.
+9
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Xu, A., Lin, B., Xue, B., Wang, B., Xu, B., Wu, B., Zhang,
+B., Lin, C., Dong, C., Ling, C., et al. Deepseek-v4: To-
+wards highly efficient million-token context intelligence.
+arXiv preprint arXiv:2606.19348, 2026a.
+Xu, G., Qi, Z., Su, H., Ye, W., Lakkaraju, H., Kakade,
+S. M., and Du, Y.
+Self-improving language models
+with bidirectional evolutionary search. arXiv preprint
+arXiv:2605.28814, 2026b.
+Yang, J., Jimenez, C., Wettig, A., Lieret, K., Yao, S.,
+Narasimhan, K., and Press, O.
+Swe-agent: Agent-
+computer interfaces enable automated software engineer-
+ing. Advances in Neural Information Processing Systems,
+37:50528–50652, 2024.
+Yang, J., Lieret, K., Jimenez, C., Wettig, A., Khandpur, K.,
+Zhang, Y., Hui, B., Press, O., Schmidt, L., and Yang, D.
+Swe-smith: Scaling data for software engineering agents.
+Advances in Neural Information Processing Systems, 38,
+2026.
+Yao, S., Yu, D., Zhao, J., Shafran, I., Griffiths, T., Cao, Y.,
+and Narasimhan, K. Tree of thoughts: Deliberate problem
+solving with large language models. Advances in neural
+information processing systems, 36:11809–11822, 2023a.
+Yao, S., Zhao, J., Yu, D., Du, N., Shafran, I., Narasimhan,
+K. R., and Cao, Y.
+React:
+Synergizing reasoning
+and acting in language models.
+In The Eleventh In-
+ternational Conference on Learning Representations,
+2023b. URL https://openreview.net/forum?
+id=WE_vluYUL-X.
+Zheng, L., Chiang, W.-L., Sheng, Y., Zhuang, S., Wu, Z.,
+Zhuang, Y., Lin, Z., Li, Z., Li, D., Xing, E., et al. Judging
+llm-as-a-judge with mt-bench and chatbot arena. Ad-
+vances in neural information processing systems, 36:
+46595–46623, 2023.
+Zhou, A., Yan, K., Shlapentokh-Rothman, M., Wang, H.,
+and Wang, Y.-X. Language agent tree search unifies rea-
+soning, acting, and planning in language models. In Forty-
+first International Conference on Machine Learning,
+2024. URL https://openreview.net/forum?
+id=njwv9BsGHF.
+10
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+A. Extended Related Work
+SWE-bench and coding agent frameworks.
+SWE-bench (Jimenez et al., 2024) defines the task of resolving real GitHub
+issues as a patch-generation problem evaluated against hidden test suites, and has become the standard benchmark for
+autonomous software engineering. Early agents such as SWE-agent (Yang et al., 2024) adopt a ReAct-style loop (Yao et al.,
+2023b) over a specialized shell interface. OpenHands (Wang et al., 2025) provides a general platform in which software
+agents edit code and interact with a sandboxed command line. Agentless (Xia et al., 2024) decouples file localization from
+patch generation, using retrieval as a preprocessing step. mini-SWE-agent, the single-step agent underlying SWE-Xplorer, is
+a lightweight ReAct agent that serves as the backbone for our tree search. These frameworks all operate as single-trajectory
+systems; SWE-Xplorer wraps such an agent in a search procedure that enables genuine multi-strategy exploration without
+modifying the agent itself.
+Test-time compute scaling for agentic coding.
+Scaling inference compute rather than model parameters has emerged as a
+powerful strategy for both reasoning (Snell et al., 2025) and agentic tasks. CodeMonkeys (Ehrlich et al., 2025) demonstrates
+both serial and parallel test-time scaling on SWE-bench by sampling multiple iterative editing trajectories and selecting
+among their candidate patches. SWE-Replay (Ding & Zhang, 2026) reduces the redundancy of independent rollouts by
+recycling earlier trajectories and selectively branching from critical intermediate steps. This is closely related to our use
+of shared prefixes, but SWE-Replay branches retrospectively from archived trials, whereas SWE-Xplorer constructs and
+scores an online search tree and can reconcile evidence across concurrent frontier paths. Kim et al. (2026) systematically
+study test-time scaling for coding agents, identifying two complementary paradigms: parallel scaling, which runs multiple
+independent rollouts and selects the best result, and sequential scaling, which conditions successive rounds on information
+from earlier attempts. Their Parallel-Distill-Refine procedure starts fresh rollouts conditioned on selected summaries from
+earlier iterations and combines this with recursive tournament voting. This already allows evidence from multiple attempts
+to guide a later one. SWE-Xplorer uses the same tournament idea for final selection, but generates candidates through
+repeated rounds of tree search. Each round extends selected paths from the previous one, combines findings from paths with
+the same code state, and prunes the frontier for the next round. This is a different search procedure, rather than a claim that
+iterative refinement or information sharing is new. We do not empirically compare against their full iterative method.
+Tree search for coding and language agents.
+The closest coding-agent search systems are SWE-Search (Antoniades
+et al., 2025), which applies Monte Carlo Tree Search to SWE-bench, and DARS (Aggarwal et al., 2025), which adaptively
+branches completed trajectories at consequential action points using their execution feedback. SWE-Search manages
+codebase state through a custom framework-internal layer that tracks and reverses file modifications programmatically.
+SWE-Xplorer delegates state management to Git instead, making state restoration a git checkout of a recorded commit
+for tracked files. Ignored files and effects outside the checkout require additional handling (Appendix B). Beyond state
+management, SWE-Xplorer organizes search into iterations, supported by path-level selection and cross-path reconciliation.
+In particular, DARS traverses alternatives depth-first after observing a completed trajectory, while SWE-Xplorer maintains
+a scored frontier and explicitly synthesizes compatible live branches before pruning. Our evaluation also compares these
+complete systems empirically: with gpt-5-mini, an expansion budget of 50, and branching factor 2 on SWE-bench Verified,
+SWE-Xplorer achieves higher resolved rate with lower average cost and runtime than SWE-Search (Section 4.4). The
+comparison does not attribute these differences to state management alone.
+More broadly, Tree of Thoughts (Yao et al., 2023a) applies deliberate search to multi-step reasoning, and LATS (Zhou et al.,
+2024) adapts Monte Carlo Tree Search to language-model agents using self-reflection as the value signal. Concurrent work
+on Bidirectional Evolutionary Search (BES) (Xu et al., 2026b) recombines partial reasoning trajectories through evolutionary
+operators such as combination, translocation, and crossover. This is conceptually related to cross-path reconciliation, but
+BES edits abstract trajectory segments in a general search framework, whereas SWE-Xplorer reconciles compatible live
+coding-agent branches grounded in a shared repository state and uses each merged node as a joint representative during
+frontier pruning. In web navigation, WebOperator (Dihan et al., 2025) applies best-first search and introduces context
+variation, action deduplication, and format-transparent retry—three techniques we adopt and extend (Section 3.3). Our focus
+is iterative tree search that uses larger budgets by adding rounds of exploration, information sharing, and path selection.
+B. Limitations
+Compute overhead and comparison scope. Despite achieving higher accuracy at lower cost and runtime than the evaluated
+SWE-Search configuration, SWE-Xplorer costs 5× as much and takes approximately 7.6× as long as mini-SWE-agent on
+11
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+SWE-bench Verified with gpt-5-mini. Matching the expansion budget and branching factor does not match token usage or
+auxiliary model calls. At matched cost, best-of-k sampling with the same tournament outperforms SWE-Xplorer at low
+budgets, and SWE-Xplorer leads at the higher tested costs (Section 4.4); this comparison also covers only gpt-5-mini on
+SWE-bench Verified. We do not compare against SWE-Replay (Ding & Zhang, 2026), which reuses prefixes from archived
+trajectories; the best-of-k baseline covers the independent-rollout setting it builds on, but not its retrospective branching.
+We also do not compare against the full Parallel-Distill-Refine procedure of Kim et al. (2026). Thus, the architectural
+differences discussed in Section 2 do not establish an empirical advantage over these two methods. Reported costs assign
+zero monetary cost to the self-hosted reward model, whose scores guide SWE-Xplorer’s search and are not used by the
+single-trajectory or best-of-k baselines. The cost comparisons therefore understate SWE-Xplorer’s total compute. The
+reward model’s contribution is not isolated. The SWE-Search comparison is limited to this backend and benchmark, and
+does not establish the same advantage across other models or languages. The budget-scaling analysis is likewise limited to
+gpt-5-mini on SWE-bench Verified, so whether the same scaling pattern holds for other models and benchmarks remains
+open. Runtime depends on execution conditions, including model serving, tool execution, and concurrency; aggregate
+averages alone cannot identify the source of the observed speedup or quantify run-to-run variability.
+Component attribution and robustness. The one-at-a-time ablations each use a single run. They do not measure
+interactions among components or variability across repeated runs. Reconciliation’s extra work is not reallocated in its
+ablation, and we do not compare it with same-state deduplication that keeps only one history. Consequently, the observed
+3.2-point difference does not isolate the value of combining evidence from additional computation. We also do not vary
+the path window, discount factor, or reward-evaluator model; robustness to these choices remains unmeasured. The paired
+confidence intervals across benchmark tasks quantify task-sampling uncertainty, not repeated-run variability.
+Destructive actions in real-world deployment. SWE-bench provides a sandboxed repository environment: actions are
+confined to the codebase and executing code does not affect any external state. In real-world software development,
+however, an agent may encounter destructive actions—operations whose effects propagate outside the codebase, such as
+database writes, network requests, or filesystem changes beyond the repository. Such actions cannot be undone by a git
+checkout, and their consequences may be difficult or impossible to reverse. SWE-Xplorer’s state management design
+assumes that all environment effects are captured by version control, an assumption that breaks in the presence of destructive
+actions. Extending the framework to high-stakes real-world settings would require detecting and sandboxing destructive
+actions before they are executed, a direction we leave for future work.
+Files excluded from version control. SWE-Xplorer relies on Git to track codebase state, which means it cannot detect
+modifications to files that are excluded from version control via .gitignore. If the agent modifies a gitignored file, the
+change is invisible to the framework: the state hash computed by git write-tree will not reflect it, state restoration
+via git checkout will not revert it, and the cache may return stale observations for subsequent actions from the same
+apparent state. In practice this limitation is benign for SWE-bench tasks, where the files relevant to fixing an issue are
+almost always tracked, but it is a principled gap in the framework’s correctness guarantee for repositories with significant
+gitignored state.
+C. Implementation Details
+C.1. Iteration Schedule and Hyperparameters
+Table 5 lists the iteration schedule and search hyperparameters of the main configuration (budget 50). In the scaling study,
+each iteration has ten expansions, so budgets 10, 20, 30, 40, and 50 use one through five iterations, respectively. The
+final-iteration rules apply to the last configured iterations at each budget.
+C.2. Action Generation Mechanisms
+At each expansion (Section 3.3), the search samples b candidate next actions from the selected node and applies three
+mechanisms—adapted from WebOperator (Dihan et al., 2025)—to ensure the resulting children are diverse, valid, and
+non-redundant.
+Context variation. Rather than sampling the same prompt b times, each sample receives a distinct prompt context—for
+example, appending different subsets of top-ranked relevant files (Appendix C.5) to the issue description. This encourages
+branches to approach each step from different angles, increasing the diversity of candidate actions.
+12
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Table 5. SWE-Xplorer’s iteration schedule and search hyperparameters.
+Hyperparameter
+Value
+Total expansion budget B
+50
+Number of iterations N
+5
+Expansions per iteration
+10
+Branching factor b
+2
+Top-k at pruning
+4
+Path score discount γ
+0.85
+Path score window W
+3
+Tournament pool size
+2k = 8
+Deadline reminder threshold
+5 expansions remaining
+Early-stop submission threshold
+2 terminating candidates
+Early-stop uniqueness threshold
+1 distinct edited state
+Duplicate action merging. Even with context variation, the b parallel samples may produce identical or near-identical
+actions. Such duplicates are collapsed into a single candidate before the corresponding branches are added to the search tree,
+ensuring that the resulting branches represent distinct actions rather than sampling redundancy. Consequently, the effective
+branching factor may be smaller than the configured value b, which avoids spending the expansion budget on redundant
+branches.
+Invalid-action recovery. When a sampled response fails to parse into a valid action, the agent retries with an error message
+appended, and only the final valid action is inserted into the tree. Retry attempts are hidden from the search context: the tree
+records only successful, intentional actions, keeping the recorded trajectory clean and free of formatting-error noise.
+C.3. Reward Model Implementation
+For each action, the reward model makes three scoring calls: consistency, trajectory alignment, and an action-type-specific
+criterion. Their weighted combination gives the raw action score. Raw LLM scores are prone to clustered ties that limit
+their ability to distinguish candidates (Zheng et al., 2023); rather than relying on scoring-token logits or repeated evaluator
+sampling (Kwok et al., 2026; Koh et al., 2025; Chae et al., 2026), which respectively require API-level logit access and add
+inference cost, we instead adjust the combined score using command execution status, file relevance, observation length,
+edit size, and semantic similarity, as described next.
+The action-specific criterion scores reads and searches by information gain, edits by fix effectiveness, tests by diagnostic
+value, and submits by termination readiness. Each scoring call receives the issue description, a truncated action history
+(up to a configurable number of prior steps, with the oldest dropped first if context is exceeded), the current action and its
+reasoning, and the observation. Each call returns an integer in [0, 100] inside a structured <score> XML tag. The three
+scores are combined using action-type-specific weights before the shaping pipeline below produces the node reward v(n).
+The prompt templates are provided in Section I.
+After the combined LLM score K0 ∈[0, 100] is computed, the following adjustments are applied in order. All retrieval and
+similarity signals are rescaled to [0, 100] before blending so that their units match the LLM score. Let K denote the running
+adjusted score.
+1. Format/execution penalties. Actions with null commands are multiplied by 0.90. Non-zero return codes (excluding
+test-expected failures) are multiplied by 0.95. Timed-out actions are multiplied by 0.90.
+2. Edit-specific adjustments. For code edits, the reward is blended with BM25 file relevance: 0.7 · K + 0.3 · (100ρBM25),
+where ρBM25 ∈[0, 1] is the normalized BM25 score of the edited file against the issue tokens. Large diffs (> 50 changed
+lines) apply an exponential penalty e−(|diff|−50)/100.
+3. Read-specific adjustments. Empty observations are multiplied by 0.70. Observations exceeding 5,000 characters
+are penalized as max(0.8, e−(|o|−5000)/3000). If read files have a pre-computed BM25 relevance score, the reward is
+blended: 0.9 · K + 0.1 · (100ρBM25).
+13
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+4. Global semantic similarity. A sentence-transformer similarity score s ∈[0, 1] between the action-observation pair and
+the issue text is blended into the final reward: v(n) = 0.7 · K + 0.3 · (100s).
+C.4. Lightweight State Management via Version Control
+Tree search must restore the repository state associated with any selected branch. Rather than implementing its own
+mechanism for tracking and restoring changed files, as in prior coding-agent search systems (Antoniades et al., 2025),
+SWE-Xplorer uses Git directly in the task repository.
+Every edit action is recorded immediately as a Git commit. Non-edit nodes inherit the parent’s commit because they do
+not change tracked content. Before expanding a selected node, the framework compares its recorded commit with the active
+commit and, when necessary, restores it with a single git checkout; no action replay or file-level reversal is required.
+Each node also stores the content-addressed tree hash returned by git write-tree. Commits with the same tree hash
+are treated as the same codebase state, independent of their histories. Action results are cached by (state hash, action), so
+repeating an action from an identical state reuses its observation without re-execution.
+Because agent-issued version-control commands could corrupt this history, they are rejected as malformed actions and
+passed to the retry mechanism (Section 3.3). For tracked content, Git handles additions, deletions, and binary files and
+provides atomic restoration. Limitations for external side effects and gitignored files appear in Appendix B.
+C.5. BM25-Based File Ranking
+At the start of each episode, all source files in the repository are extracted, tokenized, and indexed with BM25Okapi (Robert-
+son & Zaragoza, 2009). The issue description is scored against this index, producing a ranked list of files with normalized
+relevance scores in [0, 1].
+This ranking serves two purposes. First, the relevance scores are used for the read- and edit-specific reward adjustments
+described in Appendix C.3. Second, the ranking provides context variation during action generation. In the primary
+configuration with b = 2, the base prompt is used for one sample, while the top-ranked files are appended to the other using
+the retrieval template in Appendix H.
+C.6. Solution Selection Details
+Solution summaries for tournament voting are generated by an LLM given the full action-observation trajectory and the
+resulting code diff. The summary prompt asks for: root cause identified, files and modules modified, main fix strategy, edge
+cases handled, regression risk, and final outcome. Summaries are cached per action to avoid redundant LLM calls across
+tournament rounds.
+The composite pre-sort score for tournament seeding is:
+s(n) = 0.8 · ˜v(n) + 0.1 ·
+
+1 −order(n)
+B
+
++ 0.1 · 1[LLM-generated] + ϵ · Vpath(n),
+where order(n) is the expansion index at which the action’s parent was expanded, B is the total expansion budget, bars
+denote scores normalized to [0, 1] over the candidate pool, and ϵ is a small tiebreaker weight.
+D. Search Algorithm
+Algorithm 1 gives a schematic of the main search loop described in Sections 3.2–3.5; Algorithm 2 details the cross-path
+reconciliation procedure it invokes at each iteration boundary.
+Initialization.
+The tree T starts from a single root node n0 with an empty observation and the initial codebase state C0.
+The frontier F initially contains only n0, and the deferred submit pool S starts empty. The expansion budget B is divided
+into N iterations of B/N expansions each.
+Node selection and expansion.
+At each expansion, the search selects the highest-scoring eligible frontier node, restricted
+to the current continuation in the final iteration (Section 3.2), and restores the environment to that node’s recorded codebase
+state via Git if it differs from the active commit (Appendix C.4). It generates b candidate actions from n∗(Appendix C.2),
+14
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+deduplicating and retrying failed generations. Sibling actions are evaluated independently from the selected parent’s recorded
+repository state. Each action is executed, or served from the cache if an identical action was already executed from the
+same state. The reward model scores the action and resulting observation, and the child node it produces is added to F. A
+submit action instead moves its node directly into S, deferring termination rather than ending the search (Section 3.5).
+Algorithm 1 SWE-Xplorer search controller (schematic)
+Require: Issue I, initial codebase C0, budget B, iterations N dividing B, branching factor b, frontier size k, stopping thresholds t, tu
+Ensure: Selected patch
+1: Initialise root n0, tree T , frontier F ←{n0}, submit pool S ←∅
+2: e ←0, j ←1, q ←B/N
+3: while e < B and F̸ = ∅do
+4:
+n∗←arg maxn∈F Vpath(n); F ←F \ {n∗}
+5:
+A ←DeduplicateAndRetry(GenerateActions(n∗, b, I))
+6:
+C ←∅{non-terminating children}
+7:
+for each a ∈A do
+8:
+Restore n∗’s recorded repository state
+9:
+z ←(σ(n∗), a) {σ is the tracked-state hash}
+10:
+if z is cached then
+11:
+(o, s′) ←cache[z]
+12:
+else
+13:
+Execute a from n∗’s state; obtain (o, s′); cache (z, o, s′)
+14:
+end if
+15:
+Restore resulting state s′ before any state-dependent evaluation
+16:
+Create child n of n∗with (a, o, s′); add n to T
+17:
+v(n) ←RewardModel(a, o, I, history(n∗))
+18:
+if τ(a) = submit then
+19:
+S ←S ∪{n}
+20:
+else
+21:
+C ←C ∪{n}
+22:
+end if
+23:
+end for
+24:
+if j = N then
+25:
+F ←C {final iteration follows the selected child locally}
+26:
+else
+27:
+F ←F ∪C
+28:
+end if
+29:
+e ←e + 1
+30:
+if e mod q = 0 and j < N then
+31:
+if |S| ≥t and D(S) ≥tu then
+32:
+break {D counts distinct edited states represented by submits}
+33:
+end if
+34:
+(F, S) ←Reconcile(F, T , S)
+35:
+if j = N −2 then
+36:
+F ←topk(F), ranking edit paths first, then by Vpath
+37:
+else if j = N −1 then
+38:
+F ←top1 edit path by Vpath; use best available path if none edited
+39:
+else
+40:
+F ←topk(F) by Vpath
+41:
+end if
+42:
+j ←j + 1
+43:
+end if
+44: end while
+45: Augment S with submits for unrepresented edited states
+46:
+47: return TournamentVoting(S)
+Iteration boundary.
+Once the current iteration has completed its expansions, the stopping check tests whether at least two
+submitted candidates and one distinct edited state are available (Table 5). Otherwise, cross-path reconciliation enriches
+F (Algorithm 2). The frontier is then pruned to its top-k nodes by path score. Before iteration N −1, edited paths take
+priority among the k survivors; any remaining slots go to the highest-scoring unedited paths. Before iteration N, pruning
+retains only the highest-scoring edited path, or the highest-scoring path overall if none is edited (Section 3.2). Thus, one
+15
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+path is carried into the final iteration for local refinement. Reconciliation still runs at that boundary. It can merge two paths
+sharing a codebase state into the one node carried forward. These synthesis actions and their scoring calls are additional to
+the expansion counter; they are not a free operation under a compute budget. At a boundary the surviving node initializes
+the next iteration. In the final iteration, each expansion replaces the available frontier with its non-terminating children, so
+the next selection stays on that continuation.
+Termination.
+When the expansion budget is exhausted or the boundary stopping check succeeds, S receives a final round
+of automated solution augmentation, and the accumulated candidates are passed to recursive tournament voting (Section 3.5),
+which returns the single selected patch.
+Cross-path reconciliation.
+Algorithm 2 greedily pairs frontier nodes that share an identical codebase state, considering
+the closest pairs by tree distance first. For each pair, it synthesizes one merged node by proposing and executing a single
+action from the shared state. The resulting action–observation pair is scored twice, once against each trajectory’s own history.
+The two scores are combined by a path-score-weighted average (Section 3.4). The merged node is attached to whichever
+original node gives its action–observation pair the higher reward, as its sole structural parent. Thus, the tree retains a single
+lineage even though two histories informed the merge.
+Algorithm 2 Cross-Path Reconciliation
+Require: Frontier F, tree T , submit candidates S
+Ensure: Frontier F′ and updated submit pool S
+1: F′ ←F
+2: P ←GreedyDisjointPairs(F) {equal state hash; shortest tree distance first}
+3: for each reconcilable pair (nA, nB) ∈P do
+4:
+nc ←LCA(nA, nB); restore the pair’s shared repository state
+5:
+Construct prompt: shared history to nc, then distinct sequences for nA and nB
+6:
+am ←LLM(“reason across both and decide the best next step”)
+7:
+Execute am once from the shared codebase state of nA, nB; obtain observation om and resulting state sm
+8:
+rA ←RewardModel(am, om | history(nA))
+9:
+rB ←RewardModel(am, om | history(nB)) {same realised outcome; no second execution}
+10:
+wA ←Vpath(nA)/ (Vpath(nA) + Vpath(nB));
+wB ←1 −wA
+11:
+˜v(m) ←wA · rA + wB · rB
+12:
+npar ←arg maxnX∈{nA,nB} r(m | nX) {single structural parent}
+13:
+Create node m as child of npar; set ˜v(m)
+14:
+F′ ←F′ \ {nA, nB}
+15:
+if am is a submit action then
+16:
+S ←S ∪{m}
+17:
+else
+18:
+F′ ←F′ ∪{m}
+19:
+end if
+20: end for
+21:
+22: return (F′, S)
+16
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+E. Additional Quantitative Analysis
+This appendix reports several analyses computed directly from the released per-instance evaluation logs, referenced from the
+main text, so they can be independently regenerated from the released artifact.
+E.1. Reward Shaping
+Appendix C.3 motivates the shaping pipeline applied to each type-specific LLM score by noting that raw LLM judgments
+are prone to clustered ties (Zheng et al., 2023). We check this directly against the search-tree logs: Figure 5 compares the
+raw LLM score against the final shaped reward actually used for node selection, across all 22,337 scored actions in the main
+gpt-5-mini run.
+0
+20
+40
+60
+80
+100
+Score
+0
+10
+20
+30
+40
+50
+Scored actions (%)
+mean 84.7
+Raw LLM score
+0
+20
+40
+60
+80
+100
+Score
+mean 78.2
+Shaped reward
+Figure 5. Distribution of the raw LLM judge score and the final shaped reward, across every scored action in the main gpt-5-mini run
+(22,337 actions, 500 instances). Dashed lines mark each distribution’s mean.
+The raw score is heavily clustered: 41.9% of all actions receive a score in the single 85–90 bin, with a mean of 84.7 and
+a median of 87.3, consistent with LLM judges defaulting to a narrow band of high, round-numbered scores rather than
+discriminating between candidates. Shaping breaks up this clustering—the largest bin’s share drops to 24.2% and the mean
+falls to 78.2—by folding in the format, execution, and semantic-similarity adjustments of Appendix C.3, each of which
+depends on the specific action and observation rather than the judge’s raw impression. The result is a reward signal with
+more usable spread between candidates that would otherwise receive identical or near-identical raw scores, which is what
+path-level and tournament-based selection rely on to discriminate between them.
+Does shaping improve path guidance?
+A less-clustered reward is not automatically a more useful one: we also check
+whether shaping makes the reward better at pointing toward the branch that actually resolves the issue. For every terminating
+node (agent-issued Submit or system-generated, Section 3.5) with a recorded pass/fail outcome, we take three increasingly
+path-aware scores—the node’s own value, an unweighted mean over its full root-to-node path, and the discounted, windowed
+path score Vpath(n) of Section 3.3—computed once from the raw score and once from the shaped reward, and ask how
+often the passing candidate in a pair outscores the failing one. Comparisons are restricted to candidate pairs from the same
+tree (194 of 500 instances have both a pass and a fail terminating candidate to compare; 2,671 such pairs in total), since
+pooling across trees would let a task’s own difficulty, which shifts both scores and the pass rate together, masquerade as a
+discrimination signal.
+17
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Terminating
+node score
+Mean over
+full path
+Path score
+Vpath
+0.4
+0.5
+0.6
+0.7
+0.8
+Within-instance AUC
+0.683
+0.746
+0.677
+0.727
+0.663
+0.714
+Raw LLM score
+Shaped reward
+Figure 6. Within-instance AUC—how often the passing candidate in
+a same-tree pass/fail pair outscores the failing one—for the raw LLM
+score versus the shaped reward, at three levels of path aggregation.
+Figure 6 shows shaping improves this discrimination at all
+three aggregation levels, most on the terminating node’s
+own score (0.683 →0.746 AUC) and by a smaller, consis-
+tent margin once averaged over the path (0.677 →0.727;
+0.663 →0.714 for Vpath). A sign test across the 133 in-
+stances where the two scores disagree confirms this is not
+driven by a handful of large trees: shaping wins on 85 in-
+stances versus 48 for the raw score (p ≈0.002, two-sided
+binomial test). The tournament judge selects the resolv-
+ing candidate in 80.8% of its discriminative comparisons
+(Section 4.6). That accuracy uses the pairs encountered
+in the tournament, whereas these AUCs use within-tree
+pass/fail pairs; their different comparison sets prevent a
+direct ranking of the two evaluators from these numbers
+alone. Both analyses expose selection errors.
+Do higher-scored edits produce better patches?
+We
+compare each edit’s score with the test-suite verdict for
+the code state it produces. This gives 1,928 distinct edited
+states across 481 tasks.1 Within each task, we ask whether an edit that produces a passing patch scores higher than one
+that produces a failing patch. We also compare edits proposed from the same parent, so both start with the same code and
+interaction history. Table 6 shows that raw scores favor passing edits, with a within-task AUC of 0.586; shaping raises
+this to 0.669. Shaping improves within-task AUC by 0.083 (95% CI: 0.031–0.139), supporting its benefit beyond the raw
+evaluator score. For edits from the same parent, raw and shaped scores favor the passing patch in 60.5% and 68.6% of pairs,
+respectively. This measures the correctness of explored edits, rather than the usefulness of partial edits or non-edit actions.
+Table 6. Intermediate edit-score ranking on SWE-bench Verified (gpt-5-mini). Pairs contain one passing and one failing edited state; ties
+receive half credit. Brackets show 95% confidence intervals from 5,000 bootstrap resamples of tasks. Task counts include only tasks with
+passing and failing states to compare.
+Comparison
+Pairs
+Tasks
+Raw [95% CI]
+Shaped [95% CI]
+Within-task AUC
+1,292
+161
+0.586 [0.530, 0.649]
+0.669 [0.614, 0.724]
+Sibling-edit accuracy
+86
+68
+60.5% [51.6, 69.8]
+68.6% [58.6, 78.0]
+E.2. Failure-Mode Taxonomy
+Table 7. Classification of unresolved instances into empty submissions, wrong-
+but-non-empty patches, and errors/unscored instances, for every evaluated agent
+on SWE-bench Verified with gpt-5-mini.
+Configuration
+Resolved
+Empty
+Wrong
+Error
+patch
+patch
+mini-SWE-agent
+266
+22
+208
+4
+OpenHands
+254
+23
+223
+0
+SWE-Search
+274
+0
+224
+2
+OpenCode
+260
+3
+237
+0
+Claude-Code
+285
+9
+205
+1
+SWE-Xplorer
+307
+0
+193
+0
+Table 7 classifies unresolved instances into
+empty submissions (no patch generated) and
+wrong-but-non-empty patches (a patch was
+submitted and applied but did not pass the
+test suite), for every evaluated agent on SWE-
+bench Verified with gpt-5-mini: mini-SWE-
+agent, OpenHands, SWE-Search, OpenCode,
+Claude-Code, and SWE-Xplorer. SWE-Xplorer
+and SWE-Search are the only two of the six that
+never submit an empty patch: every instance
+reaches at least one syntactically valid submis-
+sion, via automated solution augmentation and
+deferred termination for SWE-Xplorer, and via
+tree search’s own fallback candidates for SWE-
+Search. The four single-trajectory baselines
+each leave a nontrivial fraction of instances with no patch at all: mini-SWE-agent 22/500 (4.4%), OpenHands 23/500 (4.6%),
+1We keep the first edit reaching each state and exclude submissions, merged actions, cache hits, and edits that leave the state unchanged.
+Labels come from patch-candidate evaluations.
+18
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+OpenCode 3/500 (0.6%), and Claude-Code 9/500 (1.8%). For all six agents, the dominant failure mode among unresolved
+instances is a plausible-looking patch that is submitted, applies cleanly, but fails the held-out test suite.
+E.3. Cache Efficiency
+0
+5
+10
+15
+20
+25
+30
+Cache-hit rate per instance (%)
+0
+20
+40
+60
+80
+Number of instances
+Aggregate: 10.2%
+Figure 7. Per-instance cache-hit rate, all 500 SWE-bench Verified
+instances (main gpt-5-mini run). Dashed line: aggregate rate (10.2%).
+The preceding analyses use the flattened per-instance har-
+ness reports; this one instead walks every instance’s raw
+search-tree log directly, to check the caching mechanism
+of Section 3.3 against the logs rather than the single ag-
+gregate rate reported in the main text.
+An action whose (state, action) pair was previously exe-
+cuted elsewhere in the tree retrieves its observation from
+cache instead of executing the action again in the environ-
+ment (Section 3.3). Aggregated over the main gpt-5-mini
+run, 2,378 of 23,337 total actions (10.2%) were cache
+hits. Figure 7 breaks this single aggregate number down
+per instance and shows the reuse is spread broadly across
+nearly every instance rather than concentrated in a hand-
+ful of unusually repetitive trees: most instances fall in the
+5-15% range, and very few see no reuse at all. This makes
+caching a direct, tree-structural source of SWE-Xplorer’s
+cost and runtime advantage over SWE-Search (Figure 3),
+on top of any gain from reward-guided candidate selec-
+tion itself, and confirms the benefit is a broad property
+of the search rather than an artifact of a few degenerate,
+highly-repetitive instances.
+E.4. Paired Significance Tests
+Every agent here is scored on the same benchmark instances, so each comparison is paired: an instance is resolved by
+both agents, by neither, or by exactly one. Only that last group says anything about which agent is better; the concordant
+instances are uninformative and drop out. Table 8 reports an exact two-sided McNemar test over the discordant instances for
+each comparison. For the paired confidence interval, let Di be 1 if only SWE-Xplorer resolves instance i, −1 if only the
+baseline resolves it, and 0 otherwise. The reported interval, in percentage points, is 100( ¯D ± 1.96 sD/√n), where sD is the
+sample standard deviation over all n instances. The narrowest margin is against Claude-Code, at +4.4 points [+0.9, +7.9]:
+positive throughout, but the one comparison the data constrains only loosely.
+Table 8. Paired significance tests for SWE-Xplorer against each baseline. “Ours” and “Base” count instances resolved only by SWE-
+Xplorer or only by the baseline, respectively; ∆is the resolved-rate difference in percentage points with a paired Wald 95% confidence
+interval. The p values are from two-sided exact McNemar tests; all nine comparisons remain significant after Holm correction.
+Backbone
+Baseline
+Ours
+Base
+∆[95% CI]
+p
+Verified
+gpt-5-mini
+mini-SWE-agent
+63
+22
++8.2 [+4.7, +11.7]
+9.8 × 10−6
+SWE-Search
+65
+32
++6.6 [+2.8, +10.4]
+1.0 × 10−3
+Claude-Code
+51
+29
++4.4 [+0.9, +7.9]
+0.0183
+OpenCode
+76
+29
++9.4 [+5.5, +13.3]
+5.1 × 10−6
+Qwen-2.5-7B
+mini-SWE-agent
+17
+1
++3.2 [+1.6, +4.8]
+1.4 × 10−4
+DeepSeek-V4-Flash
+mini-SWE-agent
+74
+17
++11.4 [+7.8, +15.0]
+1.2 × 10−9
+Multilingual
+gpt-5-mini
+mini-SWE-agent
+68
+16
++17.3 [+11.7, +23.0]
+8.5 × 10−9
+Qwen-2.5-7B
+mini-SWE-agent
+9
+0
++3.0 [+1.1, +4.9]
+0.0039
+DeepSeek-V4-Flash
+mini-SWE-agent
+83
+16
++22.3 [+16.3, +28.3]
+4.4 × 10−12
+19
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+An instance counts as resolved for an agent exactly when it appears in that agent’s resolved list, over the full benchmark
+rather than the intersection of the agents’ unresolved lists. Those lists are not interchangeable—some runs separate empty-
+patch and error cases from ordinary failures and others fold them together—so intersecting them would drop instances
+asymmetrically, discarding the empty-patch and error cases that the single-trajectory baselines produce and SWE-Xplorer
+does not, which would bias the comparison in SWE-Xplorer’s favor.
+E.5. Actions per Outcome
+Table 9. Action-model calls per instance on resolved versus unresolved outcomes, on SWE-bench Verified with gpt-5-mini.
+Agent
+Mean actions
+Median actions
+Mean actions
+Median actions
+(resolved)
+(resolved)
+(unresolved)
+(unresolved)
+mini-SWE-agent
+13.0
+11.0
+17.2
+15.0
+SWE-Xplorer
+73.4
+66.0
+88.5
+85.0
+Following the steps-per-outcome analysis of single-trajectory agents in Kim et al. (2026), Table 9 compares action-
+model calls on resolved versus unresolved instances (excluding empty-patch and error/unscored instances, which carry no
+informative action count) for mini-SWE-agent and SWE-Xplorer; for SWE-Xplorer this counts every action across the
+whole search tree, not just the submitted path. Both agents take more actions on failures than on resolved instances: 32%
+more for mini-SWE-agent (17.2 vs. 13.0) and 21% more for SWE-Xplorer (88.5 vs. 73.4). This is the intended behavior of
+the iteration-based budget (Section C.1): easy instances resolve early with fewer actions (median 66 vs. 85), and the saved
+budget goes to harder instances instead.
+E.6. Token Usage
+Table 10 reports average recorded inference usage per task over available trajectories on SWE-bench Verified with gpt-5-
+mini. We separate coding-model usage from evaluation-model usage so that the self-hosted reward model’s work remains
+visible even though it adds no billed API charge. For SWE-Xplorer, the coding-model counters include action generation,
+reconciliation, candidate summaries, and tournament selection. Its evaluation model is Qwen-2.5-7B; SWE-Search uses
+gpt-5-mini for evaluation as well as coding. SWE-Xplorer records 0.700 million coding-model tokens and 2.029 million
+reward-model tokens per task, for a total of 2.729 million.
+Table 10. Mean recorded inference usage per task over available trajectories on SWE-bench Verified (gpt-5-mini; tree-search budget 50).
+Token counts are in millions. Coding includes auxiliary calls. SWE-Xplorer’s evaluator is Qwen-2.5-7B; SWE-Search’s evaluator is
+gpt-5-mini.
+Coding and auxiliary
+Evaluation
+Total
+Method
+Input
+Output
+Input
+Output
+tokens
+mini-SWE-agent
+0.190
+0.008
+0
+0
+0.198
+SWE-Search
+0.659
+0.046
+0.834
+0.062
+1.601
+SWE-Xplorer
+0.657
+0.043
+2.005
+0.024
+2.729
+The larger reward-model input count partly reflects the three scoring calls per evaluation (Appendix C.3). To support
+prefix caching, the prompts put the shared issue, history, action, and observation before the criterion-specific instructions
+(Appendix I), yielding a cache-hit rate of 64.5%. The table reports submitted tokens before cache reuse.
+Totals sum the recorded input and output tokens from both model roles. They include reported prompt tokens regardless of
+caching. The API expenditure in Section 4.4 and these token counts describe different aspects of resource use.
+F. Search Trajectory Walkthrough
+To make the search procedure in Section 3.3 and Algorithms 1–2 concrete, and to show how search contin-
+ues after early patch submissions, Figure 8 visualizes the complete, unpruned search tree SWE-Xplorer ex-
+plored for django django-13569 (gpt-5-mini, budget 50).
+The underlying issue is a real SWE-bench Ver-
+ified bug:
+calling .annotate(Count(...)).order by(’?’)
+on a queryset unexpectedly folds the ran-
+dom ordering expression into the GROUP BY clause, breaking the aggregation, because the query compiler’s
+20
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+submitted
+High reward score
+Low reward score
+Terminating candidate
+Reconciled (merged) node
+Cache hit (state reused, not re-executed)
+(a) Node fill is the reward-model score (green = high, orange/red = low); dotted purple rings mark nodes produced by cross-path
+reconciliation, drawn with edges from both merged paths; square nodes mark terminating candidates; the enlarged node marks the selected
+patch.
+submitted
+Distinct colors = distinct codebase states
+Edge into a code-modifying (write) action
+Edge into a read-only action
+Cache hit (state reused, not re-executed)
+(b) Node fill is the codebase state (content-addressed tree hash): nodes with identical fill share exactly the same codebase state regardless
+of which action path reached them, and edges are red where the action taken modifies code (an “edit”) rather than only reading or
+searching.
+Figure 8. The same complete search tree for django django-13569 (77 nodes, depth 16), colored two ways.
+21
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+get group by does not exclude the Random expression contributed by order by(’?’). The eventual fix updates
+django/db/models/sql/compiler.py to skip Random expressions when building GROUP BY.
+Panel (a) shows four early terminating candidates at depths 6, 8, 10, and 11, before the end of a search of depth 16
+overall. These submissions do not end the search. Instead, exploration continues through further cross-path reconciliation
+(5 events, purple), before reaching the candidate tournament voting ultimately submits at depth 14, which resolves the
+held-out test suite. One representative reconciliation event merges a branch that was inspecting how Random expressions
+are represented (checking for a get source expressions method) with a branch that was independently locating
+the compiler’s get group by method to prepare a targeted edit — two investigations converging on the same fix from
+different code-reading angles, combined into one merged node rather than expanded separately.
+Panel (b) makes the git-based state management of Section C.4 concrete: the large teal cluster on the left is the shared
+pre-edit state that many read-only exploration actions branch from without changing it, while the large purple cluster on
+the right (23 of 77 nodes) is the state reached once a correct-shaped edit is applied, from which many further read-only
+verification and test actions branch without creating new states. Red edges — comparatively rare against the mostly gray,
+read-only edges — mark exactly where an edit changes the codebase and therefore the state color; four separate branches
+independently converge on the same intermediate state before three separate edit actions from that shared state all happen to
+produce the identical purple post-fix state, one concrete example of the redundant work that caching by (state, action) pair is
+designed to avoid on any later action repeated from an already-visited state.
+F.1. The Submitted Trajectory, Condensed
+Listing 1 distills the same instance’s actually-submitted trajectory (30 agent actions in full) down to the handful of moments
+that make the underlying git-based state management (Appendix C.4) directly visible: the initial baseline commit before any
+action; a backtrack that needs no git checkout because the target state is already active; two edits that each advance
+the commit; and a second backtrack that does need an explicit git checkout, this time to a genuinely different, earlier
+commit, since the search abandons the second edit and reverts to the state left by the first; and a final git checkout
+plus git restore to the tournament-voting winner’s state immediately before the submitted diff is produced. Reads
+and searches never appear next to a commit here because they never advance one: a read/search node’s recorded commit is
+always identical to its parent’s, verified directly against the released search-tree log. Most of the elided steps are repeated
+edit-then-relocate cycles across sibling branches independently converging on variants of the same fix and fixing the
+indentation it initially broke, consistent with the multiple same-purpose edits visible in Figure 8(b).
+Listing 1. Condensed trajectory of the submitted patch for django django-13569. [git] lines are framework bookkeeping, not
+agent actions.
+<pr_description>
+order_by(’?’) unexpectedly breaking queryset aggregation. Steps to reproduce:
+class Thing(models.Model): pass
+class Related(models.Model): thing = models.ForeignKey(Thing)
+Thing.objects.annotate(rc=Count(’related’)).order_by(’?’).values(’id’,’rc’)
+silently drops the GROUP BY grouping because order_by(’?’) injects a
+Random() expression that get_group_by() folds into the GROUP BY clause.
+</pr_description>
+[git] Initial commit (repository baseline, before any agent action)
+-> 69e87b473819fadef15cb4438b1314f51fd43460
+[Step 1] READ
+THOUGHT: I need to inspect the repository to find the Django compiler code
+that handles group_by and order_by logic. I’ll list files ...
+$ ls -la
+-> total 132
+drwxrwxrwx
+...
+.git
+-rw-r--r--
+...
+setup.py
+drwxrwxrwx
+...
+django
+drwxrwxrwx
+...
+tests
+... (28 entries total)
+[Step 2] SEARCH
+THOUGHT: I will locate the SQL compiler file that contains get_group_by ...
+$ grep -R "def get_group_by" -n django || true
+-> django/db/models/sql/compiler.py:63:
+def get_group_by(self, ...)
+[Steps 3-7, elided] Five more read/search actions, across two sibling
+branches, open and re-open get_group_by’s implementation from different
+angles. The active commit stays at the initial baseline throughout, since
+22
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+none of these actions touch a tracked file.
+[git] Backtracking to node ab8484f4-...
+(no checkout needed: this branch’s recorded commit already matches the one
+currently active -- both are still the initial baseline above)
+[Steps 8-12, elided] A first attempt edits compiler.py to skip
+Random() expressions with a simpler check than what is eventually
+submitted, then spends four steps re-verifying and relocating the edit
+across sibling branches before the search abandons this branch.
+[Step 13] EDIT
+THOUGHT: I’ll modify django/db/models/sql/compiler.py to skip Random()
+expressions when adding ORDER BY expressions to the GROUP BY list. I’ll
+replace the existing for-loop with a version that (1) skips references,
+(2) skips aggregates, and (3) recursively detects and skips any Random()
+expression sources. I’ll perform an in-place edit by reading the file and
+rewriting the modified content.
+$ python - <<’PY’
+from pathlib import Path
+p = Path(’django/db/models/sql/compiler.py’)
+s = p.read_text()
+start_marker = ’for expr, (sql, params, is_ref) in order_by:’
+end_marker = ’having_group_by = self.having.get_group_by_cols() if self.having else ()’
+if start_marker in s and end_marker in s:
+before, rest = s.split(start_marker, 1)
+rest_after = rest.split(end_marker, 1)[1]
+new_block = (
+f"{start_marker}\n"
+f"{indent}if not is_ref:\n"
+f"{indent}
+if getattr(expr, ’contains_aggregate’, False):\n"
+f"{indent}
+continue\n\n"
+# ... recursively checks expr and expr.get_source_expressions() for
+# a Random() instance via a helper _is_random (elided) ...
+f"{indent}
+if _is_random(expr):\n"
+f"{indent}
+continue\n\n"
+f"{indent}
+expressions.extend(expr.get_group_by_cols())\n\n"
+)
+p.write_text(before + new_block + end_marker + rest_after)
+print("patched")
+PY
+-> patched
+[git] Commit changes of the last command.
+-> bc18b3491d8733db22392ea093918cd1021b6b3b
+(the commit finally advances past the initial baseline: this is the first
+action in the transcript that changes a tracked file)
+[Step 15] EDIT
+THOUGHT: The previous edit inserted the new logic but messed up indentation
+around the order_by loop, which could cause syntax errors. I’ll fix the
+indentation by replacing the for-loop block with a correctly indented
+version so the file remains valid Python.
+$ python - <<’PY’
+from pathlib import Path
+p = Path(’django/db/models/sql/compiler.py’)
+s = p.read_text()
+start = ’for expr, (sql, params, is_ref) in order_by:’
+end = ’having_group_by = self.having.get_group_by_cols() if self.having else ()’
+if start in s and end in s:
+before, rest = s.split(start, 1)
+middle, after = rest.split(end, 1)
+new_middle = ("for expr, (sql, params, is_ref) in order_by:\n"
+"
+if not is_ref:\n"
+# ... re-indents the same skip-aggregate / skip-Random() block from
+# Step 13, this time nested correctly under "if not is_ref:" ...
+"
+expressions.extend(expr.get_group_by_cols())\n")
+p.write_text(before + new_middle + end + after)
+print("fixed indentation")
+PY
+-> fixed indentation
+[git] Backtracking to node 89ca17d8-...
+$ git checkout bc18b3491d8733db22392ea093918cd1021b6b3b
+(the search abandons this indentation fix and reverts to the state right
+after Step 13’s edit -- a genuinely different commit from the one just
+active, so this time the checkout actually changes the working tree, unlike
+a forward move onto the branch that was just committed)
+[Steps 16-23, elided] Eight more steps across further sibling branches retry
+variants of this indentation fix and re-verify the result -- each edit
+23
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+followed by a commit, each branch switch by a checkout whenever the target
+branch’s recorded commit differs from the one active just before it.
+[Step 24] TEST
+THOUGHT: I’ll run a quick flake8-style syntax check by attempting to import
+the module to ensure no syntax errors were introduced ...
+$ python -c "import importlib,sys; sys.path.insert(0,’’); \
+importlib.import_module(’django.db.models.sql.compiler’); print(’import OK’)"
+-> import OK
+[Steps 25-27, elided] One more syntax/compile check and a search over the
+existing test suite for tests referencing Random(), order_by(’?’), or
+get_group_by.
+[Step 28] TEST
+THOUGHT: I’ll run a focused test script that reproduces the issue described
+in the PR: define Thing/Related, run the three queries, and compare GROUP BY
+behaviour when ordering by ’?’ ...
+$ python - <<’PY’
+... (defines Thing/Related with an in-memory sqlite DB and runs qs1/qs2/qs3) ...
+PY
+-> qs1: [{’id’: 1, ’rc’: 2}]
+qs2: [{’id’: 1, ’rc’: 1}, {’id’: 1, ’rc’: 1}]
+qs3: [{’id’: 1, ’rc’: 2}]
+qs3.sql: SELECT ... GROUP BY "testapp_thing"."id" ORDER BY RAND() ASC
+[Steps 29-30, elided] Two attempts to additionally run the fix under pytest
+(unavailable in this environment: "pytest: command not found"), followed by
+the search exhausting its remaining budget across ten further backtracking
+steps as it finishes visiting sibling branches with no new expansions left.
+[git] Preparing final output before submission.
+$ git checkout 69e87b473819fadef15cb4438b1314f51fd43460 && \
+git restore --source 98d451a883ca04aacd93b86b39c385bf207d23d6 .
+[Step 31] SUBMIT
+$ echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT && git add -A && git diff --cached
+-> diff --git a/django/db/models/sql/compiler.py b/django/db/models/sql/compiler.py
+@@ -129,7 +129,24 @@ class SQLCompiler:
+if not is_ref:
++
+if getattr(expr, ’contains_aggregate’, False):
++
+continue
++
+# Skip Random() expressions (they shouldn’t affect grouping)
++
+if isinstance(expr, Random):
++
+continue
+...
+G. Search Across Increasing Budgets
+Section 4.3 shows that SWE-Xplorer’s resolved rate keeps rising with test-time budget on SWE-bench Verified overall
+(Figure 2), but that aggregate curve averages over instances and cannot show how the additional budget changes the search
+on any single issue. Figure 9 makes this concrete for one instance, pytest-dev pytest-5787, chosen because its
+final submitted patch fails SWE-bench evaluation at budgets 10, 20, 30 and 40 but passes at 50 (gpt-5-mini), the same five
+trajectory-independent runs underlying Figure 2, and because its search reaches into its last configured iteration at every
+budget rather than stopping early, so the panels visibly use 1, 2, 3, 4, and 5 iterations respectively. All five trees share a
+single color map, so the same codebase state—including the shared initial state at the root—reads as the same color across
+panels. The automated-solution-augmentation candidates generated after the search ends (Section 3.5) are omitted, leaving
+only the trajectories the agent actually explored plus any Submit it issued itself; the pass/fail badge above each panel gives
+the harness-verified outcome of whichever candidate tournament voting ultimately submitted.
+At budget 10 (22 nodes, one iteration, no reconciliation) the search never reaches a code edit at all: every action is a read or
+a search, the tree never leaves its initial codebase state, and the run is unresolved for want of any candidate patch. Budget 20
+(42 nodes, two iterations, no reconciliation) produces the first four edits and a handful of distinct post-edit states, but still
+issues no Submit of its own and the augmented candidate it falls back on fails. At budget 30 (66 nodes, 4 reconciliation
+events, 10 distinct codebase states), the tree stays close to the shared pre-edit state through most of its 3 iterations, reaching
+only one edit late on, and the resulting submission fails. At budget 40 (75 nodes, 5 reconciliation events, 11 states), a 4th
+iteration lets the search commit to an edit earlier and develop a few more distinct post-edit states, but the submission still
+fails. Only at budget 50 (111 nodes, 9 reconciliation events, 21 states) does a 5th iteration give the tree enough distinct edit
+attempts—and enough reconciliation between them—for tournament voting to settle on a candidate that actually resolves
+24
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+B U D G E T
+10
+1→2
+B U D G E T
+20
+1→2
+2→3
+B U D G E T
+30
+1→2
+2→3
+3→4
+B U D G E T
+40
+FAILED
+FAILED
+FAILED
+FAILED
+Figure 9. The complete search tree for pytest-dev pytest-5787 (gpt-5-mini) at budgets 10, 20, 30 and 40. Every budget on
+this page fails; the search first resolves the issue only at budget 50, overleaf. Nodes are colored by codebase state, with node shapes,
+reconciliation rings and edge colors as in Figure 8. Dashed lines mark inter-iteration boundaries, and an edge is dashed where it crosses
+one; each iteration occupies its own band and fans out by depth within that band only. Dotted circles mark slots a node holds without
+being drawn there. The last two bands are shaded because they are entered under different selection rules: pruning before iteration N −1
+prioritizes edited paths among k survivors, while pruning before iteration N retains one edited path for local search (or the highest-scoring
+path if none is edited). Budget 10 runs only the final iteration; budget 20 begins at iteration N −1 and reaches the final iteration without
+an edited path, so the fallback applies.
+25
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+1→2
+2→3
+3→4
+4→5
+B U D G E T
+50
+PASSED
+Figure 9. (continued) The same search at budget 50, the first budget at which it resolves the issue. Node size, band geometry and the
+codebase-state color map are shared with the preceding page, so the panels are directly comparable across the two.
+the issue. The three largest budgets each end in a single chain: the boundary into the last iteration keeps one edit path and
+prunes the rest. Budget 20 does not, because it has no edit path to keep at that boundary yet. The pattern is consistent with
+Section 4.3’s finding that later iterations keep contributing new solution paths rather than merely re-ranking a fixed pool.
+H. Agent Prompts
+The coding agent uses a system template establishing its role and output format, and an instance template providing the
+task-specific context.
+H.1. Coding Agent
+SYSTEM PROMPT
+You are a helpful assistant that can interact multiple times with a
+computer shell to solve programming tasks. Your response must contain exactly ONE bash code block with ONE command (
+or commands connected with && or ||).
+Include a THOUGHT section before your command where you explain your reasoning process.
+Include a COMMAND_TYPE line before your command. It must be exactly one of: [SEARCH], [READ], [EDIT], [TEST], [
+SUBMIT].
+Command types mean:
+READ:
+inspect files/directory or look up existing code
+SEARCH: locate files, symbols, or text patterns
+EDIT:
+modify code
+TEST:
+run tests or verification commands
+SUBMIT: finalize the solution
+Format your response as shown in <format_example>.
+<format_example>
+THOUGHT: Your reasoning and analysis here
+COMMAND_TYPE: [READ]
+‘‘‘bash
+your_command_here
+‘‘‘
+</format_example>
+Failure to follow these rules will cause your response to be rejected.
+26
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+INSTANCE TEMPLATE
+<pr_description>
+Consider the following PR description:
+{{task}}
+</pr_description>
+You are a software engineer interacting continuously with a computer by submitting commands. Your task is to make
+changes to non-test files in the current directory to fix the issue in a way that is general and consistent with the
+codebase.
+MODIFY:
+Regular source code files in /testbed.
+DO NOT MODIFY: Tests, configuration files (pyproject.toml, setup.cfg).
+Recommended Workflow:
+1. Analyse the codebase by finding and reading relevant files.
+2. Use the observations to diagnose the issue.
+3. Edit the source code to resolve the issue.
+4. Verify the fix against relevant project tests.
+5. Test edge cases to ensure the fix is robust.
+When work is complete, submit with:
+echo COMPLETE_TASK_AND_SUBMIT_FINAL_OUTPUT
+RETRIEVAL TEMPLATE
+The retrieval template is appended to the instance template for the second of the two context-varied samples (Appendix C.2),
+providing the top-ranked relevant files as additional context.
+<retrieval>
+Top {{top_k}} most relevant files from the codebase to help you with the task:
+{% for doc in retrieved_docs %}
+{{ loop.index }}. {{ doc.file_path }} (relevance score: {{ doc.score }})
+{% endfor %}
+</retrieval>
+H.2. Cross-Path Reconciliation
+The agent receives the coding-agent system and instance templates, followed by the shared history and the user message
+below. Each path placeholder contains the branch’s remaining steps, formatted as Action: followed by the action text and
+Observation: followed by its output.
+From this point, two alternative action sequences were explored.
+Your task is to reason across both and decide the best next action.
+<path_1>
+{path_1_actions_and_observations}
+</path_1>
+<path_2>
+{path_2_actions_and_observations}
+</path_2>
+Given both trajectories, what is the best next action to take from this point?
+I. Reward Model Prompts
+Each reward evaluation uses a consistency prompt, a trajectory-alignment prompt, and a dedicated action-type prompt. All
+prompts share the same input structure (instruction, trajectory, action, observation) and output format (<score> XML tag
+containing an integer in [0, 100]); only the evaluation criterion differs.
+27
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Consistency
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating a debugging step.
+Question:
+Does the observation logically follow from the intent expressed in the thought?
+Scoring guidelines:
+Assign an integer score from 0 to 100 that reflects how logically consistent the observation is with the intent
+expressed in the thought. A score of 0 means the observation clearly contradicts the intent expressed in the thought
+. A score of 100 means the observation fully and unambiguously supports the intent and follows logically from the
+thought. Use any integer between 0 and 100 to best reflect the degree of consistency.
+Output format requirement:
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100 (inclusive).
+The final score will be read ONLY from inside the <score> block.
+Anything outside the block will be ignored.
+For example:
+<score>INTEGER</score>
+Trajectory Alignment
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating whether a debugging step aligns with the overall intent.
+Question:
+Score how well this step moves toward the trajectory intent.
+Scoring guidelines:
+Assign an integer score from 0 to 100 that reflects how well this step moves the trajectory toward its intended goal
+. A score of 0 means the step clearly moves away from or contradicts the trajectory intent. A score of 100 means the
+step strongly and directly advances the trajectory intent toward the goal. Use any integer between 0 and 100 to
+best reflect the degree of alignment.
+Output format requirement:
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100 (inclusive).
+The final score will be read ONLY from inside the <score> block.
+Anything outside the block will be ignored.
+For example:
+<score>INTEGER</score>
+28
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Read Information Gain
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating a FILE READ or DIRECTORY INSPECTION step.
+Question:
+Did this file read or directory inspection provide NEW and USEFUL information for fixing the issue?
+Scoring guidelines:
+Assign an integer from 0 to 100 reflecting how much new, useful information the file read (or directory inspection)
+provides:
+0 = no useful new information (redundant or irrelevant);
+100 = highly valuable, actionable information that directly helps fix the issue. Use any integer between 0 and 100.
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100.
+The final score will be read ONLY from inside the <score> block.
+For example: <score>INTEGER</score>
+Search Information Gain
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating a SEARCH debugging step.
+Question:
+Did this search provide NEW and USEFUL information for fixing the issue?
+Scoring guidelines:
+Assign an integer score from 0 to 100 that reflects how much NEW and USEFUL information the search provides.
+0 = no useful new information (redundant or irrelevant);
+100 = highly valuable new information revealing critical insights relevant to fixing the issue.
+Use any integer between 0 and 100.
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100.
+The final score will be read ONLY from inside the <score> block.
+For example: <score>INTEGER</score>
+29
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Code Edit Effectiveness
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating a CODE EDIT debugging step.
+Question:
+How effective was this code edit in addressing the underlying issue?
+Scoring guidelines:
+Assign an integer score from 0 to 100 that reflects how effective this code edit was.
+0 = clearly harmful, irrelevant, or moves away from fixing the issue;
+100 = directly and substantially advances the fix or resolves the issue.
+Use any integer between 0 and 100.
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100.
+The final score will be read ONLY from inside the <score> block.
+For example: <score>INTEGER</score>
+Test Feedback Gain
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating a TESTING debugging step.
+Question:
+Did this testing step provide meaningful and informative feedback for fixing the issue?
+Scoring guidelines:
+Assign an integer score from 0 to 100 that reflects how valuable the testing feedback is.
+0 = no useful information (redundant test passes with no new insight);
+100 = highly informative feedback that significantly improves understanding of the issue.
+When assigning the score, consider:
+- Whether the test outcome reveals new failures or confirms incorrect behavior.
+- Whether the test outcome rules out hypotheses or narrows down the cause of the issue.
+- Whether the testing scope meaningfully increases coverage.
+- Whether passing tests are informative given prior test results.
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100.
+The final score will be read ONLY from inside the <score> block.
+For example: <score>INTEGER</score>
+30
+SWE-Xplorer: Scaling Coding Agents through Iterative Tree Search
+Termination Readiness
+>> Instruction
+{task}
+>> Previous Actions and Observations
+{trajectory}
+>> Current action
+{action}
+>> Observation
+{observation}
+You are evaluating a TERMINATION / SUBMISSION step.
+Question:
+Is it appropriate for the agent to terminate and submit the solution at this point?
+Scoring guidelines:
+Assign an integer score from 0 to 100 that reflects how appropriate this termination decision is.
+0 = clearly premature (unresolved errors, failing or unrun tests, unvalidated edits, or missing evidence of
+correctness);
+100 = appropriate termination with strong evidence that the solution is correct and sufficiently validated.
+When assigning the score, consider:
+- Whether the core issue described in the instruction appears resolved.
+- Whether recent code edits were followed by adequate testing.
+- Whether test results support correctness rather than uncertainty.
+- Whether remaining plausible failure modes were reasonably ruled out.
+- Whether additional debugging or refinement would still be necessary.
+You may include explanations or other text if you want.
+However, you MUST include EXACTLY ONE <score>...</score> block.
+The <score> block must contain a single INTEGER between 0 and 100.
+The final score will be read ONLY from inside the <score> block.
+For example: <score>INTEGER</score>
+31
